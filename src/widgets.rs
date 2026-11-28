@@ -50,15 +50,20 @@ impl InlineChoice {
             }
             let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
             let icon = if open { "-" } else { "+" };
-            let response = ui.add_sized([width, 25.], egui::Button::new(
-                format!("{icon}  {}", self.selected.text()),
-            ).truncate());
+            let response = ui
+                .add_sized(
+                    [width, 25.],
+                    egui::Button::new(format!("{icon}  {}", self.selected.text())).truncate(),
+                )
+                .on_hover_text(self.selected.text());
             if response.clicked() {
                 open = !open;
             }
             let inner = if open {
-                ui.group(|ui| {
-                    ui.set_max_width(width);
+                let frame = egui::Frame::group(ui.style());
+                let content_width = (width - frame.total_margin().sum().x).max(1.);
+                frame.show(ui, |ui| {
+                    ui.set_width(content_width);
                     if close_button(ui, "Close choices").clicked() {
                         open = false;
                         return None;
@@ -733,4 +738,64 @@ pub fn small(ui: &mut Ui, icon: Icon, label: &str) -> bool {
 pub fn symbol(ui: &mut Ui, icon: Icon, color: Color32) {
     let (r, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
     draw(ui, icon, r, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_inline_choice_fits_and_accepts_selection_at_phone_and_desktop_widths() {
+        for screen_width in [270., 800.] {
+            let ctx = egui::Context::default();
+            let mut selected = false;
+            let mut draw = |events| {
+                let mut trigger = Rect::NOTHING;
+                let mut option = None;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(screen_width, 400.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let response = InlineChoice::from_id_salt("model")
+                                .width(520.)
+                                .selected_text("OpenAI / current model")
+                                .show_ui(ui, |ui| {
+                                    assert!(ui.available_width() >= screen_width.min(520.) - 35.);
+                                    let row = ui.selectable_label(
+                                        selected,
+                                        "Ollama Cloud / deepseek-v4-flash:cloud",
+                                    );
+                                    selected |= row.clicked();
+                                    option = Some(row.rect);
+                                });
+                            trigger = response.response.rect;
+                        });
+                    },
+                );
+                (trigger, option)
+            };
+            let (trigger, _) = draw(vec![]);
+            assert!(trigger.width() >= screen_width.min(520.) - 20.);
+            assert!(trigger.right() <= screen_width);
+            let click = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let pos = trigger.center();
+            draw(vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+            draw(vec![click(pos, false)]);
+            let row = draw(vec![]).1.expect("open picker");
+            assert!(row.height() <= 48. && row.right() <= screen_width);
+            let pos = row.center();
+            draw(vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+            draw(vec![click(pos, false)]);
+            assert!(selected);
+        }
+    }
 }

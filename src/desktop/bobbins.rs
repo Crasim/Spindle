@@ -16,6 +16,7 @@ const PALETTE: [(Color, &str); 6] = [
     (Color::from_rgb(213, 123, 151), "Rose"),
     (Color::from_rgb(118, 173, 179), "Teal"),
 ];
+const PICKER_WIDTH: f32 = 520.;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Tab {
@@ -412,14 +413,14 @@ impl Screen {
             for item in ["Active", "Working", "Paused", "Archived"] {
                 ui.selectable_value(&mut self.filter, item.into(), item);
             }
-            project_picker(
-                ui,
-                "roster-project",
-                &mut self.project_filter,
-                self.projects.as_deref().unwrap_or(&[]),
-                "All projects",
-            );
         });
+        project_picker(
+            ui,
+            "roster-project",
+            &mut self.project_filter,
+            self.projects.as_deref().unwrap_or(&[]),
+            "All projects",
+        );
         ui.add_space(10.);
         let registry = &app.view.state.bobbins;
         let query = self.search.trim().to_lowercase();
@@ -945,12 +946,14 @@ fn project_picker(
             .find(|p| &p.path == path)
             .map_or_else(|| crate::projects::display_path(path), |p| p.name.clone())
     });
-    crate::widgets::InlineChoice::from_label(id)
+    crate::widgets::InlineChoice::from_id_salt(id)
         .selected_text(current.as_deref().unwrap_or(none))
+        .width(PICKER_WIDTH)
         .show_ui(ui, |ui| {
             ui.selectable_value(value, None, none);
             for p in projects {
-                ui.selectable_value(value, Some(p.path.clone()), &p.name);
+                ui.selectable_value(value, Some(p.path.clone()), &p.name)
+                    .on_hover_text(crate::projects::display_path(&p.path));
             }
         });
 }
@@ -1055,8 +1058,9 @@ impl Editor {
             ui.strong("Home device");
             ui.label(home());
             ui.strong("Model");
-            crate::widgets::InlineChoice::from_label("bobbin model")
+            crate::widgets::InlineChoice::from_id_salt("bobbin model")
                 .selected_text(label(app, &self.draft.model))
+                .width(PICKER_WIDTH)
                 .show_ui(ui, |ui| {
                     for model in &app.view.models {
                         ui.selectable_value(
@@ -1068,18 +1072,16 @@ impl Editor {
                 });
             ui.add_space(7.);
             ui.strong("Project and access");
-            ui.horizontal_wrapped(|ui| {
-                project_picker(
-                    ui,
-                    "bobbin project",
-                    &mut self.draft.project,
-                    screen.projects.as_deref().unwrap_or(&[]),
-                    "No project",
-                );
-                if ui.button("Refresh projects").clicked() {
-                    screen.refresh_projects(&app.root);
-                }
-            });
+            project_picker(
+                ui,
+                "bobbin project",
+                &mut self.draft.project,
+                screen.projects.as_deref().unwrap_or(&[]),
+                "No project",
+            );
+            if ui.button("Refresh projects").clicked() {
+                screen.refresh_projects(&app.root);
+            }
             if self.draft.project.is_none() {
                 self.draft.read_project = false;
             }
