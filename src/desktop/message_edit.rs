@@ -154,33 +154,56 @@ pub(super) fn versions(
     index: usize,
     tx: &UnboundedSender<String>,
 ) {
-    let Some(version) = state.thread.prompt_versions.get(&index) else {
-        return;
-    };
-    let ids = state.prompt_versions(&version.group);
-    let Some(current) = ids.iter().position(|id| *id == state.chat_id) else {
-        return;
-    };
-    if ids.len() < 2 {
+    let chat = state.chat_id;
+    let alternatives = crate::sync::adapter::prompt_choices(state, chat, index);
+    let marker = state.thread.prompt_versions.get(&index).or_else(|| alternatives.iter().flatten()
+        .find_map(|branch| branch.prompt_versions.get(&index)));
+    let mut versions = Vec::new();
+    if let Some(version) = marker {
+        let mut ids = state.prompt_versions(&version.group);
+        if !ids.contains(&chat) {
+            ids.insert(0, chat);
+        }
+        for id in ids {
+            let branches = crate::sync::adapter::prompt_choices(state, id, index);
+            if branches.is_empty() {
+                versions.push((id, None));
+            } else {
+                versions.extend(branches.into_iter().map(|branch| (id, branch)));
+            }
+        }
+    } else {
+        versions.extend(alternatives.into_iter().map(|branch| (chat, branch)));
+    }
+    let Some(current) = versions.iter().position(|(id, branch)| *id == chat && branch.is_none()) else { return };
+    if versions.len() < 2 {
         return;
     }
     ui.horizontal(|ui| {
-        let previous = current.checked_sub(1).and_then(|i| ids.get(i));
-        let next = ids.get(current + 1);
+        let previous = current.checked_sub(1).and_then(|i| versions.get(i));
+        let next = versions.get(current + 1);
         for (label, hint, target) in [
             ("‹", "Previous version", previous),
             ("›", "Next version", next),
         ] {
             if label == "›" {
-                ui.weak(format!("{}/{}", current + 1, ids.len()));
+                ui.weak(format!("{}/{}", current + 1, versions.len()));
             }
             if ui
                 .add_enabled(target.is_some(), egui::Button::new(label).small())
                 .on_hover_text(hint)
                 .clicked()
-                && let Some(id) = target
+                && let Some((id, branch)) = target
             {
-                let _ = tx.send(format!("/open {id}"));
+                let command = if let Some(branch) = branch {
+                    if *id != chat {
+                        let _ = tx.send(format!("/open {id}"));
+                    }
+                    format!("/branch version {id} {}", branch.id)
+                } else {
+                    format!("/open {id}")
+                };
+                let _ = tx.send(command);
             }
         }
     });

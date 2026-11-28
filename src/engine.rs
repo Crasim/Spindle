@@ -1648,12 +1648,19 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 let (chat, branch) = split(rest);
                 let chat: u64 = chat
                     .parse()
-                    .context("Use /branch merge|main|delete CHAT BRANCH")?;
+                    .context("Use /branch version|merge|main|delete CHAT BRANCH")?;
                 match action {
+                    "version" => {
+                        ensure!(!self.awaiting_tool(chat), "Finish this conversation's work before switching versions");
+                        crate::sync::adapter::switch_version(&mut self.state, chat, branch)?;
+                        Ok("Prompt version opened".into())
+                    }
                     "merge" => {
-                        let count = crate::sync::adapter::merge_branch(&mut self.state, chat, branch)?;
-                        Ok(if count == 1 { "Merged 1 message into this chat".into() }
-                            else { format!("Merged {count} messages into this chat") })
+                        Ok(match crate::sync::adapter::merge_branch(&mut self.state, chat, branch)? {
+                            None => "Both prompts are saved as versions. Use the arrows beside the conflicting message.".into(),
+                            Some(1) => "Merged 1 message into this chat".into(),
+                            Some(count) => format!("Merged {count} messages into this chat"),
+                        })
                     }
                     "main" => {
                         crate::sync::adapter::make_main(&mut self.state, chat, branch)?;
@@ -1663,7 +1670,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                         crate::sync::adapter::delete_branch(&mut self.state, chat, branch)?;
                         Ok("Branch deleted on every device".into())
                     }
-                    _ => bail!("Use /branch merge|main|delete CHAT BRANCH"),
+                    _ => bail!("Use /branch version|merge|main|delete CHAT BRANCH"),
                 }
             }
             "/help" => Ok(HELP.into()),

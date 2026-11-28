@@ -96,6 +96,32 @@ impl Summary {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct HistoryEstimate {
+    pub full: u64,
+    pub with_summary: Option<u64>,
+}
+
+/// Estimate the conversation contribution before request-specific instructions or trimming.
+pub(crate) fn estimate_history(thread: &ThreadInfo, history: &[Message]) -> HistoryEstimate {
+    let cost = |start, end| {
+        generation::message_tokens(&history[start..end])
+            + thread.turns.range(start..end)
+                .filter_map(|(_, turn)| turn.call.as_ref())
+                .map(|call| (call.len() + 2).div_ceil(3) as u64).sum::<u64>()
+    };
+    let Some(summary) = thread.summary.as_ref()
+        .filter(|s| s.covered > 0 && s.covered <= history.len() && s.covered % 2 == 0)
+    else {
+        return HistoryEstimate { full: cost(0, history.len()), with_summary: None };
+    };
+    let recent = cost(summary.covered, history.len());
+    HistoryEstimate {
+        full: cost(0, summary.covered) + recent,
+        with_summary: Some(generation::message_tokens(&summary.messages()) + recent),
+    }
+}
+
 fn clipped(s: &str, bytes: usize) -> String {
     let s = s.trim();
     if s.len() <= bytes {
@@ -406,6 +432,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_estimate_counts_summary_and_suffix_only() {
+        let mut thread = ThreadInfo::default();
+        let history = [
+            Message::new("user", "First question".repeat(50)),
+            Message::new("assistant", "First answer".repeat(50)),
+            Message::new("user", "Second question"),
+            Message::new("assistant", "Second answer"),
+        ];
+        thread.summary = Some(Summary { covered: 2, text: "Older exchange".into() });
+        thread.turns.entry(3).or_default().call = Some("1234".into());
+        let estimate = estimate_history(&thread, &history);
+        assert_eq!(estimate.full, generation::message_tokens(&history) + 2);
+        assert_eq!(estimate.with_summary, Some(
+            generation::message_tokens(&thread.summary.as_ref().unwrap().messages())
+                + generation::message_tokens(&history[2..]) + 2
+        ));
+        thread.summary.as_mut().unwrap().covered = 8;
+        assert_eq!(estimate_history(&thread, &history).with_summary, None);
+    }
 
     fn prompt() -> Vec<Message> {
         vec![

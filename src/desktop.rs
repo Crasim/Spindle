@@ -537,6 +537,7 @@ struct TranscriptRows {
     file_images: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     sent_images: attachments::SentImages,
     file_metadata: Option<Receiver<Vec<ArtifactMetadata>>>,
+    context_estimate: Option<crate::compaction::HistoryEstimate>,
 }
 
 type ArtifactMetadata = (String, Option<usize>, Option<egui::ColorImage>);
@@ -639,6 +640,7 @@ fn artifact_gallery(
 
 impl TranscriptRows {
     fn observe(&mut self, before: &crate::state::State, after: &crate::state::State) {
+        self.context_estimate = None;
         if before.chat_id != after.chat_id {
             *self = Self::default();
             return;
@@ -2073,7 +2075,7 @@ impl Desktop {
                 }
                 if self.view.state.preferences.nerd_stats {
                     ui.add_space(5.);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                     let first = self.notice.lines().next().unwrap_or("Ready");
                     if self.view.working_in(self.view.state.chat_id) {
                         ui.spinner();
@@ -2084,11 +2086,21 @@ impl Desktop {
                     let usage=last.filter(|t|t.input>0).map(|t|(t.input+t.output).to_string()).unwrap_or_else(||"—".into());
                     let window=cap.map(|n|n.to_string()).unwrap_or_else(||if route(&state.model).0=="ollama" {"16384 requested".into()}else{"unreported".into()});
                     let compaction=state.thread.compaction.unwrap_or(state.default_compaction(state.chat_id));
-                    let threshold=compaction.threshold(cap.unwrap_or(crate::compaction::UNKNOWN_WINDOW));
+                    let threshold=compaction.effective(state.automation.pressure(&state.model))
+                        .threshold(cap.unwrap_or(crate::compaction::UNKNOWN_WINDOW));
                     let used=last.filter(|t|t.input>0).map(|t|t.input+t.output);
                     // Green with room, amber past 60% of the compaction point, red past 85%.
                     let tone=used.map(|u|u as f64/threshold.max(1) as f64).map(|r|if r>=0.85 {Color::from_rgb(230,92,92)} else if r>=0.6 {Color::from_rgb(232,178,64)} else {Color::from_rgb(98,190,128)});
-                    ui.label(Text::new(format!("Context {usage} / {window}")).color(tone.unwrap_or(muted()))).on_hover_text(format!("Last completed request’s token usage. Compaction: {}. Next prompt threshold: about {} input tokens{}.",compaction.label(),compaction.threshold(cap.unwrap_or(crate::compaction::UNKNOWN_WINDOW)),if cap.is_none(){" using the fallback context estimate"}else{""}));
+                    ui.label(Text::new(format!("Context {usage} / {window}")).color(tone.unwrap_or(muted()))).on_hover_text(format!("Last completed request’s token usage. Compaction: {}. Next prompt threshold: about {threshold} input tokens{}.",compaction.label(),if cap.is_none(){" using the fallback context estimate"}else{""}));
+                    let history = self.transcript.context_estimate.get_or_insert_with(|| {
+                        crate::compaction::estimate_history(&state.thread, &state.history)
+                    });
+                    ui.weak(format!("Full history ≈{}", history.full))
+                        .on_hover_text("Estimated tokens for the saved conversation, including tool calls.");
+                    if let Some(tokens) = history.with_summary {
+                        ui.weak(format!("With summary ≈{tokens}"))
+                            .on_hover_text("Estimated tokens for the saved summary and messages after it. The next request also includes instructions, attachments, and the new prompt.");
+                    }
                     if let Some((_,start,base))=self.generating {
                         let count=self.view.preview_for(state.chat_id, &self.preview.borrow()).chars().count().saturating_sub(base);
                         if count>0 {ui.weak(format!("≈{:.1} tok/s",count as f64/4./start.elapsed().as_secs_f64().max(0.1))).on_hover_text("Streaming estimate from visible characters");}
@@ -3244,7 +3256,9 @@ impl eframe::App for Desktop {
         while let Ok(v) = self.rx.try_recv() {
             self.transcript.observe(&self.view.state, &v.state);
             if v.job != self.view.job || v.job_chat != self.view.job_chat { self.build_files = None; }
-            if v.state.chat_id != self.view.state.chat_id || v.job != self.view.job
+            let switched_version = v.notice == "Prompt version opened"
+                && !self.view.state.history.shares_messages(&v.state.history);
+            if v.state.chat_id != self.view.state.chat_id || switched_version || v.job != self.view.job
                 || v.state.history.len() != self.view.state.history.len() {
                 self.reader_files_at = None;
             }
@@ -3340,6 +3354,12 @@ impl eframe::App for Desktop {
             }
             if v.state.chat_id != self.view.state.chat_id || v.state.model != self.view.state.model {
                 settings::ComposerMenu::dismiss(ctx);
+            }
+            if switched_version {
+                self.chat_selection = Default::default();
+                self.reader.history = None;
+                self.plan = Default::default();
+                self.sync_form.reading = None;
             }
             if v.state.chat_id != self.view.state.chat_id {
                 self.reader.history = None;
@@ -4038,6 +4058,40 @@ mod transcript_tests {
             }
         }
         output.shapes.iter().find_map(|shape| find(&shape.shape, shape.clip_rect, label))
+    }
+
+    #[test]
+    fn synced_prompt_conflicts_use_the_inline_version_picker() {
+        use crate::ollama::Message;
+        use crate::sync::{adapter::{BranchInfo, SyncState}, space::Space};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        let chat = app.view.state.chat_id;
+        app.view.state.history.extend([
+            Message::new("user", "Original prompt"),
+            Message::new("assistant", "Original reply"),
+        ]);
+        let mut sync = SyncState::new(Space::create("Desktop", None).unwrap().id);
+        sync.branches.insert(chat, vec![BranchInfo {
+            id: "ffff".into(),
+            device_name: "Phone".into(),
+            messages: vec![Message::new("user", "Another prompt"), Message::new("assistant", "Another reply")],
+            ..Default::default()
+        }]);
+        app.view.state.space = Some(sync);
+        draw_at_width(&ctx, &mut app, 0, vec![], 400.);
+        let output = draw_at_width(&ctx, &mut app, 1, vec![], 400.);
+        assert!(visible_text(&output, "1/2").is_some());
+        assert!(visible_text(&output, "Branch from Phone").is_none());
+        let pos = visible_text(&output, "›").unwrap();
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            draw_at_width(&ctx, &mut app, i + 2, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }], 400.);
+        }
+        assert_eq!(commands.try_recv().unwrap(), format!("/branch version {chat} ffff"));
     }
 
     #[test]

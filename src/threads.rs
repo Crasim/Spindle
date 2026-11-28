@@ -247,7 +247,10 @@ impl Engine {
                 );
                 let images = message.images.clone();
                 let pastes = self.state.thread.turns.get(&(index + 1)).map(|t| t.pastes.clone()).unwrap_or_default();
-                let group = if let Some(existing) = self.state.thread.prompt_versions.get(&index) {
+                let alternatives = crate::sync::adapter::prompt_choices(&self.state, id, index);
+                let marker = self.state.thread.prompt_versions.get(&index).or_else(|| alternatives.iter().flatten()
+                    .find_map(|branch| branch.prompt_versions.get(&index)));
+                let group = if let Some(existing) = marker {
                     existing.group.clone()
                 } else if let Some(gid) = self.state.space.as_ref().and_then(|s| s.chats.get(&id)) {
                     format!("{gid}/{index}")

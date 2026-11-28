@@ -2620,6 +2620,7 @@ mod tests {
                     crate::ollama::Message::new("user", "hi"),
                     crate::ollama::Message::new("user", "from laptop"),
                 ],
+                ..Default::default()
             }],
         );
         app.view.state.space = Some(sync);

@@ -122,7 +122,7 @@ pub struct Status {
 }
 
 /// Another branch of a chat, for the switcher.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct BranchInfo {
     /// The branch's first turn after the fork.
     pub id: String,
@@ -141,11 +141,26 @@ pub struct BranchInfo {
     /// Sync record time in Unix milliseconds, in message order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recorded_at_ms: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) summary: Option<crate::compaction::Summary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) prompt_versions: BTreeMap<usize, crate::state::PromptVersion>,
+    /// Device-local state of a line that was previously open here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local: Option<crate::state::Conversation>,
 }
 
 impl BranchInfo {
     pub fn merge_from(&self) -> usize {
         self.fork.max(self.new_from)
+    }
+
+    pub(crate) fn is_prompt_version(&self, history: &[Message], thread: &crate::state::ThreadInfo) -> bool {
+        self.merge_from() == self.fork
+            && !thread.tool_results.contains(&self.fork)
+            && self.info.get(&self.fork).is_none_or(|info| info["tool_result"] != true)
+            && history.get(self.fork).zip(self.messages.get(self.fork))
+                .is_some_and(|(a, b)| a.role == "user" && b.role == "user" && a != b)
     }
 }
 
@@ -201,6 +216,12 @@ pub struct SyncState {
     /// Other branches per local chat.
     #[serde(default)]
     pub branches: BTreeMap<u64, Vec<BranchInfo>>,
+    /// The line this device is using. Changing it does not publish a new main branch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) selected_versions: BTreeMap<String, String>,
+    /// After switching, cached lines can still contain local turns not yet in the sync store.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_versions: BTreeSet<String>,
     /// A branch the user made main, per synced chat (published with the chat).
     #[serde(default)]
     pub main: BTreeMap<String, String>,
@@ -275,6 +296,12 @@ pub struct DetachedSpace {
     chats: BTreeMap<u64, String>,
     project_base: BTreeMap<String, Value>,
     chat_fingerprints: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    branches: BTreeMap<u64, Vec<BranchInfo>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    selected_versions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_versions: BTreeSet<String>,
     #[serde(default)]
     main: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -316,6 +343,9 @@ pub fn disconnect(state: &mut State) {
                     .into_iter()
                     .filter(|(key, _)| key.starts_with("chat:"))
                     .collect(),
+                branches: sync.branches,
+                selected_versions: sync.selected_versions,
+                pending_versions: sync.pending_versions,
                 main: sync.main,
                 pending_main: sync.pending_main,
                 dropped: sync.dropped,
@@ -342,6 +372,9 @@ pub fn reconnect(state: &mut State, identity: Identity) -> SyncState {
         sync.chats = previous.chats;
         sync.base = previous.project_base;
         sync.seen = previous.chat_fingerprints;
+        sync.branches = previous.branches;
+        sync.selected_versions = previous.selected_versions;
+        sync.pending_versions = previous.pending_versions;
         sync.main = previous.main;
         sync.pending_main = previous.pending_main;
         sync.dropped = previous.dropped;
@@ -380,6 +413,8 @@ impl SyncState {
             seen: BTreeMap::new(),
             base: BTreeMap::new(),
             branches: BTreeMap::new(),
+            selected_versions: BTreeMap::new(),
+            pending_versions: BTreeSet::new(),
             main: BTreeMap::new(),
             pending_main: BTreeSet::new(),
             dropped: BTreeMap::new(),
@@ -682,23 +717,36 @@ fn chat_turns(state: &State, id: u64) -> Vec<Turn> {
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let mut info = thread
-                .turns
-                .get(&i)
-                .and_then(|t| serde_json::to_value(t).ok())
-                .unwrap_or(Value::Null);
-            if let Some(o) = info.as_object_mut() {
-                // Undo data points at folders on this device.
-                o.remove("applied");
-                o.remove("edits");
-            }
-            if thread.tool_results.contains(&i) {
-                info = json!({ "tool_result": true });
-            }
-            (m.role.clone(), m.content.clone(), m.images.clone(), info)
+            (m.role.clone(), m.content.clone(), m.images.clone(), wire_info(turn_info(thread, i)))
         })
         .collect();
     chat::chain(&lines)
+}
+
+fn turn_info(thread: &crate::state::ThreadInfo, row: usize) -> Value {
+    if thread.tool_results.contains(&row) {
+        return json!({ "tool_result": true });
+    }
+    thread.turns.get(&row).and_then(|turn| serde_json::to_value(turn).ok()).unwrap_or_default()
+}
+
+fn wire_info(mut info: Value) -> Value {
+    if let Some(fields) = info.as_object_mut() {
+        fields.remove("applied");
+        fields.remove("edits");
+    }
+    info
+}
+
+fn branch_turns(branch: &BranchInfo) -> Vec<Turn> {
+    chat::chain(&branch.messages.iter().enumerate().map(|(i, message)| (
+        message.role.clone(), message.content.clone(), message.images.clone(),
+        wire_info(branch.info.get(&i).cloned().unwrap_or_default()),
+    )).collect::<Vec<_>>())
+}
+
+fn line_tip(messages: &[Message]) -> String {
+    messages.iter().fold(String::new(), |parent, m| chat::turn_hash(&parent, &m.role, &m.content, &m.images))
 }
 
 fn project_value(project: &crate::projects::Project, settings: &ProjectSync, home: &str) -> Value {
@@ -953,6 +1001,11 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             .clone();
         let turns = chat_turns(state, id);
         let resend = sync.resend_chats.contains(&id);
+        let switched = sync.pending_versions.contains(&gid);
+        let selected = sync.selected_versions.get(&gid).map(String::as_str);
+        let saved_branches: Vec<_> = sync.branches.get(&id).into_iter().flatten()
+            .filter(|branch| resend || (switched && branch.local.is_some()))
+            .map(|branch| (branch, branch_turns(branch))).collect();
         let local: BTreeSet<&str> = turns.iter().map(|t| t.h.as_str()).collect();
         // Turns this device wrote that are no longer in its line (an edit) are dropped, so
         // they don't come back as a branch.
@@ -971,9 +1024,9 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         let pending_merge = sync.pending_merges.get(&gid);
         let dropped_now = sync.dropped.get(&gid).cloned().unwrap_or_default();
         let transcript = chat::collect(&records);
-        let merged = chat::view_transcript(&transcript, &origin, main.as_deref(), &dropped_now);
+        let merged = chat::view_transcript(&transcript, &origin, selected.or(main.as_deref()), &dropped_now);
         let mut dropped = dropped_now;
-        if pending_merge.is_none() && !sync.pending_main.contains(&gid) {
+        if !switched && pending_merge.is_none() && !sync.pending_main.contains(&gid) {
             for t in merged.main.iter().filter(|t| t.device == device) {
                 if !local.contains(t.turn.h.as_str()) && turns.len() <= merged.main.len() {
                     dropped.insert(t.turn.h.clone());
@@ -1006,6 +1059,10 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         versions.extend(thread.prompt_versions.iter().filter_map(|(i, version)| {
             Some((turns.get(*i)?.h.clone(), version.clone()))
         }));
+        for (branch, line) in &saved_branches {
+            versions.extend(branch.prompt_versions.iter().filter_map(|(i, version)|
+                Some((line.get(*i)?.h.clone(), version.clone()))));
+        }
         if !versions.is_empty() {
             value["prompt_versions"] = json!(versions);
         }
@@ -1019,7 +1076,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         }
         let key = format!("chat:{gid}");
         let f = fingerprint(&value);
-        if !resend && pending_merge.is_none() && sync.seen.get(&key) == Some(&f) {
+        if !resend && !switched && pending_merge.is_none() && sync.seen.get(&key) == Some(&f) {
             continue;
         }
         if resend {
@@ -1045,31 +1102,32 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         } else {
             super::core::changed_fields(before.as_ref(), &value)
         };
+        let tip = turns.last().map(|turn| turn.h.clone());
         let mut delta: Vec<_> = turns
             .into_iter()
             .filter(|turn| resend || !transcript.contains(turn))
             .collect();
-        if resend {
+        if !saved_branches.is_empty() {
             let mut known: BTreeSet<_> = delta.iter().map(|t| t.h.clone()).collect();
-            for branch in sync.branches.get(&id).into_iter().flatten() {
-                let source: Vec<_> = branch
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, message)| {
-                        (
-                            message.role.clone(),
-                            message.content.clone(),
-                            message.images.clone(),
-                            branch.info.get(&i).cloned().unwrap_or_default(),
-                        )
-                    })
-                    .collect();
+            let mut summaries = Vec::new();
+            for (branch, line) in saved_branches {
+                if let Some(summary) = &branch.summary
+                    && let Some(turn) = prefix_turn(summary.covered, &line)
+                {
+                    let value = json!({"through": turn.h, "summary": summary});
+                    if !records.iter().any(|(_, _, body)| body.value.get("context_summary") == Some(&value))
+                        && !summaries.contains(&value)
+                    {
+                        summaries.push(value);
+                    }
+                }
                 delta.extend(
-                    chat::chain(&source)
-                        .into_iter()
-                        .filter(|turn| known.insert(turn.h.clone())),
+                    line.into_iter().filter(|turn| (resend || !transcript.contains(turn)) && known.insert(turn.h.clone())),
                 );
+            }
+            for summary in summaries {
+                space.put_chat(&gid, json!({"context_summary": summary}), vec!["context_summary".into()], compress)?;
+                n += 1;
             }
         }
         n += publish_chat_updates(
@@ -1084,6 +1142,10 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         sync.resend_chats.remove(&id);
         sync.pending_main.remove(&gid);
         sync.pending_merges.remove(&gid);
+        sync.pending_versions.remove(&gid);
+        if let Some(tip) = tip && let Some(selected) = sync.selected_versions.get_mut(&gid) {
+            *selected = tip;
+        }
         if let Some(main) = main { sync.main.insert(gid, main); }
         sync.seen.insert(key, f);
     }
@@ -1549,6 +1611,8 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
                 state.chats.remove(&l);
                 sync.chats.remove(&l);
                 sync.branches.remove(&l);
+                sync.selected_versions.remove(&gid);
+                sync.pending_versions.remove(&gid);
                 n += 1;
             }
             continue;
@@ -1561,7 +1625,8 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         {
             continue;
         }
-        if sync.pending_merges.contains_key(&gid) || sync.pending_main.contains(&gid) {
+        if sync.pending_merges.contains_key(&gid) || sync.pending_main.contains(&gid)
+            || sync.pending_versions.contains(&gid) {
             continue;
         }
         // In a project waiting for its folder here: wait with it (not loose in Chats).
@@ -1604,8 +1669,16 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             continue;
         }
         sync.seen.remove(&gap_key);
-        let view = chat::view_transcript(&transcript, &origin, main.as_deref(), &dropped);
+        let selected = sync.selected_versions.get(&gid).map(String::as_str);
+        let mut view = chat::view_transcript(&transcript, &origin, selected.or(main.as_deref()), &dropped);
+        if let Some(selected) = selected
+            && !view.main.iter().any(|turn| turn.turn.h == selected)
+        {
+            sync.selected_versions.remove(&gid);
+            view = chat::view_transcript(&transcript, &origin, main.as_deref(), &dropped);
+        }
         let summary = synced_summary(&records, &view.main);
+        let branch_summaries: Vec<_> = view.branches.iter().map(|b| synced_summary(&records, &b.turns)).collect();
         let fp = fingerprint(&json!({
             "main": view.main.iter().map(|t| &t.turn.h).collect::<Vec<_>>(),
             "branches": view.branches.iter().map(|b| (b.new_from, b.turns.iter()
@@ -1614,6 +1687,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
                 .filter_map(|t| t.turn.info.get("permissions").map(|entries| (&t.turn.h, entries)))
                 .collect::<Vec<_>>(),
             "summary": summary,
+            "branch_summaries": branch_summaries,
             "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
@@ -1701,15 +1775,15 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         if let Some(s) = v["section"].as_str() {
             thread.section = s.to_owned();
         }
-        if let Ok(mut versions) = serde_json::from_value::<BTreeMap<String, crate::state::PromptVersion>>(v["prompt_versions"].clone()) {
-            for (index, turn) in view.main.iter().enumerate().filter(|(_, t)| t.turn.role == "user") {
-                if let Some(version) = versions.remove(&turn.turn.h)
-                    && !version.group.is_empty() && version.group.len() <= 100
-                {
-                    thread.prompt_versions.insert(index, version);
-                }
-            }
-        }
+        let versions: BTreeMap<String, crate::state::PromptVersion> =
+            serde_json::from_value(v["prompt_versions"].clone()).unwrap_or_default();
+        let markers = |line: &[chat::Placed]| line.iter().enumerate()
+            .filter(|(_, turn)| turn.turn.role == "user")
+            .filter_map(|(i, turn)| {
+                let v = versions.get(&turn.turn.h)?;
+                (!v.group.is_empty() && v.group.len() <= 100).then(|| (i, v.clone()))
+            }).collect::<BTreeMap<_, _>>();
+        thread.prompt_versions.extend(markers(&view.main));
         if project.is_some() || v.get("project").is_some_and(Value::is_null) {
             thread.project = project;
         }
@@ -1719,10 +1793,12 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             thread.model = m;
         }
         thread.started = true;
+        let previous = sync.branches.get(&id).map_or(&[][..], Vec::as_slice);
         let branches: Vec<BranchInfo> = view
             .branches
             .iter()
-            .map(|b| BranchInfo {
+            .zip(branch_summaries)
+            .map(|(b, summary)| BranchInfo {
                 id: b.id().to_owned(),
                 device: b.device.clone(),
                 device_name: names
@@ -1736,13 +1812,29 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
                 info: b.turns.iter().enumerate().skip(b.fork)
                     .filter(|(_, t)| !t.turn.info.is_null())
                     .map(|(index, t)| (index, t.turn.info.clone())).collect(),
+                summary,
+                prompt_versions: markers(&b.turns),
+                local: None,
+            })
+            .map(|mut branch| {
+                if let Some(old) = previous.iter().find(|old| old.messages == branch.messages && old.local.is_some()) {
+                    branch.local = old.local.clone();
+                    for (index, info) in &mut branch.info {
+                        let Some(fields) = info.as_object_mut() else { continue };
+                        for key in ["applied", "edits"] {
+                            if let Some(value) = old.info.get(index).and_then(|info| info.get(key)) {
+                                fields.insert(key.into(), value.clone());
+                            }
+                        }
+                    }
+                }
+                branch
             })
             .collect();
         let branches_changed = sync.branches.get(&id).map_or(!branches.is_empty(), |previous| {
             previous.len() != branches.len() || previous.iter().zip(&branches)
                 .any(|(a, b)| a.id != b.id || a.fork != b.fork || a.messages != b.messages)
         });
-        let previous = sync.branches.get(&id).map_or(&[][..], Vec::as_slice);
         let before = previous.len();
         let after = branches.len();
         let added = branches.iter().filter(|branch| !previous.iter().any(|old| old.id == branch.id)).count();
@@ -1780,8 +1872,115 @@ fn restore_turn(index: usize, info: &Value, turns: &mut BTreeMap<usize, crate::s
     }
 }
 
+/// Choices at a diverging user prompt. The prompt hashes give the same order
+/// whichever line is open, without changing the shared main branch.
+pub(crate) fn prompt_choices(state: &State, chat: u64, index: usize) -> Vec<Option<&BranchInfo>> {
+    let Some((thread, history)) = state.thread_data(chat) else { return Vec::new() };
+    let mut choices: Vec<_> = state.space.as_ref().and_then(|sync| sync.branches.get(&chat))
+        .into_iter().flatten()
+        .filter(|b| b.fork == index && b.is_prompt_version(history, thread))
+        .map(|b| (b.id.clone(), Some(b))).collect();
+    if !choices.is_empty() {
+        choices.push((line_tip(&history[..=index]), None));
+        choices.sort_by(|a, b| a.0.cmp(&b.0));
+        choices.dedup_by(|a, b| a.0 == b.0);
+    }
+    choices.into_iter().map(|(_, choice)| choice).collect()
+}
+
+pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Result<()> {
+    anyhow::ensure!(state.chat_id == chat, "Open this conversation before switching versions");
+    anyhow::ensure!(!state.queue.iter().any(|task| task.origin.unwrap_or(chat) == chat)
+        && !state.requests.iter().any(|request| request.chat == chat)
+        && !state.browser_reads.contains_key(&chat),
+        "Finish this conversation's work before switching versions");
+    let previous = state.conversation(chat)?;
+    let sync = state.space.as_mut().context("Sync isn't set up")?;
+    anyhow::ensure!(!sync.remote.waiting_in(chat), "Wait for this conversation's remote job to finish");
+    let gid = sync.chats.get(&chat).cloned().context("This chat isn't synced")?;
+    let list = sync.branches.get_mut(&chat).context("This conversation has no other versions")?;
+    let at = list.iter().position(|b| b.id == branch && b.is_prompt_version(&previous.history, &previous.thread))
+        .context("This prompt version changed. Review the latest versions before switching")?;
+    let next = &list[at];
+    let fork = next.fork;
+    anyhow::ensure!(previous.history.get(..fork) == next.messages.get(..fork),
+        "The conversation changed before the version could open");
+
+    let mut saved = previous.clone();
+    saved.history = Default::default();
+    saved.thread.turns.clear();
+    saved.thread.summary = None;
+    saved.thread.prompt_versions.clear();
+    let outgoing = BranchInfo {
+        id: line_tip(&previous.history[..=fork]),
+        device: sync.identity.device.id.clone(),
+        device_name: sync.identity.device.name.clone(),
+        fork,
+        new_from: fork,
+        messages: previous.history.to_vec(),
+        info: (0..previous.history.len()).filter_map(|i| {
+            let info = turn_info(&previous.thread, i);
+            (!info.is_null()).then_some((i, info))
+        }).collect(),
+        summary: previous.thread.summary.clone(),
+        prompt_versions: previous.thread.prompt_versions.clone(),
+        local: Some(saved),
+        ..Default::default()
+    };
+    let next = std::mem::replace(&mut list[at], outgoing);
+    for branch in list.iter_mut() {
+        if branch.fork >= fork {
+            branch.new_from = branch.merge_from();
+            branch.fork = branch.messages.iter().zip(&next.messages)
+                .take_while(|(a, b)| a == b).count();
+        }
+    }
+    sync.selected_versions.insert(gid.clone(), line_tip(&next.messages));
+    sync.pending_versions.insert(gid);
+    crate::computer_use::stop(Some(chat));
+
+    let has_local = next.local.is_some();
+    let mut incoming = next.local.unwrap_or_default();
+    let mut thread = incoming.thread;
+    thread.title = previous.thread.title;
+    thread.started = previous.thread.started;
+    thread.pinned = previous.thread.pinned;
+    thread.archived = previous.thread.archived;
+    thread.section = previous.thread.section;
+    thread.project = previous.thread.project;
+    thread.prompt_family = previous.thread.prompt_family;
+    thread.forked_from = previous.thread.forked_from;
+    thread.imported_from = previous.thread.imported_from;
+    thread.model = previous.thread.model;
+    thread.compaction = previous.thread.compaction;
+    thread.summary = next.summary.or_else(|| previous.thread.summary.filter(|summary| summary.covered <= fork));
+    thread.prompt_versions = next.prompt_versions;
+    for (i, version) in previous.thread.prompt_versions.into_iter().take_while(|(i, _)| *i < fork) {
+        thread.prompt_versions.entry(i).or_insert(version);
+    }
+    thread.turns = previous.thread.turns.into_iter().take_while(|(i, _)| *i < fork).collect();
+    thread.tool_results = previous.thread.tool_results.into_iter().take_while(|i| *i < fork).collect();
+    for (&index, info) in next.info.range(fork..) {
+        if has_local && info["tool_result"] != true
+            && let Ok(turn) = serde_json::from_value::<crate::state::Turn>(info.clone())
+        {
+            thread.turns.insert(index, turn);
+        } else {
+            restore_turn(index, info, &mut thread.turns, &mut thread.tool_results);
+        }
+    }
+    incoming.thread = thread;
+    state.history = next.messages.into();
+    state.thread = incoming.thread;
+    state.goal = incoming.goal;
+    state.plan = incoming.plan;
+    state.attachment = None;
+    state.pending = None;
+    Ok(())
+}
+
 /// Append the branch's unmerged messages and publish which source turns they came from.
-pub fn merge_branch(state: &mut State, chat: u64, branch: &str) -> Result<usize> {
+pub fn merge_branch(state: &mut State, chat: u64, branch: &str) -> Result<Option<usize>> {
     anyhow::ensure!(!state.queue.iter().any(|task| task.origin.unwrap_or(state.chat_id) == chat),
         "Finish or remove this chat's queued work before merging a branch");
     let sync = state.space.as_ref().context("Sync isn't set up")?;
@@ -1793,6 +1992,9 @@ pub fn merge_branch(state: &mut State, chat: u64, branch: &str) -> Result<usize>
     anyhow::ensure!(from < b.messages.len() && b.messages.get(..b.fork).is_some()
         && history.get(..b.fork) == b.messages.get(..b.fork),
         "The chat history has changed. Sync and review the branch again before merging");
+    if b.is_prompt_version(history, thread) {
+        return Ok(None);
+    }
 
     let hash = |parent: &str, m: &Message| chat::turn_hash(parent, &m.role, &m.content, &m.images);
     let mut copy = history.iter().fold(String::new(), |parent, m| hash(&parent, m));
@@ -1810,6 +2012,7 @@ pub fn merge_branch(state: &mut State, chat: u64, branch: &str) -> Result<usize>
     let count = receipts.len();
     let sync = state.space.as_mut().unwrap();
     sync.main.insert(gid.clone(), copy);
+    sync.selected_versions.remove(&gid);
     sync.pending_merges.entry(gid.clone()).or_default().extend(receipts);
     if let Some(list) = sync.branches.get_mut(&chat) {
         list.retain(|b| b.id != branch);
@@ -1818,7 +2021,7 @@ pub fn merge_branch(state: &mut State, chat: u64, branch: &str) -> Result<usize>
     sync.wanted = Some(Want::Now);
     state.note_thread_update(chat);
     crate::diagnostics::sync(state, chat, crate::diagnostics::SyncDecision::BranchMerged { messages: count }, vec![]);
-    Ok(count)
+    Ok(Some(count))
 }
 
 /// Make a branch the main one (the old main becomes a branch).
@@ -1853,6 +2056,7 @@ pub fn make_main(state: &mut State, chat: u64, branch: &str) -> Result<()> {
         .map(|t| t.h.clone())
         .context("Empty branch")?;
     sync.main.insert(gid.clone(), tip);
+    sync.selected_versions.remove(&gid);
     sync.pending_main.insert(gid.clone());
     sync.seen.remove(&format!("chatview:{gid}"));
     sync.seen.remove(&format!("chat:{gid}"));
@@ -2348,6 +2552,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conflicting_prompts_are_switchable_versions_of_one_synced_chat() -> Result<()> {
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        for n in 0..6 {
+            say(&mut a, "user", &format!("Question {n}"));
+            say(&mut a, "assistant", &format!("Answer {n}"));
+        }
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let aid = a.chat_id;
+        let bid = *b.space.as_ref().unwrap().chats.keys().next().unwrap();
+        let gid = a.space.as_ref().unwrap().chats[&aid].clone();
+        say(&mut a, "user", "Build for Windows");
+        say(&mut a, "assistant", "Windows build output");
+        a.thread.summary = Some(crate::compaction::Summary { text: "Desktop context".into(), covered: 14 });
+        b.switch_chat(Some(bid))?;
+        say(&mut b, "user", "Build for Android");
+        say(&mut b, "assistant", "Android build output");
+        b.thread.turns.insert(13, crate::state::Turn { model: "Phone model".into(), ..Default::default() });
+        b.thread.summary = Some(crate::compaction::Summary { text: "Phone context".into(), covered: 14 });
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut a, &mut desktop, &network, false).await?;
+        let branch = prompt_choices(&a, aid, 12).into_iter().flatten().next().unwrap().id.clone();
+        assert!(prompt_choices(&a, aid, 11).is_empty());
+        assert_eq!(merge_branch(&mut a, aid, &branch)?, None);
+        assert_eq!(a.history.len(), 14, "divergent prompts never get concatenated");
+
+        say(&mut a, "user", "Work saved before switching, while offline");
+        say(&mut a, "assistant", "Still on Windows");
+        switch_version(&mut a, aid, &branch)?;
+        assert_eq!(a.chat_id, aid);
+        assert_eq!(a.history[12].content, "Build for Android");
+        assert_eq!(a.history[13].content, "Android build output");
+        assert_eq!(a.thread.turns[&13].model, "Phone model");
+        assert_eq!(a.thread.summary.as_ref().unwrap().text, "Phone context");
+        assert_eq!(prompt_choices(&a, aid, 12).len(), 2);
+        say(&mut a, "user", "Continue the Android version");
+        say(&mut a, "assistant", "Still on Android");
+
+        // A restart before sync retains the chosen version and both unsent continuations.
+        a = serde_json::from_value(serde_json::to_value(&a)?)?;
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(a.history[15].content, "Still on Android");
+        assert_eq!(b.history[15].content, "Still on Windows");
+        assert_eq!(b.space.as_ref().unwrap().chats.len(), 1);
+        assert!(desktop.value(Kind::Chat, &gid).unwrap()["main"].is_null());
+        let other = prompt_choices(&a, aid, 12).into_iter().flatten().next().unwrap().id.clone();
+        switch_version(&mut a, aid, &other)?;
+        assert_eq!(a.history[15].content, "Still on Windows");
+        assert_eq!(a.thread.summary.unwrap().text, "Desktop context");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn merged_branches_sync_once_and_keep_late_offline_messages() {
         let transport = [(0, Transport::Memory(Hub::default()))];
         let mut desktop = Space::create("Desktop", None).unwrap();
@@ -2361,9 +2624,9 @@ mod tests {
         let aid = a.chat_id;
         let bid = *b.chats.keys().next().unwrap();
 
-        say(&mut a, "user", "desktop question");
+        say(&mut a, "assistant", "desktop question");
         let alt = b.chats.get_mut(&bid).unwrap();
-        let mut question = Message::new("user", "phone question");
+        let mut question = Message::new("assistant", "phone question");
         question.images.push("example-image".into());
         alt.history.push(question);
         alt.history.push(Message::new("assistant", "phone answer"));
@@ -2380,7 +2643,7 @@ mod tests {
         round(&mut a, &mut desktop, &transport, false).await.unwrap();
 
         let branch = a.space.as_ref().unwrap().branches[&aid][0].id.clone();
-        assert_eq!(merge_branch(&mut a, aid, &branch).unwrap(), 2);
+        assert_eq!(merge_branch(&mut a, aid, &branch).unwrap(), Some(2));
         assert!(merge_branch(&mut a, aid, &branch).is_err());
         assert_eq!(a.history.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
             ["shared question", "shared answer", "desktop question", "phone question", "phone answer"]);
@@ -2407,7 +2670,7 @@ mod tests {
         assert_eq!(late.messages.len() - late.merge_from(), 1);
         assert_eq!(late.messages[late.merge_from()].content, "late phone message");
         let branch = late.id.clone();
-        assert_eq!(merge_branch(&mut a, aid, &branch).unwrap(), 1);
+        assert_eq!(merge_branch(&mut a, aid, &branch).unwrap(), Some(1));
         round(&mut a, &mut desktop, &transport, false).await.unwrap();
         round(&mut b, &mut phone, &transport, false).await.unwrap();
         assert_eq!(b.chats[&bid].history, a.history);

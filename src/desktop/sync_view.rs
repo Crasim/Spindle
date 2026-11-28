@@ -1239,6 +1239,9 @@ impl Desktop {
         let merge_ready = !state.queue.iter().any(|task| task.origin.unwrap_or(chat) == chat);
         let mut send = None;
         for b in list {
+            if b.is_prompt_version(&state.history, &state.thread) {
+                continue;
+            }
             let new = b.messages.len().saturating_sub(b.merge_from());
             ui.push_id(&b.id, |ui| egui::Frame::new()
                 .stroke(egui::Stroke::new(1_f32, line()))
