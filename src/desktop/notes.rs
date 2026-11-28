@@ -280,7 +280,6 @@ pub(super) fn reply_notes(
     ui: &mut egui::Ui,
     turn: &crate::state::Turn,
     memories: &[crate::memory::Memory],
-    show_tool: bool,
 ) -> Option<NoteAction> {
     let mut action = None;
     let kept: Vec<&crate::memory::Memory> = turn
@@ -288,33 +287,10 @@ pub(super) fn reply_notes(
         .iter()
         .filter_map(|id| memories.iter().find(|m| m.id == *id))
         .collect();
-    let tool = turn.tool.as_ref().filter(|_| show_tool);
-    if turn.remembered.is_empty() && turn.plan.is_none() && tool.is_none() {
+    if turn.remembered.is_empty() && turn.plan.is_none() {
         return None;
     }
     ui.horizontal_wrapped(|ui| {
-        if let Some(tool) = tool {
-            let text = format!("{} · {}", tool.summary, tool.status);
-            let sandbox = tool.summary.starts_with("Set up the sandbox")
-                || tool.summary.starts_with("Install Python packages");
-            let r = pill(
-                ui,
-                Icon::Tool,
-                &text,
-                if sandbox {
-                    "Open Settings › Sandbox"
-                } else {
-                    "Click to copy"
-                },
-            );
-            if r.clicked() {
-                if sandbox {
-                    action = Some(NoteAction::ShowSandbox);
-                } else {
-                    ui.ctx().copy_text(text.clone());
-                }
-            }
-        }
         if !turn.remembered.is_empty() {
             if kept.is_empty() {
                 ui.weak("Memory removed");
@@ -414,57 +390,6 @@ pub(super) fn permission_history<'a>(ui: &mut egui::Ui, events: impl Iterator<It
                 }
             }
         });
-}
-
-/// A tool result sent back to the model, shown collapsed instead of as a user message.
-pub(super) fn tool_result(ui: &mut egui::Ui, text: &str) {
-    let mut lines = text.lines();
-    let head = lines.next().unwrap_or("Tool result");
-    let head = head.split_once(" · ").map(|(_, rest)| rest).unwrap_or(head);
-    let first = lines.clone().next().unwrap_or_default();
-    let failed = first.starts_with("Error:")
-        || first.starts_with("Denied")
-        || first.starts_with("The user denied");
-    egui::CollapsingHeader::new(
-        Text::new(format!(
-            "{} · {}{}",
-            if text.starts_with(crate::engine::NUDGE) {
-                "Spindle"
-            } else {
-                "Result"
-            },
-            shorten(head, 90),
-            if failed { " · not done" } else { "" }
-        ))
-        .size(13.)
-        .color(if failed {
-            Color::from_rgb(230, 160, 90)
-        } else {
-            muted()
-        }),
-    )
-    .id_salt(ui.id().with("tool-result"))
-    .show(ui, |ui| {
-        if ui
-            .small_button("Copy")
-            .on_hover_text("Copy this result")
-            .clicked()
-        {
-            ui.ctx().copy_text(text.to_owned());
-        }
-        // The whole result, selectable, including a first line too long for the header.
-        let rest: String = lines.collect::<Vec<_>>().join("\n");
-        let body = if head.chars().count() > 90 {
-            format!("{head}\n{rest}")
-        } else {
-            rest
-        };
-        egui::ScrollArea::vertical()
-            .max_height(260.)
-            .show(ui, |ui| {
-                ui.add(egui::Label::new(Text::new(body).monospace().size(12.).color(ink())).wrap());
-            });
-    });
 }
 
 /// A diff coloured for reading: added lines green, removed red, hunk headers in the accent.
@@ -2136,7 +2061,6 @@ mod tests {
         assert!(labels.contains_key("Worked · 1 step · Read src/a.py"));
         for text in [
             "Read src/a.py · Done",
-            "Result · Read src/a.py",
             "Edit src/a.py",
             "- x < 10\n+ x <= 10",
             "Allow once",
@@ -2150,7 +2074,7 @@ mod tests {
             );
         }
         assert!(
-            !labels.contains_key("    1  def f(x):"),
+            !labels.contains_key("Response"),
             "results start collapsed"
         );
         click(&mut app, &ctx, labels["Allow for this conversation"]);

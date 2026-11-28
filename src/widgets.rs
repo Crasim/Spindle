@@ -286,6 +286,7 @@ pub enum Icon {
     Memory,
     Branch,
     Tool,
+    Terminal,
     Shield,
     Mic,
     Speaker,
@@ -621,6 +622,11 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
             (6., 21.),
             (6., 3.),
         ]),
+        Icon::Terminal => {
+            box_at(3., 5., 21., 19.);
+            path(&[(7., 9.), (10., 12.), (7., 15.)]);
+            path(&[(13., 15.), (17., 15.)]);
+        }
         Icon::Tool => {
             circle(16., 8., 4.5);
             path(&[(13., 11.), (4., 20.)]);

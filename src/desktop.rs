@@ -31,6 +31,7 @@ mod side_tabs;
 mod sync_view;
 mod tasks;
 mod thread_view;
+mod tool_activity;
 
 pub fn spindle_icon(accent: Accent) -> egui::IconData {
     let png: &[u8] = match accent {
@@ -661,8 +662,8 @@ impl TranscriptRows {
             self.block_heights.clear();
         }
         if before.thread.tool_results != after.thread.tool_results
-            || before.thread.turns.iter().filter(|(_, turn)| turn.tool.is_some()).map(|(index, _)| index)
-                .ne(after.thread.turns.iter().filter(|(_, turn)| turn.tool.is_some()).map(|(index, _)| index)) {
+            || before.thread.turns.iter().filter(|(_, turn)| tool_activity::is_step(turn)).map(|(index, _)| index)
+                .ne(after.thread.turns.iter().filter(|(_, turn)| tool_activity::is_step(turn)).map(|(index, _)| index)) {
             self.groups.clear();
             self.block_heights.clear();
         }
@@ -861,7 +862,7 @@ fn step_groups(state: &crate::state::State) -> Vec<Option<usize>> {
         if state.history[i].role == "user" {
             state.thread.tool_results.contains(&i)
         } else {
-            state.thread.turns.get(&i).is_some_and(|t| t.tool.is_some())
+            state.thread.turns.get(&i).is_some_and(tool_activity::is_step)
         }
     };
     let n = state.history.len();
@@ -876,7 +877,7 @@ fn step_groups(state: &crate::state::State) -> Vec<Option<usize>> {
             // Only runs with at least one tool call fold; a lone Spindle note shows as itself.
             let calls = (start..i).any(|k| {
                 state.history[k].role != "user"
-                    && state.thread.turns.get(&k).is_some_and(|t| t.tool.is_some())
+                    && state.thread.turns.get(&k).is_some_and(tool_activity::is_step)
             });
             if calls {
                 for g in &mut groups[start..i] {
@@ -928,26 +929,21 @@ fn steps_header(
     start: usize,
     open: bool,
     working: bool,
+    pending: Option<&str>,
 ) -> bool {
-    let notes: Vec<&crate::state::ToolNote> = groups[start..].iter().take_while(|g| **g == Some(start))
+    let steps: Vec<_> = groups[start..].iter().take_while(|g| **g == Some(start))
         .enumerate()
-        .filter_map(|(i, _)| state.thread.turns.get(&(start + i)).and_then(|t| t.tool.as_ref()))
+        .filter_map(|(i, _)| tool_activity::at(state, start + i).map(|turn| (start + i, turn)))
         .collect();
-    let failed = notes
+    let failed = steps
         .iter()
-        .filter(|n| {
-            let s = n.status.to_lowercase();
-            s.contains("fail")
-                || s.contains("not ")
-                || s.contains("couldn't")
-                || s.contains("denied")
-                || s.contains("stopped")
-        })
+        .filter(|(index, turn)| tool_activity::step_failed(state, *index, turn, pending))
         .count();
     let mut names: Vec<&str> = vec![];
-    for n in &notes {
-        if !names.contains(&n.summary.as_str()) {
-            names.push(&n.summary);
+    for (_, turn) in &steps {
+        let title = tool_activity::title(turn);
+        if !names.contains(&title) {
+            names.push(title);
         }
     }
     let shown: Vec<String> = names
@@ -957,11 +953,11 @@ fn steps_header(
         .collect();
     let color = if working { accent() } else { muted() };
     let text = if working {
-        let latest = notes.last().map(|n| format!("{} · {}", n.summary, n.status)).unwrap_or_default();
-        format!("Working · step {} · {latest}", notes.len())
+        let latest = steps.last().map(|(_, turn)| format!("{} · {}", tool_activity::title(turn), tool_activity::status(turn))).unwrap_or_default();
+        format!("Working · step {} · {latest}", steps.len())
     } else {
-        let mut text = format!("Worked · {} step{} · {}", notes.len(),
-            if notes.len() == 1 { "" } else { "s" }, shown.join(", "));
+        let mut text = format!("Worked · {} step{} · {}", steps.len(),
+            if steps.len() == 1 { "" } else { "s" }, shown.join(", "));
         if names.len() > 3 {
             text.push_str(&format!(", +{} more", names.len() - 3));
         }
@@ -985,7 +981,7 @@ fn steps_header(
     let action = ui.interact(rect, id, egui::Sense::click());
     action.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
     action
-        .on_hover_text(if open { "Hide the steps" } else { "Show each step and its result" })
+        .on_hover_text(if open { "Hide tool activity" } else { "Show tool activity" })
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
@@ -2227,6 +2223,11 @@ impl Desktop {
                 let mut build_download=None;
                 let mut file_versions=None;
                 let state=&self.view.state;
+                let pending_result = state.queue.front().filter(|task| {
+                    task.origin.unwrap_or(state.chat_id) == state.chat_id && task.tool_result
+                }).map(|task| task.text.as_str());
+                let pending_result_is_paired = pending_result.is_some_and(tool_activity::is_result)
+                    && state.history.len().checked_sub(1).and_then(|i| tool_activity::at(state, i)).is_some();
                 if let Some(work)=state.sync.as_ref().and_then(|p|p.remote_work.get(&state.chat_id)) {
                     ui.weak(format!("Last activity on another device · {work}"));
                     if let Some(text)=work.strip_prefix("Draft · ") {
@@ -2277,12 +2278,20 @@ impl Desktop {
                     if let Some(n)=state.thread.compactions.get(&index) { compaction_divider(ui,*n); }
                     let turn = state.thread.turns.get(&index);
                     let user = message.role == "user";
+                    let result = user && state.thread.tool_results.contains(&index);
+                    if result && tool_activity::is_result(&message.content)
+                        && index.checked_sub(1).and_then(|i| tool_activity::at(state, i)).is_some()
+                    {
+                        continue;
+                    }
                     if let Some(change) = message_model_change(state, index) {
                         self.model_divider(ui, &change.from, &change.to, false);
                     }
                     if let Some(turn) = turn && let Some(from) = &turn.fallback_from {
                         self.model_divider(ui, from, &turn.model, true);
                     }
+                    let action_row = turn.filter(|turn| !user && tool_activity::is_step(turn));
+                    let mut expanded_step = None;
                     if let Some(start)=groups[index] {
                         let open=self.open_steps.contains(&(state.chat_id,start));
                         let has_progress = message.role == "assistant" && !message.content.trim().is_empty();
@@ -2296,7 +2305,7 @@ impl Desktop {
                             ui.add_space(12.);
                             let slot=ui.painter().add(egui::Shape::Noop);
                             group_box=Some((slot,ui.cursor().top(),start));
-                            if steps_header(ui,state,groups,start,open,working) {
+                            if steps_header(ui,state,groups,start,open,working,pending_result) {
                                 toggle_steps=Some((state.chat_id,start));
                             }
                             let end = start + groups[start..].iter().take_while(|g| **g == Some(start)).count();
@@ -2324,6 +2333,15 @@ impl Desktop {
                         if !open {
                             if !has_progress { continue; }
                             folded_progress = true;
+                        } else {
+                            expanded_step = action_row;
+                            if let Some(turn) = expanded_step && !has_progress && message.images.is_empty()
+                                && turn.files.is_empty() && turn.artifacts.is_empty() && turn.html_previews.is_empty()
+                                && turn.plan.is_none() && turn.remembered.is_empty()
+                            {
+                                note = tool_activity::step(ui, state, index, turn, pending_result).or(note);
+                                continue;
+                            }
                         }
                     }
                     let cache_row = (folded_progress || ordinary_transcript_row(state, groups, index))
@@ -2339,12 +2357,8 @@ impl Desktop {
                     if user && let Some(update)=state.thread.plan_notes.get(&index) {
                         ui.push_id(("plan-note",index),|ui| if let Some(a)=notes::user_plan_note(ui,update) {note=Some(a);});
                     }
-                    if user && state.thread.tool_results.contains(&index) {
-                        ui.add_space(6.);
-                        let inset = if groups[index].is_some() { 11 } else { 0 };
-                        egui::Frame::new().inner_margin(egui::Margin::symmetric(inset,0)).show(ui,|ui| {
-                            ui.push_id(("tool-result",index),|ui| notes::tool_result(ui,&message.content));
-                        });
+                    if result {
+                        ui.push_id(("tool-result", state.chat_id, index), |ui| tool_activity::standalone_result(ui, &message.content));
                         continue;
                     }
                     ui.push_id(("history-row", state.chat_id, index), |ui| {
@@ -2442,7 +2456,7 @@ impl Desktop {
                         });
                     }
                     if let Some(turn)=turn.filter(|_|!user) {
-                        ui.push_id(("reply-notes",index),|ui| if let Some(a)=notes::reply_notes(ui,turn,&state.memories,!folded_progress) {note=Some(a);});
+                        ui.push_id(("reply-notes",index),|ui| if let Some(a)=notes::reply_notes(ui,turn,&state.memories) {note=Some(a);});
                         if groups[index].is_none() {
                             notes::permission_history(ui, turn.permissions.iter());
                             if let Some(applied)=&turn.applied {
@@ -2521,6 +2535,9 @@ impl Desktop {
                     });
                     });
                     });
+                    if let Some(turn) = expanded_step {
+                        note = tool_activity::step(ui, state, index, turn, pending_result).or(note);
+                    }
                     let height = cache_row.then(|| ui.cursor().top() - folded_header_top.unwrap_or(top));
                     if let Some(Some(total)) = self.transcript.block_heights.get_mut(index / TRANSCRIPT_BLOCK) {
                         use egui::emath::GuiRounding as _;
@@ -2615,7 +2632,9 @@ impl Desktop {
                     ui.add_space(12.);
                     if t.tool_result {
                         // A tool result or Spindle note on its way to the model, not the user's words.
-                        ui.push_id(("pending-result",t.id),|ui| notes::tool_result(ui,&t.text));
+                        if !pending_result_is_paired {
+                            ui.push_id(("pending-result", t.id), |ui| tool_activity::standalone_result(ui, &t.text));
+                        }
                     } else {
                         message_row(ui,true,|ui|{
                             ui.horizontal_wrapped(|ui| {
@@ -4042,13 +4061,14 @@ mod transcript_tests {
         let chat = app.view.state.chat_id;
         for row in 1..=32 {
             app.view.state.history[row].role = "assistant".into();
+            app.view.state.history[row].content.clear();
             app.view.state.thread.turns.entry(row).or_default().tool = Some(crate::state::ToolNote {
                 summary: format!("Tool step {row}"), status: "Done".into(),
             });
         }
         app.open_steps.insert((chat, 1));
         draw(&ctx, &mut app, 0, vec![]);
-        app.transcript_scroll_to = Some((chat, 1200.));
+        app.transcript_scroll_to = Some((chat, 600.));
         let out = draw(&ctx, &mut app, 1, vec![]);
         let collapse = visible_text(&out, "Collapse steps").expect("The open run should be collapsible from the middle");
         let click = |app: &mut Desktop, frame, pos| {
@@ -4071,6 +4091,7 @@ mod transcript_tests {
 
     #[test]
     fn folded_tool_steps_keep_model_progress_messages_visible() {
+        use egui::{Event, Modifiers, PointerButton};
         let dir = tempfile::tempdir().unwrap();
         let (ctx, mut app) = fixture(dir.path(), 0);
         for (role, text) in [
@@ -4093,6 +4114,7 @@ mod transcript_tests {
                 status: "Done".into(),
             });
         }
+        thread.turns.get_mut(&1).unwrap().call = Some(r#"{"name":"read","args":{"path":"source.rs"}}"#.into());
         thread.turns.get_mut(&3).unwrap().permissions.push(crate::state::PermissionEvent {
             time: 123, request: Some(9), tool: "setup".into(),
             decision: crate::state::PermissionDecision::Approved(crate::policy::Level::Once),
@@ -4109,9 +4131,23 @@ mod transcript_tests {
 
         let chat = app.view.state.chat_id;
         app.open_steps.insert((chat, 1));
-        let expanded = draw(&ctx, &mut app, 2, vec![]);
-        assert!(visible_text(&expanded, "Result · Scan source").is_some());
+        let expanded = draw_at_width(&ctx, &mut app, 2, vec![], 400.);
+        let step = visible_text(&expanded, "Scan source · Done").unwrap();
+        assert!(visible_text(&expanded, "List tests · Done").is_some());
+        assert!(visible_text(&expanded, "Response").is_none());
         assert!(visible_text(&expanded, "I’ll check the source first.").is_some());
+        let pos = egui::pos2(366., step.y);
+        for (frame, pressed) in [(3, true), (4, false)] {
+            draw_at_width(&ctx, &mut app, frame, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }], 400.);
+        }
+        let details = draw_at_width(&ctx, &mut app, 5, vec![], 400.);
+        for text in ["Request", "Response", "Tool result · Scan source\nContents of the source"] {
+            assert!(visible_text(&details, text).is_some(), "Missing {text}");
+        }
+        assert!(visible_text(&details, "Tool result · List tests\nTest file names").is_none());
+        assert!(visible_text(&details, "Result · Scan source").is_none());
     }
 
     #[test]
