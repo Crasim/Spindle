@@ -541,6 +541,9 @@ struct TranscriptRows {
 
 type ArtifactMetadata = (String, Option<usize>, Option<egui::ColorImage>);
 const TRANSCRIPT_BLOCK: usize = 64;
+const TOOL_GROUP_TOP_GAP: f32 = 12.;
+const TOOL_GROUP_HEADER_HEIGHT: f32 = 32.;
+const TOOL_GROUP_BOTTOM_PADDING: f32 = 4.;
 
 fn message_model_change(state: &crate::state::State, index: usize) -> Option<&crate::state::ModelChange> {
     let row = if state.history[index].role == "user" {
@@ -894,9 +897,11 @@ fn step_groups(state: &crate::state::State) -> Vec<Option<usize>> {
 
 /// Draw the box behind a group of tool steps, from `top` down to here.
 fn close_group_box(ui: &mut egui::Ui, slot: egui::layers::ShapeIdx, top: f32) {
-    ui.add_space(6.);
+    ui.add_space(TOOL_GROUP_BOTTOM_PADDING);
+    // The cursor includes the gap before the next widget, outside the card.
+    let bottom = ui.cursor().top() - ui.spacing().item_spacing.y;
     let x = ui.max_rect().x_range();
-    let rect = egui::Rect::from_x_y_ranges(x, top..=ui.cursor().top());
+    let rect = egui::Rect::from_x_y_ranges(x, top..=bottom);
     ui.painter().set(
         slot,
         egui::epaint::RectShape::new(
@@ -968,7 +973,7 @@ fn steps_header(
         text
     };
     let id = ui.make_persistent_id(("work-steps", state.chat_id, start));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TOOL_GROUP_HEADER_HEIGHT), egui::Sense::hover());
     let mut row = ui.new_child(egui::UiBuilder::new()
         .max_rect(rect.shrink2(egui::vec2(10., 0.)))
         .layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -2297,13 +2302,14 @@ impl Desktop {
                         let open=self.open_steps.contains(&(state.chat_id,start));
                         let has_progress = message.role == "assistant" && !message.content.trim().is_empty();
                         if start==index {
-                            let estimate = 46. + if has_progress { self.transcript.estimates[index] } else { 0. };
+                            let estimate = TOOL_GROUP_TOP_GAP + TOOL_GROUP_HEADER_HEIGHT + TOOL_GROUP_BOTTOM_PADDING
+                                + ui.spacing().item_spacing.y + if has_progress { self.transcript.estimates[index] } else { 0. };
                             if !open && !copy_row && index + 1 < state.history.len()
                                 && TranscriptRows::skip(ui, self.transcript.heights[index].unwrap_or(estimate)) { continue; }
                             let top=ui.cursor().top();
                             let live=self.view.busy || self.view.job.is_some() || state.queue.front().is_some_and(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
                             let working=live && groups.last().copied().flatten()==Some(start);
-                            ui.add_space(12.);
+                            ui.add_space(TOOL_GROUP_TOP_GAP);
                             let slot=ui.painter().add(egui::Shape::Noop);
                             group_box=Some((slot,ui.cursor().top(),start));
                             if steps_header(ui,state,groups,start,open,working,pending_result) {
@@ -2311,17 +2317,21 @@ impl Desktop {
                             }
                             let end = start + groups[start..].iter().take_while(|g| **g == Some(start)).count();
                             let turns = state.thread.turns.range(start..end);
-                            ui.push_id(("tool-permissions", start), |ui| {
-                                notes::permission_history(ui, turns.clone().flat_map(|(_, turn)| &turn.permissions));
-                            });
-                            ui.push_id(("tool-edit-summary",start), |ui| {
-                                notes::edit_summary(ui, turns.clone().flat_map(|(_, turn)| &turn.edits), None, false);
-                                for (&at, turn) in turns {
-                                    if let Some(applied) = &turn.applied {
-                                        ui.push_id(at, |ui| if notes::applied_note(ui, applied, can_undo_edits) { undo_at = Some(at); });
+                            if turns.clone().any(|(_, turn)| !turn.permissions.is_empty()) {
+                                ui.push_id(("tool-permissions", start), |ui| {
+                                    notes::permission_history(ui, turns.clone().flat_map(|(_, turn)| &turn.permissions));
+                                });
+                            }
+                            if turns.clone().any(|(_, turn)| !turn.edits.is_empty() || turn.applied.is_some()) {
+                                ui.push_id(("tool-edit-summary",start), |ui| {
+                                    notes::edit_summary(ui, turns.clone().flat_map(|(_, turn)| &turn.edits), None, false);
+                                    for (&at, turn) in turns {
+                                        if let Some(applied) = &turn.applied {
+                                            ui.push_id(at, |ui| if notes::applied_note(ui, applied, can_undo_edits) { undo_at = Some(at); });
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                             if !open {
                                 close_group_box(ui,slot,group_box.take().unwrap().1);
                                 if has_progress {
@@ -4331,6 +4341,12 @@ mod transcript_tests {
         draw_at_width(&ctx, &mut app, 0, vec![], 400.);
         let folded = draw_at_width(&ctx, &mut app, 1, vec![], 400.);
         let point = visible_text(&folded, "Worked · 1 step · Tool call · 1 didn't work").unwrap();
+        let height = folded.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(card) if card.fill == raised() && card.rect.contains(point) => Some(card.rect.height()),
+            _ => None,
+        }).expect("the header has a tool group card behind it");
+        assert!((height - TOOL_GROUP_HEADER_HEIGHT - TOOL_GROUP_BOTTOM_PADDING).abs() < 1.,
+            "the collapsed header-only card should hug its header, measured {height}px");
         assert!(visible_text(&folded, "Checking the folder.").is_some());
         assert!(visible_text(&folded, "Tool call · Not understood · invalid JSON").is_none());
         let pos = egui::pos2(370., point.y);
