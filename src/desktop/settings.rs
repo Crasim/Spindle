@@ -1252,32 +1252,7 @@ impl Desktop {
                 ));
             }
             ui.add_space(14.);
-            #[cfg(any(windows, target_os = "linux"))]
-            {
-                let has_drafts = !self.draft.is_empty()
-                    || self.drafts_by_thread.values().any(|draft| !draft.is_empty())
-                    || self.projects.composers.values().any(|draft| !draft.is_empty())
-                    || !self.paste_drafts.files.is_empty()
-                    || !self.image_drafts.is_empty()
-                    || self.images_by_thread.values().any(|images| !images.is_empty());
-                let submitting = self.awaiting_submission();
-                if self.updates.show(ui, has_drafts, submitting)
-                    && let Err(error) = self.shutdown.request_update_restart(&self.tx)
-                {
-                    self.updates.status = format!("Could not restart. {error:#}");
-                }
-                if let Some(error) = self.shutdown.restart_error.get() {
-                    ui.label(format!("Could not save the workspace for restart. {error}"));
-                }
-            }
-            #[cfg(target_os = "android")]
-            { self.updates.show(ui, false, false); }
-            #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-            ui.label(
-                Text::new(format!("Spindle   ·   {}", crate::version()))
-                    .color(muted())
-                    .size(13.),
-            );
+            self.show_updates(ui);
             ui.add_space(14.);
             egui::CollapsingHeader::new("Credits and licenses").show(ui, |ui| {
                 reader::markdown(ui, include_str!("../../docs/credits.md"), false);
@@ -2200,6 +2175,31 @@ impl Desktop {
         }
     }
 
+    fn show_updates(&mut self, ui: &mut egui::Ui) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let has_drafts = !self.draft.is_empty()
+                || self.drafts_by_thread.values().any(|draft| !draft.is_empty())
+                || self.projects.composers.values().any(|draft| !draft.is_empty())
+                || !self.paste_drafts.files.is_empty()
+                || !self.image_drafts.is_empty()
+                || self.images_by_thread.values().any(|images| !images.is_empty());
+            let submitting = self.awaiting_submission();
+            if self.updates.show(ui, has_drafts, submitting)
+                && let Err(error) = self.shutdown.request_update_restart(&self.tx)
+            {
+                self.updates.status = format!("Could not restart. {error:#}");
+            }
+            if let Some(error) = self.shutdown.restart_error.get() {
+                ui.label(format!("Could not save the workspace for restart. {error}"));
+            }
+        }
+        #[cfg(target_os = "android")]
+        self.updates.show(ui, false, false);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        ui.weak(format!("Spindle · {}", crate::version()));
+    }
+
     fn connector_settings(&mut self, ui: &mut egui::Ui) {
         let form = &mut self.connector_setup;
         form.poll();
@@ -2224,20 +2224,25 @@ impl Desktop {
         }
         for service in crate::connectors::Service::ALL {
             let connected = service.connected();
-            let ready = service.sign_in_unavailable().is_none();
+            let blocker = service.sign_in_blocker();
             let pending = form.job.as_ref().is_some_and(|job| job.service == service);
             let (status, action) = if pending {
                 ("Account operation in progress", "View")
             } else if connected {
                 ("Connected", "Manage")
-            } else if ready {
-                ("Ready to connect", "Connect")
+            } else if let Some(blocker) = blocker {
+                (blocker.title(), "Details")
+            } else if form.job.is_some() {
+                ("Another account operation is in progress", "Details")
             } else {
-                ("Sign-in unavailable", "Details")
+                ("Ready to connect", "Sign in")
             };
             integration_card(ui, Icon::Plug, connected, service.label(), Some(status), |ui| {
                 if ui.button(action).clicked() {
                     form.select(Some(ConnectorPage::Service(service)));
+                    if !connected && blocker.is_none() && form.job.is_none() {
+                        form.start(ui.ctx(), service, ConnectorAction::SignIn);
+                    }
                 }
             });
             ui.add_space(8.);
@@ -2252,19 +2257,17 @@ impl Desktop {
     }
 
     fn connector_form(&mut self, ui: &mut egui::Ui, service: crate::connectors::Service) {
+        use crate::connectors::SignInBlocker;
         let form = &mut self.connector_setup;
         let connected = service.connected();
         ui.weak("Used for approved, read-only lookups. Credentials stay on this device.");
         ui.label(service.scope());
-        let unavailable = service.sign_in_unavailable();
+        let blocker = service.sign_in_blocker();
         let finished = form.status.as_ref().filter(|(target, _)| *target == service);
         if let Some((_, status)) = finished {
             ui.label(status);
         }
-        if let Some(reason) = unavailable {
-            ui.weak(reason);
-        }
-        if let Some(url) = service.installation_url().filter(|_| unavailable.is_none()) {
+        if let Some(url) = service.installation_url().filter(|_| blocker.is_none()) {
             ui.hyperlink_to("Choose GitHub repositories", url.as_str());
         }
         if let Some(job) = form.job.as_ref().filter(|job| job.service == service) {
@@ -2293,9 +2296,19 @@ impl Desktop {
             }
             return;
         }
+        if let Some(blocker) = blocker {
+            ui.add_space(8.);
+            ui.strong(blocker.title());
+            ui.label(blocker.guidance());
+            if blocker == SignInBlocker::PublisherSetup {
+                ui.hyperlink_to("Publisher setup", "https://github.com/Crasim/Spindle/blob/main/docs/connector-sign-in.md");
+            }
+        } else if form.job.is_some() {
+            ui.label("Finish the other account operation to sign in here.");
+        }
         ui.horizontal_wrapped(|ui| {
             let label = if connected { "Reconnect" } else { "Sign in" };
-            if ui.add_enabled(form.job.is_none() && unavailable.is_none(), egui::Button::new(label))
+            if blocker.is_none() && form.job.is_none() && ui.button(label)
                 .on_hover_text("Open the service's sign-in page").clicked()
             {
                 form.start(ui.ctx(), service, ConnectorAction::SignIn);
@@ -2304,6 +2317,15 @@ impl Desktop {
                 form.start(ui.ctx(), service, ConnectorAction::Disconnect);
             }
         });
+        if blocker.is_some() {
+            ui.add_space(8.);
+            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+            if crate::updates::releases_configured() {
+                self.show_updates(ui);
+                return;
+            }
+            ui.hyperlink_to("Spindle updates", "https://github.com/Crasim/Spindle/releases");
+        }
     }
 
     fn local_server_settings(&mut self, ui: &mut egui::Ui) {

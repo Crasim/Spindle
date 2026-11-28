@@ -38,6 +38,28 @@ pub enum Service {
     Dropbox,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SignInBlocker {
+    PublisherSetup,
+    DesktopRequired,
+}
+
+impl SignInBlocker {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::PublisherSetup => "Waiting for Spindle setup",
+            Self::DesktopRequired => "Sign in on desktop",
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::PublisherSetup => "Spindle’s publisher needs to register the app with this provider. A release with that registration will enable browser sign-in here.",
+            Self::DesktopRequired => "Use this Google connector in Spindle on Windows or Linux. Sign in there with a release that supports this connector.",
+        }
+    }
+}
+
 impl Service {
     pub const ALL: [Self; 5] = [
         Self::OneDrive,
@@ -73,8 +95,8 @@ impl Service {
             Self::Dropbox => "Read file names and metadata in Dropbox.",
         }
     }
-    pub fn sign_in_unavailable(self) -> Option<&'static str> {
-        oauth::unavailable(self)
+    pub fn sign_in_blocker(self) -> Option<SignInBlocker> {
+        oauth::sign_in_blocker(self)
     }
     pub fn installation_url(self) -> Option<Url> {
         if self == Self::GitHub {

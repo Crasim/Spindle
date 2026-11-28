@@ -16,6 +16,6 @@ Set the variables below in the release repository's Actions variables. Use the s
 
 Use separate Google Cloud projects for Gmail and Drive so disconnecting one does not revoke the other's grant. Complete Google's review for the requested scopes before making Google sign-in available to the public. The desktop build uses Google's loopback redirect. Google sign-in on Android requires a separate mobile authorization integration.
 
-Builds without a registration show a status on the relevant connector card. Previous connections can still be used or disconnected. After registering accounts, test consent, denial, cancellation, reconnection, and a connector lookup with a dedicated test account before publishing.
+When a build needs a registration, the connector's Details panel explains the publisher setup and provides the available update controls. Previous connections can still be used or disconnected. After registering accounts, test consent, denial, cancellation, reconnection, and a connector lookup with a dedicated test account before publishing.
 
 [Microsoft desktop client registration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration) · [GitHub App device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app) · [Google installed app OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Dropbox OAuth guide](https://developers.dropbox.com/oauth-guide)

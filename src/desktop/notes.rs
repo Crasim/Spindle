@@ -1970,6 +1970,7 @@ mod tests {
 
     #[test]
     fn connector_cards_open_separate_setup_and_plugin_find_opens_chat() {
+        use crate::connectors::{Service, SignInBlocker};
         let ctx = egui::Context::default();
         ctx.style_mut(|style| style.animation_time = 0.);
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1980,7 +1981,10 @@ mod tests {
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
         app.integration_tab = Some(settings::IntegrationTab::Connectors);
-        let mut first_action = Pos2::ZERO;
+        let one_drive = Service::OneDrive;
+        let blocker = one_drive.sign_in_blocker();
+        let opens_one_drive_details = blocker.is_some() || one_drive.connected();
+        let mut detail_action = Pos2::ZERO;
         for width in [350., 1280.] {
             let size = egui::vec2(width, 1200.);
             run_at(&mut app, &ctx, vec![], size);
@@ -1989,19 +1993,34 @@ mod tests {
                 assert!(labels.iter().any(|(name, _)| name == title), "missing {title}");
             }
             let actions: Vec<_> = labels.iter()
-                .filter_map(|(name, pos)| matches!(name.as_str(), "Connect" | "Manage" | "Details").then_some(*pos))
+                .filter_map(|(name, pos)| matches!(name.as_str(), "Connect" | "Manage" | "Details" | "Sign in").then_some(*pos))
                 .collect();
             assert_eq!(actions.len(), 6);
             let one_drive = labels.iter().find(|(name, _)| name == "OneDrive").unwrap().1;
             assert!(actions.iter().all(|pos| pos.x > one_drive.x && pos.x < width));
             assert!(!labels.iter().any(|(name, _)| name == "Access token"));
-            first_action = actions[0];
+            // Keep the test offline when this build has a real OneDrive registration.
+            detail_action = if opens_one_drive_details { actions[0] } else { actions[5] };
         }
-        let labels = click(&mut app, &ctx, first_action);
-        assert!(labels.contains_key(crate::connectors::Service::OneDrive.scope()));
-        assert!(labels.contains_key("Sign in") || labels.contains_key("Reconnect"));
+        let labels = click(&mut app, &ctx, detail_action);
         assert!(labels.contains_key("Back") && !labels.contains_key("Access token"));
-        assert!(!labels.contains_key("Obsidian"));
+        if opens_one_drive_details {
+            assert!(labels.contains_key(one_drive.scope()));
+            assert!(!labels.contains_key("Obsidian"));
+            if let Some(blocker) = blocker {
+                assert!(labels.contains_key(blocker.title()));
+                assert!(labels.contains_key(blocker.guidance()));
+                assert!(!labels.contains_key("Sign in") && !labels.contains_key("Reconnect"));
+                assert!(labels.contains_key("Check for updates") || labels.contains_key("Spindle updates"));
+                if blocker == SignInBlocker::PublisherSetup {
+                    assert!(labels.contains_key("Publisher setup"));
+                }
+            } else {
+                assert!(labels.contains_key("Reconnect"));
+            }
+        } else {
+            assert!(labels.contains_key("Obsidian") && !labels.contains_key("OneDrive"));
+        }
         let labels = click(&mut app, &ctx, labels["Back"]);
         assert!(labels.contains_key("Obsidian"));
         let labels = click(&mut app, &ctx, labels["Plugins"]);

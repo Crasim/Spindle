@@ -1,5 +1,5 @@
 //! Browser consent for Spindle's registered public clients.
-use super::Service;
+use super::{Service, SignInBlocker};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Response, Url};
@@ -72,11 +72,11 @@ fn client_id(service: Service) -> Option<&'static str> {
     .filter(|id| !id.is_empty())
 }
 
-pub(super) fn unavailable(service: Service) -> Option<&'static str> {
+pub(super) fn sign_in_blocker(service: Service) -> Option<SignInBlocker> {
     if cfg!(target_os = "android") && matches!(service, Service::Gmail | Service::GoogleDrive) {
-        Some("Google account sign-in is available in the desktop app when configured.")
+        Some(SignInBlocker::DesktopRequired)
     } else if client_id(service).is_none() {
-        Some("This build has no sign-in registration for this service.")
+        Some(SignInBlocker::PublisherSetup)
     } else {
         None
     }
@@ -332,8 +332,8 @@ pub(super) async fn sign_in(
     cancel: &AtomicBool,
     show_code: impl FnOnce(String),
 ) -> Result<Credential> {
-    if let Some(reason) = unavailable(service) {
-        bail!("{reason}");
+    if let Some(blocker) = sign_in_blocker(service) {
+        bail!("{}", blocker.guidance());
     }
     let client_id = client_id(service).context("Spindle's sign-in registration is missing.")?;
     if service == Service::GitHub {
