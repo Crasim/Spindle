@@ -24,7 +24,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (tx, mut input) = tokio::sync::mpsc::unbounded_channel();
         let (_out, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "First"),
@@ -83,7 +83,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (tx, _input) = tokio::sync::mpsc::unbounded_channel();
         let (_out, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
         let frame = |app: &mut Desktop, events: Vec<egui::Event>| {
             let input = egui::RawInput {

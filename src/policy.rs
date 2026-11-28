@@ -138,6 +138,70 @@ pub enum Risk {
     Destructive,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    #[default]
+    Ask,
+    Assist,
+    Custom,
+    Reckless,
+}
+
+impl ApprovalMode {
+    pub const ALL: [Self; 4] = [Self::Ask, Self::Assist, Self::Custom, Self::Reckless];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask for approval",
+            Self::Assist => "Approve for me",
+            Self::Custom => "Custom",
+            Self::Reckless => "Reckless",
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalPreferences {
+    pub mode: ApprovalMode,
+    pub automatic: std::collections::BTreeSet<Risk>,
+}
+
+impl ApprovalPreferences {
+    pub const CATEGORIES: [Risk; 8] = [
+        Risk::Write, Risk::SandboxBuild, Risk::ReadOutside, Risk::WriteOutside,
+        Risk::Browser, Risk::Connector, Risk::Install, Risk::Native,
+    ];
+
+    pub fn manual(&self, risk: Risk) -> bool {
+        self.mode == ApprovalMode::Custom && Self::CATEGORIES.contains(&risk) && !self.automatic.contains(&risk)
+    }
+
+    pub fn levels(&self, risk: Risk, trust: Trust) -> &'static [Level] {
+        if self.manual(risk) { &[Level::Once] } else { levels(risk, trust) }
+    }
+
+    pub fn auto_approves(&self, risk: Risk, call: &crate::tools::Call) -> bool {
+        use crate::{computer_use::Action, tools::Call};
+        if risk == Risk::Destructive || matches!(call,
+            Call::Apply {} | Call::HostShell { .. } | Call::RunTool { .. }
+            | Call::DesktopControl(Action::Click { .. } | Action::Type { .. })
+        ) {
+            return false;
+        }
+        if matches!(call, Call::RemoteJob { operation, .. } if operation == "tool") {
+            return false;
+        }
+        match self.mode {
+            ApprovalMode::Ask => false,
+            ApprovalMode::Assist => matches!(risk, Risk::Write | Risk::SandboxBuild),
+            ApprovalMode::Custom => Self::CATEGORIES.contains(&risk) && self.automatic.contains(&risk),
+            ApprovalMode::Reckless => true,
+        }
+    }
+}
+
 impl Risk {
     pub fn label(self) -> &'static str {
         match self {
@@ -303,7 +367,7 @@ pub struct Request<'a> {
 }
 
 pub fn decide(grants: &[Grant], r: &Request) -> Decision {
-    if matches!(r.risk, Risk::Write | Risk::WriteOutside | Risk::Destructive) && protected(r.target) {
+    if matches!(r.risk, Risk::Write | Risk::WriteOutside | Risk::Sandboxed | Risk::Destructive) && protected(r.target) {
         return Decision::Deny(
             "That location is protected; Spindle never lets a model change it".into(),
         );
@@ -352,6 +416,28 @@ pub fn scope_for(risk: Risk, target: &Path, project: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_profiles_keep_irreversible_actions_manual() {
+        use crate::tools::Call;
+        let create = Call::Create { path: "note.md".into(), content: "A note".into() };
+        let mut prefs = ApprovalPreferences::default();
+        assert!(!prefs.auto_approves(Risk::Write, &create));
+        prefs.mode = ApprovalMode::Assist;
+        assert!(prefs.auto_approves(Risk::Write, &create));
+        assert!(!prefs.auto_approves(Risk::WriteOutside, &create));
+        prefs.mode = ApprovalMode::Custom;
+        prefs.automatic.insert(Risk::Write);
+        assert!(prefs.auto_approves(Risk::Write, &create));
+        assert_eq!(prefs.levels(Risk::WriteOutside, Trust::Trusted), &[Level::Once]);
+        prefs.mode = ApprovalMode::Reckless;
+        assert!(prefs.auto_approves(Risk::WriteOutside, &create));
+        assert!(!prefs.auto_approves(Risk::Destructive, &create));
+        let shell: Call = serde_json::from_value(serde_json::json!({
+            "tool": "host_shell", "args": { "shell": "powershell", "command": "Get-Date" }
+        })).unwrap();
+        assert!(!prefs.auto_approves(Risk::Native, &shell));
+    }
 
     #[test]
     fn model_size_and_age_set_default_trust() {

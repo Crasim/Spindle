@@ -433,8 +433,8 @@ fn preview(call: &crate::tools::Call) -> Option<String> {
 }
 
 /// The approval card for a tool call waiting on the user. Returns the command for the choice.
-pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending) -> Option<String> {
-    use crate::policy::{Level, levels, warning};
+pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, preferences: &crate::policy::ApprovalPreferences) -> Option<String> {
+    use crate::policy::{Level, warning};
     let mut choice = None;
     ui.add_space(10.);
     egui::Frame::new()
@@ -481,7 +481,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending) -> O
                         });
                     });
             }
-            let offered = levels(req.risk, req.trust);
+            let offered = preferences.levels(req.risk, req.trust);
             ui.horizontal_wrapped(|ui| {
                 for level in offered {
                     if req.risk == crate::policy::Risk::Browser && req.project.is_none() && *level == Level::Project {
@@ -534,6 +534,8 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending) -> O
                 ui.weak("Standing approvals apply to this URL, model, and action type. Manage them in Computer use.");
             } else if req.risk == crate::policy::Risk::Connector {
                 ui.weak("The selected model receives the results of this read.");
+            } else if preferences.manual(req.risk) {
+                ui.weak("This category requires manual approval on this device.");
             } else if !offered.contains(&Level::Project) && req.risk != crate::policy::Risk::Install {
                 ui.label(
                     Text::new(format!(
@@ -719,6 +721,7 @@ pub(super) fn sandbox_bar(
     ui: &mut egui::Ui,
     changes: &[String],
     job: Option<&str>,
+    chat: u64,
     applying: bool,
     discarding: &mut bool,
 ) -> Option<String> {
@@ -729,7 +732,7 @@ pub(super) fn sandbox_bar(
             ui.spinner();
             ui.label(Text::new(format!("{job}…")).color(muted()).size(13.));
             if ui.small_button("Stop").clicked() {
-                command = Some("/stop-run".to_owned());
+                command = Some(format!("/stop-run {chat}"));
             }
         });
     }
@@ -1853,7 +1856,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
         app.integration_tab = Some(settings::IntegrationTab::ComputerUse);
@@ -1891,7 +1894,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
         app.integration_tab = Some(settings::IntegrationTab::ComputerUse);
@@ -1917,7 +1920,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Chat;
         let chat = app.view.state.chat_id;
@@ -1961,7 +1964,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Chat;
         let chat = app.view.state.chat_id;
@@ -1990,7 +1993,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let state = &mut app.view.state;
         state.history = vec![
@@ -2090,7 +2093,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let chat = app.view.state.chat_id;
         app.view.state.history = vec![
@@ -2143,7 +2146,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Chat;
         app.draft = "a moonlit lake".into();
@@ -2162,7 +2165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (views, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let mut view = app.view.clone();
         view.browser_panel = Some(crate::execution::BrowserPanel {
@@ -2184,7 +2187,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.draft = "Composer layout test".into();
         app.view.state.preferences.nerd_stats = true;
@@ -2206,7 +2209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.draft = "Build a release".into();
         run(&mut app, &ctx, vec![]);
@@ -2228,11 +2231,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.view.state.thread.sandbox_changes =
             vec!["changed calc.py".into(), "new report.docx".into()];
         app.view.job = Some("Run the tests".into());
+        app.view.job_chat = Some(app.view.state.chat_id);
         app.page = Page::Chat;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
@@ -2294,7 +2298,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let overflow = |app: &mut Desktop| -> Vec<String> {
             run_at(app, &ctx, vec![], phone);
@@ -2383,7 +2387,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let tap = |app: &mut Desktop, pos: Pos2| {
             for pressed in [true, false] {
@@ -2458,7 +2462,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Project;
         app.open_settings();
@@ -2481,7 +2485,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.view.state.preferences.text_size = 22;
         app.open_settings();
@@ -2520,7 +2524,7 @@ mod tests {
         std::fs::create_dir_all(docs.join("Work")).unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let space = crate::sync::space::Space::create("Phone", None).unwrap();
         let mut sync = crate::sync::adapter::SyncState::new(space.id.clone());
@@ -2582,7 +2586,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.sync_tab = true;
         app.page = Page::Settings;
@@ -2666,7 +2670,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "Why is the sky blue?"),
@@ -2724,7 +2728,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, root.clone(), tx, rx, preview, Accent::Blue);
         let chat = app.view.state.chat_id;
         let folder = crate::artifacts::folder(&root, chat).unwrap();
@@ -2767,7 +2771,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let state = &mut app.view.state;
         state.history = vec![

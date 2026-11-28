@@ -303,10 +303,16 @@ struct Binding {
     key: String,
 }
 
+#[derive(Default)]
+pub(crate) struct ReplyPreview {
+    pub owner: Option<(u64, u64)>,
+    pub text: String,
+}
+
 #[derive(Clone)]
 pub struct Ollama(
     pub(crate) Client,
-    pub Option<tokio::sync::watch::Sender<String>>,
+    pub(crate) Option<tokio::sync::watch::Sender<ReplyPreview>>,
     Arc<Mutex<HashMap<String, (Instant, Limits)>>>,
     /// Catalog IDs whose Ollama capabilities include "thinking".
     Arc<Mutex<std::collections::BTreeSet<String>>>,
@@ -692,7 +698,7 @@ impl Ollama {
             eval_count: Option<u64>,
             eval_duration: Option<u64>,
         }
-        let preview_start = self.1.as_ref().map_or(0, |p| p.borrow().len());
+        let preview_start = self.1.as_ref().map_or(0, |p| p.borrow().text.len());
         'attempt: loop {
             let mut response = self.request(reqwest::Method::POST, "chat")?
                 .timeout(Duration::from_secs(3600))
@@ -745,7 +751,7 @@ impl Ollama {
                                 b.remove("tools");
                             }
                             if let Some(preview) = &self.1 {
-                                preview.send_modify(|s| s.truncate(preview_start.min(s.len())));
+                                preview.send_modify(|p| p.text.truncate(preview_start.min(p.text.len())));
                             }
                             continue 'attempt;
                         }
@@ -774,7 +780,7 @@ impl Ollama {
                         }
                         ensure!(answer.len() <= 128 * 1024, "Model answer exceeds capacity");
                         if let Some(preview) = &self.1 {
-                            preview.send_modify(|s| s.push_str(&reply_message.content));
+                            preview.send_modify(|p| p.text.push_str(&reply_message.content));
                         }
                     }
                     if reply.done {

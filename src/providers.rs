@@ -859,7 +859,7 @@ impl Provider {
                     answer.push_str(text);
                     ensure!(answer.len() <= 128 * 1024, "Response exceeds limit");
                     if let Some(tx) = preview {
-                        tx.send_modify(|s| s.push_str(text));
+                        tx.send_modify(|p| p.text.push_str(text));
                     }
                 }
             }
@@ -871,7 +871,7 @@ impl Provider {
     /// generation inside its public text block. A thinking-only stop gets one retry.
     async fn inkling_final(&self, client: &Client, key: &str, body: &Value, allowance: u64,
         obs: &mut crate::automation::Observation,
-        preview: Option<&tokio::sync::watch::Sender<String>>) -> Result<String> {
+        preview: Option<&tokio::sync::watch::Sender<crate::ollama::ReplyPreview>>) -> Result<String> {
         let root = self.base.trim_end_matches('/').strip_suffix("/v1")
             .context("Inkling ended without a final answer; no local template endpoint")?;
         let template: Value = self.authorize(client.post(format!("{root}/apply-template")), key)
@@ -904,7 +904,7 @@ impl Provider {
                 if let Some(text) = event["content"].as_str() {
                     ensure!(answer.len() + text.len() <= 128 * 1024, "Response exceeds limit");
                     answer.push_str(text);
-                    if let Some(tx) = preview { tx.send_modify(|s| s.push_str(text)); }
+                    if let Some(tx) = preview { tx.send_modify(|p| p.text.push_str(text)); }
                 }
                 if event["stop"] == true {
                     obs.input += event["tokens_evaluated"].as_u64().unwrap_or(0);
@@ -1504,9 +1504,9 @@ mod tests {
             });
             let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
             let mut obs = crate::automation::Observation {output:3,..Default::default()};
-            let (preview, _) = tokio::sync::watch::channel(String::new());
+            let (preview, _) = tokio::sync::watch::channel(Default::default());
             let result = provider.inkling_final(&client, "", &json!({"model":"inkling","messages":[]}), 64, &mut obs, Some(&preview)).await;
-            assert_eq!(&*preview.borrow(), "<html>");
+            assert_eq!(preview.borrow().text, "<html>");
             if finished {
                 assert_eq!(result.unwrap(), "<html>");
                 assert_eq!((obs.input, obs.output, obs.output_limited), (12, 7, true));

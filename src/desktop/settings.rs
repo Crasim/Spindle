@@ -1093,6 +1093,39 @@ impl Desktop {
             if roster != self.view.state.council {
                 self.send(format!("/council set {}", roster.join(" ")));
             }
+            ui.add_space(14.);
+            ui.heading("Tool approvals");
+            use crate::policy::{ApprovalMode, ApprovalPreferences};
+            ui.horizontal_wrapped(|ui| {
+                for mode in ApprovalMode::ALL {
+                    changed |= ui.selectable_value(&mut prefs.approvals.mode, mode, mode.label()).changed();
+                }
+            });
+            ui.weak(match prefs.approvals.mode {
+                ApprovalMode::Ask => "Ask when an action needs permission. Validated project patches save a version and run immediately.",
+                ApprovalMode::Assist => "Automatically allow project edits and sandboxed builds.",
+                ApprovalMode::Custom => "Choose which categories Spindle can approve automatically on this device.",
+                ApprovalMode::Reckless => "Automatically allow eligible actions, including access to outside files, connected accounts, and tool installation.",
+            });
+            if prefs.approvals.mode == ApprovalMode::Custom {
+                for risk in ApprovalPreferences::CATEGORIES {
+                    let mut automatic = prefs.approvals.automatic.contains(&risk);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(risk.label());
+                        if ui.selectable_value(&mut automatic, false, "Ask").changed()
+                            || ui.selectable_value(&mut automatic, true, "Automatic").changed()
+                        {
+                            changed = true;
+                            if automatic {
+                                prefs.approvals.automatic.insert(risk);
+                            } else {
+                                prefs.approvals.automatic.remove(&risk);
+                            }
+                        }
+                    });
+                }
+            }
+            ui.weak("Permanent changes and actions that may be irreversible, including host shell commands, still ask for confirmation.");
             if changed {
                 self.send(format!(
                     "/preferences {}",

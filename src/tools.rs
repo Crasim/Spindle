@@ -703,12 +703,25 @@ pub fn offered(system: &str) -> Vec<serde_json::Value> {
         .cloned().collect()
 }
 
-/// What a patch would change in the file at `path`, as a diff with context, if it applies.
-pub fn patch_preview(path: &Path, find: &str, replace: &str) -> Option<String> {
-    let body = std::fs::read_to_string(path).ok()?;
-    let (range, with) = locate(&body, find, replace).ok()?;
-    let next = format!("{}{}{}", &body[..range.start], with, &body[range.end..]);
-    Some(crate::diff::unified(&body, &next, 3))
+/// Check a model's patch against the current file before it can be approved or applied.
+pub(crate) fn prepare_patch(root: &Path, path: &Path, find: &str, replace: &str, expected: &str)
+    -> Result<(String, std::ops::Range<usize>, String)>
+{
+    if !path.is_file() {
+        bail!("{}", missing_file(root, path));
+    }
+    let body = text_of(path)?;
+    ensure!(!find.trim().is_empty(), "\"find\" can't be empty");
+    ensure!(find != replace, "\"find\" and \"replace\" are the same, so nothing would change. Put the corrected text in \"replace\".");
+    let current = hash(body.as_bytes());
+    let found = locate(&body, find, replace);
+    if current != expected && body.matches(find).count() != 1 {
+        let hint = found.err().map(|error| format!(" {error}")).unwrap_or_default();
+        bail!("{} changed since you read it (hash {current}).{hint}", rel(root, path));
+    }
+    let (range, replacement) = found.map_err(|error| anyhow::anyhow!("In {} (hash {current}): {error}", rel(root, path)))?;
+    ensure!(body[range.clone()] != replacement, "The patch would leave the file unchanged");
+    Ok((body, range, replacement))
 }
 
 /// A call written the way models are taught to write it: {"name":"read","args":{...}}.
@@ -1829,37 +1842,14 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
             hash: expected,
             ..
         } => {
-            if !path.exists() {
-                bail!("{}", missing_file(root, path));
-            }
-            let body = text_of(path)?;
-            // A stale or made-up hash is forgiven when "find" still matches exactly once:
-            // the text itself shows the edit is still right.
-            if hash(body.as_bytes()) != *expected && body.matches(find.as_str()).count() != 1 {
-                let hint = locate(&body, find, replace)
-                    .err()
-                    .map(|e| format!(" {e}"))
-                    .unwrap_or_default();
-                bail!(
-                    "{} changed since you read it (hash {}).{hint}",
-                    rel(root, path),
-                    hash(body.as_bytes())
-                );
-            }
-            ensure!(!find.trim().is_empty(), "\"find\" can't be empty");
-            ensure!(
-                find != replace,
-                "\"find\" and \"replace\" are the same, so nothing would change. Put the corrected text in \"replace\"."
-            );
-            let (range, replace) = locate(&body, find, replace).map_err(|e| {
-                anyhow::anyhow!(
-                    "In {} (hash {}): {e}",
-                    rel(root, path),
-                    hash(body.as_bytes())
-                )
-            })?;
+            let (body, range, replace) = prepare_patch(root, path, find, replace, expected)?;
             let next = format!("{}{}{}", &body[..range.start], replace, &body[range.end..]);
-            let saved = write(next.as_bytes(), true, edit)?;
+            let name = edit.as_ref().and_then(|_| path.strip_prefix(root).ok())
+                .map(|name| name.to_string_lossy().replace('\\', "/"));
+            let (revision, recorded) = crate::file_history::write_patch(path, body.as_bytes(), next.as_bytes(), name.as_deref())?;
+            if let Some(out) = edit {
+                *out = recorded;
+            }
             // Show the file as it is now: all of a short file, or the edited lines with a
             // little around them, so the model sees what is (and isn't) changed yet.
             let lines: Vec<&str> = next.lines().collect();
@@ -1877,7 +1867,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
                 "Edited {} · new hash {}{}\nLines {}-{} of {} now:\n{shown}",
                 rel(root, path),
                 hash(next.as_bytes()),
-                if saved { " · previous version saved (file_history)" } else { "" },
+                if revision.is_some() { " · previous version saved (file_history)" } else { "" },
                 from + 1,
                 to,
                 lines.len()

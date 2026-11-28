@@ -827,7 +827,7 @@ fn main() -> Result<()> {
         }
         other => other?,
     };
-    let (partial, preview) = tokio::sync::watch::channel(String::new());
+    let (partial, preview) = tokio::sync::watch::channel(Default::default());
     api.1 = Some(partial);
     let initial_accent = state.preferences.accent;
     let engine = Engine {

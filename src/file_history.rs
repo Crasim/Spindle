@@ -221,6 +221,15 @@ pub(crate) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<bool> {
     Ok(write_recorded(path, bytes, replace, None)?.0.is_some())
 }
 
+/// A patch must have an exact, restorable predecessor before it can write.
+pub(crate) fn write_patch(path: &Path, before: &[u8], bytes: &[u8], name: Option<&str>) -> Result<(Option<String>, Option<Edit>)> {
+    let _guard = WRITES.lock().map_err(|_| anyhow::anyhow!("File history is unavailable"))?;
+    ensure!(read_current(path)?.as_deref() == Some(before), "The file changed while the patch was being prepared. Read it again before editing.");
+    let revision = History::for_path(path)?.write(bytes, Some(before), true)?;
+    let edit = name.filter(|_| revision.is_some()).map(|name| Edit::between(name, before, bytes));
+    Ok((revision, edit))
+}
+
 pub(crate) fn write_recorded(path: &Path, bytes: &[u8], replace: bool, name: Option<&str>) -> Result<(Option<String>, Option<Edit>)> {
     let _guard = WRITES
         .lock()

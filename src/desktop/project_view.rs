@@ -486,6 +486,10 @@ impl Desktop {
             for (id, title) in &chats {
                 ui.horizontal(|ui| {
                     super::thread_view::unread_dot(ui, self.view.state.unread.contains(id));
+                    if self.view.working_in(*id) {
+                        ui.add(egui::Spinner::new().size(12.).color(accent()))
+                            .on_hover_text("Working");
+                    }
                     let width = ui.available_width();
                     if super::thread_view::thread_button(
                         ui, Text::new(title).size(15.), egui::vec2(width, 32.), false,

@@ -119,6 +119,10 @@ pub struct Jobs {
 }
 
 impl Jobs {
+    pub(crate) fn owner(&self) -> Option<u64> {
+        self.catalog_chat.or_else(|| self.after.as_ref().map(|after| after.chat))
+    }
+
     fn track_tool(&mut self, pending: &Pending) {
         self.catalog_chat = Some(pending.chat);
         self.tool_action = Some((pending.chat, pending.id));
@@ -569,6 +573,7 @@ impl Engine {
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         let editing = source.is_some();
+        self.jobs.catalog_chat = Some(chat);
         self.jobs.running = Some(if editing { "Editing an image".into() } else { "Generating an image".into() });
         self.jobs.started = Some(tokio::spawn(async move {
             JobDone::UserImage {

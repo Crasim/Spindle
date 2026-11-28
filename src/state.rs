@@ -526,6 +526,9 @@ pub struct Preferences {
     pub enter_steers: bool,
     #[serde(default)]
     pub tool_steps: ToolStepLimits,
+    /// Approval thresholds are local to this device and workspace.
+    #[serde(default)]
+    pub approvals: crate::policy::ApprovalPreferences,
     #[serde(default)]
     pub reply_notifications: ReplyNotifications,
     #[serde(default)]
@@ -666,6 +669,7 @@ impl Default for Preferences {
             enter_sends: true,
             enter_steers: true,
             tool_steps: ToolStepLimits::default(),
+            approvals: Default::default(),
             reply_notifications: ReplyNotifications::default(),
             nerd_stats: false,
             over_18: false,

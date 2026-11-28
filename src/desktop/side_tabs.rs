@@ -481,8 +481,21 @@ impl BrowserPane {
         self.selected = (self.selected - usize::from(index < self.selected)).min(self.tabs.len() - 1);
     }
 
+    fn select_for_chat(&mut self, chat: u64) {
+        if !self.tabs[self.selected].visible_in(chat) {
+            let index = self.tabs.iter().position(|tab| tab.owner() == Some(chat))
+                .or_else(|| self.tabs.iter().position(|tab| tab.visible_in(chat)))
+                .unwrap_or_else(|| {
+                    self.tabs.push(BrowserTab::default());
+                    self.tabs.len() - 1
+                });
+            self.select(index);
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame,
         chat: u64, fallbacks: &[(u64, String)], ready: bool, browser_path: &str) -> Option<Pick> {
+        self.select_for_chat(chat);
         let mut select = None;
         let mut close = None;
         let new_tab = ui.horizontal(|ui| {
@@ -490,6 +503,7 @@ impl BrowserPane {
             egui::ScrollArea::horizontal().id_salt("browser-tabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (index, tab) in self.tabs.iter().enumerate() {
+                        if !tab.visible_in(chat) { continue; }
                         let shown = tab.label();
                         let label: String = shown.chars().take(32).collect();
                         let label = if label.len() < shown.len() { format!("{label}…") } else { label };
@@ -508,6 +522,7 @@ impl BrowserPane {
             #[cfg(windows)]
             let pending = self.tabs[index].pending_read.take().filter(|r| r.proxy.is_some());
             self.close(index);
+            self.select_for_chat(chat);
             #[cfg(windows)]
             if let Some(read) = pending {
                 return Some(Pick::PanelResult { id: read.id, snapshot: None, error: "You closed the browser tab.".into() });
@@ -529,6 +544,17 @@ impl BrowserPane {
 }
 
 impl BrowserTab {
+    fn owner(&self) -> Option<u64> {
+        match &self.source {
+            Some(BrowserSource::Public { chat, .. } | BrowserSource::Linked { chat }) => Some(*chat),
+            _ => None,
+        }
+    }
+
+    fn visible_in(&self, chat: u64) -> bool {
+        self.owner().is_none_or(|owner| owner == chat)
+    }
+
     fn reading_pointer(ui: &mut egui::Ui) {
         let id = egui::Id::new("spindle-browser-pointer");
         let cached = ui.ctx().data(|data| data.get_temp::<egui::TextureHandle>(id));

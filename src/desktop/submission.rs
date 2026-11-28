@@ -215,7 +215,7 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let root = tempfile::tempdir().unwrap();
         let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
         app.draft = "  First line\nsecond line  ".into();
@@ -266,7 +266,7 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let root = tempfile::tempdir().unwrap();
         let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
         for draft in ["/preview missing.html", "Please keep this draft"] {

@@ -92,6 +92,10 @@ pub struct Remote {
 }
 
 impl Remote {
+    pub(crate) fn waiting_in(&self, chat: u64) -> bool {
+        self.waiting.values().any(|(owner, ..)| *owner == chat)
+    }
+
     pub(crate) fn running_sandbox_access_revoked(&self) -> bool {
         self.running_kind.is_some() && self.running_peer.as_ref().is_some_and(|peer| !self.allowed.contains(peer))
     }

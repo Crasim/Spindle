@@ -332,7 +332,7 @@ pub struct Desktop {
     voice_form: audio_settings::VoiceForm,
     projects: project_view::ProjectScreen,
     rx: Receiver<View>,
-    preview: tokio::sync::watch::Receiver<String>,
+    preview: tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
     tx: UnboundedSender<String>,
     root: PathBuf,
     view: View,
@@ -1125,7 +1125,7 @@ impl Desktop {
         root: PathBuf,
         tx: UnboundedSender<String>,
         rx: Receiver<View>,
-        preview: tokio::sync::watch::Receiver<String>,
+        preview: tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
         initial_accent: Accent,
     ) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -1417,7 +1417,7 @@ impl Desktop {
                     .rev()
                     .find(|m| m.role == "user")
                 {
-                    if !self.view.busy {
+                    if !self.view.working_in(self.view.state.chat_id) {
                         self.draft = last.content.clone();
                         self.focus = true;
                     }
@@ -2075,7 +2075,7 @@ impl Desktop {
                     ui.add_space(5.);
                     ui.horizontal(|ui| {
                     let first = self.notice.lines().next().unwrap_or("Ready");
-                    if self.view.busy {
+                    if self.view.working_in(self.view.state.chat_id) {
                         ui.spinner();
                     }
                     let state=&self.view.state;
@@ -2090,7 +2090,7 @@ impl Desktop {
                     let tone=used.map(|u|u as f64/threshold.max(1) as f64).map(|r|if r>=0.85 {Color::from_rgb(230,92,92)} else if r>=0.6 {Color::from_rgb(232,178,64)} else {Color::from_rgb(98,190,128)});
                     ui.label(Text::new(format!("Context {usage} / {window}")).color(tone.unwrap_or(muted()))).on_hover_text(format!("Last completed request’s token usage. Compaction: {}. Next prompt threshold: about {} input tokens{}.",compaction.label(),compaction.threshold(cap.unwrap_or(crate::compaction::UNKNOWN_WINDOW)),if cap.is_none(){" using the fallback context estimate"}else{""}));
                     if let Some((_,start,base))=self.generating {
-                        let count=self.preview.borrow().chars().count().saturating_sub(base);
+                        let count=self.view.preview_for(state.chat_id, &self.preview.borrow()).chars().count().saturating_sub(base);
                         if count>0 {ui.weak(format!("≈{:.1} tok/s",count as f64/4./start.elapsed().as_secs_f64().max(0.1))).on_hover_text("Streaming estimate from visible characters");}
                     } else if let Some(rate)=last.and_then(|t|t.tokens_per_second) {ui.weak(format!("{rate:.1} tok/s")).on_hover_text("Provider generation timing when available, otherwise output tokens per elapsed request second");}
                     else {ui.weak("— tok/s");}
@@ -2248,7 +2248,8 @@ impl Desktop {
                 let editing_row = self.message_editors.editing_row(state.chat_id);
                 let mut note=None;
                 let mut undo_at=None;
-                let can_undo_edits = !self.view.busy && self.view.job.is_none()
+                let working = self.view.working_in(state.chat_id);
+                let can_undo_edits = !working
                     && !state.queue.iter().any(|task| task.origin.unwrap_or(state.chat_id) == state.chat_id)
                     && !state.requests.iter().any(|request| request.chat == state.chat_id);
                 let mut listen:Option<((u64,usize),String)>=None;
@@ -2307,8 +2308,7 @@ impl Desktop {
                             if !open && !copy_row && index + 1 < state.history.len()
                                 && TranscriptRows::skip(ui, self.transcript.heights[index].unwrap_or(estimate)) { continue; }
                             let top=ui.cursor().top();
-                            let live=self.view.busy || self.view.job.is_some() || state.queue.front().is_some_and(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
-                            let working=live && groups.last().copied().flatten()==Some(start);
+                            let working=working && groups.last().copied().flatten()==Some(start);
                             ui.add_space(TOOL_GROUP_TOP_GAP);
                             let slot=ui.painter().add(egui::Shape::Noop);
                             group_box=Some((slot,ui.cursor().top(),start));
@@ -2576,13 +2576,14 @@ impl Desktop {
                 let mut decision=None;
                 let approval_start = ui.cursor().min;
                 for req in state.requests.iter().filter(|r|r.chat==state.chat_id && !r.approved) {
-                    ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req) {decision=Some(c);});
+                    ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req,&state.preferences.approvals) {decision=Some(c);});
                 }
                 let applying=state.requests.iter().any(|r|r.chat==state.chat_id && matches!(r.call.call,crate::tools::Call::Apply{}));
                 // With automatic apply on, changes made during a run are applied when it finishes: no bar.
-                let live=self.view.busy || state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
+                let live=self.view.reply_in(state.chat_id).is_some()
+                    || state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
                 let changes: &[String]=if state.preferences.auto_apply && live {&[]} else {&state.thread.sandbox_changes};
-                if let Some(c)=notes::sandbox_bar(ui,changes,self.view.job.as_deref(),applying,&mut self.discarding) {decision=Some(c);}
+                if let Some(c)=notes::sandbox_bar(ui,changes,self.view.job_in(state.chat_id),state.chat_id,applying,&mut self.discarding) {decision=Some(c);}
                 self.browser_access_card(ui);
                 if review_approval {
                     ui.scroll_to_rect(egui::Rect::from_min_size(approval_start, egui::vec2(1., 1.)), Some(egui::Align::Min));
@@ -2640,6 +2641,8 @@ impl Desktop {
                     self.model_divider(ui, &change.from, &change.to, false);
                 }
                 if let Some(t) = active_task {
+                    let replying = self.view.reply_in(self.view.state.chat_id) == Some(t.id);
+                    let partial = self.view.preview_for(self.view.state.chat_id, &self.preview.borrow()).to_owned();
                     ui.add_space(12.);
                     if t.tool_result {
                         // A tool result or Spindle note on its way to the model, not the user's words.
@@ -2666,20 +2669,16 @@ impl Desktop {
                     }
                     chat_text.message(self.view.state.history.len()+1);
                     message_row(ui,false,|ui|{
-                    if self.view.busy {
-                        // Release the watch lock before parsing and laying out the Markdown.
-                        let partial = self.preview.borrow().clone();
-                        if !partial.is_empty() {
+                    if !partial.is_empty() {
                             ui.label(Text::new(route(t.actual.as_deref().unwrap_or(&t.model)).1).color(accent()));
                             ui.push_id((self.view.state.chat_id,self.view.state.history.len()+1),|ui|reader::markdown_with_files(ui,&crate::artifacts::streaming_text(&t.text,&crate::tools::streaming_view(partial.split("\n<!-- spindle-title:").next().unwrap_or(""))),false,&[],&mut chat_text,&mut |_,_|{}));
-                        }
                     }
-                    if !self.view.busy && !t.continuation.text.is_empty() {
+                    if !replying && !t.continuation.text.is_empty() {
                         ui.weak("Saved reply so far");
                         ui.push_id(("saved-partial",t.id), |ui| reader::markdown_with_files(ui,&crate::artifacts::streaming_text(&t.text,&crate::tools::streaming_view(&t.continuation.text)),false,&[],&mut chat_text,&mut |_,_|{}));
                     }
                     ui.horizontal(|ui| {
-                        if !self.view.state.held {
+                        if replying {
                             ui.spinner();
                         }
                         let started = match self.work_started {
@@ -2692,24 +2691,24 @@ impl Desktop {
                         };
                         let secs = started.elapsed().as_secs();
                         let model = route(t.actual.as_deref().unwrap_or(&t.model)).1.to_owned();
-                        let streaming = self.view.busy && !self.preview.borrow().is_empty();
+                        let streaming = !partial.is_empty();
                         ui.label(
                             Text::new(if self.view.state.held {
                                 t.hold_reason.clone().unwrap_or("On hold · Resume when ready".into())
-                            } else if t.continuation.pending() {
+                            } else if replying && t.continuation.pending() {
                                 format!("{model} is continuing its reply · {secs}s")
-                            } else if t.tool_result && !streaming {
+                            } else if replying && t.tool_result && !streaming {
                                 format!("{model} is reading the result · {secs}s")
                             } else if streaming {
                                 format!("{model} is writing · {secs}s")
-                            } else if self.view.busy {
+                            } else if replying {
                                 format!("{model} is thinking · {secs}s")
                             } else {
                                 format!("Queued for {model}")
                             })
                             .color(accent()),
                         );
-                        if !self.view.state.held {
+                        if replying {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                         }
                     });
@@ -2824,7 +2823,7 @@ impl Desktop {
                         if ui.button("Remove").clicked() {
                             self.send(format!("/queue remove {}", t.id));
                         }
-                        if self.view.busy
+                        if self.view.reply_in(t.origin.unwrap_or(self.view.state.chat_id)).is_some()
                             && small(
                                 ui,
                                 Icon::Steer,
@@ -3244,7 +3243,7 @@ impl eframe::App for Desktop {
         }
         while let Ok(v) = self.rx.try_recv() {
             self.transcript.observe(&self.view.state, &v.state);
-            if v.job != self.view.job { self.build_files = None; }
+            if v.job != self.view.job || v.job_chat != self.view.job_chat { self.build_files = None; }
             if v.state.chat_id != self.view.state.chat_id || v.job != self.view.job
                 || v.state.history.len() != self.view.state.history.len() {
                 self.reader_files_at = None;
@@ -3284,8 +3283,8 @@ impl eframe::App for Desktop {
             }
             if !cfg!(target_os = "android")
                 && self.page == Page::Chat
-                && self.view.busy
-                && !v.busy
+                && self.view.reply_in(v.state.chat_id).is_some()
+                && v.reply_in(v.state.chat_id).is_none()
                 && self.view.state.chat_id == v.state.chat_id
                 && v.state.history.len() > self.view.state.history.len()
                 && ctx.memory(|m| m.focused().is_none() && !m.any_popup_open())
@@ -3298,6 +3297,12 @@ impl eframe::App for Desktop {
             self.notice = if v.notice.starts_with("ext:") {
                 // A reply to another program (CLI, MCP), not for this window.
                 self.notice.clone()
+            } else if v.notice_chat.is_some_and(|owner| owner != v.state.chat_id) {
+                if v.state.chat_id == self.view.state.chat_id {
+                    self.notice.clone()
+                } else {
+                    "Conversation opened".into()
+                }
             } else if v
                 .state
                 .history
@@ -3308,15 +3313,15 @@ impl eframe::App for Desktop {
             } else {
                 v.notice.clone()
             };
-            if v.notice.starts_with("Connection failed")
+            if v.notice_chat.is_none() && (v.notice.starts_with("Connection failed")
                 || v.notice.contains(" connected · ")
                 || v.notice.contains("disconnected")
                 || v.notice.contains("refreshed")
-                || v.notice.starts_with("Error:")
+                || v.notice.starts_with("Error:"))
             {
                 self.settings_feedback = v.notice.clone();
             }
-            if v.notice.contains(" connected · ") {
+            if v.notice_chat.is_none() && v.notice.contains(" connected · ") {
                 self.provider_setup = Default::default();
                 self.connection.key.clear();
             }
@@ -3411,25 +3416,19 @@ impl eframe::App for Desktop {
         } else if self.page == Page::Settings || self.reader.open {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        if self.view.state.preferences.nerd_stats && self.view.busy && !self.preview.borrow().is_empty() {
-            if let Some(task) =
-                self.view.state.queue.front().filter(|t| {
-                    t.origin.unwrap_or(self.view.state.chat_id) == self.view.state.chat_id
-                })
-            {
-                if self.generating.is_none_or(|(id, _, _)| id != task.id) {
-                    self.generating = Some((
-                        task.id,
-                        std::time::Instant::now(),
-                        self.preview.borrow().chars().count(),
-                    ));
-                }
-            } else {
-                self.generating = None;
+        let chat = self.view.state.chat_id;
+        let preview = self.preview.borrow();
+        let partial = self.view.preview_for(chat, &preview);
+        if let Some(task) = self.view.reply_in(chat)
+            && self.view.state.preferences.nerd_stats && !partial.is_empty()
+        {
+            if self.generating.is_none_or(|(id, _, _)| id != task) {
+                self.generating = Some((task, std::time::Instant::now(), partial.chars().count()));
             }
         } else {
             self.generating = None;
         }
+        drop(preview);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
             self.send("/new");
             self.page = Page::Chat;
@@ -3866,7 +3865,7 @@ impl Desktop {
         if state.preferences.read_aloud
             && let Some(i) = self
                 .voice
-                .should_read(state.chat_id, &state.history, self.view.busy)
+                .should_read(state.chat_id, &state.history, self.view.reply_in(state.chat_id).is_some())
         {
             let text = state.history[i].content.clone();
             let at = (state.chat_id, i);
@@ -3997,7 +3996,7 @@ mod transcript_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.into(), tx, rx, preview, Accent::Blue);
         for index in 0..messages {
             let role = if index % 2 == 0 { "user" } else { "assistant" };
@@ -4633,7 +4632,7 @@ mod icon_tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Green);
         assert_eq!(app.logo.accent, Accent::Green);
         assert_eq!(app.view.state.preferences.accent, Accent::Green);

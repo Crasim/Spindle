@@ -52,7 +52,7 @@ mod setup_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, workspace.path().into(), tx, rx, preview, Accent::Blue);
         let draw = |app: &mut Desktop, height| {
             let _ = ctx.run(egui::RawInput {

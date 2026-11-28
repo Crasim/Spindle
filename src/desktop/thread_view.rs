@@ -341,12 +341,10 @@ fn close_row_options(ui: &egui::Ui) {
 fn export_transcript(
     view: &crate::engine::View,
     id: u64,
-    preview: &tokio::sync::watch::Receiver<String>,
+    preview: &tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let stream = view.busy.then(|| {
-        view.state.queue.front().map(|task| (task.origin.unwrap_or(view.state.chat_id), preview.borrow().clone()))
-    }).flatten();
-    let bytes = crate::conversation_export::archive(&view.state, id, stream.as_ref().map(|(chat, partial)| (*chat, partial.as_str())))?;
+    let partial = view.preview_for(id, &preview.borrow()).to_owned();
+    let bytes = crate::conversation_export::archive(&view.state, id, (!partial.is_empty()).then_some((id, partial.as_str())))?;
     let name = format!("Spindle-chat-{id}-{}.json", chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f"));
     #[cfg(target_os = "android")]
     return crate::android::download_file(&name, &bytes).map(|path| Some(path.into()));
@@ -522,6 +520,7 @@ impl Desktop {
         let families = state.prompt_families();
         let mut representatives = BTreeMap::new();
         let mut unread_families = BTreeSet::new();
+        let mut working_families = BTreeSet::new();
         for (&id, &family) in &families {
             let shown = representatives.entry(family).or_insert(id);
             if id == state.chat_id || (*shown != state.chat_id && id > *shown) {
@@ -529,6 +528,9 @@ impl Desktop {
             }
             if state.unread.contains(&id) {
                 unread_families.insert(family);
+            }
+            if self.view.working_in(id) {
+                working_families.insert(family);
             }
         }
         let rows: Vec<_> = std::iter::once(state.chat_id)
@@ -597,14 +599,6 @@ impl Desktop {
         let mut project_menu = None;
         // Chats with work in progress show a spinner instead of their options icon; chats
         // waiting for an approval show a dot.
-        let working: std::collections::BTreeSet<u64> = state
-            .queue
-            .front()
-            .filter(|_| self.view.busy)
-            .map(|t| t.origin.unwrap_or(state.chat_id))
-            .into_iter()
-            .chain(state.requests.iter().filter(|r| r.approved).map(|r| r.chat))
-            .collect();
         let waiting = crate::attention::waiting(&self.view);
         egui::ScrollArea::vertical()
             .id_salt("thread-list")
@@ -753,6 +747,8 @@ impl Desktop {
                         }
                         Entry::Row(r) => r,
                     };
+                    let working = self.view.working_in(id)
+                        || families.get(&id).is_some_and(|family| working_families.contains(family));
                     ui.push_id(id, |ui| {
                         let options = ui
                             .horizontal(|ui| {
@@ -786,14 +782,14 @@ impl Desktop {
                                             .frame(false)
                                             .min_size(egui::vec2(32., 30.)),
                                     )
-                                    .on_hover_text(if working.contains(&id) {
+                                    .on_hover_text(if working {
                                         "Working · more options"
                                     } else if waiting.contains_key(&id) {
                                         "Waiting for your approval · more options"
                                     } else {
                                         "More options"
                                     });
-                                if working.contains(&id) {
+                                if working {
                                     ui.put(
                                         egui::Rect::from_center_size(
                                             dots.rect.center(),
@@ -1323,7 +1319,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (views, rx) = std::sync::mpsc::channel();
-        let (_stream, preview) = tokio::sync::watch::channel(String::new());
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         #[cfg(not(target_os = "android"))]
@@ -1406,7 +1402,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         ctx.style_mut(|style| style.animation_time = 0.);
@@ -1473,7 +1469,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         let ctrl = egui::Modifiers {
@@ -1545,7 +1541,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         frame(&mut app, &ctx, vec![]);
@@ -1586,7 +1582,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         frame(&mut app, &ctx, vec![]);
@@ -1624,7 +1620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let (_, preview) = tokio::sync::watch::channel(String::new());
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         ctx.style_mut(|style| style.animation_time = 0.);

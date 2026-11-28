@@ -30,12 +30,15 @@ pub struct View {
     pub sync_devices: Vec<(String, String, bool, bool)>,
     pub models: Vec<String>,
     pub busy: bool,
+    pub reply: Option<(u64, u64)>,
     pub can_steer: bool,
     pub stop: Option<StopTarget>,
     pub notice: String,
+    pub notice_chat: Option<u64>,
     pub connecting: bool,
     /// Background work in progress, such as a sandboxed test run.
     pub job: Option<String>,
+    pub job_chat: Option<u64>,
     pub browser_check: Option<(String, String)>,
     pub browser_pairing: Option<(u64, bool)>,
     pub browser_link_kind: Option<crate::browser::LinkBrowser>,
@@ -50,6 +53,32 @@ pub struct View {
     pub import_request_pending: bool,
     #[cfg(windows)]
     pub completed_reply: Option<(u64, usize)>,
+}
+
+impl View {
+    pub(crate) fn reply_in(&self, chat: u64) -> Option<u64> {
+        self.reply.filter(|(owner, _)| *owner == chat).map(|(_, task)| task)
+    }
+
+    pub(crate) fn preview_for<'a>(&self, chat: u64, preview: &'a crate::ollama::ReplyPreview) -> &'a str {
+        if let Some(task) = self.reply_in(chat)
+            && preview.owner == Some((chat, task))
+        {
+            return &preview.text;
+        }
+        ""
+    }
+
+    pub(crate) fn job_in(&self, chat: u64) -> Option<&str> {
+        self.job.as_deref().filter(|_| self.job_chat == Some(chat))
+    }
+
+    pub(crate) fn working_in(&self, chat: u64) -> bool {
+        self.reply_in(chat).is_some()
+            || self.job_in(chat).is_some()
+            || self.state.requests.iter().any(|p| p.chat == chat && p.approved)
+            || self.state.space.as_ref().is_some_and(|s| s.remote.waiting_in(chat))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -745,10 +774,9 @@ impl Engine {
                     Some(format!("{} · {} · {}", paired.rule, p.model, action.kind()))
                 } else { None };
                 ensure!(
-                    crate::policy::levels(p.risk, p.trust).contains(&level),
-                    "{} isn't offered for {} models",
-                    level.label(),
-                    p.trust.label()
+                    self.state.preferences.approvals.levels(p.risk, p.trust).contains(&level),
+                    "{} isn't offered for this action under the current approval settings",
+                    level.label()
                 );
                 let holder = match level {
                     crate::policy::Level::Once => None,
@@ -1084,6 +1112,10 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 Ok(format!("Downloading {} for the sandbox…", crate::native::compiler_label()))
             }
             "/stop-run" => {
+                if !args.is_empty() {
+                    ensure!(args.parse::<u64>().ok() == self.jobs.owner()
+                        && self.jobs.owner() == Some(self.state.chat_id), "The running task changed");
+                }
                 crate::computer_use::stop(Some(self.state.chat_id));
                 self.stop_run()
             }
@@ -1184,12 +1216,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 } else {
                     crate::execution::unavailable(&self.state)
                 });
-                if self.state.grants.is_empty() {
-                    lines.push(
-                        "Nothing is allowed beyond reading project files; changes ask first."
-                            .into(),
-                    );
-                }
+                lines.push(format!("Tool approvals: {}", self.state.preferences.approvals.mode.label()));
                 Ok(lines.join("\n"))
             }
             "/memory-project" => {
@@ -2167,7 +2194,7 @@ const BROWSER_LINK_BLOCKED: &str =
 pub(crate) const SITE_BLOCKED: &str =
     "This tab matches a rule in Settings › Computer use › Website access › Blocklist. Remove that rule there if you want to allow this site.";
 const TOOL_ACCESS_GUIDANCE: &str =
-    "Try offered tools. Ask before destructive actions. Honor denials and explain settings that block access.";
+    "Use offered tools. Always confirm irreversible actions with the user. Honor denials and explain blocks.";
 
 pub(crate) fn browser_access_blocker(state: &State) -> Option<&'static str> {
     if state.preferences.block_web {
@@ -2823,7 +2850,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         format!("You are Spindle. You do tasks by using tools on the files in {place}.")
     };
     let mut text = format!(
-        "{introduction}\n\n{TOOL_CALL_GUIDANCE}\n\nTools:\n{}\n\nHow to work:\n1. Before you change a file that already exists, read it. (A new file needs no reading: just create it.)\n2. Make one change at a time.\n3. Verify edits: {check}.\n4. Report the result.",
+        "{introduction}\n\n{TOOL_CALL_GUIDANCE}\n\nTools:\n{}\n\nHow to work:\n1. Before you change a file that already exists, read it. (A new file needs no reading: just create it.)\n2. Patch existing files, including rewrites. Spindle saves a revision.\n3. Verify edits: {check}.\n4. Report the result.",
         tools.join("\n")
     );
     text.push_str("\n\n");
@@ -3417,6 +3444,17 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
     state.queue.insert(at, task);
 }
 
+// Keep the issuing request at the head when an asynchronous result queues work.
+// Command-driven steering and plan revisions can still explicitly restart it.
+fn keep_active_first(state: &mut State, active: Option<u64>) -> bool {
+    let Some(index) = state.queue.iter().position(|task| Some(task.id) == active) else { return false };
+    if index > 0 {
+        let task = state.queue.remove(index).expect("active task index is present");
+        state.queue.push_front(task);
+    }
+    true
+}
+
 /// Fill in the result of a logged action.
 pub(crate) fn record_outcome(state: &mut State, id: u64, text: &str, ok: bool) {
     record_result(state, id, text, ok);
@@ -3977,6 +4015,19 @@ fn route_resolved_call(
     } else {
         crate::tools::classify(&tools_root, &env.call, contained)
     };
+    let mut reversible_patch = false;
+    let classified = classified.and_then(|(risk, target)| {
+        if matches!(risk, crate::policy::Risk::Write | crate::policy::Risk::Sandboxed)
+            && !crate::policy::protected(&target)
+            && let crate::tools::Call::Patch { find, replace, hash, .. } = &env.call
+        {
+            let (body, range, replacement) = crate::tools::prepare_patch(&tools_root, &target, find, replace, hash)?;
+            let next = format!("{}{}{}", &body[..range.start], replacement, &body[range.end..]);
+            preview = crate::diff::unified(&body, &next, 3);
+            reversible_patch = risk == crate::policy::Risk::Write;
+        }
+        Ok((risk, target))
+    });
     let (mut risk, target) = match classified {
         Ok(r) => r,
         Err(e) => {
@@ -4031,12 +4082,6 @@ Error: {detail}",
         risk = crate::policy::Risk::Destructive;
         preview = format!("Replace the existing file at {}? Spindle keeps previous versions of files up to 32 MiB.", target.display());
     }
-    if let crate::tools::Call::Patch { find, replace, .. } = &env.call
-        && preview.is_empty()
-        && let Some(diff) = crate::tools::patch_preview(&target, find, replace)
-    {
-        preview = diff;
-    }
     let trust = crate::policy::trust(state, model);
     let id = state
         .requests
@@ -4066,7 +4111,7 @@ Error: {detail}",
         reason: String::new(),
         preview,
     };
-    let decision = crate::policy::decide(
+    let mut decision = crate::policy::decide(
         &state.grants,
         &crate::policy::Request {
             risk,
@@ -4076,6 +4121,14 @@ Error: {detail}",
             trust,
         },
     );
+    if state.preferences.approvals.manual(risk) && matches!(decision, crate::policy::Decision::Allow(Some(_))) {
+        decision = crate::policy::Decision::Ask;
+    }
+    let automatic = decision == crate::policy::Decision::Ask
+        && state.preferences.approvals.auto_approves(risk, &pending.call.call);
+    if (reversible_patch || automatic) && decision == crate::policy::Decision::Ask {
+        decision = crate::policy::Decision::Allow(None);
+    }
     match decision {
         crate::policy::Decision::Allow(grant) => {
             if let Some(grant) = grant
@@ -4092,6 +4145,8 @@ Error: {detail}",
             pending.reason = match grant {
                 Some(g) => format!("Allowed by permission #{g}"),
                 None if catalog_lookup => "Allowed: read-only tool discovery".into(),
+                None if reversible_patch => "Allowed: validated patch with file history".into(),
+                None if automatic => format!("Approved automatically · {}", state.preferences.approvals.mode.label()),
                 None if risk == crate::policy::Risk::Read => {
                     "Allowed: reading project files".into()
                 }
@@ -5773,6 +5828,51 @@ mod tests {
 
     fn bobbin_action(engine: &mut Engine, value: serde_json::Value) -> Result<String> {
         engine.command(&format!("/bobbin {value}"), false)
+    }
+
+    #[test]
+    fn overlapping_projects_keep_job_results_and_live_previews_with_the_issuing_chat() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let mut engine = fixture(&root);
+        for name in ["Orchard", "Studio", "Shed"] {
+            let path = root.join(name);
+            std::fs::create_dir(&path)?;
+            let project = crate::projects::create(&path, name)?;
+            engine.command(&format!("/new-in {}", serde_json::to_string(&project.path)?), false)?;
+            engine.command(&format!("Work in {name}"), false)?;
+        }
+        let orchard = engine.state.queue[0].origin.unwrap();
+        let studio = engine.state.queue[1].origin.unwrap();
+        let shed = engine.state.queue[2].origin.unwrap();
+        let reply_id = engine.state.queue[1].id;
+        finish_turn(&mut engine.state, r#"{"name":"list","args":{"path":"."}}"#.into(), Turn::default(), Some(&root))?;
+        let pending = engine.state.requests.pop().unwrap();
+        assert_eq!(pending.chat, orchard);
+        let mut view = View {
+            state: engine.state.clone(), busy: true, reply: Some((studio, reply_id)),
+            job: Some("Orchard tool".into()), job_chat: Some(orchard), ..View::default()
+        };
+        assert!(view.working_in(orchard) && view.working_in(studio));
+        assert!(!view.working_in(shed), "a queued prompt isn't running");
+        let preview = crate::ollama::ReplyPreview {
+            owner: Some((studio, reply_id)), text: "Studio draft".into(),
+        };
+        assert_eq!(view.preview_for(studio, &preview), "Studio draft");
+        assert_eq!(view.preview_for(orchard, &preview), "");
+        view.reply = Some((orchard, reply_id + 1));
+        assert_eq!(view.preview_for(orchard, &preview), "");
+        engine.finish_job(crate::execution::JobDone::Catalog {
+            pending: Box::new(pending), result: Ok("Orchard tool receipt".into()),
+        });
+        assert!(keep_active_first(&mut engine.state, Some(reply_id)));
+        assert_eq!(engine.state.queue[0].id, reply_id);
+        assert_eq!(engine.state.queue[1].origin, Some(orchard));
+        assert!(engine.state.queue[1].text.contains("Orchard tool receipt"));
+        finish(&mut engine.state, "Studio finished.".into())?;
+        assert!(engine.state.thread_data(studio).unwrap().1.iter().any(|m| m.content == "Studio finished."));
+        assert!(engine.state.thread_data(orchard).unwrap().1.iter().all(|m| !m.content.contains("Studio finished.")));
+        Ok(())
     }
 
     #[test]
@@ -7577,19 +7677,31 @@ mod tests {
         let result = &e.state.queue[0];
         assert!(result.tool_result && result.steps == 1 && result.text.contains("return x < 10"));
         let hash = crate::tools::hash(b"def f(x):\n    return x < 10\n");
-        // Changing a file asks first.
+        // An applicable patch is logged and checkpointed without an approval prompt.
         let patch = format!(
             r#"{{"v":1,"id":"c2","tool":"patch","args":{{"path":"src/a.py","find":"x < 10","replace":"x <= 10","hash":"{hash}"}}}}"#
         );
         finish(&mut e.state, tool(&patch)).unwrap();
         e.dispatch_ready(false).unwrap();
         assert!(e.state.thread.tool_results.contains(&2));
+        assert!(e.state.requests.is_empty());
+        assert_eq!(e.state.actions.last().unwrap().decision, "Allowed: validated patch with file history");
+        assert!(std::fs::read_to_string(plans.join("src/a.py")).unwrap().contains("x <= 10"));
+        assert!(e.state.queue[0].text.contains("previous version saved"));
+        assert!(e.state.grants.is_empty());
+        let file = plans.join("src/a.py");
+        let history = crate::file_history::History::for_path(&file).unwrap();
+        let version = history.versions().unwrap().remove(0);
+        let comparison = history.compare(&version).unwrap();
+        history.restore(&version, &comparison).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "def f(x):\n    return x < 10\n");
+        // A new live file still asks under the default approval mode.
+        let create =
+            r#"{"v":1,"id":"c3","tool":"create","args":{"path":"notes.md","content":"done\n"}}"#;
+        finish(&mut e.state, tool(create)).unwrap();
+        e.dispatch_ready(false).unwrap();
         assert_eq!(e.state.requests.len(), 1);
-        assert!(
-            std::fs::read_to_string(plans.join("src/a.py"))
-                .unwrap()
-                .contains("x < 10")
-        );
+        assert!(!plans.join("notes.md").exists());
         let id = e.state.requests[0].id;
         assert!(
             e.command(&format!("/approve {id} sometimes"), false)
@@ -7597,11 +7709,7 @@ mod tests {
         );
         e.command(&format!("/approve {id} conversation"), false)
             .unwrap();
-        assert!(
-            std::fs::read_to_string(plans.join("src/a.py"))
-                .unwrap()
-                .contains("x <= 10")
-        );
+        assert!(plans.join("notes.md").exists());
         assert_eq!(e.state.grants.len(), 1);
         assert_eq!(
             e.state.actions.last().unwrap().decision,
@@ -7612,12 +7720,12 @@ mod tests {
         assert!(e.state.actions.last().unwrap().ok);
         // The grant covers the next change in this conversation, by this model.
         let create =
-            r#"{"v":1,"id":"c3","tool":"create","args":{"path":"notes.md","content":"done\n"}}"#;
+            r#"{"v":1,"id":"c4","tool":"create","args":{"path":"summary.md","content":"done\n"}}"#;
         finish(&mut e.state, tool(create)).unwrap();
         e.dispatch_ready(false).unwrap();
         assert!(e.state.thread.turns.values().flat_map(|turn| &turn.permissions)
             .any(|event| matches!(event.decision, PermissionDecision::UsedGrant { grant: 1, .. })));
-        assert!(plans.join("notes.md").exists());
+        assert!(plans.join("summary.md").exists());
         assert!(e.state.requests.is_empty());
         // A smaller model doesn't inherit it.
         e.state.queue[0].model = "tiny:7b".into();
@@ -8605,6 +8713,7 @@ impl Engine {
         crate::bobbins::recover(&mut self.state);
         let mut active: Option<JoinHandle<(String, Observation, Result<String>)>> = None;
         let mut active_task_id = None;
+        let mut notice_chat = None;
         let mut job: Option<tokio::task::JoinHandle<crate::execution::JobDone>> = None;
         let mut connecting: Option<JoinHandle<Result<Provider>>> = None;
         let mut composer_receipt = None;
@@ -8687,6 +8796,7 @@ impl Engine {
                     next_sync = std::time::Instant::now();
                     next_inbox = tokio::time::Instant::now();
                     if let Err(err) = self.dispatch_ready(active.is_some()) {
+                        notice_chat = None;
                         notice = format!("A tool action didn't run: {err:#}");
                     }
                 }
@@ -8743,8 +8853,14 @@ impl Engine {
             if may_work && !background && tokio::time::Instant::now() >= next_inbox {
                 if let Some(store) = &self.store {
                     match crate::threads::receive(store, &mut self.state) {
-                        Ok(n) if n > 0 => notice = format!("Received {n} project thread(s)"),
-                        Err(e) => notice = format!("Could not receive project thread: {e:#}"),
+                        Ok(n) if n > 0 => {
+                            notice_chat = None;
+                            notice = format!("Received {n} project thread(s)");
+                        }
+                        Err(e) => {
+                            notice_chat = None;
+                            notice = format!("Could not receive project thread: {e:#}");
+                        }
                         _ => {}
                     }
                 }
@@ -8765,6 +8881,7 @@ impl Engine {
                 && let Some(n) = crate::sync::live::pair_poll(&mut self.state).await
                 && !notice.starts_with("ext:")
             {
+                notice_chat = None;
                 notice = n;
             }
             if may_work && !background {
@@ -8785,6 +8902,7 @@ impl Engine {
                     && !notice.starts_with("ext:")
                 {
                     // (A reply to the CLI or MCP rides on the notice; don't replace it.)
+                    notice_chat = None;
                     notice = n;
                 }
                 if previous_ollama.0 != self.state.preferences.ollama_on
@@ -8797,8 +8915,10 @@ impl Engine {
                 self.default_model();
                 next_sync_devices = std::time::Instant::now();
             }
-            if previous_task != self.state.queue.front().map(|q| q.id) {
-                if let Some(handle) = active.take() {
+            if previous_task != self.state.queue.front().map(|q| q.id) && active.is_some() {
+                if !keep_active_first(&mut self.state, active_task_id)
+                    && let Some(handle) = active.take()
+                {
                     handle.abort();
                     let _ = handle.await;
                 }
@@ -8809,6 +8929,7 @@ impl Engine {
                         crate::browser_link::RuleEdit::Request(rule) => {
                             self.jobs.browser_site_request = Some(rule);
                             if !notice.starts_with("ext:") {
+                                notice_chat = Some(link.chat);
                                 notice = "Browser Link requested a site · Settings › Computer use".into();
                             }
                         }
@@ -8845,6 +8966,7 @@ impl Engine {
             self.state.browser_session = self.jobs.browser_link.as_ref().and_then(|link| link.paired())
                 .filter(|pair| pair.allowed_by(&crate::browser_link::Policy::from_preferences(&self.state.preferences)));
             if let Err(error) = self.resume_browser_read(active.is_some(), &browser_clients) {
+                notice_chat = Some(self.state.chat_id);
                 notice = format!("Browser access: {error:#}");
             }
             if self.jobs.running.is_none() && let Some(chat) = self.jobs.browser_link.as_ref().map(|link| link.chat)
@@ -8859,6 +8981,7 @@ impl Engine {
                 if !automation::due(&mut self.state, time) && self.jobs.running.is_none()
                     && let Some(message) = crate::bobbins::due(&mut self.state, &self.models, time)
                 {
+                    notice_chat = None;
                     notice = message;
                 }
             }
@@ -8894,13 +9017,16 @@ impl Engine {
             });
             if may_work && active.is_none() && front_ready && !self.state.held && !checking_cloud && web_region_prompt.is_none() && (!background || admitted_front) {
                 if let Some(task) = self.state.queue.front() {
+                    let origin = task.origin.unwrap_or(self.state.chat_id);
                     match request(&self.state, task) {
                         Err(e) => {
+                            notice_chat = Some(origin);
                             notice = stop_failed_task(&mut self.state, &format!("{e:#}"));
                         }
                         Ok((primary, mut msgs)) => {
                             match self.state.automation.select(&primary, &task.chain, &task.disconnected, time) {
                                 Err(block) => {
+                                    notice_chat = Some(origin);
                                     if let Some(at) = block.reset {
                                         self.state.held = true;
                                         self.state.automation.wake = Some(Wake {
@@ -8929,7 +9055,6 @@ impl Engine {
                                         );
                                         self.state.automation.record(&notice);
                                     }
-                                    let origin = task.origin.unwrap_or(self.state.chat_id);
                                     let use_history =
                                         matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_));
                                     let provider = self
@@ -8973,15 +9098,11 @@ impl Engine {
                                         s.save(&self.state)?;
                                     }
                                     if let Some(preview) = &self.api.1 {
-                                        preview.send_replace(
-                                            self.state
-                                                .queue
-                                                .front()
-                                                .unwrap()
-                                                .continuation
-                                                .text
-                                                .clone(),
-                                        );
+                                        let task = self.state.queue.front().unwrap();
+                                        preview.send_replace(crate::ollama::ReplyPreview {
+                                            owner: Some((origin, task.id)),
+                                            text: task.continuation.text.clone(),
+                                        });
                                     }
                                     let api = self.api.clone();
                                     let threshold = self.state.automation.reported_percent;
@@ -9068,12 +9189,16 @@ impl Engine {
                     sync_devices: sync_devices.clone(),
                     models: self.models.clone(),
                     busy: active.is_some(),
+                    reply: self.state.queue.front().filter(|_| active.is_some())
+                        .map(|task| (task.origin.unwrap_or(self.state.chat_id), task.id)),
                     can_steer: self.inference_in_chat(self.state.chat_id, active.is_some())
                         || self.awaiting_tool(self.state.chat_id),
                     stop: self.stop_target(active.is_some()),
                     notice: notice.clone(),
+                    notice_chat,
                     connecting: connecting.is_some(),
                     job: self.jobs.running.clone(),
+                    job_chat: self.jobs.owner(),
                     browser_check: self.jobs.browser_check.clone(),
                     browser_pairing: self.jobs.browser_link.as_ref().map(|link| (link.chat, self.state.browser_session.is_some())),
                     browser_link_kind: self.jobs.browser_client.as_ref().map(|client| client.browser),
@@ -9112,6 +9237,7 @@ impl Engine {
                 } => {}
                 done = async { job.as_mut().unwrap().await }, if job.is_some() => {
                     job = None;
+                    notice_chat = self.jobs.owner();
                     notice = match done {
                         Ok(done) => self.finish_job(done),
                         Err(e) => {
@@ -9123,6 +9249,9 @@ impl Engine {
                             format!("Background work stopped unexpectedly: {e}")
                         }
                     };
+                    if active.is_some() {
+                        keep_active_first(&mut self.state, active_task_id);
+                    }
                     if let Err(err) = self.dispatch_ready(active.is_some()) {
                         notice = format!("A tool action didn't run: {err:#}");
                     }
@@ -9136,7 +9265,7 @@ impl Engine {
                 snapshot=async{usage_fetch.as_mut().unwrap().await},if usage_fetch.is_some()=>{
                     usage_fetch=None;
                     if let Ok(snapshot)=snapshot {
-                        if announce_usage {notice=snapshot.summary();announce_usage=false;}
+                        if announce_usage {notice_chat=None;notice=snapshot.summary();announce_usage=false;}
                         self.state.automation.cloud_usage=snapshot;
                     }
                 }
@@ -9167,6 +9296,7 @@ impl Engine {
                         let _ = self.command(line, active.is_some());
                         continue;
                     }
+                    notice_chat = None;
                     let result: Result<String> = async {
                         if line == "/usage" {
                             if usage_fetch.is_none(){next_usage=tokio::time::Instant::now();}
@@ -9255,6 +9385,7 @@ impl Engine {
 
                 result=async{connecting.as_mut().unwrap().await},if connecting.is_some()=>{
                     connecting=None;
+                    notice_chat = None;
                     match result.context("Provider check interrupted").and_then(|v|v){
                         Ok(mut profile)=>{
                             notice=format!("{} connected · {} models",profile.name,profile.models.len());
@@ -9272,6 +9403,7 @@ impl Engine {
                 }
                 result = async {active.as_mut().unwrap().await}, if active.is_some() => {
                     active = None;
+                    notice_chat = self.state.queue.front().map(|task| task.origin.unwrap_or(self.state.chat_id));
                     #[cfg(any(windows, target_os = "android"))]
                     let reply = self.state.queue.front().and_then(|task| {
                         let chat = task.origin.unwrap_or(self.state.chat_id);
