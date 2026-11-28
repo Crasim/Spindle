@@ -12,6 +12,45 @@ fn warn_unencrypted_http(ui: &mut egui::Ui) {
     );
 }
 
+fn computer_use_card(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    active: bool,
+    title: &str,
+    status: Option<&str>,
+    actions: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .fill(panel())
+        .inner_margin(14)
+        .corner_radius(10)
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            let heading = |ui: &mut egui::Ui| {
+                ui.horizontal(|ui| {
+                    let color = if active { accent() } else { ui.visuals().weak_text_color() };
+                    symbol(ui, icon, color);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(Text::new(title).strong()).wrap());
+                        if let Some(status) = status {
+                            ui.add(egui::Label::new(Text::new(status).weak()).wrap());
+                        }
+                    });
+                });
+            };
+            if width < 440. {
+                heading(ui);
+                ui.allocate_ui_with_layout(egui::vec2(width, 32.), right, actions);
+            } else {
+                ui.allocate_ui_with_layout(egui::vec2(width, 32.), right, |ui| {
+                    actions(ui);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), heading);
+                });
+            }
+        });
+}
+
 const TEMPLATES: &[(&str, &str, Protocol)] = &[
     (
         "Claude · Anthropic API",
@@ -1363,19 +1402,11 @@ impl Desktop {
         }
         self.poll_browser_setup(ui);
         let [edge, chrome] = crate::browser::LinkBrowser::ALL;
-        if ui.available_width() >= 795. {
-            ui.columns(3, |cols| {
-                self.browser_settings_card(&mut cols[0], edge);
-                self.browser_settings_card(&mut cols[1], chrome);
-                self.app_control_card(&mut cols[2]);
-            });
-        } else {
-            self.browser_settings_card(ui, edge);
-            ui.add_space(8.);
-            self.browser_settings_card(ui, chrome);
-            ui.add_space(8.);
-            self.app_control_card(ui);
-        }
+        self.browser_settings_card(ui, edge);
+        ui.add_space(8.);
+        self.browser_settings_card(ui, chrome);
+        ui.add_space(8.);
+        self.app_control_card(ui);
         let shells = crate::host_shell::available();
         if !shells.is_empty() {
             ui.add_space(8.);
@@ -1383,11 +1414,11 @@ impl Desktop {
         }
         ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Sandbox and native builds").clicked() {
+            if ui.button("Sandbox").on_hover_text("Sandbox and native builds").clicked() {
                 self.integration_tab = None;
                 self.sandbox_tab = true;
             }
-            if ui.button("Connected devices").clicked() {
+            if ui.button("Devices").on_hover_text("Connected devices").clicked() {
                 self.integration_tab = None;
                 self.sync_tab = true;
             }
@@ -1396,23 +1427,23 @@ impl Desktop {
 
     fn app_control_card(&mut self, ui: &mut egui::Ui) {
         let mut enabled = self.view.state.preferences.app_control.enabled;
-        egui::Frame::new().fill(panel()).corner_radius(10).inner_margin(14).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                symbol(ui, Icon::Shield, if enabled { accent() } else { ui.visuals().weak_text_color() });
-                ui.strong("Control desktop apps");
-                ui.add_enabled_ui(crate::computer_use::SUPPORTED, |ui| {
-                    if crate::widgets::switch(ui, &mut enabled, "Control desktop apps").changed() {
-                        if !enabled { crate::computer_use::stop(None); }
-                        self.set_app_access("enabled", enabled);
-                    }
-                });
-                ui.label(if !crate::computer_use::SUPPORTED { "Unavailable" } else if enabled { "On" } else { "Off" });
-                if ui.button("Manage desktop access").clicked() { self.app_control_manage = true; }
-            });
-            ui.weak("Let models inspect and interact with desktop windows after you approve each action.");
-            ui.weak(crate::computer_use::setup_status());
-        });
+        let supported = crate::computer_use::SUPPORTED;
+        computer_use_card(
+            ui,
+            Icon::Shield,
+            supported && enabled,
+            "Control desktop apps",
+            (!supported).then_some("Unavailable on this device"),
+            |ui| {
+                if supported && crate::widgets::switch(ui, &mut enabled, "Control desktop apps").changed() {
+                    if !enabled { crate::computer_use::stop(None); }
+                    self.set_app_access("enabled", enabled);
+                }
+                if ui.button("Manage").on_hover_text("Manage desktop access").clicked() {
+                    self.app_control_manage = true;
+                }
+            },
+        );
     }
 
     fn set_app_access(&mut self, setting: &str, allowed: bool) {
@@ -1601,41 +1632,36 @@ impl Desktop {
             else if known { "Open this browser to connect" }
             else if prepared { "Finish Browser Link setup" }
             else { "Browser Link is not installed" };
-        egui::Frame::new()
-            .fill(panel())
-            .inner_margin(14)
-            .corner_radius(10)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    symbol(ui, Icon::Plug, if ready && !disabled { accent() } else { ui.visuals().weak_text_color() });
-                    ui.vertical(|ui| {
-                        ui.strong(browser.label());
-                        ui.weak(status);
-                    });
-                    if installed && known {
-                        if ui.button("Manage").clicked() {
-                            self.browser_setup.manage = Some(browser);
-                        }
-                        self.browser_access_toggle(ui, browser);
-                    }
-                    if installed && !ready && !disabled {
-                        if ui.add_enabled(self.browser_setup.install.is_none(),
-                            egui::Button::new(if outdated { "Update" } else if prepared || known { "Set up again" } else { "Install" })).clicked()
-                        {
-                            self.browser_setup.manage = Some(browser);
-                            self.launch_browser_link(browser, outdated);
-                        }
-                    }
-                    if !installed {
-                        let url = match browser {
-                            crate::browser::LinkBrowser::Edge => "https://www.microsoft.com/edge/download",
-                            crate::browser::LinkBrowser::Chrome => "https://www.google.com/chrome/",
-                        };
-                        ui.hyperlink_to("Get browser", url);
-                    }
-                });
-            });
+        computer_use_card(ui, Icon::Plug, ready && !disabled, browser.label(), Some(status), |ui| {
+            if installed && known {
+                self.browser_access_toggle(ui, browser);
+            }
+            if installed && !ready && !disabled {
+                let (label, hint) = if outdated {
+                    ("Update", "Update Browser Link")
+                } else if prepared || known {
+                    ("Repair", "Run Browser Link setup again")
+                } else {
+                    ("Install", "Install Browser Link")
+                };
+                if ui.add_enabled(self.browser_setup.install.is_none(), egui::Button::new(label))
+                    .on_hover_text(hint).clicked()
+                {
+                    self.browser_setup.manage = Some(browser);
+                    self.launch_browser_link(browser, outdated);
+                }
+            }
+            if installed && known && ui.button("Manage").on_hover_text("Manage browser access").clicked() {
+                self.browser_setup.manage = Some(browser);
+            }
+            if !installed {
+                let url = match browser {
+                    crate::browser::LinkBrowser::Edge => "https://www.microsoft.com/edge/download",
+                    crate::browser::LinkBrowser::Chrome => "https://www.google.com/chrome/",
+                };
+                ui.hyperlink_to("Download", url);
+            }
+        });
     }
 
     fn browser_access_toggle(&mut self, ui: &mut egui::Ui, browser: crate::browser::LinkBrowser) {

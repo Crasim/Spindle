@@ -1805,23 +1805,35 @@ mod tests {
         events: Vec<Event>,
         size: egui::Vec2,
     ) -> BTreeMap<String, Pos2> {
+        label_positions(&draw_at(app, ctx, events, size)).into_iter().collect()
+    }
+
+    fn draw_at(
+        app: &mut Desktop,
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
-        let output = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
-        fn collect(shape: &egui::Shape, labels: &mut BTreeMap<String, Pos2>) {
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    }
+
+    fn label_positions(output: &egui::FullOutput) -> Vec<(String, Pos2)> {
+        fn collect(shape: &egui::Shape, labels: &mut Vec<(String, Pos2)>) {
             match shape {
                 egui::Shape::Text(t) => {
-                    labels.insert(t.galley.text().into(), t.pos + t.galley.size() * 0.5);
+                    labels.push((t.galley.text().into(), t.pos + t.galley.size() * 0.5));
                 }
                 egui::Shape::Vec(children) => children.iter().for_each(|c| collect(c, labels)),
                 _ => {}
             }
         }
-        let mut labels = BTreeMap::new();
+        let mut labels = Vec::new();
         for clipped in &output.shapes {
             collect(&clipped.shape, &mut labels);
         }
@@ -1860,6 +1872,7 @@ mod tests {
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
         app.integration_tab = Some(settings::IntegrationTab::ComputerUse);
+        app.view.state.preferences.app_control.enabled = true;
         app.view.browser_clients.push(crate::browser_native::BrowserClient {
             id: "sample".into(),
             browser: crate::browser::LinkBrowser::Edge,
@@ -1870,10 +1883,53 @@ mod tests {
             managed: false,
             located: None,
         });
-        run(&mut app, &ctx, vec![]);
-        let labels = run(&mut app, &ctx, vec![]);
-        assert!(labels.contains_key("Microsoft Edge") && labels.contains_key("Google Chrome"));
-        let labels = click(&mut app, &ctx, labels["Manage"]);
+        app.view.browser_clients.push(crate::browser_native::BrowserClient {
+            id: "sample-chrome".into(),
+            browser: crate::browser::LinkBrowser::Chrome,
+            version: Some(crate::browser_link::extension_version().into()),
+            ready: true,
+            has_tab: true,
+            guided: true,
+            managed: false,
+            located: None,
+        });
+        let mut edge_manage = Pos2::ZERO;
+        for width in [350., 1280.] {
+            let size = egui::vec2(width, 1200.);
+            run_at(&mut app, &ctx, vec![], size);
+            let output = draw_at(&mut app, &ctx, vec![], size);
+            let labels = label_positions(&output);
+            let matching = |label: &str| -> Vec<Pos2> {
+                labels.iter().filter_map(|(text, pos)| (text == label).then_some(*pos)).collect()
+            };
+            let edge = matching("Microsoft Edge")[0];
+            let chrome = matching("Google Chrome")[0];
+            let desktop = matching("Control desktop apps")[0];
+            assert!(edge.y < chrome.y && chrome.y < desktop.y);
+            let manage = matching("Manage");
+            let switches = matching("On");
+            let update = matching("Update")[0];
+            assert_eq!(manage.len(), 3);
+            assert_eq!(switches.len(), 3);
+            assert!((update.y - manage[0].y).abs() < 2.);
+            assert!(manage[0].x < update.x);
+            for (button, switch) in manage.iter().zip(&switches) {
+                assert!(button.x < switch.x);
+                assert!((switch.x - switches[0].x).abs() < 1.);
+                let card = output.shapes.iter().find_map(|painted| match &painted.shape {
+                    egui::Shape::Rect(card)
+                        if card.fill == panel()
+                            && card.corner_radius == egui::CornerRadius::same(10)
+                            && card.rect.contains(*switch) => Some(card.rect),
+                    _ => None,
+                }).expect("switch inside the card");
+                assert!((44. ..=48.).contains(&(card.right() - switch.x)), "{card:?} at {width} with {switch:?}");
+                assert!(card.right() <= width);
+            }
+            assert!(update.x < switches[0].x);
+            edge_manage = manage[0];
+        }
+        let labels = click(&mut app, &ctx, edge_manage);
         assert!(labels.contains_key("Update Browser Link"));
         assert!(labels.contains_key("Back"));
         for text in ["Allow all", "Allowlist", "Blocklist", "Block all", "Saved model permissions"] {
@@ -1904,8 +1960,8 @@ mod tests {
         let edge = labels["Microsoft Edge"];
         let chrome = labels["Google Chrome"];
         let desktop = labels["Control desktop apps"];
-        assert!(edge.x < chrome.x && chrome.x < desktop.x);
-        let labels = click(&mut app, &ctx, labels["Manage desktop access"]);
+        assert!(edge.y < chrome.y && chrome.y < desktop.y);
+        let labels = click(&mut app, &ctx, labels["Manage"]);
         assert!(labels.contains_key("Back") && labels.contains_key("Revoke access"));
         assert!(!labels.contains_key("Google Chrome"));
         click(&mut app, &ctx, labels["Click in an approved window"]);
