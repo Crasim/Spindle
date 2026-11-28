@@ -39,6 +39,12 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           BINARY: ${{ matrix.binary }}
           ASSET: ${{ matrix.asset }}
+          SPINDLE_ONEDRIVE_CLIENT_ID: ${{ vars.SPINDLE_ONEDRIVE_CLIENT_ID }}
+          SPINDLE_GITHUB_CONNECTOR_CLIENT_ID: ${{ vars.SPINDLE_GITHUB_CONNECTOR_CLIENT_ID }}
+          SPINDLE_GITHUB_CONNECTOR_SLUG: ${{ vars.SPINDLE_GITHUB_CONNECTOR_SLUG }}
+          SPINDLE_GMAIL_DESKTOP_CLIENT_ID: ${{ vars.SPINDLE_GMAIL_DESKTOP_CLIENT_ID }}
+          SPINDLE_GOOGLE_DRIVE_DESKTOP_CLIENT_ID: ${{ vars.SPINDLE_GOOGLE_DRIVE_DESKTOP_CLIENT_ID }}
+          SPINDLE_DROPBOX_CLIENT_ID: ${{ vars.SPINDLE_DROPBOX_CLIENT_ID }}
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)

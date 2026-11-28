@@ -1989,7 +1989,7 @@ mod tests {
                 assert!(labels.iter().any(|(name, _)| name == title), "missing {title}");
             }
             let actions: Vec<_> = labels.iter()
-                .filter_map(|(name, pos)| matches!(name.as_str(), "Connect" | "Manage").then_some(*pos))
+                .filter_map(|(name, pos)| matches!(name.as_str(), "Connect" | "Manage" | "Details").then_some(*pos))
                 .collect();
             assert_eq!(actions.len(), 6);
             let one_drive = labels.iter().find(|(name, _)| name == "OneDrive").unwrap().1;
@@ -1998,7 +1998,9 @@ mod tests {
             first_action = actions[0];
         }
         let labels = click(&mut app, &ctx, first_action);
-        assert!(labels.contains_key("Access token") && labels.contains_key("Back"));
+        assert!(labels.contains_key(crate::connectors::Service::OneDrive.scope()));
+        assert!(labels.contains_key("Sign in") || labels.contains_key("Reconnect"));
+        assert!(labels.contains_key("Back") && !labels.contains_key("Access token"));
         assert!(!labels.contains_key("Obsidian"));
         let labels = click(&mut app, &ctx, labels["Back"]);
         assert!(labels.contains_key("Obsidian"));

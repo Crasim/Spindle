@@ -485,9 +485,27 @@ impl UpdatePanel {
 #[derive(Default)]
 pub(super) struct ConnectorSetup {
     selected: Option<ConnectorPage>,
-    credential: String,
-    connecting: Option<(crate::connectors::Service, std::sync::mpsc::Receiver<anyhow::Result<()>>)>,
+    job: Option<ConnectorJob>,
     status: Option<(crate::connectors::Service, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectorAction {
+    SignIn,
+    Disconnect,
+}
+
+enum ConnectorEvent {
+    Code(String),
+    Finished(anyhow::Result<()>),
+}
+
+struct ConnectorJob {
+    service: crate::connectors::Service,
+    action: ConnectorAction,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    events: std::sync::mpsc::Receiver<ConnectorEvent>,
+    code: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -499,7 +517,50 @@ enum ConnectorPage {
 impl ConnectorSetup {
     fn select(&mut self, page: Option<ConnectorPage>) {
         self.selected = page;
-        self.credential.clear();
+    }
+
+    fn start(&mut self, ctx: &egui::Context, service: crate::connectors::Service, action: ConnectorAction) {
+        let (send, events) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancel.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(anyhow::Error::from)
+                .and_then(|runtime| runtime.block_on(async {
+                    match action {
+                        ConnectorAction::SignIn => service.sign_in(&stop, |code| {
+                            let _ = send.send(ConnectorEvent::Code(code));
+                            ctx.request_repaint();
+                        }).await,
+                        ConnectorAction::Disconnect => service.disconnect().await,
+                    }
+                }));
+            let _ = send.send(ConnectorEvent::Finished(result));
+            ctx.request_repaint();
+        });
+        self.job = Some(ConnectorJob { service, action, cancel, events, code: None });
+        self.status = None;
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = self.job.as_mut() else { return };
+        let status = loop {
+            match job.events.try_recv() {
+                Ok(ConnectorEvent::Code(code)) => job.code = Some(code),
+                Ok(ConnectorEvent::Finished(result)) => break result.map_or_else(
+                    |error| format!("{error:#}"),
+                    |()| match job.action {
+                        ConnectorAction::SignIn => "Connected and verified".into(),
+                        ConnectorAction::Disconnect => "Disconnected on this device".into(),
+                    },
+                ),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break "The account operation stopped.".into(),
+            }
+        };
+        self.status = Some((job.service, status));
+        self.job = None;
     }
 }
 
@@ -2141,21 +2202,7 @@ impl Desktop {
 
     fn connector_settings(&mut self, ui: &mut egui::Ui) {
         let form = &mut self.connector_setup;
-        if let Some((service, job)) = &form.connecting {
-            let service = *service;
-            match job.try_recv() {
-                Ok(result) => {
-                    form.connecting = None;
-                    let status = result.map_or_else(|e| format!("{e:#}"), |()| "Connected and verified".into());
-                    form.status = Some((service, status));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(150)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    form.connecting = None;
-                    form.status = Some((service, "The connection check stopped.".into()));
-                }
-            }
-        }
+        form.poll();
         if let Some(page) = form.selected {
             let title = match page {
                 ConnectorPage::Service(service) => service.label(),
@@ -2177,11 +2224,19 @@ impl Desktop {
         }
         for service in crate::connectors::Service::ALL {
             let connected = service.connected();
-            let connecting = form.connecting.as_ref().is_some_and(|(pending, _)| *pending == service);
-            let status = if connecting { "Connecting…" } else if connected { "Connected" } else { "Disconnected" };
+            let ready = service.sign_in_unavailable().is_none();
+            let pending = form.job.as_ref().is_some_and(|job| job.service == service);
+            let (status, action) = if pending {
+                ("Account operation in progress", "View")
+            } else if connected {
+                ("Connected", "Manage")
+            } else if ready {
+                ("Ready to connect", "Connect")
+            } else {
+                ("Sign-in unavailable", "Details")
+            };
             integration_card(ui, Icon::Plug, connected, service.label(), Some(status), |ui| {
-                let label = if connected || connecting { "Manage" } else { "Connect" };
-                if ui.button(label).clicked() {
+                if ui.button(action).clicked() {
                     form.select(Some(ConnectorPage::Service(service)));
                 }
             });
@@ -2201,40 +2256,54 @@ impl Desktop {
         let connected = service.connected();
         ui.weak("Used for approved, read-only lookups. Credentials stay on this device.");
         ui.label(service.scope());
-        let width = ui.available_width().min(360.);
-        self.android_ime.field(
-            ui,
-            ("connector-token", service.id()),
-            &mut form.credential,
-            super::android_ime::Field { password: true, ..Default::default() },
-            |edit| edit.hint_text("Access token").desired_width(width),
-        );
-        ui.horizontal_wrapped(|ui| {
-            let label = if connected { "Update" } else { "Connect" };
-            if ui.add_enabled(form.connecting.is_none() && !form.credential.trim().is_empty(), egui::Button::new(label))
-                .on_hover_text("Test and save credentials").clicked()
-            {
-                let secret = std::mem::take(&mut form.credential);
-                let (tx, rx) = std::sync::mpsc::channel();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                        .map_err(anyhow::Error::from)
-                        .and_then(|runtime| runtime.block_on(service.connect(&secret)));
-                    let _ = tx.send(result);
-                    ctx.request_repaint();
-                });
-                form.connecting = Some((service, rx));
-                form.status = Some((service, format!("Connecting to {}…", service.label())));
-            }
-            if connected && ui.add_enabled(form.connecting.is_none(), egui::Button::new("Disconnect")).clicked() {
-                let status = service.disconnect().map_or_else(|e| format!("{e:#}"), |()| "Disconnected on this device".into());
-                form.status = Some((service, status));
-            }
-        });
-        if let Some((_, status)) = form.status.as_ref().filter(|(target, _)| *target == service) {
+        let unavailable = service.sign_in_unavailable();
+        let finished = form.status.as_ref().filter(|(target, _)| *target == service);
+        if let Some((_, status)) = finished {
             ui.label(status);
         }
+        if let Some(reason) = unavailable {
+            ui.weak(reason);
+        }
+        if let Some(url) = service.installation_url().filter(|_| unavailable.is_none()) {
+            ui.hyperlink_to("Choose GitHub repositories", url.as_str());
+        }
+        if let Some(job) = form.job.as_ref().filter(|job| job.service == service) {
+            if job.action == ConnectorAction::Disconnect {
+                ui.label("Disconnecting…");
+                return;
+            }
+            if job.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                ui.label("Cancelling sign-in…");
+                return;
+            }
+            if let Some(code) = &job.code {
+                ui.label("Enter this one-time code on GitHub and approve access.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(code);
+                    if ui.button("Copy").on_hover_text("Copy one-time code").clicked() {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                    ui.hyperlink_to("Open", crate::connectors::DEVICE_URL);
+                });
+            } else {
+                ui.label("Continue in your browser to approve access.");
+            }
+            if ui.button("Cancel").clicked() {
+                job.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let label = if connected { "Reconnect" } else { "Sign in" };
+            if ui.add_enabled(form.job.is_none() && unavailable.is_none(), egui::Button::new(label))
+                .on_hover_text("Open the service's sign-in page").clicked()
+            {
+                form.start(ui.ctx(), service, ConnectorAction::SignIn);
+            }
+            if connected && ui.add_enabled(form.job.is_none(), egui::Button::new("Disconnect")).clicked() {
+                form.start(ui.ctx(), service, ConnectorAction::Disconnect);
+            }
+        });
     }
 
     fn local_server_settings(&mut self, ui: &mut egui::Ui) {
