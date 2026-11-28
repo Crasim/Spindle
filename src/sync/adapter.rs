@@ -166,6 +166,8 @@ pub struct SyncState {
     /// Local chat ID → synced chat ID.
     #[serde(default)]
     pub chats: BTreeMap<u64, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) resend_chats: BTreeSet<u64>,
     /// Local project folder → its sync settings.
     #[serde(default)]
     pub projects: BTreeMap<PathBuf, ProjectSync>,
@@ -365,6 +367,7 @@ impl SyncState {
             device_rules: Default::default(),
             admitted_records: None,
             chats: BTreeMap::new(),
+            resend_chats: BTreeSet::new(),
             projects: BTreeMap::new(),
             remote_projects: BTreeMap::new(),
             project_deletions: BTreeMap::new(),
@@ -917,6 +920,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
     }
     // Conversations, as branch trees.
     let ids: Vec<u64> = state.chats.keys().copied().chain([state.chat_id]).collect();
+    let compress = space.can_compress_chats();
     for id in ids {
         let Some((thread, history)) = state.thread_data(id) else {
             continue;
@@ -948,11 +952,12 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             .or_insert_with(|| format!("{}-{id}", &device[..12]))
             .clone();
         let turns = chat_turns(state, id);
+        let resend = sync.resend_chats.contains(&id);
         let local: BTreeSet<&str> = turns.iter().map(|t| t.h.as_str()).collect();
         // Turns this device wrote that are no longer in its line (an edit) are dropped, so
         // they don't come back as a branch.
-        let origin = space
-            .item(Kind::Chat, &gid)
+        let records = space.item(Kind::Chat, &gid);
+        let origin = records
             .first()
             .map(|r| r.1.device.clone())
             .unwrap_or_else(|| device.clone());
@@ -965,12 +970,8 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         };
         let pending_merge = sync.pending_merges.get(&gid);
         let dropped_now = sync.dropped.get(&gid).cloned().unwrap_or_default();
-        let merged = chat::view(
-            &space.item(Kind::Chat, &gid),
-            &origin,
-            main.as_deref(),
-            &dropped_now,
-        );
+        let transcript = chat::collect(&records);
+        let merged = chat::view_transcript(&transcript, &origin, main.as_deref(), &dropped_now);
         let mut dropped = dropped_now;
         if pending_merge.is_none() && !sync.pending_main.contains(&gid) {
             for t in merged.main.iter().filter(|t| t.device == device) {
@@ -1011,23 +1012,164 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         if let Some(family) = &thread.prompt_family {
             value["prompt_family"] = json!(family);
         }
+        if let Some(summary) = &thread.summary
+            && let Some(turn) = prefix_turn(summary.covered, &turns)
+        {
+            value["context_summary"] = json!({"through": turn.h, "summary": summary});
+        }
         let key = format!("chat:{gid}");
         let f = fingerprint(&value);
-        if pending_merge.is_none() && sync.seen.get(&key) == Some(&f) {
+        if !resend && pending_merge.is_none() && sync.seen.get(&key) == Some(&f) {
             continue;
         }
-        if let Some(copies) = pending_merge {
+        if resend {
+            let mut copies = transcript.copies.clone();
+            copies.extend(pending_merge.into_iter().flatten().cloned());
+            if !copies.is_empty() {
+                value["merges"] = serde_json::to_value(copies)?;
+            }
+        } else if let Some(copies) = pending_merge {
             value["merges"] = serde_json::to_value(copies)?;
         }
-        let changed = super::core::changed_fields(before.as_ref(), &value);
-        space.put_chat(&gid, value, changed)?;
+        value.as_object_mut().unwrap().remove("turns");
+        if !resend
+            && let Some(summary) = value.get("context_summary")
+            && records
+                .iter()
+                .any(|(_, _, body)| body.value.get("context_summary") == Some(summary))
+        {
+            value.as_object_mut().unwrap().remove("context_summary");
+        }
+        let changed = if resend {
+            Vec::new()
+        } else {
+            super::core::changed_fields(before.as_ref(), &value)
+        };
+        let mut delta: Vec<_> = turns
+            .into_iter()
+            .filter(|turn| resend || !transcript.contains(turn))
+            .collect();
+        if resend {
+            let mut known: BTreeSet<_> = delta.iter().map(|t| t.h.clone()).collect();
+            for branch in sync.branches.get(&id).into_iter().flatten() {
+                let source: Vec<_> = branch
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, message)| {
+                        (
+                            message.role.clone(),
+                            message.content.clone(),
+                            message.images.clone(),
+                            branch.info.get(&i).cloned().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                delta.extend(
+                    chat::chain(&source)
+                        .into_iter()
+                        .filter(|turn| known.insert(turn.h.clone())),
+                );
+            }
+        }
+        n += publish_chat_updates(
+            space,
+            &gid,
+            value,
+            changed,
+            delta.into_iter(),
+            resend || before.is_none(),
+            compress,
+        )?;
+        sync.resend_chats.remove(&id);
         sync.pending_main.remove(&gid);
         sync.pending_merges.remove(&gid);
         if let Some(main) = main { sync.main.insert(gid, main); }
         sync.seen.insert(key, f);
-        n += 1;
     }
     Ok(n)
+}
+
+fn prefix_turn(covered: usize, turns: &[Turn]) -> Option<&Turn> {
+    if covered == 0 || covered % 2 != 0 {
+        return None;
+    }
+    turns.get(covered - 1)
+}
+
+fn synced_summary(
+    records: &[(&String, &super::core::Envelope, &super::core::Body)],
+    line: &[chat::Placed],
+) -> Option<crate::compaction::Summary> {
+    let since = records
+        .iter()
+        .rev()
+        .find(|(_, _, body)| body.deleted)
+        .map(|(_, e, _)| &e.clock);
+    records
+        .iter()
+        .filter(|(_, e, _)| since.is_none_or(|since| &e.clock > since))
+        .filter_map(|(_, e, body)| {
+            let wire = body.value.get("context_summary")?;
+            let summary =
+                serde_json::from_value::<crate::compaction::Summary>(wire["summary"].clone())
+                    .ok()?;
+            let same_prefix = summary.covered > 0
+                && summary.covered % 2 == 0
+                && line
+                    .get(summary.covered - 1)
+                    .is_some_and(|t| wire["through"] == t.turn.h);
+            (same_prefix && !summary.text.is_empty() && summary.text.len() <= 4096)
+                .then_some((summary, &e.clock))
+        })
+        .max_by(|(left, a), (right, b)| (left.covered, a).cmp(&(right.covered, b)))
+        .map(|(summary, _)| summary)
+}
+
+/// Keep the project hint on each part for per-device filtering. The first part
+/// carries the changed metadata. Remaining parts only claim to change turns.
+fn publish_chat_updates(
+    space: &mut Space,
+    id: &str,
+    mut metadata: Value,
+    changed: Vec<String>,
+    turns: impl Iterator<Item = Turn>,
+    new: bool,
+    compress: bool,
+) -> Result<usize> {
+    const TARGET: usize = 512 << 10;
+    let project = metadata["project"].clone();
+    let mut bytes = serde_json::to_vec(&metadata)?.len();
+    let mut written = 0;
+    let mut batch = Vec::new();
+    let mut fields = changed;
+    for turn in turns {
+        let size = serde_json::to_vec(&turn)?.len() + 1;
+        if !batch.is_empty() && bytes + size > TARGET {
+            if !new && fields.is_empty() {
+                fields.push("turns".into());
+            }
+            metadata["turns"] = json!(std::mem::take(&mut batch));
+            space.put_chat(id, metadata, fields, compress)?;
+            written += 1;
+            metadata = json!({"project": project});
+            fields = vec!["turns".into()];
+            bytes = 0;
+        }
+        bytes += size;
+        batch.push(turn);
+    }
+    if !batch.is_empty() || !fields.is_empty() || new {
+        if !batch.is_empty() {
+            if !new && fields.is_empty() {
+                fields.push("turns".into());
+            }
+            metadata["turns"] = json!(batch);
+        }
+        space.put_chat(id, metadata, fields, compress)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// Apply what other devices published.
@@ -1433,6 +1575,10 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         {
             continue;
         }
+        // A turn-only part may arrive before the initial metadata.
+        if v.as_object().is_some_and(|fields| fields.is_empty()) {
+            continue;
+        }
         let records = space.item(Kind::Chat, &gid);
         let origin = records
             .first()
@@ -1449,7 +1595,17 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
                 dropped.extend(list.iter().filter_map(|x| x.as_str().map(str::to_owned)));
             }
         }
-        let view = chat::view(&records, &origin, main.as_deref(), &dropped);
+        let transcript = chat::collect(&records);
+        let gap_key = format!("chat-gap:{gid}");
+        if transcript.has_gaps() {
+            if sync.seen.insert(gap_key, String::new()).is_none() {
+                sync.log("Conversation sync is waiting for missing history. You can resend the conversation from a device with the full history.".into());
+            }
+            continue;
+        }
+        sync.seen.remove(&gap_key);
+        let view = chat::view_transcript(&transcript, &origin, main.as_deref(), &dropped);
+        let summary = synced_summary(&records, &view.main);
         let fp = fingerprint(&json!({
             "main": view.main.iter().map(|t| &t.turn.h).collect::<Vec<_>>(),
             "branches": view.branches.iter().map(|b| (b.new_from, b.turns.iter()
@@ -1457,6 +1613,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             "permissions": view.main.iter().chain(view.branches.iter().flat_map(|branch| &branch.turns))
                 .filter_map(|t| t.turn.info.get("permissions").map(|entries| (&t.turn.h, entries)))
                 .collect::<Vec<_>>(),
+            "summary": summary,
             "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
@@ -1500,6 +1657,9 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             let mut turns = BTreeMap::new();
             let mut results = BTreeSet::new();
             let shared = history.iter().zip(&messages).take_while(|(a, b)| a == b).count();
+            if thread.summary.as_ref().is_some_and(|s| s.covered > shared) {
+                thread.summary = None;
+            }
             thread.prompt_versions.retain(|i, _| *i < shared);
             for (i, t) in view.main.iter().enumerate() {
                 restore_turn(i, &t.turn.info, &mut turns, &mut results);
@@ -1518,6 +1678,14 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
                     crate::state::PermissionEvent::merge(&mut thread.turns.entry(index).or_default().permissions, events);
                 }
             }
+        }
+        if let Some(summary) = summary
+            && thread
+                .summary
+                .as_ref()
+                .is_none_or(|current| current.covered <= summary.covered)
+        {
+            thread.summary = Some(summary);
         }
         if let Some(t) = v["title"].as_str() {
             thread.title = t.to_owned();
@@ -1729,11 +1897,12 @@ async fn pass(
     space: &mut Space,
     transports: &[(usize, Transport)],
     limit: std::time::Duration,
-) -> (usize, usize, Vec<String>, Vec<String>) {
+) -> (usize, usize, Vec<String>, Vec<String>, bool) {
     let mut got = 0;
     let mut out = 0;
     let mut errors = vec![];
     let mut away = vec![];
+    let mut more = false;
     let names: BTreeMap<String, String> = space
         .members()
         .into_iter()
@@ -1746,13 +1915,16 @@ async fn pass(
             .and_then(|s| s.links.get(*i))
             .map(|l| l.progress.clone())
             .unwrap_or_default();
-        match tokio::time::timeout(limit, super::transport::sync(space, t, &mut progress)).await {
+        let result =
+            tokio::time::timeout(limit, super::transport::sync(space, t, &mut progress)).await;
+        if let Some(l) = state.space.as_mut().and_then(|s| s.links.get_mut(*i)) {
+            l.progress = progress;
+        }
+        match result {
             Ok(Ok(o)) => {
                 got += o.received;
                 out += o.sent;
-                if let Some(l) = state.space.as_mut().and_then(|s| s.links.get_mut(*i)) {
-                    l.progress = progress;
-                }
+                more |= o.more;
             }
             // Another device on the network that's off or asleep isn't an error by itself.
             Ok(Err(e)) if super::peer::offline(&e) => away.push(match t {
@@ -1771,7 +1943,7 @@ async fn pass(
     if away.len() < transports.len() {
         away.clear();
     }
-    (got, out, errors, away)
+    (got, out, errors, away, more)
 }
 
 /// One full round. Fetch first (so this device knows what exists), publish what changed here
@@ -1783,22 +1955,24 @@ pub async fn round(
     transports: &[(usize, Transport)],
     quick: bool,
 ) -> Result<(usize, usize)> {
+    space.advertise_deflate()?;
     let limit = std::time::Duration::from_secs(if quick { 3 } else { 30 });
     let mut received = 0;
     let mut sent = 0;
-    let (r1, s1, mut errors, mut away) = pass(state, space, transports, limit).await;
+    let (r1, s1, mut errors, mut away, mut more) = pass(state, space, transports, limit).await;
     received += r1;
     sent += s1;
     if export(state, space)? > 0 {
-        let (r2, s2, e2, a2) = pass(state, space, transports, limit).await;
+        let (r2, s2, e2, a2, m2) = pass(state, space, transports, limit).await;
         received += r2;
         sent += s2;
         errors = e2;
         away = a2;
+        more = m2;
     }
     import(state, space)?;
     let sync = state.space.as_mut().unwrap();
-    sync.status.syncing = false;
+    sync.status.syncing = more && !sync.paused;
     if away.is_empty() && (errors.is_empty() || errors.len() < transports.len()) {
         sync.status.last_ok = Some(crate::automation::now());
     }
@@ -1846,6 +2020,117 @@ mod tests {
     fn say(state: &mut State, role: &str, text: &str) {
         state.history.push(Message::new(role, text));
         state.thread.title = "Chat".into();
+    }
+
+    #[tokio::test]
+    async fn summary_only_changes_sync_and_a_full_resend_preserves_turn_identity() -> Result<()> {
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        say(&mut a, "user", "Keep the old context");
+        say(&mut a, "assistant", "Kept");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let gid = a.space.as_ref().unwrap().chats[&a.chat_id].clone();
+        let id = *b.space.as_ref().unwrap().chats.keys().next().unwrap();
+        assert!(b.thread_data(id).unwrap().0.summary.is_none());
+        a.thread.summary = Some(crate::compaction::Summary {
+            covered: 2,
+            text: "Exact summary".into(),
+        });
+        round(&mut a, &mut desktop, &network, false).await?;
+        let records = desktop.item(Kind::Chat, &gid);
+        assert!(records.last().unwrap().2.value.get("turns").is_none());
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(
+            b.thread_data(id).unwrap().0.summary.as_ref().unwrap().text,
+            "Exact summary"
+        );
+
+        desktop.put_chat(&gid, json!({"context_summary": {
+            "through": "different conversation prefix", "summary": {"covered": 2, "text": "Wrong summary"},
+        }}), vec!["context_summary".into()], true)?;
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(
+            b.thread_data(id).unwrap().0.summary.as_ref().unwrap().text,
+            "Exact summary"
+        );
+
+        let before = desktop.item(Kind::Chat, &gid)[0].2.value["turns"].clone();
+        a.space.as_mut().unwrap().resend_chats.insert(a.chat_id);
+        round(&mut a, &mut desktop, &network, false).await?;
+        let records = desktop.item(Kind::Chat, &gid);
+        let checkpoint = &records.last().unwrap().2.value;
+        assert_eq!(checkpoint["turns"], before);
+        assert_eq!(checkpoint["title"], "Chat");
+        assert!(a.space.as_ref().unwrap().resend_chats.is_empty());
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(b.thread_data(id).unwrap().1.len(), 2);
+        assert_eq!(b.space.as_ref().unwrap().chats.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_project_chat_publishes_compressed_parts_then_only_new_turns() -> Result<()> {
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let home = tempfile::tempdir()?;
+        let downloads = tempfile::tempdir()?;
+        let project = crate::projects::create(home.path(), "Sync fixture")?;
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        a.thread.project = Some(project.path.clone());
+        b.preferences.projects_dir = downloads.path().display().to_string();
+        let line = "A project turn with repeated text for the compression test. ".repeat(10_000);
+        for role in ["user", "assistant", "user"] {
+            say(&mut a, role, &line);
+        }
+        round(&mut a, &mut desktop, &network, false).await?;
+        let gid = a.space.as_ref().unwrap().chats[&a.chat_id].clone();
+        let records = desktop.item(Kind::Chat, &gid);
+        assert_eq!(records.len(), 3);
+        assert!(
+            records
+                .iter()
+                .all(|(_, _, b)| b.value["turns"].as_array().unwrap().len() == 1)
+        );
+        let size: usize = records.iter().map(|(_, e, _)| e.body.len()).sum();
+        assert!(size < line.len() / 10, "stored chat body bytes: {size}");
+
+        say(&mut a, "assistant", "Only this new turn should be sent");
+        round(&mut a, &mut desktop, &network, false).await?;
+        let records = desktop.item(Kind::Chat, &gid);
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            records[3].2.value["turns"][0]["content"],
+            "Only this new turn should be sent"
+        );
+        assert_eq!(records[3].2.value["turns"].as_array().unwrap().len(), 1);
+        round(&mut b, &mut phone, &network, false).await?;
+        let id = b
+            .space
+            .as_ref()
+            .unwrap()
+            .chats
+            .iter()
+            .find(|(_, other)| **other == gid)
+            .unwrap()
+            .0;
+        let (thread, history) = b.thread_data(*id).unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].content, line);
+        assert!(
+            thread
+                .project
+                .as_ref()
+                .unwrap()
+                .starts_with(downloads.path().canonicalize()?)
+        );
+        Ok(())
     }
 
     #[tokio::test]

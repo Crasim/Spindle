@@ -10,7 +10,7 @@
 //! device's screen. A pairing expires after ten minutes, is used once, and stops after five
 //! wrong codes or three wrong numbers.
 
-use super::core::{MAX_RECORD, Member, SpaceKeys, b64, hex, hkdf32, unb64};
+use super::core::{Envelope, MAX_RECORD, Member, SpaceKeys, b64, hex, hkdf32, unb64};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -305,7 +305,7 @@ async fn send_welcome(
     keys: SpaceKeys,
     links: Value,
     mut records: Vec<Vec<u8>>,
-    batches: bool,
+    batches: Option<bool>,
 ) -> Result<()> {
     // These records would be discarded by Space::receive on either protocol.
     let total = records.len();
@@ -316,7 +316,15 @@ async fn send_welcome(
             total - records.len()
         ));
     }
-    if !batches {
+    if batches != Some(true) {
+        ensure!(
+            !records
+                .iter()
+                .any(|r| Envelope::parse(r).is_ok_and(|e| e.has_compressed_body())),
+            "Update Spindle on the new device to read this compressed sync history"
+        );
+    }
+    let Some(compress) = batches else {
         let limit = match ch {
             Channel::Ws(_) => MAX_HANDSHAKE_FRAME,
             Channel::Tcp(_) => MAX_LEGACY_WELCOME_FRAME,
@@ -331,9 +339,11 @@ async fn send_welcome(
         let text = json!({"t": "welcome", "sealed": seal(key, &payload)?}).to_string();
         ensure!(text.len() < limit, "{too_large}");
         return ch.send_text(text).await;
-    }
+    };
 
-    let payload = json!({"keys": keys, "links": links, "snapshot_count": records.len()});
+    let payload = json!({
+        "keys": keys, "links": links, "snapshot_count": records.len(), "deflate": compress,
+    });
     ch.send(&json!({"t": "welcome", "sealed": seal(key, &payload)?}))
         .await?;
     // Length-prefixed records may span chunks. Consume the snapshot as it is sent.
@@ -341,9 +351,15 @@ async fn send_welcome(
         .into_iter()
         .flat_map(|r| (r.len() as u32).to_be_bytes().into_iter().chain(r));
     for index in 0u64.. {
-        let data: Vec<u8> = bytes.by_ref().take(SNAPSHOT_CHUNK).collect();
+        let mut data: Vec<u8> = bytes.by_ref().take(SNAPSHOT_CHUNK).collect();
         if data.is_empty() {
             break;
+        }
+        if compress {
+            data = match super::compression::deflate(&data)? {
+                Some(compressed) => [vec![1], compressed].concat(),
+                None => [vec![0], data].concat(),
+            };
         }
         let seq = index.to_be_bytes();
         let sealed = crate::vault::seal(key, &seq, data)?;
@@ -364,7 +380,12 @@ fn snapshot_receipt(key: &[u8; 32], seq: &[u8; 8]) -> String {
     hex(&hkdf32(key, seq, b"spindle-pair-snapshot-receipt"))
 }
 
-async fn recv_snapshot(ch: &mut Channel, key: &[u8; 32], count: u64) -> Result<Vec<Vec<u8>>> {
+async fn recv_snapshot(
+    ch: &mut Channel,
+    key: &[u8; 32],
+    count: u64,
+    compress: bool,
+) -> Result<Vec<Vec<u8>>> {
     let mut records = Vec::new();
     let mut pending = Vec::new();
     let mut index = 0u64;
@@ -384,11 +405,24 @@ async fn recv_snapshot(ch: &mut Channel, key: &[u8; 32], count: u64) -> Result<V
                 .context("Missing sync history batch")?,
         )?;
         let data = crate::vault::open(key, &seq, &sealed).context("Invalid sync history batch")?;
+        let inflated;
+        let data = if compress {
+            match data.split_first() {
+                Some((0, raw)) => raw,
+                Some((1, compressed)) => {
+                    inflated = super::compression::inflate(compressed, SNAPSHOT_CHUNK)?;
+                    &inflated
+                }
+                _ => bail!("Unknown sync history batch encoding"),
+            }
+        } else {
+            &data
+        };
         ensure!(
             !data.is_empty() && data.len() <= SNAPSHOT_CHUNK,
             "Invalid sync history batch size"
         );
-        pending.extend_from_slice(&data);
+        pending.extend_from_slice(data);
         let mut remaining = pending.as_slice();
         while let Some(header) = remaining.first_chunk::<4>() {
             let len = u32::from_be_bytes(*header) as usize;
@@ -649,6 +683,7 @@ async fn host_loop(
                 .collect(),
             x25519: who["x25519"].as_str().context("No device key")?.into(),
             secrets: who["secrets"].as_bool().unwrap_or(true),
+            deflate: who["deflate"] == true,
             added: super::core::Hlc::now_ms(),
             removed: None,
         };
@@ -697,7 +732,7 @@ async fn host_loop(
             k,
             links,
             records,
-            who["snapshot_batches"] == true,
+            (who["snapshot_batches"] == true).then_some(member.deflate),
         )
         .await?;
         let ack = ch.recv().await.unwrap_or(Value::Null);
@@ -745,7 +780,7 @@ pub async fn join(
     on_number(number(&key));
     let me_json = json!({
         "id": me.id, "name": me.name, "x25519": me.x_public()?, "secrets": secrets,
-        "snapshot_batches": true,
+        "snapshot_batches": true, "deflate": true,
     });
     ch.send(&json!({"t": "hello", "sealed": seal(&key, &me_json)?}))
         .await?;
@@ -760,9 +795,12 @@ pub async fn join(
     let payload = open(&key, welcome["sealed"].as_str().unwrap_or(""))?;
     let keys: SpaceKeys = serde_json::from_value(payload["keys"].clone())?;
     let records = if let Some(count) = payload["snapshot_count"].as_u64() {
-        tokio::time::timeout(EXPIRES, recv_snapshot(&mut ch, &key, count))
-            .await
-            .context("Sync history transfer timed out")??
+        tokio::time::timeout(
+            EXPIRES,
+            recv_snapshot(&mut ch, &key, count, payload["deflate"] == true),
+        )
+        .await
+        .context("Sync history transfer timed out")??
     } else {
         payload["records"]
             .as_array()
@@ -838,7 +876,7 @@ mod tests {
             keys.clone(),
             json!([]),
             vec![b"record".to_vec()],
-            false,
+            None,
         )
         .await
         .unwrap();

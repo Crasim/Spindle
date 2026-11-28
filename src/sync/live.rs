@@ -111,6 +111,10 @@ fn fingerprint(state: &State) -> u64 {
         t.archived.hash(h);
         t.section.hash(h);
         t.project.hash(h);
+        if let Some(summary) = &t.summary {
+            summary.covered.hash(h);
+            summary.text.hash(h);
+        }
     };
     // The active chat is stored separately. Hash it in ID order so viewing a chat
     // does not look like an edit and start another background sync.
@@ -570,7 +574,7 @@ pub async fn run(state: &mut State, why: Want) -> Option<String> {
     });
     live.next = Some(Instant::now() + Duration::from_secs(if soon { 20 } else { 120 }));
     if let Some(s) = state.space.as_mut() {
-        s.wanted = None;
+        s.wanted = s.status.syncing.then_some(Want::Now);
     }
     {
         let mut g = LIVE.lock().unwrap();

@@ -30,6 +30,7 @@ pub enum Action {
     },
     Compaction(Option<crate::compaction::Policy>),
     CompactNow,
+    ResendForSync,
     Pin(bool),
     Unread(bool),
     Archive(bool),
@@ -379,6 +380,16 @@ impl Engine {
                     .find_map(|t| t.window)
                     .unwrap_or(crate::compaction::UNKNOWN_WINDOW);
                 self.state.compact_now(id, window)?
+            }
+            Action::ResendForSync => {
+                let sync = self.state.space.as_mut().context("Set up sync first")?;
+                ensure!(
+                    sync.chats.contains_key(&id),
+                    "This conversation hasn't synced yet"
+                );
+                sync.resend_chats.insert(id);
+                sync.wanted = Some(crate::sync::adapter::Want::Now);
+                "Full conversation queued for sync".into()
             }
             Action::SetProject(path) => {
                 let project = path

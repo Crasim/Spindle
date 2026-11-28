@@ -19,6 +19,77 @@ use std::sync::{Arc, Mutex};
 pub struct Listing {
     pub ids: Vec<String>,
     pub cursor: String,
+    #[serde(default)]
+    pub byte_pages: bool,
+}
+
+// One MiB of envelopes fits hosted servers' original 2 MiB JSON body limit
+// after base64 and record IDs. An individual existing record may be larger.
+pub(super) const PAGE_BYTES: usize = 1 << 20;
+const ROUND_BYTES: usize = 8 << 20;
+const PAGE_RECORDS: usize = 100;
+const ROUND_RECORDS: usize = 400;
+
+pub(super) struct Page {
+    pub records: Vec<Vec<u8>>,
+    pub advanced: usize,
+}
+
+impl Page {
+    pub(super) fn load(
+        ids: &[String],
+        limit: usize,
+        mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Self> {
+        let mut page = Self {
+            records: Vec::new(),
+            advanced: 0,
+        };
+        let mut bytes = 0;
+        for id in ids {
+            if valid_id(id)
+                && let Some(record) = read(id)?
+            {
+                if !page.records.is_empty() && bytes + record.len() > limit {
+                    break;
+                }
+                bytes += record.len();
+                page.records.push(record);
+            }
+            page.advanced += 1;
+        }
+        Ok(page)
+    }
+
+    pub(super) fn into_wire(self) -> serde_json::Value {
+        serde_json::json!({
+            "records": self.records.iter().map(|r| super::core::b64(r)).collect::<Vec<_>>(),
+            "advanced": self.advanced,
+        })
+    }
+
+    pub(super) fn from_wire(
+        value: &serde_json::Value,
+        requested: usize,
+        paged: bool,
+    ) -> Result<Self> {
+        let advanced = if paged {
+            value["advanced"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=requested).contains(n))
+                .context("Invalid sync page")?
+        } else {
+            requested
+        };
+        let records = value["records"]
+            .as_array()
+            .context("Missing sync records")?
+            .iter()
+            .map(|r| super::core::unb64(r.as_str().context("Invalid sync record")?))
+            .collect::<Result<_>>()?;
+        Ok(Self { records, advanced })
+    }
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -69,6 +140,7 @@ impl Transport {
                 Ok(Listing {
                     ids: all.iter().skip(from).map(|(id, _)| id.clone()).collect(),
                     cursor: all.len().to_string(),
+                    byte_pages: true,
                 })
             }
             Transport::Folder(root) => {
@@ -90,6 +162,7 @@ impl Transport {
                 Ok(Listing {
                     ids,
                     cursor: String::new(),
+                    byte_pages: true,
                 })
             }
             Transport::Hosted(c) => c.list(since).await,
@@ -97,32 +170,32 @@ impl Transport {
         }
     }
 
-    pub async fn get(&self, space: &str, ids: &[String]) -> Result<Vec<Vec<u8>>> {
+    async fn get_page(&self, space: &str, ids: &[String], paged: bool) -> Result<Page> {
         match self {
             #[cfg(test)]
             Transport::Memory(h) => {
                 let all = h.0.lock().unwrap();
-                Ok(all
-                    .iter()
-                    .filter(|(id, _)| ids.contains(id))
-                    .map(|(_, b)| b.clone())
-                    .collect())
+                Page::load(ids, PAGE_BYTES, |id| {
+                    Ok(all
+                        .iter()
+                        .find(|(key, _)| key == id)
+                        .map(|(_, b)| b.clone()))
+                })
             }
             Transport::Folder(root) => {
                 let dir = Self::folder(root, space);
-                let mut out = vec![];
-                for id in ids.iter().filter(|i| valid_id(i)) {
+                Page::load(ids, PAGE_BYTES, |id| {
                     let path = dir.join(&id[..2]).join(format!("{id}.json"));
                     if let Ok(meta) = std::fs::metadata(&path)
                         && meta.len() as usize <= MAX_RECORD
                     {
-                        out.push(std::fs::read(&path)?);
+                        return Ok(Some(std::fs::read(&path)?));
                     }
-                }
-                Ok(out)
+                    Ok(None)
+                })
             }
-            Transport::Hosted(c) => c.get(ids).await,
-            Transport::Peer(c) => c.get(ids).await,
+            Transport::Hosted(c) => c.get_page(ids, paged).await,
+            Transport::Peer(c) => c.get_page(ids, paged).await,
         }
     }
 
@@ -181,24 +254,44 @@ pub struct Progress {
 pub struct Outcome {
     pub received: usize,
     pub sent: usize,
+    pub more: bool,
 }
 
 /// One round with a transport: fetch what's missing here, send what's missing there.
 pub async fn sync(space: &mut Space, t: &Transport, p: &mut Progress) -> Result<Outcome> {
     let sid = space.id.keys.space.clone();
     let listing = t.list(&sid, &p.cursor).await?;
-    let missing: Vec<String> = listing
+    let mut missing: Vec<String> = listing
         .ids
         .iter()
         .filter(|id| valid_id(id) && !space.store.records.contains_key(*id))
         .cloned()
         .collect();
+    // An incremental server cursor may already be past a missing predecessor.
+    let wanted: BTreeSet<_> = missing.iter().cloned().collect();
+    missing.extend(
+        space
+            .missing_chat_records()
+            .into_iter()
+            .filter(|id| !wanted.contains(id))
+            .take(PAGE_RECORDS),
+    );
     p.pushed.extend(listing.ids.iter().cloned());
-    let mut received = 0;
-    for batch in missing.chunks(200) {
-        let got = t.get(&sid, batch).await?;
+    let mut outcome = Outcome::default();
+    let mut fetched = 0;
+    let mut bytes = 0;
+    let page_records = if listing.byte_pages { PAGE_RECORDS } else { 2 };
+    while fetched < missing.len() && fetched < ROUND_RECORDS && bytes < ROUND_BYTES {
+        let end = missing.len().min(fetched + page_records);
+        let page = t
+            .get_page(&sid, &missing[fetched..end], listing.byte_pages)
+            .await?;
+        let batch = &missing[fetched..fetched + page.advanced];
+        fetched += page.advanced;
+        bytes += page.records.iter().map(Vec::len).sum::<usize>();
         // Keep only records whose content matches the ID asked for.
-        let good: Vec<Vec<u8>> = got
+        let good: Vec<Vec<u8>> = page
+            .records
             .into_iter()
             .filter(|b| {
                 Envelope::parse(b)
@@ -206,24 +299,46 @@ pub async fn sync(space: &mut Space, t: &Transport, p: &mut Progress) -> Result<
                     .is_ok_and(|id| batch.contains(&id))
             })
             .collect();
-        received += space.receive(good)?;
+        outcome.received += space.receive(good)?;
     }
-    let to_send: Vec<(String, Vec<u8>)> = space
+    if fetched == missing.len() {
+        p.cursor = listing.cursor;
+    } else {
+        outcome.more = true;
+    }
+    let mut to_send: Vec<_> = space
         .store
         .records
         .iter()
         .filter(|(id, _)| !p.pushed.contains(*id))
-        .map(|(id, e)| Ok((id.clone(), e.bytes()?)))
-        .collect::<Result<_>>()?;
-    for batch in to_send.chunks(100) {
-        t.put(&sid, batch).await?;
-        p.pushed.extend(batch.iter().map(|(id, _)| id.clone()));
+        .collect();
+    // Parents and initial project/chat descriptions usually precede the turns.
+    to_send.sort_unstable_by(|a, b| (&a.1.clock, a.0).cmp(&(&b.1.clock, b.0)));
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    let mut sent_bytes = 0;
+    for (id, e) in to_send {
+        let data = e.bytes()?;
+        if !batch.is_empty() && (bytes + data.len() > PAGE_BYTES || batch.len() == PAGE_RECORDS) {
+            t.put(&sid, &batch).await?;
+            sent_bytes += bytes;
+            outcome.sent += batch.len();
+            p.pushed.extend(batch.drain(..).map(|(id, _)| id));
+            bytes = 0;
+        }
+        if sent_bytes >= ROUND_BYTES || outcome.sent >= ROUND_RECORDS {
+            outcome.more = true;
+            break;
+        }
+        bytes += data.len();
+        batch.push((id.clone(), data));
     }
-    p.cursor = listing.cursor;
-    Ok(Outcome {
-        received,
-        sent: to_send.len(),
-    })
+    if !batch.is_empty() {
+        t.put(&sid, &batch).await?;
+        outcome.sent += batch.len();
+        p.pushed.extend(batch.into_iter().map(|(id, _)| id));
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -246,6 +361,44 @@ mod tests {
         let m = s.member_entry().unwrap();
         founder.add_member(m).unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_chat_predecessor_is_refetched_behind_the_cursor() -> Result<()> {
+        let server = Transport::Memory(Hub::default());
+        let dir = tempfile::tempdir()?;
+        let mut a = Space::create("A", None)?;
+        let mut b = joined(&mut a, "B");
+        b.dir = Some(dir.path().to_owned());
+        let first = a.put_chat(
+            "chat",
+            json!({"title": "Fixture", "turns": []}),
+            vec![],
+            false,
+        )?;
+        let second = a.put_chat(
+            "chat",
+            json!({"title": "Renamed"}),
+            vec!["title".into()],
+            false,
+        )?;
+        sync(&mut a, &server, &mut Progress::default()).await?;
+        let mut cursor = Progress::default();
+        sync(&mut b, &server, &mut cursor).await?;
+        let path = dir
+            .path()
+            .join("records")
+            .join(&first[..2])
+            .join(format!("{first}.json"));
+        std::fs::write(&path, b"damaged")?;
+        let mut b = Space::open(b.id, b.dir)?;
+        assert!(b.store.records.contains_key(&second));
+        assert!(b.missing_chat_records().contains(&first));
+        assert!(!cursor.cursor.is_empty());
+        sync(&mut b, &server, &mut cursor).await?;
+        assert!(b.missing_chat_records().is_empty());
+        assert_eq!(std::fs::read(path)?, a.store.records[&first].bytes()?);
+        Ok(())
     }
 
     async fn converge(t: &Transport, spaces: &mut [(&mut Space, &mut Progress)]) {

@@ -121,12 +121,7 @@ fn include_permissions(info: &mut serde_json::Value, earlier: &serde_json::Value
 /// `origin` is the device the conversation started on. `main` is the tip of a branch the
 /// user made main, if any; `dropped` lists turns hidden with Delete branch (or left behind by
 /// an edit on the device that wrote them).
-pub fn view(
-    records: &[(&String, &Envelope, &Body)],
-    origin: &str,
-    main: Option<&str>,
-    dropped: &BTreeSet<String>,
-) -> View {
+pub(super) fn collect(records: &[(&String, &Envelope, &Body)]) -> Transcript {
     // Revisions after the newest delete only.
     let since = records
         .iter()
@@ -173,6 +168,49 @@ pub fn view(
             }
         }
     }
+    Transcript { turns, copies }
+}
+
+pub(super) struct Transcript {
+    pub turns: BTreeMap<String, Placed>,
+    pub copies: BTreeSet<MergeCopy>,
+}
+
+pub fn view(
+    records: &[(&String, &Envelope, &Body)],
+    origin: &str,
+    main: Option<&str>,
+    dropped: &BTreeSet<String>,
+) -> View {
+    view_transcript(&collect(records), origin, main, dropped)
+}
+
+impl Transcript {
+    pub fn has_gaps(&self) -> bool {
+        self.turns
+            .values()
+            .any(|p| !p.turn.p.is_empty() && !self.turns.contains_key(&p.turn.p))
+    }
+
+    pub fn contains(&self, turn: &Turn) -> bool {
+        self.turns.get(&turn.h).is_some_and(|old| {
+            if turn.info.is_null() || turn.info == old.turn.info {
+                return true;
+            }
+            let mut info = turn.info.clone();
+            include_permissions(&mut info, &old.turn.info);
+            info == old.turn.info
+        })
+    }
+}
+
+pub(super) fn view_transcript(
+    transcript: &Transcript,
+    origin: &str,
+    main: Option<&str>,
+    dropped: &BTreeSet<String>,
+) -> View {
+    let Transcript { turns, copies } = transcript;
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for t in turns.values() {
         if dropped.contains(&t.turn.h) {
@@ -233,7 +271,7 @@ pub fn view(
     let main_line = follow(&first, origin);
     let on_main: BTreeSet<&str> = main_line.iter().map(|t| t.turn.h.as_str()).collect();
     let mut sources: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for entry in &copies {
+    for entry in copies {
         if let (Some(original), Some(copy)) = (turns.get(&entry.source), turns.get(&entry.copy))
             && original.turn.role == copy.turn.role
             && original.turn.content == copy.turn.content
@@ -331,6 +369,7 @@ mod tests {
                 count: 0,
                 device: dev.id.clone(),
             },
+            false,
         )
         .unwrap()
     }

@@ -4462,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "spindle"
-version = "0.3.0-beta.58"
+version = "0.3.0-beta.59"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4473,6 +4473,7 @@ dependencies = [
  "cpal",
  "csv",
  "eframe",
+ "flate2",
  "futures-util",
  "html2text",
  "if-addrs",

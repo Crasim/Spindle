@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "spindle-android"
-version = "0.3.0-beta.58"
+version = "0.3.0-beta.59"
 dependencies = [
  "anyhow",
  "axum",
@@ -3297,6 +3297,7 @@ dependencies = [
  "cpal",
  "csv",
  "eframe",
+ "flate2",
  "futures-util",
  "html2text",
  "if-addrs",

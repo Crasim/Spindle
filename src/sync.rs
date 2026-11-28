@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod remote;
 pub mod placement;
 pub mod chat;
+mod compression;
 pub mod core;
 pub mod hosted;
 pub mod live;

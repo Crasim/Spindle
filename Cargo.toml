@@ -1,6 +1,6 @@
 [package]
 name = "spindle"
-version = "0.3.0-beta.58"
+version = "0.3.0-beta.59"
 edition = "2024"
 rust-version = "1.89"
 
@@ -20,6 +20,7 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 calamine = "0.31"
 csv = "1.3"
 zip = {version="4.6",default-features=false,features=["deflate"]}
+flate2 = "1"
 roxmltree = "0.20"
 html2text = "0.15"
 pulldown-cmark = {version="0.13",default-features=false}

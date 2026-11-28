@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const VERSION: u8 = 1;
 /// The most a single record may hold.
 pub const MAX_RECORD: usize = 16 << 20;
+pub(super) const MAX_PLAIN_RECORD: usize = 64 << 20;
+const DEFLATED_BODY: &str = "z1:";
 
 pub fn b64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(data)
@@ -306,6 +308,10 @@ pub struct Body {
 }
 
 impl Envelope {
+    pub(super) fn has_compressed_body(&self) -> bool {
+        self.kind == Kind::Chat && self.body.starts_with(DEFLATED_BODY)
+    }
+
     fn header(&self) -> Result<Vec<u8>> {
         let mut h = self.clone();
         h.body.clear();
@@ -347,6 +353,7 @@ pub fn seal(
     body: &Body,
     parents: Vec<String>,
     clock: Hlc,
+    compress: bool,
 ) -> Result<Envelope> {
     let mut e = Envelope {
         v: VERSION,
@@ -361,6 +368,21 @@ pub fn seal(
         sig: String::new(),
     };
     let mut plain = serde_json::to_vec(body)?;
+    ensure!(
+        plain.len() <= MAX_PLAIN_RECORD,
+        "Sync record exceeds the uncompressed size limit"
+    );
+    let compressed = if compress && kind == Kind::Chat {
+        super::compression::deflate(&plain)?
+    } else {
+        None
+    };
+    let encoding = if let Some(compressed) = compressed {
+        plain = compressed;
+        DEFLATED_BODY
+    } else {
+        ""
+    };
     if kind == Kind::Secret {
         let s = keys
             .secrets
@@ -376,7 +398,7 @@ pub fn seal(
     } else {
         crate::vault::seal(&keys.key(e.epoch, kind)?, &aad, plain)?
     };
-    e.body = b64(&sealed);
+    e.body = format!("{encoding}{}", b64(&sealed));
     e.sig = b64(&device.sign(&e.unsigned()?)?);
     Ok(e)
 }
@@ -385,7 +407,12 @@ pub fn seal(
 pub fn open(keys: &SpaceKeys, e: &Envelope) -> Result<Body> {
     ensure!(e.space == keys.space, "Record from another space");
     e.verified()?;
-    let data = unb64(&e.body)?;
+    let encoded = if e.has_compressed_body() {
+        &e.body[DEFLATED_BODY.len()..]
+    } else {
+        &e.body
+    };
+    let data = unb64(encoded)?;
     let mut plain = if e.kind == Kind::Keys {
         data
     } else {
@@ -397,6 +424,9 @@ pub fn open(keys: &SpaceKeys, e: &Envelope) -> Result<Body> {
             .get(&e.epoch)
             .context("This device doesn't hold API keys")?;
         plain = crate::vault::open(s, b"spindle-secret", &plain)?;
+    }
+    if e.has_compressed_body() {
+        plain = super::compression::inflate(&plain, MAX_PLAIN_RECORD)?;
     }
     let body: Body = serde_json::from_slice(&plain).context("Damaged record body")?;
     ensure!(
@@ -415,6 +445,9 @@ pub struct Member {
     /// Allowed to hold API keys (desktops by default).
     #[serde(default)]
     pub secrets: bool,
+    /// Understands compressed chat records and pairing batches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deflate: bool,
     #[serde(default)]
     pub added: u64,
     /// When it was removed; its records after this are ignored.
@@ -501,26 +534,39 @@ impl Store {
         device: &Device,
         kind: Kind,
         body: Body,
+        compress: bool,
     ) -> Result<String> {
         let tag = keys.tag(kind, &body.id)?;
         let parents = self.heads(kind, &tag);
         let clock = Hlc::tick(&self.last, &device.id);
-        let e = seal(keys, device, kind, &body, parents, clock)?;
+        let e = seal(keys, device, kind, &body, parents, clock, compress)?;
+        ensure!(
+            e.bytes()?.len() <= MAX_RECORD,
+            "Sync record exceeds the 16 MiB limit"
+        );
         self.insert(keys, e)
     }
 
     /// Save every record into a folder (`records/ab/abcdef….json`).
     pub fn save_to(&self, dir: &std::path::Path) -> Result<()> {
-        for (id, e) in &self.records {
-            let path = dir
-                .join("records")
-                .join(&id[..2])
-                .join(format!("{id}.json"));
-            if !path.exists() {
-                std::fs::create_dir_all(path.parent().unwrap())?;
-                std::fs::write(&path, e.bytes()?)?;
-            }
+        for id in self.records.keys() {
+            self.save_record_to(id, dir)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn save_record_to(&self, id: &str, dir: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        let shard = dir.join("records").join(&id[..2]);
+        let path = shard.join(format!("{id}.json"));
+        let data = self.records[id].bytes()?;
+        if std::fs::read(&path).is_ok_and(|old| old == data) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&shard)?;
+        let mut file = tempfile::NamedTempFile::new_in(&shard)?;
+        file.write_all(&data)?;
+        file.persist(&path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -531,8 +577,8 @@ impl Store {
         };
         for shard in shards.flatten() {
             for f in std::fs::read_dir(shard.path())?.flatten() {
-                let bytes = std::fs::read(f.path())?;
-                if let Ok(e) = Envelope::parse(&bytes)
+                if let Ok(bytes) = std::fs::read(f.path())
+                    && let Ok(e) = Envelope::parse(&bytes)
                     && self.insert(keys, e).is_ok()
                 {
                     n += 1;
@@ -570,6 +616,10 @@ pub fn lww(records: &[(&String, &Envelope, &Body)]) -> Option<serde_json::Value>
             continue;
         };
         for (k, v) in obj {
+            // A chat's turns come from the union of revisions in chat::view.
+            if r.1.kind == Kind::Chat && matches!(k.as_str(), "turns" | "context_summary") {
+                continue;
+            }
             let changed = r.2.changed.is_empty() || r.2.changed.iter().any(|c| c == k);
             if !changed {
                 continue;
@@ -646,7 +696,16 @@ mod tests {
             value: json!({"theme": "dark"}),
             ..Default::default()
         };
-        let e = seal(&keys, &dev, Kind::Settings, &body, vec![], Hlc::default()).unwrap();
+        let e = seal(
+            &keys,
+            &dev,
+            Kind::Settings,
+            &body,
+            vec![],
+            Hlc::default(),
+            false,
+        )
+        .unwrap();
         assert!(!e.body.contains("dark"));
         assert_eq!(open(&keys, &e).unwrap(), body);
         let id = e.id().unwrap();
@@ -659,6 +718,33 @@ mod tests {
         // Another space can't read it.
         let other = SpaceKeys::generate().unwrap();
         assert!(open(&other, &e).is_err());
+    }
+
+    #[test]
+    fn pairing_compression_recovers_encoding_overhead_from_old_records() -> Result<()> {
+        let keys = SpaceKeys::generate()?;
+        let device = Device::generate("Source")?;
+        let record = seal(
+            &keys,
+            &device,
+            Kind::Chat,
+            &Body {
+                id: "history".into(),
+                value: json!("x".repeat(320 << 10)),
+                ..Default::default()
+            },
+            vec![],
+            Hlc::default(),
+            false,
+        )?
+        .bytes()?;
+        let compact = super::super::compression::deflate(&record)?.unwrap();
+        assert!(compact.len() * 5 < record.len() * 4);
+        assert_eq!(
+            super::super::compression::inflate(&compact, record.len())?,
+            record
+        );
+        Ok(())
     }
 
     #[test]
@@ -680,7 +766,16 @@ mod tests {
             value: json!({"key": "sk-123"}),
             ..Default::default()
         };
-        let e = seal(&keys, &dev, Kind::Secret, &body, vec![], Hlc::default()).unwrap();
+        let e = seal(
+            &keys,
+            &dev,
+            Kind::Secret,
+            &body,
+            vec![],
+            Hlc::default(),
+            false,
+        )
+        .unwrap();
         assert_eq!(open(&keys, &e).unwrap().value["key"], "sk-123");
         let mut phone = keys.clone();
         phone.secrets.clear();
@@ -710,6 +805,7 @@ mod tests {
                     count: 0,
                     device: dev.id.clone(),
                 },
+                false,
             )
             .unwrap()
         };

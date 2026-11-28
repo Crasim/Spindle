@@ -15,7 +15,7 @@
 
 use super::core::{Envelope, MAX_RECORD, b64, hex, hkdf32, sha256, unb64, verify};
 use super::space::Identity;
-use super::transport::{Listing, valid_id};
+use super::transport::{Listing, PAGE_BYTES, Page, valid_id};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
@@ -651,13 +651,17 @@ fn handle(dir: &Path, req: &Value) -> Result<Value> {
             ids.extend(list_dir(&inbox(dir)));
             ids.sort();
             ids.dedup();
-            Ok(json!({"ids": ids}))
+            Ok(json!({"ids": ids, "byte_pages": true}))
         }
         Some("get") => {
             let ids: Vec<String> = serde_json::from_value(req["ids"].clone())?;
             ensure!(ids.len() <= 1000, "Too many at once");
-            let mut out = vec![];
-            for id in ids.iter().filter(|i| valid_id(i)) {
+            let limit = if req["byte_pages"] == true {
+                PAGE_BYTES
+            } else {
+                usize::MAX
+            };
+            let page = Page::load(&ids, limit, |id| {
                 for path in [
                     records_dir(dir).join(&id[..2]).join(format!("{id}.json")),
                     inbox(dir).join(&id[..2]).join(format!("{id}.json")),
@@ -665,12 +669,12 @@ fn handle(dir: &Path, req: &Value) -> Result<Value> {
                     if let Ok(m) = std::fs::metadata(&path)
                         && m.len() as usize <= MAX_RECORD
                     {
-                        out.push(b64(&std::fs::read(&path)?));
-                        break;
+                        return Ok(Some(std::fs::read(&path)?));
                     }
                 }
-            }
-            Ok(json!({"records": out}))
+                Ok(None)
+            })?;
+            Ok(page.into_wire())
         }
         Some("put") => {
             let recs: Vec<(String, String)> = serde_json::from_value(req["records"].clone())?;
@@ -766,16 +770,14 @@ impl Client {
 
     async fn ask(&self, v: Value) -> Result<Value> {
         let mut g = self.conn.lock().await;
-        if g.is_none() {
-            *g = Some(connect(&self.me, &self.addr, self.device.as_deref()).await?);
-        }
-        match g.as_mut().unwrap().ask(v).await {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                *g = None;
-                Err(e)
-            }
-        }
+        let mut conn = match g.take() {
+            Some(conn) => conn,
+            None => connect(&self.me, &self.addr, self.device.as_deref()).await?,
+        };
+        // A timed-out request leaves an unread reply on the connection.
+        let reply = conn.ask(v).await?;
+        *g = Some(conn);
+        Ok(reply)
     }
 
     pub(super) async fn connected_device(&self) -> Option<String> {
@@ -787,18 +789,15 @@ impl Client {
         Ok(Listing {
             ids: serde_json::from_value(r["ids"].clone())?,
             cursor: String::new(),
+            byte_pages: r["byte_pages"] == true,
         })
     }
 
-    pub async fn get(&self, ids: &[String]) -> Result<Vec<Vec<u8>>> {
-        let mut out = vec![];
-        for batch in ids.chunks(500) {
-            let r = self.ask(json!({"op": "get", "ids": batch})).await?;
-            for s in r["records"].as_array().into_iter().flatten() {
-                out.push(unb64(s.as_str().unwrap_or(""))?);
-            }
-        }
-        Ok(out)
+    pub(super) async fn get_page(&self, ids: &[String], paged: bool) -> Result<Page> {
+        let r = self
+            .ask(json!({"op": "get", "ids": ids, "byte_pages": paged}))
+            .await?;
+        Page::from_wire(&r, ids.len(), paged)
     }
 
     pub async fn put(&self, records: &[(String, Vec<u8>)]) -> Result<()> {

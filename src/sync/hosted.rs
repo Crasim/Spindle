@@ -12,13 +12,13 @@
 //! key wrapped with another key derived from the same password.
 
 use super::core::{Device, Envelope, MAX_RECORD, b64, hex, sha256, unb64, verify};
-use super::transport::{Listing, valid_id};
+use super::transport::{Listing, PAGE_BYTES, Page, valid_id};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        Path, Query, State,
+        DefaultBodyLimit, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -252,7 +252,9 @@ pub fn router(server: Shared) -> Router {
         )
         .route(
             "/v1/spaces/{space}/records",
-            get(list_records).put(put_records),
+            get(list_records)
+                .put(put_records)
+                .layer(DefaultBodyLimit::max(MAX_RECORD * 4 / 3 + 4096)),
         )
         .route("/v1/spaces/{space}/get", post(get_records))
         .route("/v1/spaces/{space}/account", put(set_account))
@@ -439,6 +441,7 @@ async fn list_records(
     Json(Listing {
         ids,
         cursor: d.seq.to_string(),
+        byte_pages: true,
     })
     .into_response()
 }
@@ -446,6 +449,8 @@ async fn list_records(
 #[derive(Deserialize)]
 struct Ids {
     ids: Vec<String>,
+    #[serde(default)]
+    byte_pages: bool,
 }
 
 async fn get_records(
@@ -462,20 +467,33 @@ async fn get_records(
     let Ok(req) = serde_json::from_slice::<Ids>(&body) else {
         return err(StatusCode::BAD_REQUEST, "Expected {ids}");
     };
-    let mut out = vec![];
     let dir = s.cfg.data.join(&space).join("records");
     let spaces = s.spaces.lock().unwrap();
     let d = spaces.get(&space).unwrap();
-    for id in req.ids.iter().filter(|i| valid_id(i)).take(500) {
+    let limit = if req.byte_pages {
+        PAGE_BYTES
+    } else {
+        usize::MAX
+    };
+    let page = Page::load(&req.ids[..req.ids.len().min(500)], limit, |id| {
         if let Some((_, _, bytes, _)) = d.mailbox.iter().find(|(_, x, ..)| x == id) {
-            out.push(b64(bytes));
+            return Ok(Some(bytes.clone()));
         } else if s.cfg.mode.stores()
             && let Ok(bytes) = std::fs::read(dir.join(&id[..2]).join(id))
         {
-            out.push(b64(&bytes));
+            if bytes.len() <= MAX_RECORD {
+                return Ok(Some(bytes));
+            }
         }
+        Ok(None)
+    });
+    match page {
+        Ok(page) => Json(page.into_wire()).into_response(),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't read sync records",
+        ),
     }
-    Json(json!({ "records": out })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -943,21 +961,15 @@ impl Client {
         Ok(serde_json::from_value(v)?)
     }
 
-    pub async fn get(&self, ids: &[String]) -> Result<Vec<Vec<u8>>> {
+    pub(super) async fn get_page(&self, ids: &[String], paged: bool) -> Result<Page> {
         let v = self
             .call(
                 Method::POST,
                 &format!("/v1/spaces/{}/get", self.space),
-                Some(json!({"ids": ids})),
+                Some(json!({"ids": ids, "byte_pages": paged})),
             )
             .await?;
-        v["records"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r.as_str())
-            .map(unb64)
-            .collect()
+        Page::from_wire(&v, ids.len(), paged)
     }
 
     pub async fn put(&self, records: &[(String, Vec<u8>)]) -> Result<()> {
@@ -1144,6 +1156,34 @@ mod tests {
         .unwrap();
         founder.add_member(s.member_entry().unwrap()).unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn large_records_use_separate_pages_and_catch_up_over_multiple_rounds() -> Result<()> {
+        let (url, _dir) = start(Mode::Store, Duration::ZERO).await;
+        let mut source = Space::create("Source", None)?;
+        let mut target = joined(&mut source, "Target");
+        let client = Client::new(&url, &source.id.keys.space, &source.id.device)?;
+        client.create_space("admin-token").await?;
+        client.add_device(&target.id.device.id).await?;
+        let value = "x".repeat(2 << 20);
+        for i in 0..5 {
+            source.put(Kind::Skill, &format!("skill-{i}"), json!({"text": value}))?;
+        }
+        let upload = Transport::Hosted(client);
+        let mut sent = Progress::default();
+        assert!(sync(&mut source, &upload, &mut sent).await?.more);
+        assert!(!sync(&mut source, &upload, &mut sent).await?.more);
+        let download =
+            Transport::Hosted(Client::new(&url, &target.id.keys.space, &target.id.device)?);
+        let mut received = Progress::default();
+        assert!(sync(&mut target, &download, &mut received).await?.more);
+        assert!(received.cursor.is_empty());
+        assert!(!sync(&mut target, &download, &mut received).await?.more);
+        assert!(!received.cursor.is_empty());
+        assert_eq!(target.items(Kind::Skill).len(), 5);
+        assert_eq!(target.value(Kind::Skill, "skill-4").unwrap()["text"], value);
+        Ok(())
     }
 
     #[tokio::test]

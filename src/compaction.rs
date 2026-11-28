@@ -347,10 +347,10 @@ impl State {
         if let Some(summary) = &thread.summary
             && summary.covered <= history.len()
         {
-            start = summary.covered;
             let excerpt = summary.messages();
             let cost = generation::message_tokens(&excerpt);
             if cost <= room {
+                start = summary.covered;
                 room -= cost;
                 recalled.extend(excerpt);
             }

@@ -1103,6 +1103,13 @@ impl Desktop {
                                         ui.label(Text::new(&summary.text).size(13.));
                                     });
                             }
+                            if state.space.as_ref().is_some_and(|s| s.chats.contains_key(&id))
+                                && ui.link("Resend full conversation")
+                                    .on_hover_text("Repair the synced copy using this device's conversation history")
+                                    .clicked()
+                            {
+                                action(&self.tx, id, Action::ResendForSync);
+                            }
                             if !editor.feedback.is_empty() {
                                 ui.add_space(6.);
                                 ui.weak(&editor.feedback);

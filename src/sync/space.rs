@@ -71,6 +71,7 @@ impl Space {
             name: self.id.device.name.clone(),
             x25519: self.id.device.x_public()?,
             secrets: self.id.secrets,
+            deflate: true,
             added: Hlc::now_ms(),
             removed: None,
         })
@@ -125,6 +126,38 @@ impl Space {
             .any(|m| m.id == device && m.removed.is_none())
     }
 
+    pub(super) fn advertise_deflate(&mut self) -> Result<()> {
+        if let Some(mut me) = self
+            .members()
+            .into_iter()
+            .find(|m| m.id == self.id.device.id && m.removed.is_none() && !m.deflate)
+        {
+            me.deflate = true;
+            self.publish_self(me)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn can_compress_chats(&self) -> bool {
+        let members = self.members();
+        !members.is_empty()
+            && members
+                .iter()
+                .filter(|m| m.removed.is_none())
+                .all(|m| m.deflate)
+    }
+
+    pub(super) fn missing_chat_records(&self) -> BTreeSet<String> {
+        self.store
+            .records
+            .iter()
+            .filter(|(id, e)| e.kind == Kind::Chat && self.store.bodies.contains_key(*id))
+            .flat_map(|(_, e)| &e.parents)
+            .filter(|id| super::transport::valid_id(id) && !self.store.records.contains_key(*id))
+            .cloned()
+            .collect()
+    }
+
     /// The records of an item from current members (and from removed ones before removal).
     pub fn item(&self, kind: Kind, id: &str) -> Vec<(&String, &Envelope, &Body)> {
         let members = self.members();
@@ -171,9 +204,7 @@ impl Space {
         changed: Vec<String>,
         deleted: bool,
     ) -> Result<String> {
-        let rid = self.store.publish(
-            &self.id.keys,
-            &self.id.device,
+        self.publish_body(
             kind,
             Body {
                 id: id.into(),
@@ -181,9 +212,28 @@ impl Space {
                 value,
                 changed,
             },
-        )?;
-        self.save()?;
+            false,
+        )
+    }
+
+    fn publish_body(&mut self, kind: Kind, body: Body, compress: bool) -> Result<String> {
+        let rid = self
+            .store
+            .publish(&self.id.keys, &self.id.device, kind, body, compress)?;
+        self.persist_record(&rid)?;
         Ok(rid)
+    }
+
+    fn persist_record(&mut self, id: &str) -> Result<()> {
+        if let Some(dir) = &self.dir
+            && let Err(error) = self.store.save_record_to(id, dir)
+        {
+            self.store.records.remove(id);
+            self.store.bodies.remove(id);
+            self.store.waiting.remove(id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Publish an item's new value, unless it is already the merged value. Returns the new
@@ -214,8 +264,23 @@ impl Space {
     }
 
     /// Publish a chat revision (turns are merged by the chat tree, not field by field).
-    pub fn put_chat(&mut self, id: &str, value: Value, changed: Vec<String>) -> Result<String> {
-        self.publish_raw(Kind::Chat, id, value, changed, false)
+    pub fn put_chat(
+        &mut self,
+        id: &str,
+        value: Value,
+        changed: Vec<String>,
+        compress: bool,
+    ) -> Result<String> {
+        self.publish_body(
+            Kind::Chat,
+            Body {
+                id: id.into(),
+                value,
+                changed,
+                deleted: false,
+            },
+            compress,
+        )
     }
 
     pub fn delete(&mut self, kind: Kind, id: &str) -> Result<Option<String>> {
@@ -339,6 +404,7 @@ impl Space {
             &body,
             parents,
             clock,
+            false,
         )?;
         self.store.insert(&self.id.keys, e)?;
         self.absorb_keys();
@@ -396,13 +462,13 @@ impl Space {
             if self.store.records.contains_key(&id) {
                 continue;
             }
-            if self.store.insert(&self.id.keys, e).is_ok() {
+            if let Ok(id) = self.store.insert(&self.id.keys, e) {
+                self.persist_record(&id)?;
                 n += 1;
             }
         }
         if n > 0 {
             self.absorb_keys();
-            self.save()?;
         }
         Ok(n)
     }
