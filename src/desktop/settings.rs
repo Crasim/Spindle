@@ -12,7 +12,7 @@ fn warn_unencrypted_http(ui: &mut egui::Ui) {
     );
 }
 
-fn computer_use_card(
+fn integration_card(
     ui: &mut egui::Ui,
     icon: Icon,
     active: bool,
@@ -484,10 +484,23 @@ impl UpdatePanel {
 
 #[derive(Default)]
 pub(super) struct ConnectorSetup {
-    service: crate::connectors::Service,
+    selected: Option<ConnectorPage>,
     credential: String,
-    connecting: Option<std::sync::mpsc::Receiver<anyhow::Result<()>>>,
-    status: String,
+    connecting: Option<(crate::connectors::Service, std::sync::mpsc::Receiver<anyhow::Result<()>>)>,
+    status: Option<(crate::connectors::Service, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum ConnectorPage {
+    Service(crate::connectors::Service),
+    Obsidian,
+}
+
+impl ConnectorSetup {
+    fn select(&mut self, page: Option<ConnectorPage>) {
+        self.selected = page;
+        self.credential.clear();
+    }
 }
 
 #[derive(Default)]
@@ -744,6 +757,8 @@ impl Desktop {
         self.settings_feedback.clear();
         self.browser_setup.manage = None;
         self.app_control_manage = false;
+        self.connector_setup.select(None);
+        self.plugin_detail = None;
     }
 
     pub(super) fn open_import_settings(&mut self) {
@@ -873,6 +888,8 @@ impl Desktop {
                     self.integration_tab = Some(tab);
                     self.browser_setup.manage = None;
                     self.app_control_manage = false;
+                    self.connector_setup.select(None);
+                    self.plugin_detail = None;
                 }
             }
         });
@@ -1358,17 +1375,7 @@ impl Desktop {
         ui.add_space(10.);
         match tab {
             IntegrationTab::Plugins => {
-                ui.label("External tools extend what Spindle can do.");
-                if ui.button("Find an external tool").clicked() {
-                    self.compose("Find an external tool for ");
-                }
-                ui.add_space(10.);
-                ui.strong("Installed tools");
-                let tools = crate::tool_catalog::installed_plugins();
-                if tools.is_empty() {
-                    ui.weak("No external tools installed on this device.");
-                }
-                for tool in tools { ui.label(tool); }
+                self.plugin_settings(ui);
                 return;
             }
             IntegrationTab::Connectors => {
@@ -1428,7 +1435,7 @@ impl Desktop {
     fn app_control_card(&mut self, ui: &mut egui::Ui) {
         let mut enabled = self.view.state.preferences.app_control.enabled;
         let supported = crate::computer_use::SUPPORTED;
-        computer_use_card(
+        integration_card(
             ui,
             Icon::Shield,
             supported && enabled,
@@ -1632,7 +1639,7 @@ impl Desktop {
             else if known { "Open this browser to connect" }
             else if prepared { "Finish Browser Link setup" }
             else { "Browser Link is not installed" };
-        computer_use_card(ui, Icon::Plug, ready && !disabled, browser.label(), Some(status), |ui| {
+        integration_card(ui, Icon::Plug, ready && !disabled, browser.label(), Some(status), |ui| {
             if installed && known {
                 self.browser_access_toggle(ui, browser);
             }
@@ -2081,62 +2088,153 @@ impl Desktop {
         }
     }
 
+    fn plugin_settings(&mut self, ui: &mut egui::Ui) {
+        let tools = crate::tool_catalog::installed_plugins();
+        if let Some(tool) = tools.iter().find(|tool| Some(&tool.id) == self.plugin_detail.as_ref()) {
+            if super::panel_header(ui, &tool.package, "Back") {
+                self.plugin_detail = None;
+                return;
+            }
+            ui.label(format!("{} · {}", tool.source, tool.version));
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(&tool.id);
+                if ui.button("Copy").on_hover_text("Copy tool ID").clicked() {
+                    ui.ctx().copy_text(tool.id.clone());
+                }
+            });
+            ui.add_space(8.);
+            ui.strong("Commands");
+            for command in tool.commands.keys() {
+                ui.monospace(command);
+            }
+            return;
+        }
+        self.plugin_detail = None;
+        integration_card(
+            ui,
+            Icon::Tool,
+            false,
+            "Tool discovery",
+            Some("Find tools to install"),
+            |ui| {
+                if ui.button("Find").on_hover_text("Find an external tool").clicked() {
+                    self.compose("Find an external tool for ");
+                }
+            },
+        );
+        ui.add_space(12.);
+        ui.strong("Installed tools");
+        ui.add_space(4.);
+        if tools.is_empty() {
+            ui.weak("No external tools installed on this device.");
+        }
+        for tool in &tools {
+            let status = format!("{} · {}", tool.source, tool.version);
+            integration_card(ui, Icon::Plug, true, &tool.package, Some(&status), |ui| {
+                if ui.button("View").on_hover_text("View plugin details").clicked() {
+                    self.plugin_detail = Some(tool.id.clone());
+                }
+            });
+            ui.add_space(8.);
+        }
+    }
+
     fn connector_settings(&mut self, ui: &mut egui::Ui) {
         let form = &mut self.connector_setup;
-        if let Some(job) = &form.connecting {
+        if let Some((service, job)) = &form.connecting {
+            let service = *service;
             match job.try_recv() {
                 Ok(result) => {
                     form.connecting = None;
-                    form.status = result.map_or_else(|e| format!("{e:#}"), |()| "Connected and verified".into());
+                    let status = result.map_or_else(|e| format!("{e:#}"), |()| "Connected and verified".into());
+                    form.status = Some((service, status));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(150)),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     form.connecting = None;
-                    form.status = "The connection check stopped.".into();
+                    form.status = Some((service, "The connection check stopped.".into()));
                 }
             }
         }
-        ui.label("Connect accounts for approved, read-only lookups in Cowork. Credentials stay on this device.");
-        ui.horizontal_wrapped(|ui| {
-            for service in crate::connectors::Service::ALL {
-                let name = if service.connected() { format!("{} · connected", service.label()) } else { service.label().into() };
-                if ui.add_enabled(form.connecting.is_none(), egui::Button::new(name).selected(form.service == service)).clicked() {
-                    form.service = service;
-                    form.credential.clear();
-                    form.status.clear();
+        if let Some(page) = form.selected {
+            let title = match page {
+                ConnectorPage::Service(service) => service.label(),
+                ConnectorPage::Obsidian => "Obsidian",
+            };
+            if super::panel_header(ui, title, "Back") {
+                form.select(None);
+                return;
+            }
+            ui.add_space(8.);
+            match page {
+                ConnectorPage::Service(service) => self.connector_form(ui, service),
+                ConnectorPage::Obsidian => {
+                    ui.label("Connect a local vault to open and edit its Markdown notes in Notes.");
+                    self.notebook.connector(ui, &mut self.android_ime);
                 }
             }
+            return;
+        }
+        for service in crate::connectors::Service::ALL {
+            let connected = service.connected();
+            let connecting = form.connecting.as_ref().is_some_and(|(pending, _)| *pending == service);
+            let status = if connecting { "Connecting…" } else if connected { "Connected" } else { "Disconnected" };
+            integration_card(ui, Icon::Plug, connected, service.label(), Some(status), |ui| {
+                let label = if connected || connecting { "Manage" } else { "Connect" };
+                if ui.button(label).clicked() {
+                    form.select(Some(ConnectorPage::Service(service)));
+                }
+            });
+            ui.add_space(8.);
+        }
+        let connected = crate::notebook::vault().is_some();
+        let status = if connected { "Vault connected" } else { "Local Markdown vault" };
+        integration_card(ui, Icon::Memory, connected, "Obsidian", Some(status), |ui| {
+            if ui.button(if connected { "Manage" } else { "Connect" }).clicked() {
+                form.select(Some(ConnectorPage::Obsidian));
+            }
         });
-        ui.add_space(12.);
-        let service = form.service;
-        ui.strong(service.label());
+    }
+
+    fn connector_form(&mut self, ui: &mut egui::Ui, service: crate::connectors::Service) {
+        let form = &mut self.connector_setup;
+        let connected = service.connected();
+        ui.weak("Used for approved, read-only lookups. Credentials stay on this device.");
         ui.label(service.scope());
+        let width = ui.available_width().min(360.);
+        self.android_ime.field(
+            ui,
+            ("connector-token", service.id()),
+            &mut form.credential,
+            super::android_ime::Field { password: true, ..Default::default() },
+            |edit| edit.hint_text("Access token").desired_width(width),
+        );
         ui.horizontal_wrapped(|ui| {
-            let width = ui.available_width().clamp(100., 300.);
-            self.android_ime.field(ui, "connector-token", &mut form.credential,
-                super::android_ime::Field { password: true, ..Default::default() },
-                |edit| edit.hint_text("Access token").desired_width(width));
-            if ui.add_enabled(form.connecting.is_none() && !form.credential.trim().is_empty(), egui::Button::new("Test and connect")).clicked() {
+            let label = if connected { "Update" } else { "Connect" };
+            if ui.add_enabled(form.connecting.is_none() && !form.credential.trim().is_empty(), egui::Button::new(label))
+                .on_hover_text("Test and save credentials").clicked()
+            {
                 let secret = std::mem::take(&mut form.credential);
                 let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
                     let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
                         .map_err(anyhow::Error::from)
                         .and_then(|runtime| runtime.block_on(service.connect(&secret)));
                     let _ = tx.send(result);
+                    ctx.request_repaint();
                 });
-                form.connecting = Some(rx);
-                form.status = format!("Connecting to {}…", service.label());
+                form.connecting = Some((service, rx));
+                form.status = Some((service, format!("Connecting to {}…", service.label())));
             }
-            if ui.add_enabled(form.connecting.is_none() && service.connected(), egui::Button::new("Disconnect")).clicked() {
-                form.status = service.disconnect().map_or_else(|e| format!("{e:#}"), |()| "Disconnected on this device".into());
+            if connected && ui.add_enabled(form.connecting.is_none(), egui::Button::new("Disconnect")).clicked() {
+                let status = service.disconnect().map_or_else(|e| format!("{e:#}"), |()| "Disconnected on this device".into());
+                form.status = Some((service, status));
             }
         });
-        if !form.status.is_empty() { ui.label(&form.status); }
-        ui.separator();
-        ui.strong("Obsidian");
-        ui.label("Connect a local vault to open and edit its Markdown notes in Notes.");
-        self.notebook.connector(ui, &mut self.android_ime);
+        if let Some((_, status)) = form.status.as_ref().filter(|(target, _)| *target == service) {
+            ui.label(status);
+        }
     }
 
     fn local_server_settings(&mut self, ui: &mut egui::Ui) {

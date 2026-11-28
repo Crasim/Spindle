@@ -312,7 +312,7 @@ impl Notebook {
             );
             ui.horizontal_wrapped(|ui| {
                 #[cfg(windows)]
-                if ui.button("Browse…").clicked()
+                if ui.button("Browse").clicked()
                     && let Some(folder) = rfd::FileDialog::new()
                         .set_title("Choose the Obsidian vault folder")
                         .pick_folder()
@@ -320,8 +320,9 @@ impl Notebook {
                     self.vault_input = crate::projects::display_path(&folder);
                 }
                 let path = self.vault_input.trim();
+                let label = if linked.is_some() { "Update" } else { "Connect" };
                 let result = if ui
-                    .add_enabled(!path.is_empty(), egui::Button::new("Connect vault"))
+                    .add_enabled(!path.is_empty(), egui::Button::new(label))
                     .clicked()
                 {
                     Some((notebook::connect(Path::new(path)), "Vault connected"))

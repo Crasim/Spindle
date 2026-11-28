@@ -198,12 +198,12 @@ fn node() -> Option<(PathBuf, PathBuf)> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Tool {
-    id: String,
-    source: String,
-    package: String,
-    version: String,
-    commands: BTreeMap<String, String>,
+pub(crate) struct Tool {
+    pub(crate) id: String,
+    pub(crate) source: String,
+    pub(crate) package: String,
+    pub(crate) version: String,
+    pub(crate) commands: BTreeMap<String, String>,
 }
 fn store() -> PathBuf {
     crate::runtime::data_dir().join("tool-library")
@@ -224,9 +224,11 @@ fn installed() -> Vec<Tool> {
         .collect()
 }
 
-pub(crate) fn installed_plugins() -> Vec<String> {
-    let mut tools: Vec<_> = installed().iter().map(describe).collect();
-    tools.sort();
+pub(crate) fn installed_plugins() -> Vec<Tool> {
+    let mut tools = installed();
+    tools.sort_by(|left, right| {
+        (&left.package, &left.version, &left.source).cmp(&(&right.package, &right.version, &right.source))
+    });
     tools
 }
 pub fn inventory(state: &crate::state::State) -> String {

@@ -379,6 +379,7 @@ pub struct Desktop {
     #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     updates: settings::UpdatePanel,
     connector_setup: settings::ConnectorSetup,
+    plugin_detail: Option<String>,
     local_servers: settings::LocalServers,
     browser_path_draft: Option<String>,
     web_country_draft: Option<String>,
@@ -1238,6 +1239,7 @@ impl Desktop {
             #[cfg(any(windows, target_os = "linux", target_os = "android"))]
             updates: Default::default(),
             connector_setup: Default::default(),
+            plugin_detail: None,
             local_servers: Default::default(),
             browser_path_draft: None,
             web_country_draft: None,

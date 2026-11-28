@@ -1969,6 +1969,46 @@ mod tests {
     }
 
     #[test]
+    fn connector_cards_open_separate_setup_and_plugin_find_opens_chat() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Settings;
+        app.integration_tab = Some(settings::IntegrationTab::Connectors);
+        let mut first_action = Pos2::ZERO;
+        for width in [350., 1280.] {
+            let size = egui::vec2(width, 1200.);
+            run_at(&mut app, &ctx, vec![], size);
+            let labels = label_positions(&draw_at(&mut app, &ctx, vec![], size));
+            for title in ["OneDrive", "GitHub", "Gmail", "Google Drive", "Dropbox", "Obsidian"] {
+                assert!(labels.iter().any(|(name, _)| name == title), "missing {title}");
+            }
+            let actions: Vec<_> = labels.iter()
+                .filter_map(|(name, pos)| matches!(name.as_str(), "Connect" | "Manage").then_some(*pos))
+                .collect();
+            assert_eq!(actions.len(), 6);
+            let one_drive = labels.iter().find(|(name, _)| name == "OneDrive").unwrap().1;
+            assert!(actions.iter().all(|pos| pos.x > one_drive.x && pos.x < width));
+            assert!(!labels.iter().any(|(name, _)| name == "Access token"));
+            first_action = actions[0];
+        }
+        let labels = click(&mut app, &ctx, first_action);
+        assert!(labels.contains_key("Access token") && labels.contains_key("Back"));
+        assert!(!labels.contains_key("Obsidian"));
+        let labels = click(&mut app, &ctx, labels["Back"]);
+        assert!(labels.contains_key("Obsidian"));
+        let labels = click(&mut app, &ctx, labels["Plugins"]);
+        assert!(labels.contains_key("Tool discovery") && labels.contains_key("Installed tools"));
+        click(&mut app, &ctx, labels["Find"]);
+        assert!(app.page == Page::Chat && app.draft == "Find an external tool for ");
+    }
+
+    #[test]
     fn blank_browser_offers_the_requested_website_in_the_chat() {
         let ctx = egui::Context::default();
         ctx.style_mut(|style| style.animation_time = 0.);
