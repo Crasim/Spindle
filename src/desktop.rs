@@ -315,6 +315,7 @@ pub struct Desktop {
     reported_view: Option<u64>,
     message_editors: message_edit::MessageEditors,
     paste_drafts: paste::PasteDrafts,
+    attachment_picker: notebook::AttachmentPicker,
     submissions: submission::Submissions,
     android_ime: android_ime::ComposerIme,
     threads: thread_view::Threads,
@@ -1167,6 +1168,7 @@ impl Desktop {
         Self {
             message_editors: Default::default(),
             paste_drafts: Default::default(),
+            attachment_picker: Default::default(),
             submissions: Default::default(),
             android_ime: Default::default(),
             threads: Default::default(),
@@ -1761,7 +1763,12 @@ impl Desktop {
         egui::TopBottomPanel::bottom("composer")
             .min_height(0.)
             .frame(egui::Frame::new().fill(surface()).inner_margin(16))
-            .show(ctx, |ui| {
+            .show(ctx, |ui| self.composer_contents(ui));
+    }
+
+    fn composer_contents(&mut self, ui: &mut egui::Ui) {
+                let context = ui.ctx().clone();
+                let ctx = &context;
                 if let Some(file) = &self.view.state.pending {
                     let label = format!(
                         "Attach {} · {} bytes to {}?",
@@ -1792,6 +1799,9 @@ impl Desktop {
                 }
                 self.paste_chips(ui,id);
                 self.image_chips(ui);
+                if !menu_open {
+                    self.note_mentions(ui);
+                }
                 let has_pastes=self.paste_drafts.files.contains_key(&self.view.state.chat_id);
                 let commands = if !menu_open && ui.memory(|m| m.has_focus(id)) && self.draft != self.commands_dismissed {
                     command_matches(&self.draft, &self.view.state.skills)
@@ -1941,22 +1951,7 @@ impl Desktop {
                                 if !compact {
                                     ui.separator();
                                 }
-                                if small(ui, Icon::Attach, "Attach files to your next message") {
-                                    #[cfg(windows)]
-                                    if let Some(paths) =
-                                        rfd::FileDialog::new().set_directory(&self.root).pick_files()
-                                    {
-                                        for path in paths {
-                                            if image_file(&path) {
-                                                self.attach_image_file(ui.ctx(), &path);
-                                            } else {
-                                                self.attach_file(&path);
-                                            }
-                                        }
-                                    }
-                                    #[cfg(not(windows))]
-                                    self.compose("/add ");
-                                }
+                                self.attachment_menu(ui);
                                 if let Some(elapsed) = self.voice.recording() {
                                     let secs = elapsed.as_secs();
                                     if small(ui, Icon::Stop, "Stop and write down what you said") {
@@ -2110,7 +2105,6 @@ impl Desktop {
                     ui.add(egui::Label::new(Text::new(first).color(muted()).size(12.)).truncate());
                     });
                 }
-            });
     }
 
     fn model_divider(&self, ui: &mut egui::Ui, from: &str, to: &str, fallback: bool) {
@@ -2150,7 +2144,12 @@ impl Desktop {
         // Branches from other devices, above the conversation.
         self.branch_bar(ui);
         self.build_outputs(ui);
-        let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.small_button("Copy selection"));
+        let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
+            let copy = ui.small_button("Copy selection");
+            let add = ui.small_button("Add to Note");
+            if add.clicked() { self.chat_selection.capture(); }
+            copy.union(add)
+        }).inner);
         let mut chat_text = chat_selection::ChatText::collecting();
         let chat = self.view.state.chat_id;
         let review_approval = self.review_approval_in == Some(chat);
@@ -2740,7 +2739,10 @@ impl Desktop {
                         pending_user_message(ui, "You · Queued", &task.text);
                     }
                 }
-                self.chat_selection.update(ui, chat_text, copy_selection);
+                if let Some(text) = self.chat_selection.update(ui, chat_text, copy_selection) {
+                    self.notebook.capture(text);
+                    self.page = Page::Notes;
+                }
             });
         if self.chat_selection.dragging() { return; }
         if let Some((start, group_top)) = scrolled_steps {
@@ -3508,6 +3510,7 @@ impl eframe::App for Desktop {
         // gesture bar or keyboard (see raw_input_hook).
         #[cfg(target_os = "android")]
         {
+            self.poll_attachment_file(ctx);
             if let Some(chosen) = crate::android::take_conversation_file() {
                 match chosen {
                     Ok(path) => self.send(format!("/import-chat-android {}", serde_json::json!(path))),
@@ -4991,6 +4994,10 @@ impl Desktop {
     }
 
     fn add_image(&mut self, ctx: &egui::Context, name: String, bytes: Vec<u8>) {
+        self.add_image_to(ctx, self.view.state.chat_id, name, bytes);
+    }
+
+    fn add_image_to(&mut self, ctx: &egui::Context, chat: u64, name: String, bytes: Vec<u8>) {
         if !image_bytes(&bytes) {
             self.notice = "Attach a PNG, JPEG, GIF or WebP image".into();
             return;
@@ -5000,11 +5007,16 @@ impl Desktop {
             return;
         }
         // The same picture pasted again (or one paste seen twice) isn't added twice.
-        if self.image_drafts.iter().any(|(_, b, _)| *b == bytes) {
+        let drafts = if chat == self.view.state.chat_id {
+            &mut self.image_drafts
+        } else {
+            self.images_by_thread.entry(chat).or_default()
+        };
+        if drafts.iter().any(|(_, b, _)| *b == bytes) {
             self.notice = "That image is already attached".into();
             return;
         }
-        if self.image_drafts.len() >= 4 {
+        if drafts.len() >= 4 {
             self.notice = "A message can carry up to four images".into();
             return;
         }
@@ -5012,9 +5024,9 @@ impl Desktop {
             self.notice = "Could not open this image. Choose a readable image within the size and resolution limits.".into();
             return;
         };
-        let thumb = ctx.load_texture(format!("attachment-{}", self.image_drafts.len()), pixels, egui::TextureOptions::LINEAR);
-        self.image_drafts.push((name, bytes, Some(thumb)));
-        self.focus = true;
+        let thumb = ctx.load_texture(format!("attachment-{}", drafts.len()), pixels, egui::TextureOptions::LINEAR);
+        drafts.push((name, bytes, Some(thumb)));
+        self.focus |= chat == self.view.state.chat_id;
     }
 
     /// Thumbnails of images waiting to be sent, with a remove button and a warning when the

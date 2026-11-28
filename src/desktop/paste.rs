@@ -225,21 +225,26 @@ impl Desktop {
         self.attach_text(name, body);
     }
 
-    pub(super) fn attach_text(&mut self, name: String, body: String) {
+    pub(super) fn attach_text(&mut self, name: String, body: String) -> bool {
+        self.attach_text_to(self.view.state.chat_id, name, body)
+    }
+
+    pub(super) fn attach_text_to(&mut self, chat: u64, name: String, body: String) -> bool {
         let files = self
             .paste_drafts
             .files
-            .entry(self.view.state.chat_id)
+            .entry(chat)
             .or_default();
-        if files.len() >= pastes::MAX_FILES
-            || files.iter().map(|f| f.body.len()).sum::<usize>() + body.len() > pastes::MAX_BYTES
+        let other = files.iter().filter(|f| f.name != name);
+        if other.clone().count() >= pastes::MAX_FILES
+            || other.map(|f| f.body.len()).sum::<usize>() + body.len() > pastes::MAX_BYTES
         {
             self.notice = format!(
                 "A message supports {} attached files totaling {} MiB",
                 pastes::MAX_FILES,
                 pastes::MAX_BYTES >> 20
             );
-            return;
+            return false;
         }
         files.retain(|f| f.name != name);
         files.push(Draft {
@@ -247,7 +252,8 @@ impl Desktop {
             body,
         });
         self.notice = format!("Attached {name}. It goes with your next message.");
-        self.focus = true;
+        self.focus |= chat == self.view.state.chat_id;
+        true
     }
 
 }

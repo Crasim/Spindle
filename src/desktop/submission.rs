@@ -49,6 +49,19 @@ impl Desktop {
         }
         let thread = self.view.state.chat_id;
         let has_files = self.paste_drafts.files.contains_key(&thread);
+        let note_files = if !steer && self.image_drafts.is_empty() && !self.draft.trim_start().starts_with('/') {
+            self.note_evidence()
+        } else { Vec::new() };
+        if !note_files.is_empty() {
+            let stored = self.paste_drafts.files.get(&thread).into_iter().flatten();
+            let all = stored.chain(&note_files);
+            if all.clone().count() > crate::pastes::MAX_FILES
+                || all.map(|file| file.body.len()).sum::<usize>() > crate::pastes::MAX_BYTES
+            {
+                self.notice = "The note and attachments exceed this message's attachment limit.".into();
+                return;
+            }
+        }
         if steer && (has_files || !self.image_drafts.is_empty()) {
             self.notice = "Send attachments as a new message.".into();
             return;
@@ -69,13 +82,13 @@ impl Desktop {
                 "/send-images {}",
                 serde_json::json!({"prompt": text, "images": encoded})
             )
-        } else if !files.is_empty() {
+        } else if !files.is_empty() || !note_files.is_empty() {
             let submission = Submission {
                 thread,
                 model: self.view.state.model.clone(),
                 prompt: text.clone(),
-                names: files.iter().map(|file| file.name.clone()).collect(),
-                pastes: files.iter().map(|file| file.body.clone()).collect(),
+                names: files.iter().chain(&note_files).map(|file| file.name.clone()).collect(),
+                pastes: files.iter().chain(&note_files).map(|file| file.body.clone()).collect(),
             };
             format!(
                 "/send-pastes {}",

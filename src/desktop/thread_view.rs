@@ -306,7 +306,7 @@ pub(super) fn unread_dot(ui: &mut egui::Ui, unread: bool) {
     }
 }
 
-fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str) -> bool {
+pub(super) fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str) -> bool {
     control(ui, icon, label, egui::vec2(ui.available_width().min(188.), 30.), false).clicked()
 }
 

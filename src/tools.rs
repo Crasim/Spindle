@@ -103,6 +103,26 @@ pub enum Call {
         #[serde(default)] query: String,
         #[serde(default)] tag: String,
     },
+    #[serde(rename = "read_note")]
+    ReadNote {
+        #[serde(default)] library: crate::notebook::Library,
+        path: String,
+        #[serde(default)] offset: usize,
+    },
+    #[serde(rename = "write_note")]
+    WriteNote {
+        #[serde(default)] library: crate::notebook::Library,
+        title: String,
+        content: String,
+    },
+    #[serde(rename = "patch_note")]
+    PatchNote {
+        #[serde(default)] library: crate::notebook::Library,
+        path: String,
+        find: String,
+        replace: String,
+        hash: String,
+    },
     #[serde(rename = "read_skill")]
     ReadSkill {
         #[serde(default)]
@@ -189,6 +209,13 @@ pub enum Call {
 }
 
 impl Call {
+    pub(crate) fn note_file_library(&self) -> Option<crate::notebook::Library> {
+        match self {
+            Self::ReadNote { library, .. } | Self::WriteNote { library, .. } | Self::PatchNote { library, .. } => Some(*library),
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Call::List { .. } => "list",
@@ -217,6 +244,9 @@ impl Call {
             Call::ImageModels {} => "image_models",
             Call::ImportConversations { .. } => "import_conversations",
             Call::SearchNotes { .. } => "search_notes",
+            Call::ReadNote { .. } => "read_note",
+            Call::WriteNote { .. } => "write_note",
+            Call::PatchNote { .. } => "patch_note",
             Call::Speak { .. } => "speak",
             Call::Transcribe { .. } => "transcribe",
         }
@@ -236,7 +266,7 @@ impl Call {
             Call::Image { path, .. } => path.as_deref().unwrap_or("image.png"),
             Call::Speak { path, .. } => path.as_deref().unwrap_or("speech.wav"),
             Call::Transcribe { path } => path,
-            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } => ".",
+            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } => ".",
         }
     }
 
@@ -260,7 +290,7 @@ impl Call {
         self.runs()
             || matches!(
                 self,
-                Call::Setup {} | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
+                Call::Setup {} | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
                     | Call::BuildApk { .. }
                     | Call::HostShell { .. } | Call::DesktopControl(_)
                     | Call::Install { .. }
@@ -294,6 +324,9 @@ impl Call {
             Call::BrowserTab(operation) => operation.summary(),
             Call::ConnectorRead{service,..} => format!("Read {} account", service.label()),
             Call::SearchNotes{library,..} => format!("Search {}", library.label()),
+            Call::ReadNote { path, .. } => format!("Read note {path}"),
+            Call::WriteNote { title, .. } => format!("Create note {title}"),
+            Call::PatchNote { path, .. } => format!("Edit note {path}"),
             Call::ReadSkill { name } if name.trim().is_empty() => "List installed skills".into(),
             Call::ReadSkill { name } => format!("Read skill {}", short(name, 60)),
             Call::FindTools{source,query}=>format!("Find tools in {source} · {}",short(query,90)),
@@ -679,6 +712,17 @@ pub fn definitions() -> serde_json::Value {
         serde_json::json!({"library":{"type":"string","enum":["spindle","obsidian"]},"query":s("Text in the note title or body"),"tag":s("One exact tag, e.g. work/planning")}),
         &[],
     ));
+    let library = serde_json::json!({"type":"string","enum":["spindle","obsidian"]});
+    for definition in [
+        f("read_note", "Read one saved Markdown note after approval. Returns its current hash and a byte offset when more text remains.",
+            serde_json::json!({"library":library.clone(),"path":s("Relative Markdown note path"),"offset":{"type":"integer"}}), &["path"]),
+        f("write_note", "Create a new Markdown note with user approval. An existing note is never replaced.",
+            serde_json::json!({"library":library.clone(),"title":s("New note name"),"content":s("Markdown note body")}), &["title","content"]),
+        f("patch_note", "Review a change to one exact passage in a saved note. Use the hash from read_note. Spindle keeps the previous version.",
+            serde_json::json!({"library":library,"path":s("Relative Markdown note path"),"find":s("One exact, unique passage"),"replace":s("Replacement Markdown"),"hash":s("Current note hash")}), &["path","find","replace","hash"]),
+    ] {
+        definitions.as_array_mut().unwrap().push(definition);
+    }
     if crate::browser::SUPPORTED {
         definitions.as_array_mut().unwrap().push(f(
             "browser_tab",
@@ -1207,6 +1251,9 @@ fn normalize(value: &mut serde_json::Value) {
             "host_shell" => &["shell", "command"],
             "connector_read" => &["service", "query"],
             "search_notes" => &["library", "query", "tag"],
+            "read_note" => &["library", "path", "offset"],
+            "write_note" => &["library", "title", "content"],
+            "patch_note" => &["library", "path", "find", "replace", "hash"],
             "read_skill" => &["name"],
             "image" => &["prompt", "path", "source", "options"],
             "image_models" => &[],
@@ -1900,7 +1947,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
         }
         Call::Test { .. }
         | Call::Python { .. }
-        | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::ReadSkill{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
+        | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::ReadSkill{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
         | Call::RemoteJob { .. } | Call::HostShell { .. } | Call::DesktopControl(_)
         | Call::BuildBinary { .. }
         | Call::TestBinary { .. }

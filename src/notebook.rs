@@ -1,4 +1,4 @@
-//! Plain Markdown note libraries and the read-only search shared by desktop and tools.
+//! Markdown notes shared by the editor and the approved note tools.
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
@@ -8,6 +8,18 @@ use std::{
 };
 
 const MAX_NOTE: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Link {
+    pub library: Library,
+    pub path: PathBuf,
+}
+
+impl Link {
+    pub fn title(&self) -> String {
+        self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,9 +158,8 @@ pub fn read(root: &Path, relative: &Path) -> Result<String> {
     bounded_read(&path)
 }
 
-pub fn create(root: &Path, title: &str, text: &str) -> Result<PathBuf> {
+fn note_name(title: &str) -> Result<PathBuf> {
     let title = title.trim();
-    ensure!(text.len() <= MAX_NOTE, "This editor supports Markdown notes up to 1 MiB");
     ensure!(
         !title.is_empty()
             && title.len() <= 160
@@ -158,11 +169,16 @@ pub fn create(root: &Path, title: &str, text: &str) -> Result<PathBuf> {
             && !title.chars().any(char::is_control),
         "Enter a note name without path separators or special filename characters"
     );
-    let relative = PathBuf::from(if markdown(Path::new(title)) {
+    Ok(PathBuf::from(if markdown(Path::new(title)) {
         title.to_owned()
     } else {
         format!("{title}.md")
-    });
+    }))
+}
+
+pub fn create(root: &Path, title: &str, text: &str) -> Result<PathBuf> {
+    ensure!(text.len() <= MAX_NOTE, "This editor supports Markdown notes up to 1 MiB");
+    let relative = note_name(title)?;
     let path = resolve(root, &relative)?;
     crate::tools::write_generated(&path, text.as_bytes(), false).context("Create the note")?;
     Ok(relative)
@@ -179,7 +195,62 @@ pub fn save(root: &Path, relative: &Path, original: &str, text: &str) -> Result<
         bounded_read(&path)? == original,
         "The note changed on disk. Copy your draft before reloading the saved version."
     );
-    crate::tools::write_generated(&path, text.as_bytes(), true).context("Save the note")
+    crate::file_history::write_patch(&path, original.as_bytes(), text.as_bytes(), None)
+        .context("Save the note")?;
+    Ok(())
+}
+
+pub(crate) fn tool_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    ensure!(markdown(path) && path.as_os_str().len() <= 512 && !path.as_os_str().is_empty()
+        && path.components().all(|part| matches!(part, std::path::Component::Normal(name)
+            if !name.to_string_lossy().starts_with('.'))),
+        "Use the note's relative Markdown path from the library");
+    let resolved = resolve(root, path)?;
+    ensure!(!crate::policy::protected(&resolved), "That note location is protected");
+    Ok(resolved)
+}
+
+pub(crate) fn tool_target(root: &Path, call: &crate::tools::Call) -> Result<PathBuf> {
+    use crate::tools::Call;
+    match call {
+        Call::ReadNote { path, .. } | Call::PatchNote { path, .. } => tool_path(root, Path::new(path)),
+        Call::WriteNote { title, content, .. } => {
+            ensure!(content.len() <= MAX_NOTE, "Keep notes under 1 MiB");
+            tool_path(root, &note_name(title)?)
+        }
+        _ => anyhow::bail!("Not a note file action"),
+    }
+}
+
+pub(crate) fn run_file_tool(library: Library, call: &crate::tools::Call, approved: &Path) -> Result<String> {
+    use crate::tools::Call;
+    let root = library.root()?;
+    ensure!(tool_target(&root, call)? == approved, "The approved note location changed");
+    match call {
+        Call::ReadNote { path, offset, .. } => {
+            let text = bounded_read(approved)?;
+            ensure!(*offset <= text.len() && text.is_char_boundary(*offset), "Use a byte offset from the previous read");
+            let end = text.floor_char_boundary((*offset + 4800).min(text.len()));
+            let more = if end < text.len() { format!("\nNext byte offset: {end}") } else { String::new() };
+            Ok(format!("{path} · hash {}\n\n{}{more}", crate::tools::hash(text.as_bytes()), &text[*offset..end]))
+        }
+        Call::WriteNote { title, content, .. } => {
+            let relative = note_name(title)?;
+            crate::tools::write_generated(approved, content.as_bytes(), false).context("Create the note")?;
+            Ok(format!("Created {}", relative.display()))
+        }
+        Call::PatchNote { path, find, replace, hash, .. } => {
+            let before = bounded_read(approved)?;
+            ensure!(crate::tools::hash(before.as_bytes()) == *hash, "The note changed. Read it again before editing.");
+            ensure!(!find.is_empty() && find != replace && before.matches(find).count() == 1,
+                "Provide one exact, unique passage and its replacement");
+            let after = before.replacen(find, replace, 1);
+            ensure!(after.len() <= MAX_NOTE, "The edited note would exceed 1 MiB");
+            crate::file_history::write_patch(approved, before.as_bytes(), after.as_bytes(), None)?;
+            Ok(format!("Updated {path}. The previous version is in File History."))
+        }
+        _ => anyhow::bail!("Not a note file action"),
+    }
 }
 
 fn tag_char(ch: char) -> bool {

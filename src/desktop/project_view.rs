@@ -405,6 +405,7 @@ impl Desktop {
             return;
         };
         let chats = self.project_chats(&project.path);
+        self.project_note_section(ui, &project.path);
         let wide = ui.available_width() > 900.;
         let main_width = if wide {
             (ui.available_width() - 300.).min(720.)

@@ -77,6 +77,8 @@ impl Voice {
 
     pub fn start_recording(&mut self) -> Result<()> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        #[cfg(target_os = "android")]
+        anyhow::ensure!(crate::android::microphone_permission(), "Allow microphone access, then tap the microphone again.");
         let device = cpal::default_host()
             .default_input_device()
             .context("No microphone found")?;

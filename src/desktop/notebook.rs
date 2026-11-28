@@ -1,5 +1,5 @@
-use super::{Page, android_ime::ComposerIme, reader};
-use crate::notebook::{self, Library};
+use super::{Page, android_ime::ComposerIme, audio::Voice, reader};
+use crate::{notebook::{self, Library, Link}, widgets::{Icon, small}};
 use eframe::egui::{
     self, RichText,
     text::{CCursor, CCursorRange},
@@ -9,6 +9,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::mpsc,
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Default)]
@@ -23,6 +24,14 @@ pub(super) struct Notebook {
     vault_input: String,
     vault_status: String,
     status: String,
+    capture: Option<String>,
+    chat: bool,
+    chat_focus: bool,
+    chat_request: Option<Link>,
+    history_request: Option<PathBuf>,
+    voice: Voice,
+    next_check: Option<Instant>,
+    selection: Option<String>,
 }
 
 struct Note {
@@ -32,6 +41,7 @@ struct Note {
     text: String,
     preview: bool,
     images: HashMap<String, Option<egui::TextureHandle>>,
+    stamp: Option<(SystemTime, u64)>,
 }
 
 struct NoteCard {
@@ -39,9 +49,91 @@ struct NoteCard {
     excerpt: String,
 }
 
+#[derive(Clone, Copy, Default)]
+enum AttachmentTab { #[default] Sources, Notes, Conversations }
+
+#[derive(Default)]
+pub(super) struct AttachmentPicker {
+    tab: AttachmentTab,
+    library: Library,
+    filter: String,
+    list: HashMap<u8, Vec<PathBuf>>,
+    pending: Option<(Library, mpsc::Receiver<anyhow::Result<Vec<PathBuf>>>)>,
+    loaded: Option<Instant>,
+    error: String,
+    project: Option<PathBuf>,
+    #[cfg(target_os = "android")]
+    android_target: Option<u64>,
+}
+
+impl AttachmentPicker {
+    fn update(&mut self, ctx: &egui::Context) {
+        if let Some((library, incoming)) = &self.pending
+            && let Ok(result) = incoming.try_recv()
+        {
+            match result {
+                Ok(list) => { self.list.insert(*library as u8, list); self.error.clear(); }
+                Err(error) => {
+                    self.list.insert(*library as u8, Vec::new());
+                    self.error = if *library == Library::Spindle { String::new() } else { format!("{error:#}") };
+                }
+            }
+            self.pending = None;
+            self.loaded = Some(Instant::now());
+        }
+        if self.pending.is_none() && (!self.list.contains_key(&(self.library as u8))
+            || self.loaded.is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(10)))
+        {
+            let library = self.library;
+            let (send, incoming) = mpsc::channel();
+            self.pending = Some((library, incoming));
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(library.root().and_then(|root| notebook::list(&root)));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn rows(&self, query: &str) -> impl Iterator<Item = &PathBuf> {
+        let query = query.to_lowercase();
+        self.list.get(&(self.library as u8)).into_iter().flatten()
+            .filter(move |path| path.to_string_lossy().to_lowercase().contains(&query))
+    }
+
+    fn notes(&mut self, ui: &mut egui::Ui, ime: &mut ComposerIme, height: f32) -> Option<Link> {
+        ui.horizontal_wrapped(|ui| {
+            for library in [Library::Spindle, Library::Obsidian] {
+                if ui.selectable_label(self.library == library, library.label()).clicked() {
+                    self.library = library;
+                    self.error.clear();
+                }
+            }
+            if small(ui, Icon::Cycle, "Refresh note names") { self.loaded = None; }
+        });
+        ime.field(ui, "attachment-note-filter", &mut self.filter, Default::default(), |field| {
+            field.hint_text("Find a note").desired_width(f32::INFINITY)
+        });
+        self.update(ui.ctx());
+        if !self.error.is_empty() { ui.weak(&self.error); }
+        let mut chosen = None;
+        egui::ScrollArea::vertical().max_height(height.max(32.)).show(ui, |ui| {
+            for path in self.rows(&self.filter) {
+                if super::thread_view::menu_item(ui, Icon::Memory, &path.to_string_lossy()) {
+                    chosen = Some(Link { library: self.library, path: path.clone() });
+                }
+            }
+            if self.pending.is_some() { ui.spinner(); }
+            else if self.rows(&self.filter).next().is_none() { ui.weak("No matching notes"); }
+        });
+        chosen
+    }
+}
+
 impl Note {
     fn open(root: &Path, path: PathBuf) -> anyhow::Result<Self> {
         let text = notebook::read(root, &path)?;
+        let stamp = note_stamp(root, &path);
         Ok(Self {
             path,
             draft_title: None,
@@ -49,6 +141,7 @@ impl Note {
             text,
             preview: false,
             images: HashMap::new(),
+            stamp,
         })
     }
 
@@ -60,6 +153,7 @@ impl Note {
             text: String::new(),
             preview: false,
             images: HashMap::new(),
+            stamp: None,
         }
     }
 
@@ -80,11 +174,75 @@ impl Note {
             notebook::save(root, &self.path, &self.saved, &self.text)?;
             self.saved.clone_from(&self.text);
         }
+        self.stamp = note_stamp(root, &self.path);
         Ok(())
     }
 }
 
 impl Notebook {
+    pub(super) fn capture(&mut self, text: String) {
+        self.capture = Some(text);
+        self.chat = false;
+    }
+
+    pub(super) fn link(&self) -> Option<Link> {
+        self.note.as_ref().filter(|note| note.draft_title.is_none())
+            .map(|note| Link { library: self.library, path: note.path.clone() })
+    }
+
+    fn capture_panel(&mut self, ui: &mut egui::Ui, root: &Path) {
+        let Some(excerpt) = self.capture.as_deref() else { return };
+        let mut target = None;
+        let mut new = false;
+        let mut cancel = false;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Add selection to note");
+                cancel = crate::widgets::close_button(ui, "Cancel adding selection").clicked();
+            });
+            let preview: String = excerpt.chars().take(180).collect();
+            ui.weak(if preview.len() < excerpt.len() { format!("{preview}…") } else { preview });
+            let dirty = self.note.as_ref().is_some_and(Note::modified);
+            if ui.add_enabled(!dirty, egui::Button::new("New note")).clicked() { new = true; }
+            if self.note.is_some() && ui.button("Append to open note").clicked() {
+                if let Some(note) = &mut self.note { append(&mut note.text, excerpt); }
+                cancel = true;
+                self.focus_editor = true;
+            }
+            egui::ScrollArea::vertical().id_salt("capture-note-list").max_height(155.).show(ui, |ui| {
+                for file in &self.files {
+                    if ui.button(file.path.to_string_lossy()).clicked() { target = Some(file.path.clone()); }
+                }
+            });
+        });
+        if new {
+            let mut note = Note::draft();
+            note.text = excerpt.to_owned();
+            self.note = Some(note);
+            self.focus_editor = true;
+            self.selection = None;
+            cancel = true;
+        }
+        if let Some(path) = target {
+            if let Some(note) = &mut self.note && note.path == path {
+                append(&mut note.text, excerpt);
+                self.focus_editor = true;
+                cancel = true;
+            } else {
+                let result = Note::open(root, path).and_then(|mut note| {
+                    append(&mut note.text, excerpt);
+                    note.save(root)
+                });
+                match result {
+                    Ok(()) => { self.status = "Selection added to the saved note".into(); cancel = true; }
+                    Err(error) => self.status = format!("{error:#}"),
+                }
+            }
+        }
+        if cancel { self.capture = None; }
+        ui.add_space(8.);
+    }
+
     fn refresh(&mut self, ctx: &egui::Context) {
         self.listing = None;
         self.files.clear();
@@ -197,6 +355,7 @@ impl Notebook {
         &mut self,
         ui: &mut egui::Ui,
         ime: &mut ComposerIme,
+        speech: &crate::speech::Settings,
     ) -> Option<(String, String)> {
         if self.root.is_none() && self.library == Library::Spindle && self.status.is_empty() {
             self.refresh(ui.ctx());
@@ -217,7 +376,15 @@ impl Notebook {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let dirty = self.note.as_ref().is_some_and(Note::modified);
+        let polled = self.voice.poll(ui.ctx());
+        if let Some(error) = polled.error {
+            self.status = error;
+        }
+        let recording = self.voice.recording().is_some() || self.voice.transcribing();
+        if polled.dictated.is_some() && let Some(note) = &mut self.note {
+            note.preview = false;
+        }
+        let dirty = self.note.as_ref().is_some_and(Note::modified) || recording || polled.dictated.is_some();
         ui.horizontal_wrapped(|ui| {
             for library in [Library::Spindle, Library::Obsidian] {
                 if ui
@@ -230,13 +397,15 @@ impl Notebook {
                 {
                     self.library = library;
                     self.note = None;
+                    self.chat = false;
+                    self.selection = None;
                     self.focus_editor = false;
                     self.filter.clear();
                     self.status.clear();
                     self.refresh(ui.ctx());
                 }
             }
-            if ui.button("Refresh").clicked() {
+            if small(ui, Icon::Cycle, "Refresh notes") {
                 self.status.clear();
                 if !dirty
                     && let (Some(note), Some(root)) = (&self.note, &self.root)
@@ -262,23 +431,44 @@ impl Notebook {
             }
             return None;
         };
+        self.capture_panel(ui, &root);
+        if self.next_check.is_none_or(|at| Instant::now() >= at) {
+            self.next_check = Some(Instant::now() + Duration::from_secs(1));
+            if let Some(note) = &mut self.note
+                && note.draft_title.is_none()
+                && let Some(stamp) = note_stamp(&root, &note.path)
+                && note.stamp != Some(stamp)
+            {
+                if dirty {
+                    self.status = "The saved note changed. Your draft is still open.".into();
+                } else {
+                    match Note::open(&root, note.path.clone()) {
+                        Ok(mut fresh) => {
+                            fresh.preview = note.preview;
+                            *note = fresh;
+                            self.selection = None;
+                        }
+                        Err(error) => self.status = format!("{error:#}"),
+                    }
+                }
+            }
+        }
         let mut attachment = None;
         let mut refresh = false;
-        if self.note.is_none() && ui.button("New note").clicked() {
+        if self.note.is_none() && super::thread_view::menu_item(ui, Icon::New, "New note") {
             self.note = Some(Note::draft());
             self.focus_editor = true;
             self.status.clear();
         }
         if let Some(note) = &mut self.note {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
             let close = egui::ScrollArea::vertical()
                 .id_salt("note-editor-scroll")
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(680.));
                     let mut close = false;
                     ui.horizontal_wrapped(|ui| {
-                        close = ui
-                            .add_enabled(!dirty, egui::Button::new("All notes"))
-                            .clicked();
+                        close = ui.add_enabled_ui(!dirty, |ui| small(ui, Icon::Back, "All notes")).inner;
                         if note.draft_title.is_none() {
                             ui.label(
                                 RichText::new(
@@ -302,18 +492,15 @@ impl Notebook {
                         ui.add_space(4.);
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if ui.selectable_label(!note.preview, "Edit").clicked() {
+                        if small(ui, Icon::Rename, "Edit Markdown") {
                             note.preview = false;
                         }
-                        if ui.selectable_label(note.preview, "Preview").clicked() {
+                        if small(ui, Icon::Eye, "Preview Markdown") {
                             note.preview = true;
                         }
                         if ui
-                            .add_enabled(
-                                note.modified() || note.draft_title.is_some(),
-                                egui::Button::new("Save"),
-                            )
-                            .clicked()
+                            .add_enabled_ui(note.modified() || note.draft_title.is_some(),
+                                |ui| crate::widgets::control(ui, Icon::Check, "Save", egui::vec2(76., 30.), false).clicked()).inner
                             || ui.input_mut(|input| {
                                 input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)
                             })
@@ -327,14 +514,8 @@ impl Notebook {
                             }
                         }
                         if ui
-                            .add_enabled(
-                                note.draft_title.is_none() && !note.modified(),
-                                egui::Button::new("Attach to chat"),
-                            )
-                            .on_hover_text(
-                                "Attach this saved note to the current chat’s next message",
-                            )
-                            .clicked()
+                            .add_enabled_ui(note.draft_title.is_none() && !note.modified(),
+                                |ui| small(ui, Icon::Attach, "Attach this saved note to the current chat")).inner
                         {
                             let name = note
                                 .path
@@ -343,6 +524,42 @@ impl Notebook {
                                 .to_string_lossy()
                                 .into_owned();
                             attachment = Some((name, note.saved.clone()));
+                        }
+                        if small(ui, Icon::Import, "Export Markdown") {
+                            self.status = match export_markdown(note) {
+                                Ok(Some(path)) => format!("Exported {}", crate::projects::display_path(&path)),
+                                Ok(None) => String::new(),
+                                Err(error) => format!("Couldn't export Markdown: {error:#}"),
+                            };
+                        }
+                        if note.draft_title.is_none() && small(ui, Icon::Clock, "Note versions") {
+                            match notebook::resolve(&root, &note.path) {
+                                Ok(path) => self.history_request = Some(path),
+                                Err(error) => self.status = format!("{error:#}"),
+                            }
+                        }
+                        if small(ui, Icon::Chat, "Chat about this note") {
+                            let ready = if !self.chat && note.draft_title.is_some() { note.save(&root) } else { Ok(()) };
+                            match ready {
+                                Ok(()) => {
+                                    self.chat = !self.chat;
+                                    self.chat_focus = self.chat;
+                                    self.chat_request = self.chat.then(|| Link { library: self.library, path: note.path.clone() });
+                                    refresh = self.chat;
+                                }
+                                Err(error) => self.status = format!("{error:#}"),
+                            }
+                        }
+                        if self.voice.recording().is_some() {
+                            if small(ui, Icon::Stop, "Finish note dictation") {
+                                self.voice.stop_recording(ui.ctx(), speech.clone());
+                            }
+                            if crate::widgets::close_button(ui, "Cancel recording").clicked() { self.voice.cancel_recording(); }
+                        } else if self.voice.transcribing() {
+                            ui.spinner();
+                        } else if small(ui, Icon::Mic, "Dictate into this note") {
+                            if let Err(error) = self.voice.start_recording() { self.status = format!("{error:#}"); }
+                            note.preview = false;
                         }
                         #[cfg(any(windows, target_os = "linux"))]
                         if self.library == Library::Obsidian
@@ -354,7 +571,7 @@ impl Notebook {
                                 .map_or_else(String::new, |e| format!("{e:#}"));
                         }
                         if (note.modified() || note.draft_title.is_some())
-                            && ui.small_button("Discard edits").clicked()
+                            && !recording && small(ui, Icon::Undo, "Discard unsaved edits")
                         {
                             if note.draft_title.is_some() {
                                 close = true;
@@ -393,6 +610,9 @@ impl Notebook {
                     } else {
                         let key = ("markdown-note", self.library as u8, &note.path);
                         let id = ui.make_persistent_id(key);
+                        if let Some(text) = polled.dictated.as_deref().filter(|text| !text.is_empty()) {
+                            apply(ui, id, &mut note.text, Format::Insert(text.to_owned()));
+                        }
                         if let Some(action) = toolbar(ui) {
                             apply(ui, id, &mut note.text, action);
                         }
@@ -423,12 +643,40 @@ impl Notebook {
                         if response.changed() {
                             self.status.clear();
                         }
+                        let range = editor_selection(ui, id, &note.text);
+                        let selected: String = note.text.chars().skip(range.start).take(range.len()).collect();
+                        self.selection = (!selected.is_empty()).then(|| selected.clone());
+                        response.context_menu(|ui| {
+                            if ui.add_enabled(!selected.is_empty(), egui::Button::new("Copy")).clicked() {
+                                #[cfg(target_os = "android")]
+                                crate::android::copy_text(&selected);
+                                ui.ctx().copy_text(selected.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Select all").clicked() {
+                                let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                                state.cursor.set_char_range(Some(CCursorRange {
+                                    primary: CCursor::new(note.text.chars().count()),
+                                    secondary: CCursor::new(0),
+                                }));
+                                state.store(ui.ctx(), id);
+                                ui.memory_mut(|memory| memory.request_focus(id));
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(!selected.is_empty(), egui::Button::new("Add to Note")).clicked() {
+                                self.capture = Some(selected);
+                                self.chat = false;
+                                ui.close_menu();
+                            }
+                        });
                     }
                     false
                 })
                 .inner;
             if close {
                 self.note = None;
+                self.chat = false;
+                self.selection = None;
                 self.status.clear();
             }
         } else {
@@ -499,6 +747,7 @@ impl Notebook {
                 match Note::open(&root, path) {
                     Ok(note) => {
                         self.note = Some(note);
+                        self.selection = None;
                         self.status.clear();
                     }
                     Err(e) => self.status = format!("{e:#}"),
@@ -509,6 +758,38 @@ impl Notebook {
             self.refresh(ui.ctx());
         }
         attachment
+    }
+}
+
+fn append(text: &mut String, excerpt: &str) {
+    if !text.is_empty() && !text.ends_with("\n\n") {
+        if !text.ends_with('\n') { text.push('\n'); }
+        text.push('\n');
+    }
+    text.push_str(excerpt);
+}
+
+fn note_stamp(root: &Path, relative: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(notebook::resolve(root, relative).ok()?).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn export_markdown(note: &Note) -> anyhow::Result<Option<PathBuf>> {
+    let name = if let Some(title) = &note.draft_title {
+        let clean: String = title.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')).take(120).collect();
+        let title = if clean.trim().is_empty() { "Untitled note" } else { clean.trim() };
+        if title.to_ascii_lowercase().ends_with(".md") { title.into() } else { format!("{title}.md") }
+    } else {
+        note.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    };
+    #[cfg(target_os = "android")]
+    return crate::android::download_file(&name, note.text.as_bytes()).map(|path| Some(path.into()));
+    #[cfg(not(target_os = "android"))]
+    {
+        let Some(target) = super::download_target(&name) else { return Ok(None) };
+        if let Some(folder) = target.parent() { std::fs::create_dir_all(folder)?; }
+        crate::tools::write_generated(&target, note.text.as_bytes(), cfg!(windows))?;
+        Ok(Some(target))
     }
 }
 
@@ -609,11 +890,242 @@ fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2) -> bool {
 
 impl super::Desktop {
     pub(super) fn notes_page(&mut self, ui: &mut egui::Ui) {
-        if let Some((name, text)) = self.notebook.show(ui, &mut self.android_ime) {
+        if self.notebook.chat && ui.available_width() >= 740. {
+            ui.columns(2, |columns| {
+                self.note_editor(&mut columns[0]);
+                self.note_chat(&mut columns[1]);
+            });
+        } else if self.notebook.chat {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(!self.notebook.chat_focus, "Note").clicked() { self.notebook.chat_focus = false; }
+                if ui.selectable_label(self.notebook.chat_focus, "Chat").clicked() { self.notebook.chat_focus = true; }
+                if crate::widgets::close_button(ui, "Close note chat").clicked() { self.notebook.chat = false; }
+            });
+            if self.notebook.chat && self.notebook.chat_focus { self.note_chat(ui); } else { self.note_editor(ui); }
+        } else {
+            self.note_editor(ui);
+        }
+    }
+
+    fn note_editor(&mut self, ui: &mut egui::Ui) {
+        let settings = self.speech_settings();
+        if let Some((name, text)) = self.notebook.show(ui, &mut self.android_ime, &settings) {
             self.attach_text(name, text);
             self.page = Page::Chat;
         }
+        if let Some(note) = self.notebook.chat_request.take() {
+            self.send(format!("/note-chat {}", serde_json::to_string(&note).expect("Serializable note link")));
+        }
+        if let Some(path) = self.notebook.history_request.take() {
+            self.open_file_history(path);
+        }
     }
+
+    fn note_chat(&mut self, ui: &mut egui::Ui) {
+        let Some(note) = self.notebook.link() else { return };
+        ui.horizontal_wrapped(|ui| {
+            crate::widgets::symbol(ui, Icon::Chat, crate::widgets::accent());
+            ui.label(RichText::new(note.title()).strong()).on_hover_text("Prompts here include the open note and any selected passage.");
+            if crate::widgets::close_button(ui, "Close note chat").clicked() { self.notebook.chat = false; }
+        });
+        if !self.notebook.chat { return; }
+        if self.view.state.thread.note.as_ref() != Some(&note) {
+            if ui.button("Open note chat").clicked() {
+                self.send(format!("/note-chat {}", serde_json::to_string(&note).expect("Serializable note link")));
+            }
+            return;
+        }
+        ui.separator();
+        egui::TopBottomPanel::bottom("note-chat-composer").frame(egui::Frame::NONE).show_inside(ui, |ui| {
+            self.composer_contents(ui);
+        });
+        self.conversation(ui);
+    }
+
+    pub(super) fn note_evidence(&self) -> Vec<super::paste::Draft> {
+        let note = self.notebook.note.as_ref();
+        if self.page != Page::Notes || !self.notebook.chat
+            || self.view.state.thread.note.as_ref() != self.notebook.link().as_ref()
+        {
+            return Vec::new();
+        }
+        let Some(note) = note else { return Vec::new() };
+        let mut files = vec![super::paste::Draft { name: "Open-note.md".into(), body: note.text.clone() }];
+        if let Some(text) = &self.notebook.selection {
+            files.push(super::paste::Draft { name: "Selected-passage.md".into(), body: text.clone() });
+        }
+        files
+    }
+
+    fn attach_saved_note(&mut self, note: &Link) -> bool {
+        match note.library.root().and_then(|root| notebook::read(&root, &note.path)) {
+            Ok(text) => {
+                let name = note.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.attach_text(name, text)
+            }
+            Err(error) => { self.notice = format!("Couldn't attach note: {error:#}"); false }
+        }
+    }
+
+    pub(super) fn note_mentions(&mut self, ui: &mut egui::Ui) {
+        let Some((start, query)) = mention_tail(&self.draft) else { return };
+        self.attachment_picker.update(ui.ctx());
+        let choices = self.attachment_picker.rows(query).take(5).cloned().collect::<Vec<_>>();
+        if choices.is_empty() { return; }
+        let mut picked = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Attach note");
+            for path in choices {
+                let note = Link { library: self.attachment_picker.library, path };
+                if ui.small_button(note.title()).on_hover_text(note.path.to_string_lossy()).clicked() {
+                    picked = Some(note);
+                }
+            }
+        });
+        if let Some(note) = picked && self.attach_saved_note(&note) {
+            let title = note.title();
+            let reference = if title.chars().any(char::is_whitespace) { format!("#[{title}] ") } else { format!("#{title} ") };
+            self.draft.replace_range(start.., &reference);
+            self.focus = true;
+        }
+    }
+
+    pub(super) fn attachment_menu(&mut self, ui: &mut egui::Ui) {
+        use super::settings::ComposerMenu;
+        let menu = ComposerMenu::Attachments;
+        let button = crate::widgets::small_control(ui, Icon::Attach, "Attach files, notes, or a conversation", ComposerMenu::current(ui.ctx()) == Some(menu));
+        if button.clicked() { self.attachment_picker.tab = AttachmentTab::Sources; self.attachment_picker.filter.clear(); }
+        let mut files = false;
+        let mut note = None;
+        let mut chat = None;
+        menu.show(ui, &button, 400., |ui, height| {
+            match self.attachment_picker.tab {
+                AttachmentTab::Sources => {
+                    files = super::thread_view::menu_item(ui, Icon::Folder, "Files");
+                    if super::thread_view::menu_item(ui, Icon::Memory, "Notes") { self.attachment_picker.tab = AttachmentTab::Notes; }
+                    if super::thread_view::menu_item(ui, Icon::Chat, "Another conversation") { self.attachment_picker.tab = AttachmentTab::Conversations; }
+                }
+                AttachmentTab::Notes => note = self.attachment_picker.notes(ui, &mut self.android_ime, height - 70.),
+                AttachmentTab::Conversations => {
+                    self.android_ime.field(ui, "attach-chat-filter", &mut self.attachment_picker.filter, Default::default(),
+                        |field| field.hint_text("Find a conversation").desired_width(f32::INFINITY));
+                    let filter = self.attachment_picker.filter.to_lowercase();
+                    egui::ScrollArea::vertical().max_height((height - 36.).max(32.)).show(ui, |ui| {
+                        for (&id, conversation) in self.view.state.chats.iter().rev() {
+                            if conversation.history.is_empty() { continue; }
+                            let title = conversation.thread.label(&conversation.history);
+                            if title.to_lowercase().contains(&filter) && super::thread_view::menu_item(ui, Icon::Chat, title) { chat = Some(id); }
+                        }
+                    });
+                }
+            }
+        });
+        if files || note.is_some() || chat.is_some() { ComposerMenu::dismiss(ui.ctx()); }
+        if files {
+            #[cfg(windows)]
+            if let Some(paths) = rfd::FileDialog::new().set_directory(&self.root).pick_files() {
+                for path in paths {
+                    if super::image_file(&path) { self.attach_image_file(ui.ctx(), &path); }
+                    else { self.attach_file(&path); }
+                }
+            }
+            #[cfg(target_os = "android")]
+            if self.attachment_picker.android_target.is_none() {
+                match crate::android::choose_attachment_file() {
+                    Ok(()) => self.attachment_picker.android_target = Some(self.view.state.chat_id),
+                    Err(error) => self.notice = format!("Couldn't open the Android file picker: {error}"),
+                }
+            }
+            #[cfg(not(any(windows, target_os = "android")))]
+            self.compose("/add ");
+        }
+        if let Some(note) = note { self.attach_saved_note(&note); }
+        if let Some(id) = chat && let Some((thread, history)) = self.view.state.thread_data(id) {
+            let title = thread.label(history);
+            let mut text = format!("# {title}\n");
+            for (index, message) in history.iter().enumerate() {
+                if thread.tool_results.contains(&index) { continue; }
+                let speaker = if message.role == "user" { "You" } else { "Assistant" };
+                text.push_str(&format!("\n## {speaker}\n\n{}\n", message.content));
+                if text.len() >= crate::pastes::MAX_BYTES {
+                    self.notice = "This conversation is too large to attach. Select a passage to share.".into();
+                    return;
+                }
+            }
+            self.attach_text(format!("Conversation-{id}.md"), text);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn poll_attachment_file(&mut self, ctx: &egui::Context) {
+        let Some(chosen) = crate::android::take_attachment_file() else { return };
+        let target = self.attachment_picker.android_target.take();
+        match chosen {
+            Ok(Some((path, name))) => {
+                if let Some(chat) = target.filter(|chat| self.view.state.thread_data(*chat).is_some()) {
+                    if super::image_file(&path) {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => self.add_image_to(ctx, chat, name, bytes),
+                            Err(error) => self.notice = format!("Couldn't read the image: {error}"),
+                        }
+                    } else if crate::speech::is_audio(&name) {
+                        let speech = self.speech_settings();
+                        self.notice = self.voice.attach(speech, chat, &path)
+                            .map_or_else(|error| format!("Couldn't attach {name}: {error:#}"), |_| format!("Transcribing {name}…"));
+                    } else {
+                        match crate::pastes::file_text(&path) {
+                            Ok(text) => { self.attach_text_to(chat, name, text); }
+                            Err(error) => self.notice = format!("Couldn't attach {name}: {error:#}"),
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(error) => self.notice = error,
+            Ok(None) => {}
+        }
+    }
+
+    pub(super) fn project_note_section(&mut self, ui: &mut egui::Ui, project: &Path) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Notes");
+            if small(ui, Icon::Attach, "Attach a saved note to this project") {
+                self.attachment_picker.project = (self.attachment_picker.project.as_deref() != Some(project)).then(|| project.to_owned());
+                self.attachment_picker.filter.clear();
+            }
+        });
+        if self.attachment_picker.project.as_deref() == Some(project)
+            && let Some(note) = self.attachment_picker.notes(ui, &mut self.android_ime, 160.)
+        {
+            self.attachment_picker.project = None;
+            self.send(format!("/project-note attach {}", serde_json::json!([project, note])));
+        }
+        let mut remove = None;
+        if let Some(notes) = self.view.state.project_notes.get(project) {
+            for note in notes {
+                ui.horizontal_wrapped(|ui| {
+                    if super::thread_view::menu_item(ui, Icon::Memory, &note.path) {
+                        self.reader.open_output(note.path.clone(), note.text.clone());
+                    }
+                    if crate::widgets::close_button(ui, "Detach note from project").clicked() {
+                        remove = Some(note.path.clone());
+                    }
+                });
+            }
+        }
+        if let Some(name) = remove { self.send(format!("/project-note remove {}", serde_json::json!([project, name]))); }
+    }
+}
+
+fn mention_tail(draft: &str) -> Option<(usize, &str)> {
+    let start = draft.rfind('#')?;
+    let query = &draft[start + 1..];
+    if draft[..start].chars().next_back().is_some_and(|c| !c.is_whitespace())
+        || query.len() > 90 || query.ends_with(char::is_whitespace) || query.contains('\n')
+    {
+        return None;
+    }
+    Some((start, query.strip_prefix('[').unwrap_or(query).trim_end_matches(']')))
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -706,6 +1218,7 @@ enum Format {
     Wrap(&'static str, &'static str, &'static str),
     Table,
     Tag,
+    Insert(String),
     #[cfg(windows)]
     ImageFile(String),
 }
@@ -758,17 +1271,7 @@ fn toolbar(ui: &mut egui::Ui) -> Option<Format> {
 
 fn apply(ui: &egui::Ui, id: egui::Id, text: &mut String, action: Format) {
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-    let selection = state
-        .cursor
-        .char_range()
-        .map(|range| {
-            range.primary.index.min(range.secondary.index)
-                ..range.primary.index.max(range.secondary.index)
-        })
-        .unwrap_or_else(|| {
-            let end = text.chars().count();
-            end..end
-        });
+    let selection = selection_range(&state, text);
     let selected = format_text(text, selection, action);
     state.cursor.set_char_range(Some(CCursorRange {
         primary: CCursor::new(selected.end),
@@ -778,12 +1281,34 @@ fn apply(ui: &egui::Ui, id: egui::Id, text: &mut String, action: Format) {
     ui.memory_mut(|memory| memory.request_focus(id));
 }
 
+fn editor_selection(ui: &egui::Ui, id: egui::Id, text: &str) -> Range<usize> {
+    selection_range(&egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default(), text)
+}
+
+fn selection_range(state: &egui::text_edit::TextEditState, text: &str) -> Range<usize> {
+    state
+        .cursor
+        .char_range()
+        .map(|range| {
+            range.primary.index.min(range.secondary.index)
+                ..range.primary.index.max(range.secondary.index)
+        })
+        .unwrap_or_else(|| {
+            let end = text.chars().count();
+            end..end
+        })
+}
+
 fn format_text(text: &mut String, selection: Range<usize>, action: Format) -> Range<usize> {
     let byte = |n| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
     let mut start = byte(selection.start);
     let end = byte(selection.end);
     let previous = &text[start..end];
     let (replacement, selection) = match action {
+        Format::Insert(text) => {
+            let end = text.chars().count();
+            (text, end..end)
+        }
         Format::Heading(prefix) => {
             start = text[..start].rfind('\n').map_or(0, |i| i + 1);
             let before = &text[start..end];
@@ -850,6 +1375,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn note_references_match_the_end_of_the_composer() {
+        assert_eq!(mention_tail("Use #Launch"), Some((4, "Launch")));
+        assert_eq!(mention_tail("Use #[Project plan]"), Some((4, "Project plan")));
+        assert_eq!(mention_tail("https://example.com/#launch"), None);
+        assert_eq!(mention_tail("Use #Launch "), None);
+    }
+
+    #[test]
     fn new_note_opens_the_toolbar_before_it_needs_a_title() {
         let root = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
@@ -870,7 +1403,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        notebook.show(ui, &mut ime);
+                        notebook.show(ui, &mut ime, &Default::default());
                     });
                 },
             )

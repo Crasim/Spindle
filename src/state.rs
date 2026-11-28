@@ -289,6 +289,9 @@ pub struct BrowserRead {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    /// Explicitly attached snapshots used in chats for the matching project.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_notes: BTreeMap<PathBuf, Vec<Attachment>>,
     #[serde(default, skip_serializing_if = "crate::bobbins::Registry::is_empty")]
     pub bobbins: crate::bobbins::Registry,
     #[serde(default, skip_serializing_if = "crate::sync::placement::Placement::is_empty")]
@@ -740,6 +743,9 @@ pub struct PromptVersion {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
+    /// The note this local writing conversation was opened from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<crate::notebook::Link>,
     /// Local source and shared prefix of an explicitly forked chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<(u64, usize)>,

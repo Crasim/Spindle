@@ -46,17 +46,27 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
     static native void nativeBackgroundState(boolean visible, boolean active);
     private native void nativeOpenReply(long chat);
     private static final int PICK_CONVERSATION = 7693;
+    private static final int PICK_ATTACHMENT = 7694;
     private final AtomicReference<String> conversationFile = new AtomicReference<>();
+    private final AtomicReference<String> attachmentFile = new AtomicReference<>();
 
     public void chooseConversationFile() {
+        chooseDocument(PICK_CONVERSATION, conversationFile);
+    }
+
+    public void chooseAttachmentFile() {
+        chooseDocument(PICK_ATTACHMENT, attachmentFile);
+    }
+
+    private void chooseDocument(int request, AtomicReference<String> output) {
         runOnUiThread(() -> {
             android.content.Intent picker = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
                     .addCategory(android.content.Intent.CATEGORY_OPENABLE)
                     .setType("*/*");
             try {
-                startActivityForResult(picker, PICK_CONVERSATION);
+                startActivityForResult(picker, request);
             } catch (android.content.ActivityNotFoundException error) {
-                conversationFile.set("error:Android could not open the file picker.");
+                output.set("error:Android could not open the file picker.");
             }
         });
     }
@@ -65,36 +75,70 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
         return conversationFile.getAndSet(null);
     }
 
+    public String takeAttachmentFile() {
+        return attachmentFile.getAndSet(null);
+    }
+
+    public boolean microphonePermission() {
+        String permission = android.Manifest.permission.RECORD_AUDIO;
+        if (checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) return true;
+        runOnUiThread(() -> requestPermissions(new String[] {permission}, 7695));
+        return false;
+    }
+
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PICK_CONVERSATION || result != RESULT_OK || data == null || data.getData() == null) return;
+        boolean attachment = request == PICK_ATTACHMENT;
+        if (!attachment && request != PICK_CONVERSATION) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            if (attachment) attachmentFile.set("cancel");
+            return;
+        }
+        AtomicReference<String> destination = attachment ? attachmentFile : conversationFile;
         android.net.Uri uri = data.getData();
         new Thread(() -> {
             java.io.File copy = null;
             try {
-                copy = java.io.File.createTempFile("chat-import-", ".tmp", getFilesDir());
+                String title = attachment ? documentName(uri) : "";
+                int dot = title.lastIndexOf('.');
+                String suffix = dot >= 0 && title.substring(dot).matches("[.][a-zA-Z0-9]{1,12}") ? title.substring(dot) : ".tmp";
+                String prefix = attachment ? "chat-attach-" : "chat-import-";
+                copy = java.io.File.createTempFile(prefix, suffix, getFilesDir());
                 try (java.io.InputStream input = getContentResolver().openInputStream(uri);
                      java.io.OutputStream output = new java.io.FileOutputStream(copy)) {
                     if (input == null) throw new IOException("Unreadable document");
                     byte[] buffer = new byte[32 * 1024];
                     long size = 0;
                     int count;
+                    long limit = (attachment ? 16L : 64L) * 1024 * 1024;
                     while ((count = input.read(buffer)) != -1) {
                         size += count;
-                        if (size > 64L * 1024 * 1024) throw new IOException("Document exceeds 64 MB");
+                        if (size > limit) throw new IOException("Document exceeds the size limit");
                         output.write(buffer, 0, count);
                     }
                 }
-                String previous = conversationFile.getAndSet("file:" + copy.getName());
+                String previous = destination.getAndSet("file:" + copy.getName() + (attachment ? "\n" + title : ""));
                 if (previous != null && previous.startsWith("file:")) {
-                    new java.io.File(getFilesDir(), previous.substring(5)).delete();
+                    String stored = previous.substring(5).split("\n", 2)[0];
+                    if (stored.startsWith(prefix)) new java.io.File(getFilesDir(), stored).delete();
                 }
             } catch (IOException | SecurityException error) {
                 if (copy != null) copy.delete();
-                conversationFile.compareAndSet(null, "error:Could not read the selected file (maximum 64 MB).");
+                destination.set("error:Could not read the selected file (maximum " + (attachment ? "16" : "64") + " MB).");
             }
         }, "spindle-conversation-import").start();
+    }
+
+    private String documentName(android.net.Uri uri) {
+        String column = android.provider.OpenableColumns.DISPLAY_NAME;
+        try (android.database.Cursor cursor = getContentResolver().query(uri, new String[] {column}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String label = cursor.getString(0);
+                if (label != null && !label.isEmpty()) return label.replaceAll("[\\p{Cntrl}]", "_");
+            }
+        }
+        return "Attachment.txt";
     }
 
     @Override
@@ -454,8 +498,14 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
     }
 
     public String downloadFile(String name, byte[] bytes) throws Exception {
-        if (!name.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}[.](apk|exe|elf)")) {
-            throw new IllegalArgumentException("Invalid executable download name");
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        boolean markdown = lower.endsWith(".md");
+        boolean text = markdown || lower.endsWith(".diff");
+        boolean safeTextName = text && name.length() <= 160 && !name.startsWith(".")
+                && name.indexOf('/') < 0 && name.indexOf('\\') < 0
+                && name.chars().noneMatch(Character::isISOControl);
+        if (!safeTextName && !name.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}[.](apk|exe|elf)")) {
+            throw new IllegalArgumentException("Invalid download name");
         }
         if (android.os.Build.VERSION.SDK_INT < 29) {
             java.io.File folder = getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS);
@@ -467,14 +517,16 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
         android.content.ContentResolver resolver = getContentResolver();
         android.content.ContentValues values = new android.content.ContentValues();
         values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
-        values.put(android.provider.MediaStore.Downloads.MIME_TYPE, name.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/octet-stream");
+        String mime = name.endsWith(".apk") ? "application/vnd.android.package-archive"
+                : markdown ? "text/markdown" : text ? "text/plain" : "application/octet-stream";
+        values.put(android.provider.MediaStore.Downloads.MIME_TYPE, mime);
         values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
         values.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
         android.net.Uri uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-        if (uri == null) throw new java.io.IOException("Could not create the APK download");
+        if (uri == null) throw new java.io.IOException("Could not create the download");
         try {
             try (java.io.OutputStream output = resolver.openOutputStream(uri)) {
-                if (output == null) throw new java.io.IOException("Could not open the APK download");
+                if (output == null) throw new java.io.IOException("Could not open the download");
                 output.write(bytes);
             }
             values.clear();

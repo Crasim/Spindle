@@ -65,10 +65,11 @@ pub(super) enum ComposerMenu {
     Thinking,
     PlanUsage,
     Budget,
+    Attachments,
 }
 
 impl ComposerMenu {
-    const ALL: [Self; 4] = [Self::Models, Self::Thinking, Self::PlanUsage, Self::Budget];
+    const ALL: [Self; 5] = [Self::Models, Self::Thinking, Self::PlanUsage, Self::Budget, Self::Attachments];
 
     fn id(self) -> egui::Id {
         egui::Id::new(("composer-menu", self))
@@ -80,6 +81,7 @@ impl ComposerMenu {
             Self::Thinking => "Thinking",
             Self::PlanUsage => "Plan usage",
             Self::Budget => "API budget",
+            Self::Attachments => "Attach to message",
         }
     }
 
@@ -96,7 +98,7 @@ impl ComposerMenu {
         }
     }
 
-    fn show(self, ui: &egui::Ui, button: &egui::Response, width: f32, contents: impl FnOnce(&mut egui::Ui, f32)) {
+    pub(super) fn show(self, ui: &egui::Ui, button: &egui::Response, width: f32, contents: impl FnOnce(&mut egui::Ui, f32)) {
         if button.clicked() {
             ui.memory_mut(|mem| mem.toggle_popup(self.id()));
         }

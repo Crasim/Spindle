@@ -107,6 +107,30 @@ mod android {
         java(|env, activity| env.call_method(activity, "chooseConversationFile", "()V", &[]).map(|_| ()))
     }
 
+    pub fn microphone_permission() -> bool {
+        java(|env, activity| env.call_method(activity, "microphonePermission", "()Z", &[])?.z())
+            .unwrap_or(false)
+    }
+
+    pub fn choose_attachment_file() -> jni::errors::Result<()> {
+        java(|env, activity| env.call_method(activity, "chooseAttachmentFile", "()V", &[]).map(|_| ()))
+    }
+
+    pub fn take_attachment_file() -> Option<Result<Option<(std::path::PathBuf, String)>, String>> {
+        let value = java(|env, activity| {
+            let value = env.call_method(activity, "takeAttachmentFile", "()Ljava/lang/String;", &[])?.l()?;
+            if value.is_null() { return Ok(String::new()); }
+            Ok(String::from(env.get_string(&value.into())?))
+        }).ok()?;
+        if value.is_empty() { return None; }
+        if value == "cancel" { return Some(Ok(None)); }
+        if let Some(error) = value.strip_prefix("error:") { return Some(Err(error.to_owned())); }
+        let loaded = value.strip_prefix("file:").and_then(|info| info.split_once('\n'))
+            .filter(|(file, _)| file.starts_with("chat-attach-") && !file.contains(['/', '\\']))
+            .and_then(|(file, title)| Some((APP.get()?.internal_data_path()?.join(file), title.to_owned())));
+        Some(loaded.map(Some).ok_or_else(|| "Android returned an invalid attachment".into()))
+    }
+
     pub fn take_conversation_file() -> Option<Result<String, String>> {
         let value = java(|env, activity| {
             let value = env.call_method(activity, "takeConversationFile", "()Ljava/lang/String;", &[])?.l()?;

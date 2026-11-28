@@ -12,7 +12,11 @@ pub(super) struct Selection {
     range: Option<(Endpoint, Endpoint)>,
     dragging: bool,
     touch: bool,
+    action: Option<Action>,
 }
+
+#[derive(Clone, Copy)]
+enum Action { Copy, Note }
 
 struct Span {
     key: (usize, usize, usize),
@@ -141,7 +145,7 @@ impl Selection {
 
     pub(super) fn copy_rows(&self, ui: &Ui, copy_button: Option<&Response>) -> Option<std::ops::RangeInclusive<usize>> {
         let (a, b) = self.range?;
-        let copy = copy_button.is_some_and(|r| r.clicked())
+        let copy = self.action.is_some() || copy_button.is_some_and(|r| r.clicked())
             || (!ui.ctx().wants_keyboard_input() && ui.input(|i| i.events.contains(&egui::Event::Copy)));
         copy.then(|| a.label.0.min(b.label.0)..=a.label.0.max(b.label.0))
     }
@@ -150,7 +154,11 @@ impl Selection {
         self.touch && !self.dragging && self.range.is_some_and(|(a, b)| a != b)
     }
 
-    pub(super) fn update(&mut self, ui: &mut Ui, frame: ChatText, copy_button: Option<Response>) {
+    pub(super) fn capture(&mut self) {
+        self.action = Some(Action::Note);
+    }
+
+    pub(super) fn update(&mut self, ui: &mut Ui, frame: ChatText, copy_button: Option<Response>) -> Option<String> {
         let spans = frame.spans.unwrap_or_default();
         let (pos, pressed, down, released, touch) = ui.input(|i| {
             (
@@ -161,12 +169,13 @@ impl Selection {
                 i.any_touches(),
             )
         });
+        let menu_open = spans.iter().any(|span| span.response.context_menu_opened());
         let on_copy = copy_button.as_ref().is_some_and(|r| r.contains_pointer());
-        if (pressed && !on_copy) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if (pressed && !on_copy && !menu_open && self.action.is_none()) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             *self = Self::default();
         }
         if let Some(pos) = pos {
-            if let Some(span) = spans.iter().find(|s| s.response.contains_pointer()) {
+            if !menu_open && let Some(span) = spans.iter().find(|s| s.response.contains_pointer()) {
                 let word = span.response.double_clicked() || span.response.long_touched();
                 if word || (pressed && !touch) {
                     let at = span.endpoint(pos);
@@ -239,21 +248,38 @@ impl Selection {
         if !down {
             self.dragging = false;
         }
-        let Some((mut a, mut b)) = self.range else {
-            return;
-        };
-        if !ui.ctx().wants_keyboard_input()
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
-        {
-            a = Endpoint { label: (0, 0, 0), character: 0 };
-            // Offscreen messages need no layout until the user actually copies them.
-            b = Endpoint { label: (usize::MAX, 0, 0), character: 0 };
-            self.range = Some((a, b));
+        let action = self.action.take();
+        let mut all = self.range.is_some() && !ui.ctx().wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A));
+        let selected = self.range.is_some_and(|(a, b)| a != b);
+        if let Some(span) = spans.iter().find(|s| s.response.secondary_clicked() || s.response.context_menu_opened()) {
+            span.response.context_menu(|ui| {
+                if ui.add_enabled(selected, egui::Button::new("Copy")).clicked() {
+                    self.action = Some(Action::Copy);
+                    ui.close_menu();
+                }
+                if ui.button("Select all").clicked() {
+                    all = true;
+                    ui.close_menu();
+                }
+                if ui.add_enabled(selected, egui::Button::new("Add to Note")).clicked() {
+                    self.capture();
+                    ui.close_menu();
+                }
+            });
+            if self.action.is_some() { ui.ctx().request_repaint(); }
         }
+        if all {
+            self.range = Some((
+                Endpoint { label: (0, 0, 0), character: 0 },
+                Endpoint { label: (usize::MAX, 0, 0), character: 0 },
+            ));
+        }
+        let (mut a, mut b) = self.range?;
         if a > b {
             std::mem::swap(&mut a, &mut b);
         }
-        let copy = copy_button.is_some_and(|r| r.clicked())
+        let copy = action.is_some() || copy_button.is_some_and(|r| r.clicked())
             || (!ui.ctx().wants_keyboard_input()
                 && ui.input(|i| i.events.contains(&egui::Event::Copy)));
         let mut text = String::new();
@@ -299,10 +325,14 @@ impl Selection {
             }
         }
         if copy && !text.is_empty() {
+            if matches!(action, Some(Action::Note)) {
+                return Some(text);
+            }
             #[cfg(target_os = "android")]
             crate::android::copy_text(&text);
             ui.ctx().copy_text(text);
         }
+        None
     }
 }
 
@@ -328,6 +358,55 @@ mod tests {
             pos,
             force: None,
         }
+    }
+
+    #[test]
+    fn right_click_sends_the_selected_text_to_notes() {
+        let ctx = egui::Context::default();
+        let key = (0, 0, 0);
+        let mut selection = Selection {
+            range: Some((
+                Endpoint { label: key, character: 2 },
+                Endpoint { label: key, character: 10 },
+            )),
+            ..Default::default()
+        };
+        let mut captured = None;
+        let mut at = Pos2::ZERO;
+        let mut frame = |events| {
+            let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut text = ChatText::collecting();
+                    let response = text.label(ui, "A selected passage", false);
+                    at = response.rect.center();
+                    captured = selection.update(ui, text, None);
+                });
+            });
+            (output, at, captured.clone())
+        };
+        fn label(shape: &egui::Shape, word: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == word => Some(text.pos + text.galley.size() * 0.5),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| label(shape, word)),
+                _ => None,
+            }
+        }
+        let (_, at, _) = frame(vec![]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerMoved(at), Event::PointerButton {
+                pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        let (menu, _, _) = frame(vec![]);
+        let find = |title| menu.shapes.iter().find_map(|shape| label(&shape.shape, title)).unwrap();
+        find("Copy");
+        find("Select all");
+        let add = find("Add to Note");
+        for pressed in [true, false] {
+            frame(vec![Event::PointerMoved(add), button(add, pressed)]);
+        }
+        let (_, _, text) = frame(vec![]);
+        assert_eq!(text.as_deref(), Some("selected"));
     }
 
     #[test]
