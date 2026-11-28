@@ -783,14 +783,19 @@ impl TranscriptRows {
         let end = (start + TRANSCRIPT_BLOCK).min(state.history.len());
         for index in start..end {
             let message = &state.history[index];
-            let body = message.content.trim();
-            self.repeated[index] = message.role == "assistant" && body.len() > 60
+            // Bound the work on rows with large tool output or attached text.
+            let content = &message.content;
+            self.repeated[index] = message.role == "assistant" && (61..=16_384).contains(&content.len())
                 && state.history[start.saturating_sub(TRANSCRIPT_BLOCK)..index].iter()
-                    .any(|m| m.role == "assistant" && m.content.trim() == body);
+                    .any(|m| m.role == "assistant" && m.content.len() == content.len()
+                        && m.content.trim() == content.trim());
             let width = if message.role == "user" { width * 0.85 } else { width };
             let columns = ((width - 28.) / (font * 0.54)).max(8.) as usize;
+            let mut prefix = content.len().min(16_384);
+            while !content.is_char_boundary(prefix) { prefix -= 1; }
             let lines = if self.repeated[index] { 1 } else {
-                message.content.lines().map(|line| 1 + line.len() / columns).sum::<usize>().max(1)
+                (content[..prefix].lines().map(|line| 1 + line.len() / columns).sum::<usize>()
+                    + (content.len() - prefix) / columns).max(1)
             };
             self.estimates[index] = 48. + lines as f32 * (font + 4.);
         }

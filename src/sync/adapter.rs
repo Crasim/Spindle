@@ -1858,6 +1858,9 @@ pub fn make_main(state: &mut State, chat: u64, branch: &str) -> Result<()> {
     sync.seen.remove(&format!("chat:{gid}"));
     // Show it now; the next sync publishes the choice.
     if let Some((history, thread)) = chat_mut(state, chat) {
+        if thread.summary.as_ref().is_some_and(|summary| summary.covered > b.fork) {
+            thread.summary = None;
+        }
         *history = b.messages.clone().into();
         thread.turns.retain(|i, _| *i < b.fork);
         thread.tool_results.retain(|i| *i < b.fork);
