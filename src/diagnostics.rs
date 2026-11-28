@@ -543,7 +543,7 @@ mod tests {
         ];
         let mut state = State {
             chat_id: 7,
-            history: history.clone(),
+            history: history.clone().into(),
             thread: ThreadInfo {
                 title: "Internal project name".into(),
                 ..Default::default()
@@ -560,7 +560,7 @@ mod tests {
                 id,
                 Conversation {
                     thread,
-                    history: if id <= 2 { history.clone() } else { vec![] },
+                    history: if id <= 2 { history.clone().into() } else { Default::default() },
                     ..Default::default()
                 },
             );

@@ -662,7 +662,7 @@ fn me(sync: &SyncState) -> String {
 fn chat_mut(
     state: &mut State,
     id: u64,
-) -> Option<(&mut Vec<Message>, &mut crate::state::ThreadInfo)> {
+) -> Option<(&mut crate::state::History, &mut crate::state::ThreadInfo)> {
     if id == state.chat_id {
         Some((&mut state.history, &mut state.thread))
     } else {
@@ -1652,7 +1652,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             || ((project.is_some() || v.get("project").is_some_and(Value::is_null)) && project != thread.project)
             || (thread.archived && v["archived"].as_bool() == Some(false));
         let messages = to_messages(&view.main);
-        let messages_changed = *history != messages;
+        let messages_changed = history.as_slice() != messages.as_slice();
         if messages_changed {
             let mut turns = BTreeMap::new();
             let mut results = BTreeSet::new();
@@ -1667,7 +1667,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             for (&index, turn) in thread.turns.range(..shared).filter(|(_, turn)| !turn.permissions.is_empty()) {
                 crate::state::PermissionEvent::merge(&mut turns.entry(index).or_default().permissions, turn.permissions.iter().cloned());
             }
-            *history = messages;
+            *history = messages.into();
             thread.turns = turns;
             thread.tool_results = results;
         } else {
@@ -1858,7 +1858,7 @@ pub fn make_main(state: &mut State, chat: u64, branch: &str) -> Result<()> {
     sync.seen.remove(&format!("chat:{gid}"));
     // Show it now; the next sync publishes the choice.
     if let Some((history, thread)) = chat_mut(state, chat) {
-        *history = b.messages.clone();
+        *history = b.messages.clone().into();
         thread.turns.retain(|i, _| *i < b.fork);
         thread.tool_results.retain(|i| *i < b.fork);
         thread.prompt_versions.retain(|i, _| *i < b.fork);

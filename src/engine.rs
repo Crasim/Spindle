@@ -606,7 +606,7 @@ impl Engine {
                 let shared: crate::projects::Snapshot = serde_json::from_str(args)?;
                 shared.validate()?;
                 self.state.switch_chat(None)?;
-                self.state.history = shared.messages;
+                self.state.history = shared.messages.into();
                 self.state.thread.title = shared.title.clone();
                 Ok(format!("Opened a private copy of {}", shared.title))
             }
@@ -6100,7 +6100,7 @@ mod tests {
             Message::new("user", "Let's settle the orchard rollout."),
             Message::new("assistant", &format!("{} Orchard rollout code is MARIGOLD-27.", "é ".repeat(280))),
             Message::new("user", "Orchard rollout synthetic tool data TOOL-ONLY"),
-        ];
+        ].into();
         e.state.chats.insert(3, source.clone());
         source.thread.project = Some(tmp.path().join("Elsewhere").join("Orchard"));
         source.history[1].content = "Orchard rollout code is OUTSIDE-PROJECT".into();
@@ -6574,7 +6574,7 @@ mod tests {
         state.history = vec![
             Message::new("user", "Build the Android Snake APK"),
             Message::new("assistant", "An earlier sandbox setup failed."),
-        ];
+        ].into();
         let prompt = chat_instructions(&state, state.chat_id, "Try again", false, true, false);
         for tool in ["list", "read", "create", "patch", "build_apk"] {
             assert!(prompt.contains(&format!(r#""name":"{tool}""#)));
@@ -6612,7 +6612,7 @@ mod tests {
         assert!(messages[0].content.contains(definition));
         e.command("Try again", false).unwrap();
         let task = e.state.queue.pop_back().unwrap();
-        e.state.history = vec![Message::new("user", "Build the Android app")];
+        e.state.history = vec![Message::new("user", "Build the Android app")].into();
         let (_, messages) = request(&e.state, &task).unwrap();
         assert!(messages[0].content.contains(definition));
     }
@@ -7777,7 +7777,7 @@ mod tests {
             Message::new("assistant", "one"),
             Message::new("user", "second"),
             Message::new("assistant", "two"),
-        ];
+        ].into();
         e.state.thread.turns.insert(3, Turn::default());
         assert!(e.command("/undo", true).is_err());
         e.command("/undo", false).unwrap();
@@ -8152,7 +8152,7 @@ mod tests {
         e.state.history = vec![
             Message::new("user", "make a plan"),
             Message::new("assistant", "proposed steps"),
-        ];
+        ].into();
         e.command("/council", false).unwrap();
         let (_, first) = request(&e.state, &e.state.queue[0]).unwrap();
         assert!(first[0].content.contains("read-only"));
@@ -8771,13 +8771,10 @@ impl Engine {
                 crate::sync::live::notice_changes(&mut self.state, active.is_some());
             }
             // Display the saved chat immediately and coalesce sync requests while browsing chats.
-            let defer_open_sync = self.state.space.as_ref().is_some_and(|s| {
-                s.wanted == Some(crate::sync::adapter::Want::Open)
-                    && tokio::time::Instant::now() < sync_after_open
-            });
+            let browsing_chats = !background && tokio::time::Instant::now() < sync_after_open;
             if may_work && !background
                 && self.jobs.running.is_none()
-                && !defer_open_sync
+                && !browsing_chats
                 && let Some(why) = crate::sync::live::due(&self.state)
                 && (active.is_none() || why != crate::sync::adapter::Want::Now)
             {
@@ -9028,7 +9025,11 @@ impl Engine {
                     }
                 }
             }
-            if let Some(store) = &self.store {
+            // A rapid series of opens only changes local navigation and unread state.
+            // Send the view immediately and coalesce those session writes.
+            if let Some(store) = &self.store
+                && (!browsing_chats || active.is_some() || job.is_some())
+            {
                 store.save(&self.state)?;
             }
             #[cfg(target_os = "android")]
@@ -9140,7 +9141,7 @@ impl Engine {
                     }
                 }
                 _=tokio::time::sleep_until(next_sync.into()),if may_work && syncing=>{}
-                _=tokio::time::sleep_until(sync_after_open),if may_work && !background && defer_open_sync=>{}
+                _=tokio::time::sleep_until(sync_after_open),if browsing_chats=>{}
                 _=tokio::time::sleep(automation::next_tick(&self.state,time)),if may_work && active.is_none() && !background=>{}
                 line = input.recv() => {
                     let Some(input) = line else {break};
@@ -9228,6 +9229,8 @@ impl Engine {
                         let message = self.command(line,active.is_some())?;
                         if cmd.eq_ignore_ascii_case("/open") {
                             sync_after_open = tokio::time::Instant::now() + std::time::Duration::from_millis(350);
+                        } else {
+                            sync_after_open = tokio::time::Instant::now();
                         }
                         if cmd.eq_ignore_ascii_case("/sync") {
                             next_sync_devices = std::time::Instant::now();

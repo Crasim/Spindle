@@ -29,7 +29,7 @@ mod tests {
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "First"),
             crate::ollama::Message::new("assistant", "Reply"),
-        ];
+        ].into();
         let other_id = egui::Id::new("other-editor");
         let mut other_text = String::new();
         let mut frame = |app: &mut Desktop, events: Vec<egui::Event>| {

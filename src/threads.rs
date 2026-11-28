@@ -641,7 +641,7 @@ mod tests {
         c.history = vec![
             Message::new("user", "question"),
             Message::new("assistant", "answer"),
-        ];
+        ].into();
         let t = Transfer {
             conversation: c,
             provider: None,

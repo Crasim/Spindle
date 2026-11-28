@@ -523,6 +523,9 @@ struct TranscriptRows {
     geometry: Option<(f32, f32, f32, bool, bool, Color)>,
     heights: Vec<Option<f32>>,
     estimates: Vec<f32>,
+    prepared_pages: std::collections::BTreeSet<usize>,
+    prefetch_page: Option<usize>,
+    prefetch_after: f64,
     /// Height of each complete block of ordinary rows, excluding blocks with transcript controls.
     block_heights: Vec<Option<f32>>,
     repeated: Vec<bool>,
@@ -641,14 +644,19 @@ impl TranscriptRows {
             self.file_images.clear();
             self.file_metadata = None;
         }
-        let common = before.history.iter().zip(&after.history).take_while(|(a, b)| a == b).count();
+        let common = if before.history.shares_messages(&after.history) {
+            before.history.len()
+        } else {
+            before.history.iter().zip(&after.history).take_while(|(a, b)| a == b).count()
+        };
         self.sent_images.retain_before(common, after.queue.front().map(|task| task.id));
         for name in after.thread.turns.range(common..).flat_map(|(_, turn)| &turn.files) {
             self.file_sizes.remove(name);
             self.file_images.remove(name);
         }
         if common != before.history.len() || common != after.history.len() {
-            self.repeated.clear();
+            self.repeated.truncate(common);
+            self.prepared_pages.retain(|page| (*page + 1) * TRANSCRIPT_BLOCK <= common);
             self.groups.clear();
             self.block_heights.clear();
         }
@@ -686,7 +694,11 @@ impl TranscriptRows {
 
     fn begin(&mut self, ui: &egui::Ui, state: &crate::state::State) {
         if self.chat != Some(state.chat_id) {
-            *self = Self { chat: Some(state.chat_id), ..Self::default() };
+            *self = Self {
+                chat: Some(state.chat_id),
+                prefetch_after: ui.input(|input| input.time) + 0.15,
+                ..Self::default()
+            };
         }
         let geometry = (ui.available_width(), ui.ctx().pixels_per_point(),
             egui::TextStyle::Body.resolve(ui.style()).size, state.preferences.nerd_stats,
@@ -695,6 +707,7 @@ impl TranscriptRows {
             self.geometry = Some(geometry);
             self.heights.clear();
             self.estimates.clear();
+            self.prepared_pages.clear();
             self.block_heights.clear();
             self.markdown.clear();
         }
@@ -725,25 +738,29 @@ impl TranscriptRows {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.repeated.len() != state.history.len() {
-            let mut seen = std::collections::HashSet::new();
-            self.repeated = state.history.iter().map(|message| {
-                let body = message.content.trim();
-                message.role == "assistant" && body.len() > 60 && !seen.insert(body)
-            }).collect();
-        }
+        self.repeated.resize(state.history.len(), false);
         if self.groups.len() != state.history.len() {
             self.groups = step_groups(state);
         }
-        // Give offscreen messages enough space to scroll to before their Markdown is laid out.
+        // Older rows get cheap placeholders until the viewport approaches their page.
         let (width, _, font, ..) = geometry;
-        for (index, message) in state.history.iter().enumerate().skip(self.estimates.len()) {
+        for message in state.history.iter().skip(self.estimates.len()) {
             let width = if message.role == "user" { width * 0.85 } else { width };
             let columns = ((width - 28.) / (font * 0.54)).max(8.) as usize;
-            let lines = if self.repeated[index] { 1 } else {
-                message.content.lines().map(|line| 1 + line.len() / columns).sum::<usize>().max(1)
-            };
-            self.estimates.push(48. + lines as f32 * (font + 4.));
+            self.estimates.push(48. + (1 + message.content.len() / columns) as f32 * (font + 4.));
+        }
+        if let Some(last) = state.history.len().checked_sub(1) {
+            let newest = last / TRANSCRIPT_BLOCK;
+            self.prepare_page(state, newest, width, font);
+            let next = self.prefetch_page.or_else(|| newest.checked_sub(1));
+            if let Some(page) = next.filter(|page| !self.prepared_pages.contains(page)) {
+                let delay = self.prefetch_after - ui.input(|input| input.time);
+                if delay > 0. {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay));
+                } else {
+                    self.prepare_page(state, page, width, font);
+                }
+            }
         }
         // The final row may have a Continue goal button. Keep it on the individual row path.
         let blocks = state.history.len().saturating_sub(1) / TRANSCRIPT_BLOCK;
@@ -757,6 +774,39 @@ impl TranscriptRows {
                     && !state.thread.turns.get(&i).is_some_and(|turn| turn.fallback_from.is_some()));
                 plain.then(|| rows.map(|i| self.heights[i].unwrap_or(self.estimates[i]).round_ui()).sum())
             }).collect();
+        }
+    }
+
+    fn prepare_page(&mut self, state: &crate::state::State, page: usize, width: f32, font: f32) {
+        if !self.prepared_pages.insert(page) { return; }
+        let start = page * TRANSCRIPT_BLOCK;
+        let end = (start + TRANSCRIPT_BLOCK).min(state.history.len());
+        for index in start..end {
+            let message = &state.history[index];
+            let body = message.content.trim();
+            self.repeated[index] = message.role == "assistant" && body.len() > 60
+                && state.history[start.saturating_sub(TRANSCRIPT_BLOCK)..index].iter()
+                    .any(|m| m.role == "assistant" && m.content.trim() == body);
+            let width = if message.role == "user" { width * 0.85 } else { width };
+            let columns = ((width - 28.) / (font * 0.54)).max(8.) as usize;
+            let lines = if self.repeated[index] { 1 } else {
+                message.content.lines().map(|line| 1 + line.len() / columns).sum::<usize>().max(1)
+            };
+            self.estimates[index] = 48. + lines as f32 * (font + 4.);
+        }
+        self.block_heights.clear();
+    }
+
+    fn prefetch_near(&mut self, ui: &egui::Ui, first: usize) {
+        let visible = first / TRANSCRIPT_BLOCK;
+        let next = if !self.prepared_pages.contains(&visible) {
+            Some(visible)
+        } else {
+            visible.checked_sub(1).filter(|page| !self.prepared_pages.contains(page))
+        };
+        if let Some(next) = next {
+            self.prefetch_page = Some(next);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
@@ -2182,6 +2232,7 @@ impl Desktop {
                 let copy_rows = self.chat_selection.copy_rows(ui, copy_selection.as_ref());
                 let mut missing_sizes = std::collections::BTreeSet::new();
                 let mut visible_row = None;
+                let mut first_visible_row = None;
                 let editing_row = self.message_editors.editing_row(state.chat_id);
                 let mut note=None;
                 let mut undo_at=None;
@@ -2276,7 +2327,10 @@ impl Desktop {
                     if cache_row && folded_header_top.is_none() && !copy_row && TranscriptRows::skip(ui,
                         self.transcript.heights[index].unwrap_or(self.transcript.estimates[index])) { continue; }
                     let top = ui.cursor().top();
-                    if !copy_row && ui.clip_rect().y_range().contains(top) { visible_row = Some(index); }
+                    if !copy_row && ui.clip_rect().y_range().contains(top) {
+                        visible_row = Some(index);
+                        first_visible_row.get_or_insert(index);
+                    }
                     if user && let Some(update)=state.thread.plan_notes.get(&index) {
                         ui.push_id(("plan-note",index),|ui| if let Some(a)=notes::user_plan_note(ui,update) {note=Some(a);});
                     }
@@ -2477,6 +2531,9 @@ impl Desktop {
                 }
                 if let Some(index) = visible_row && self.transcript.markdown.len() > 96 {
                     self.transcript.markdown.retain(|row, _| row.abs_diff(index) <= 48);
+                }
+                if let Some(first) = first_visible_row {
+                    self.transcript.prefetch_near(ui, first);
                 }
                 self.transcript.read_file_sizes(ui, &self.root, state, missing_sizes);
                 if let Some(update)=state.thread.plan_notes.get(&state.history.len()) {
@@ -4221,7 +4278,7 @@ mod transcript_tests {
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "Create a file."),
             crate::ollama::Message::new("assistant", "Checking the folder."),
-        ];
+        ].into();
         app.view.state.thread.turns.insert(1, crate::state::Turn {
             tool: Some(crate::state::ToolNote {
                 summary: "Tool call".into(),
@@ -4344,7 +4401,7 @@ mod transcript_tests {
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "Resume work"),
             crate::ollama::Message::new("assistant", "Work resumed."),
-        ];
+        ].into();
         app.view.state.thread.turns.insert(1, crate::state::Turn {
             model: "fallback-model".into(),
             model_selection: Some(crate::state::ModelChange {
@@ -4427,7 +4484,9 @@ mod transcript_tests {
     fn long_chats_open_without_laying_out_the_whole_transcript_at_phone_width() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, mut app) = fixture(dir.path(), 500);
-        for frame in 0..4 { draw_at_width(&ctx, &mut app, frame, vec![], 360.); }
+        draw_at_width(&ctx, &mut app, 0, vec![], 360.);
+        assert_eq!(app.transcript.prepared_pages.iter().copied().collect::<Vec<_>>(), [7]);
+        for frame in 1..4 { draw_at_width(&ctx, &mut app, frame, vec![], 360.); }
         let first = draw_at_width(&ctx, &mut app, 4, vec![], 360.);
         assert!(visible_text(&first, "Message 499").is_some());
         assert!(app.transcript.heights.iter().flatten().count() < 40);
@@ -4446,6 +4505,8 @@ mod transcript_tests {
         let returned = draw_at_width(&ctx, &mut app, 10, vec![], 360.);
         assert!(visible_text(&returned, "Message 499").is_some());
         assert!(app.transcript.heights.iter().flatten().count() < 40);
+        draw_at_width(&ctx, &mut app, 11, vec![], 360.);
+        assert!(app.transcript.prepared_pages.contains(&6));
     }
 
     #[test]

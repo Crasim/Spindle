@@ -494,7 +494,7 @@ fn conversation(title: Option<&str>, history: Vec<Message>) -> Option<Conversati
     history.iter().find(|m| m.role == "user")?;
     let title = conversation_title(title, title_from_history(&history));
     let mut chat = Conversation {
-        history,
+        history: history.into(),
         ..Default::default()
     };
     chat.thread.title = title;
@@ -740,7 +740,7 @@ mod tests {
             assert_eq!(chats.len(), 1);
             assert_eq!(chats[0].thread.title, "Hello");
             assert_eq!(
-                chats[0].history,
+                chats[0].history.as_slice(),
                 [
                     Message::new("user", "Hello"),
                     Message::new("assistant", "Hi there"),

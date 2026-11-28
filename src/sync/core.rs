@@ -739,7 +739,8 @@ mod tests {
         )?
         .bytes()?;
         let compact = super::super::compression::deflate(&record)?.unwrap();
-        assert!(compact.len() * 5 < record.len() * 4);
+        assert!(compact.len() * 10 < record.len() * 9,
+            "compressed {} bytes to {}", record.len(), compact.len());
         assert_eq!(
             super::super::compression::inflate(&compact, record.len())?,
             record

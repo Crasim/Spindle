@@ -6,7 +6,57 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+/// The engine and the read-only view share a transcript until a writer edits it.
+/// Its saved representation is the same array used by earlier sessions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct History(Arc<Vec<Message>>);
+
+impl History {
+    pub(crate) fn shares_messages(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for History {
+    type Target = Vec<Message>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for History {
+    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+}
+
+impl From<Vec<Message>> for History {
+    fn from(messages: Vec<Message>) -> Self { Self(Arc::new(messages)) }
+}
+
+impl FromIterator<Message> for History {
+    fn from_iter<T: IntoIterator<Item = Message>>(messages: T) -> Self {
+        messages.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl IntoIterator for History {
+    type Item = Message;
+    type IntoIter = std::vec::IntoIter<Message>;
+    fn into_iter(self) -> Self::IntoIter { Arc::unwrap_or_clone(self.0).into_iter() }
+}
+
+impl<'a> IntoIterator for &'a History {
+    type Item = &'a Message;
+    type IntoIter = std::slice::Iter<'a, Message>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl<'a> IntoIterator for &'a mut History {
+    type Item = &'a mut Message;
+    type IntoIter = std::slice::IterMut<'a, Message>;
+    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Worker {
@@ -329,7 +379,7 @@ pub struct State {
     #[serde(default)]
     pub chat_id: u64,
     pub model: String,
-    pub history: Vec<Message>,
+    pub history: History,
     pub queue: VecDeque<Task>,
     pub held: bool,
     pub serial: u64,
@@ -673,7 +723,7 @@ impl Default for Preferences {
 pub struct Conversation {
     #[serde(default)]
     pub thread: ThreadInfo,
-    pub history: Vec<Message>,
+    pub history: History,
     pub goal: String,
     pub plan: Option<(u64, String)>,
 }

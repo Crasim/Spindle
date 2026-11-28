@@ -7,7 +7,7 @@ pub(super) fn deflate(plain: &[u8]) -> Result<Option<Vec<u8>>> {
     if plain.len() < 512 {
         return Ok(None);
     }
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(3));
     encoder.write_all(plain)?;
     let compressed = encoder.finish()?;
     Ok((compressed.len() + 32 < plain.len()).then_some(compressed))

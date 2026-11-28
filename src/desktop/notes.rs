@@ -2076,7 +2076,7 @@ mod tests {
                 "Tool result c1 · Read src/a.py\nsrc/a.py · lines 1-2 of 2 · hash abc\n    1  def f(x):",
             ),
             crate::ollama::Message::new("assistant", ""),
-        ];
+        ].into();
         state.thread.tool_results.insert(2);
         state.thread.turns.insert(
             1,
@@ -2172,7 +2172,7 @@ mod tests {
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "Make a docx"),
             crate::ollama::Message::new("assistant", ""),
-        ];
+        ].into();
         app.view.state.requests.push(crate::state::Pending {
             remote:None,
             chat_read_only: false,
@@ -2695,7 +2695,7 @@ mod tests {
             }],
         );
         app.view.state.space = Some(sync);
-        app.view.state.history = vec![crate::ollama::Message::new("user", "hi")];
+        app.view.state.history = vec![crate::ollama::Message::new("user", "hi")].into();
         let labels = run(&mut app, &ctx, vec![]);
         for text in [
             "Add a device",
@@ -2747,7 +2747,7 @@ mod tests {
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "Why is the sky blue?"),
             crate::ollama::Message::new("assistant", "Sunlight scatters off the air."),
-        ];
+        ].into();
         app.page = Page::Chat;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
@@ -2808,7 +2808,7 @@ mod tests {
         app.view.state.history = vec![
             crate::ollama::Message::new("user", "Make it"),
             crate::ollama::Message::new("assistant", "Done.\n\nSaved file: why.docx"),
-        ];
+        ].into();
         app.view.state.thread.turns.insert(
             1,
             crate::state::Turn {
@@ -2849,7 +2849,7 @@ mod tests {
         state.history = vec![
             crate::ollama::Message::new("user", "Plan the move"),
             crate::ollama::Message::new("assistant", "Done."),
-        ];
+        ].into();
         crate::memory::save(state, "Prefers short answers", None, 0);
         state.thread.steps = vec![Step {
             text: "Port templates".into(),

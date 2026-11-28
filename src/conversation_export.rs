@@ -152,7 +152,7 @@ mod tests {
             Message::new("user", "Find the entry"),
             Message::new("assistant", "I'll read it."),
             Message::new("user", "Tool result: line 13"),
-        ];
+        ].into();
         state.thread.tool_results.insert(2);
         state.thread.turns.insert(
             1,
