@@ -98,6 +98,24 @@ pub struct View {
     pub branches: Vec<Branch>,
 }
 
+// Permission events can arrive in a revision that only changes the notes.
+// Keep them when a peer sends an older copy of the same text.
+fn include_permissions(info: &mut serde_json::Value, earlier: &serde_json::Value) {
+    let Some(previous) = earlier.get("permissions").and_then(serde_json::Value::as_array) else { return; };
+    if info.is_null() {
+        *info = earlier.clone();
+        return;
+    }
+    let Some(info) = info.as_object_mut() else { return; };
+    let log = info.entry("permissions").or_insert_with(|| serde_json::Value::Array(vec![]));
+    let Some(log) = log.as_array_mut() else { return; };
+    if log == previous { return; }
+    for event in previous {
+        if !log.contains(event) { log.push(event.clone()); }
+    }
+    log.sort_by_key(|event| event["time"].as_i64().unwrap_or_default());
+}
+
 /// Build the branch view from every revision of a chat.
 ///
 /// `origin` is the device the conversation started on. `main` is the tip of a branch the
@@ -131,17 +149,22 @@ pub fn view(
             let Ok(t) = serde_json::from_value::<Turn>(t.clone()) else {
                 continue;
             };
-            let place = Placed {
+            let mut place = Placed {
                 device: e.device.clone(),
                 clock: e.clock.clone(),
                 turn: t.clone(),
             };
             match turns.get_mut(&t.h) {
-                Some(old) if old.clock > e.clock => *old = place,
+                Some(old) if old.clock > e.clock => {
+                    include_permissions(&mut place.turn.info, &old.turn.info);
+                    *old = place;
+                }
                 Some(old) => {
                     // Keep the first place, but take newer notes (a reply's info can grow).
                     if !t.info.is_null() {
-                        old.turn.info = t.info;
+                        let mut info = t.info;
+                        include_permissions(&mut info, &old.turn.info);
+                        old.turn.info = info;
                     }
                 }
                 None => {

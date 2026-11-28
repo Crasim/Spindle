@@ -782,6 +782,8 @@ impl Engine {
                 let p = &mut self.state.requests[at];
                 p.approved = true;
                 p.reason = reason;
+                let (chat, row, event) = (p.chat, p.permission_row, p.permission_event(PermissionDecision::Approved(level)));
+                record_permission(&mut self.state, chat, row, event);
                 self.dispatch_ready(busy)?;
                 Ok("Approved".into())
             }
@@ -798,6 +800,7 @@ impl Engine {
                     .context("No such request is waiting")?;
                 let p = self.state.requests.remove(at);
                 let summary = p.call.call.summary();
+                record_permission(&mut self.state, p.chat, p.permission_row, p.permission_event(PermissionDecision::Denied));
                 journal(
                     &mut self.state,
                     crate::state::ActionRecord {
@@ -834,13 +837,18 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 let before = self.state.grants.len();
                 self.state.grants.retain(|g| g.id != id);
                 ensure!(self.state.grants.len() < before, "No permission #{id}");
+                let mut revoked = vec![];
                 for request in &mut self.state.requests {
                     if matches!(request.risk, crate::policy::Risk::Browser | crate::policy::Risk::SandboxBuild)
                         && (request.reason == format!("Allowed by permission #{id}")
                         || request.reason.ends_with(&format!("(permission #{id})"))) {
+                        revoked.push((request.chat, request.permission_row, request.permission_event(PermissionDecision::Revoked)));
                         request.approved = false;
                         request.reason.clear();
                     }
+                }
+                for (chat, row, event) in revoked {
+                    record_permission(&mut self.state, chat, row, event);
                 }
                 Ok("Permission revoked".into())
             }
@@ -3449,6 +3457,34 @@ fn thread_of(state: &mut State, chat: u64) -> Option<&mut crate::state::ThreadIn
     }
 }
 
+fn permission_row(state: &State, chat: u64) -> Option<usize> {
+    let (thread, history) = state.thread_data(chat)?;
+    let (index, message) = history.iter().enumerate().next_back()?;
+    (message.role == "assistant" && thread.turns.contains_key(&index)).then_some(index)
+}
+
+fn record_permission(state: &mut State, chat: u64, row: Option<usize>, event: PermissionEvent) {
+    // Requests saved by an older build can still use the current tool reply.
+    let revisiting = row.is_some() && matches!(event.decision,
+        PermissionDecision::Approved(_) | PermissionDecision::Denied | PermissionDecision::Revoked);
+    let Some(index) = row.or_else(|| permission_row(state, chat)) else { return; };
+    if let Some(turn) = thread_of(state, chat).and_then(|thread| thread.turns.get_mut(&index))
+        && (!revisiting || turn.permissions.iter().any(|old| old.request == event.request && old.tool == event.tool))
+    {
+        turn.permissions.push(event);
+    }
+}
+
+fn sandbox_requirement(state: &State) -> SandboxRequirement {
+    if crate::runtime::installed().is_none() {
+        SandboxRequirement::RuntimeMissing
+    } else if state.sandbox.as_ref().is_some_and(|report| !report.ready) {
+        SandboxRequirement::CheckFailed
+    } else {
+        SandboxRequirement::CheckRequired
+    }
+}
+
 /// A script the model ran to make something: keep it out of the reply's file cards. Asking
 /// for a script to keep (and not running it) still gives a card.
 pub(crate) fn ran_script(state: &mut State, chat: u64, file: &str) {
@@ -3663,6 +3699,7 @@ fn route_resolved_call(
     }
     // Code asked to run before the sandbox is ready becomes a request to set it up.
     let mut env = env;
+    let mut sandbox_prerequisite = None;
     let destination = crate::sync::remote::selected_target(state, chat, &env.call);
     if destination.is_none() && cfg!(target_os = "android")
         && (env.call.runs() || matches!(env.call, crate::tools::Call::Setup {} | crate::tools::Call::Install { .. }))
@@ -3682,8 +3719,21 @@ fn route_resolved_call(
         && !crate::execution::ready(state)
         && !state.sandbox.as_ref().is_some_and(|report| !report.ready && crate::runtime::installed().is_some())
     {
+        sandbox_prerequisite = Some(SandboxPrerequisite {
+            requested_tool: env.call.name().into(),
+            requirement: sandbox_requirement(state),
+        });
         env.call = crate::tools::Call::Setup {};
     }
+    if destination.is_none() && sandbox_prerequisite.is_none()
+        && matches!(env.call, crate::tools::Call::Setup {}) && !crate::execution::ready(state)
+    {
+        sandbox_prerequisite = Some(SandboxPrerequisite {
+            requested_tool: env.call.name().into(),
+            requirement: sandbox_requirement(state),
+        });
+    }
+    let row = permission_row(state, chat);
     let summary = env.call.summary();
     if let Some((thread, history)) = state.thread_data(chat)
         && history.iter().enumerate().rev()
@@ -3691,6 +3741,10 @@ fn route_resolved_call(
             .filter_map(|(index, _)| thread.turns.get(&index)?.tool.as_ref())
             .any(|note| note.status == "Denied by you" && note.summary == summary)
     {
+        record_permission(state, chat, row, PermissionEvent {
+            time: automation::now(), request: None, tool: env.call.name().into(),
+            decision: PermissionDecision::AlreadyDenied, sandbox_prerequisite,
+        });
         set_tool_note(state, chat, summary, "Already denied by you");
         continue_tool_result(
             state, chat, model, steps, chat_read_only,
@@ -3773,8 +3827,8 @@ fn route_resolved_call(
             preview = text;
             (crate::policy::Risk::Native, target)
         })
-    } else if let Some(device) = destination {
-        crate::sync::remote::snapshot_call(state, &tools_root, chat, &device, &env.call)
+    } else if let Some(device) = &destination {
+        crate::sync::remote::snapshot_call(state, &tools_root, chat, device, &env.call)
             .map(|(request, description)| {
                 remote = Some(request);
                 preview = description;
@@ -3927,6 +3981,16 @@ fn route_resolved_call(
         Ok(r) => r,
         Err(e) => {
             let detail = format!("{e:#}");
+            if destination.is_none() && !sandboxed && env.call.runs() {
+                let prerequisite = SandboxPrerequisite {
+                    requested_tool: env.call.name().into(),
+                    requirement: sandbox_requirement(state),
+                };
+                record_permission(state, chat, row, PermissionEvent {
+                    time: automation::now(), request: None, tool: env.call.name().into(),
+                    decision: PermissionDecision::Blocked, sandbox_prerequisite: Some(prerequisite),
+                });
+            }
             crate::diagnostics::log(state, chat, model, env.call.name(), crate::diagnostics::Reason::classify(&detail), false);
             let status = if detail.contains("Settings ›") {
                 format!("Blocked · {detail}")
@@ -3996,6 +4060,8 @@ Error: {detail}",
         trust,
         steps,
         created: crate::automation::now(),
+        permission_row: row,
+        sandbox_prerequisite,
         approved: false,
         reason: String::new(),
         preview,
@@ -4012,6 +4078,16 @@ Error: {detail}",
     );
     match decision {
         crate::policy::Decision::Allow(grant) => {
+            if let Some(grant) = grant
+                && let Some(saved) = state.grants.iter().find(|saved| saved.id == grant)
+            {
+                let scope = match saved.holder {
+                    crate::policy::Holder::Conversation(_) => crate::policy::Level::Conversation,
+                    crate::policy::Holder::Project(_) => crate::policy::Level::Project,
+                    crate::policy::Holder::Always => crate::policy::Level::Always,
+                };
+                record_permission(state, chat, row, pending.permission_event(PermissionDecision::UsedGrant { scope, grant }));
+            }
             pending.approved = true;
             pending.reason = match grant {
                 Some(g) => format!("Allowed by permission #{g}"),
@@ -4025,10 +4101,12 @@ Error: {detail}",
             state.requests.push(pending);
         }
         crate::policy::Decision::Ask => {
+            record_permission(state, chat, row, pending.permission_event(PermissionDecision::Requested));
             set_tool_note(state, chat, summary, "Waiting for your approval");
             state.requests.push(pending);
         }
         crate::policy::Decision::Deny(reason) => {
+            record_permission(state, chat, row, pending.permission_event(PermissionDecision::Blocked));
             journal(
                 state,
                 crate::state::ActionRecord {
@@ -6141,11 +6219,28 @@ mod tests {
         finish_turn(&mut e.state, run.into(), Turn::default(), Some(root.path())).unwrap();
         let pending = &e.state.requests[0];
         assert!(matches!(pending.call.call, crate::tools::Call::Setup {}));
+        let request = pending.id;
+        let row = pending.permission_row.unwrap();
         e.command(&format!("/deny {}", pending.id), false).unwrap();
+        let decisions = &e.state.thread.turns[&row].permissions;
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].decision, PermissionDecision::Requested);
+        assert_eq!(decisions[1].decision, PermissionDecision::Denied);
+        assert_eq!(decisions[1].request, Some(request));
+        assert_eq!(decisions[0].sandbox_prerequisite.as_ref().unwrap().requested_tool, "python");
         let test = r#"{"name":"test","args":{}}"#;
         finish_turn(&mut e.state, test.into(), Turn::default(), Some(root.path())).unwrap();
         assert!(e.state.requests.is_empty());
         assert!(e.state.queue[0].text.contains("already denied"));
+        e.state.actions.clear();
+        let archive = crate::conversation_export::archive(&e.state, e.state.chat_id, None).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&archive).unwrap();
+        let exported = &value["chats"][0]["thread"]["turns"][row.to_string()]["permissions"];
+        assert_eq!(exported[1]["decision"], "denied");
+        assert_eq!(exported[1]["tool"], "setup");
+        assert_eq!(exported[1]["sandbox_prerequisite"]["requested_tool"], "python");
+        assert!(e.state.thread.turns.values().flat_map(|turn| &turn.permissions)
+            .any(|event| event.decision == PermissionDecision::AlreadyDenied));
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -7363,6 +7458,8 @@ mod tests {
             trust: Trust::Standard,
             steps: 0,
             created: 0,
+            permission_row: None,
+            sandbox_prerequisite: None,
             approved: false,
             reason: String::new(),
             preview: String::new(),
@@ -7510,12 +7607,16 @@ mod tests {
             e.state.actions.last().unwrap().decision,
             "Allow for this conversation (permission #1)"
         );
+        assert!(e.state.thread.turns.values().flat_map(|turn| &turn.permissions)
+            .any(|event| event.decision == PermissionDecision::Approved(crate::policy::Level::Conversation)));
         assert!(e.state.actions.last().unwrap().ok);
         // The grant covers the next change in this conversation, by this model.
         let create =
             r#"{"v":1,"id":"c3","tool":"create","args":{"path":"notes.md","content":"done\n"}}"#;
         finish(&mut e.state, tool(create)).unwrap();
         e.dispatch_ready(false).unwrap();
+        assert!(e.state.thread.turns.values().flat_map(|turn| &turn.permissions)
+            .any(|event| matches!(event.decision, PermissionDecision::UsedGrant { grant: 1, .. })));
         assert!(plans.join("notes.md").exists());
         assert!(e.state.requests.is_empty());
         // A smaller model doesn't inherit it.

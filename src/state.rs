@@ -105,6 +105,10 @@ pub struct Pending {
     pub trust: crate::policy::Trust,
     pub steps: u32,
     pub created: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_row: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_prerequisite: Option<SandboxPrerequisite>,
     #[serde(default)]
     pub approved: bool,
     /// How it was allowed, for the log.
@@ -113,6 +117,63 @@ pub struct Pending {
     /// What the action would change, when the call itself doesn't show it (applying changes).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub preview: String,
+}
+
+/// A historical decision. These records never grant access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Requested,
+    Approved(crate::policy::Level),
+    UsedGrant { scope: crate::policy::Level, grant: u64 },
+    Denied,
+    Blocked,
+    AlreadyDenied,
+    Revoked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxRequirement {
+    RuntimeMissing,
+    CheckRequired,
+    CheckFailed,
+}
+
+impl SandboxRequirement {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RuntimeMissing => "Spindle's Python runtime was missing",
+            Self::CheckRequired => "The sandbox needed a passing check",
+            Self::CheckFailed => "The last sandbox check failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPrerequisite {
+    pub requested_tool: String,
+    pub requirement: SandboxRequirement,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionEvent {
+    pub time: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<u64>,
+    pub tool: String,
+    pub decision: PermissionDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_prerequisite: Option<SandboxPrerequisite>,
+}
+
+impl PermissionEvent {
+    pub(crate) fn merge(log: &mut Vec<Self>, events: impl IntoIterator<Item = Self>) {
+        for event in events {
+            if !log.contains(&event) { log.push(event); }
+        }
+        log.sort_by_key(|event| event.time);
+    }
 }
 
 impl Pending {
@@ -127,6 +188,16 @@ impl Pending {
 
     pub(crate) fn confirmed_change(&self) -> bool {
         self.risk == crate::policy::Risk::Destructive && self.approved && self.reason == "Allowed once by you"
+    }
+
+    pub(crate) fn permission_event(&self, decision: PermissionDecision) -> PermissionEvent {
+        PermissionEvent {
+            time: crate::automation::now(),
+            request: Some(self.id),
+            tool: self.call.call.name().into(),
+            decision,
+            sandbox_prerequisite: self.sandbox_prerequisite.clone(),
+        }
     }
 }
 
@@ -714,6 +785,9 @@ pub struct Turn {
     /// The tool this reply called, with what happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolNote>,
+    /// Kept with the reply so exports and synced copies carry the permission history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<PermissionEvent>,
     /// How this reply changed the conversation's plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<crate::plan::Update>,

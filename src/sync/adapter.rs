@@ -1454,6 +1454,9 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             "main": view.main.iter().map(|t| &t.turn.h).collect::<Vec<_>>(),
             "branches": view.branches.iter().map(|b| (b.new_from, b.turns.iter()
                 .map(|t| &t.turn.h).collect::<Vec<_>>())).collect::<Vec<_>>(),
+            "permissions": view.main.iter().chain(view.branches.iter().flat_map(|branch| &branch.turns))
+                .filter_map(|t| t.turn.info.get("permissions").map(|entries| (&t.turn.h, entries)))
+                .collect::<Vec<_>>(),
             "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
@@ -1501,9 +1504,20 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             for (i, t) in view.main.iter().enumerate() {
                 restore_turn(i, &t.turn.info, &mut turns, &mut results);
             }
+            for (&index, turn) in thread.turns.range(..shared).filter(|(_, turn)| !turn.permissions.is_empty()) {
+                crate::state::PermissionEvent::merge(&mut turns.entry(index).or_default().permissions, turn.permissions.iter().cloned());
+            }
             *history = messages;
             thread.turns = turns;
             thread.tool_results = results;
+        } else {
+            for (index, turn) in view.main.iter().enumerate() {
+                if let Some(entries) = turn.turn.info.get("permissions")
+                    && let Ok(events) = serde_json::from_value::<Vec<crate::state::PermissionEvent>>(entries.clone())
+                {
+                    crate::state::PermissionEvent::merge(&mut thread.turns.entry(index).or_default().permissions, events);
+                }
+            }
         }
         if let Some(t) = v["title"].as_str() {
             thread.title = t.to_owned();
@@ -2008,6 +2022,18 @@ mod tests {
         let (bid, chat) = b.chats.iter().next().map(|(i, c)| (*i, c.clone())).unwrap();
         assert_eq!(chat.history.len(), 2);
         assert_eq!(chat.thread.title, "Chat");
+
+        // A decision can arrive while the tool is still running and the transcript is unchanged.
+        let approval = crate::state::PermissionEvent {
+            time: 120, request: Some(42), tool: "setup".into(),
+            decision: crate::state::PermissionDecision::Approved(crate::policy::Level::Once),
+            sandbox_prerequisite: None,
+        };
+        a.thread.turns.entry(1).or_default().permissions.push(approval.clone());
+        round(&mut a, &mut sa, &ts, false).await.unwrap();
+        round(&mut b, &mut sb, &ts, false).await.unwrap();
+        assert_eq!(b.chats[&bid].thread.turns[&1].permissions, vec![approval]);
+        assert!(b.grants.is_empty(), "historical decisions never grant access");
 
         // Both devices continue the chat at the same time: the desktop (where it started)
         // keeps the main branch; the laptop's turns become a branch.

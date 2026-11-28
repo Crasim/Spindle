@@ -53,6 +53,8 @@ In long chats, **Scroll to latest** returns to the newest message. When an expan
 
 Choose **Export conversation…** in the chat's **…** menu or Conversation settings to save a plaintext JSON archive. It includes the selected chat and its saved branches, recorded tool calls and results, approvals, successful and failed steps, model changes, compaction notes, and available timestamps. Request, reply, and action times are UTC Unix seconds. Sync record times are Unix milliseconds. Older records without a saved time leave that field out. Review the export before sharing because it contains the saved conversation and tool data.
 
+Permission summaries appear in the chat even when work steps are folded. Expand a summary to see decisions, timestamps, request numbers, and approval scopes. Sandbox setup entries show which tool triggered setup and the prerequisite it needed. The archive includes these entries with their replies, so they follow synced conversations and remain available after older workspace action-log entries roll off.
+
 Generated PNG and JPEG files preview in the conversation. For several images, select a thumbnail to change the main preview. Paste a URL or write a Markdown link to add a clickable link to a message.
 
 In **Settings → Models → Image generation**, refresh ComfyUI to discover checkpoints and separate diffusion models. The built-in workflows cover SDXL and supported FLUX models. Use **Add workflow** to register a ComfyUI API graph for other nodes. Give it a name and optionally set defaults for named inputs such as `{{steps}}`. The model can use `image_models` to list available choices, then select the model, workflow, and options when it calls `image`.

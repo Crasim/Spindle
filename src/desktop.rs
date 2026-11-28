@@ -2245,6 +2245,9 @@ impl Desktop {
                             }
                             let end = start + groups[start..].iter().take_while(|g| **g == Some(start)).count();
                             let turns = state.thread.turns.range(start..end);
+                            ui.push_id(("tool-permissions", start), |ui| {
+                                notes::permission_history(ui, turns.clone().flat_map(|(_, turn)| &turn.permissions));
+                            });
                             ui.push_id(("tool-edit-summary",start), |ui| {
                                 notes::edit_summary(ui, turns.clone().flat_map(|(_, turn)| &turn.edits), None, false);
                                 for (&at, turn) in turns {
@@ -2382,6 +2385,7 @@ impl Desktop {
                     if let Some(turn)=turn.filter(|_|!user) {
                         ui.push_id(("reply-notes",index),|ui| if let Some(a)=notes::reply_notes(ui,turn,&state.memories,!folded_progress) {note=Some(a);});
                         if groups[index].is_none() {
+                            notes::permission_history(ui, turn.permissions.iter());
                             if let Some(applied)=&turn.applied {
                                 ui.push_id(("applied",index),|ui| if notes::applied_note(ui,applied,can_undo_edits) {undo_at=Some(index);});
                             }
@@ -4027,6 +4031,11 @@ mod transcript_tests {
                 status: "Done".into(),
             });
         }
+        thread.turns.get_mut(&3).unwrap().permissions.push(crate::state::PermissionEvent {
+            time: 123, request: Some(9), tool: "setup".into(),
+            decision: crate::state::PermissionDecision::Approved(crate::policy::Level::Once),
+            sandbox_prerequisite: None,
+        });
         draw(&ctx, &mut app, 0, vec![]);
         let closed = draw(&ctx, &mut app, 1, vec![]);
         let first = visible_text(&closed, "I’ll check the source first.").unwrap();
@@ -4034,6 +4043,7 @@ mod transcript_tests {
         assert!(first.y < second.y);
         assert!(visible_text(&closed, "Result · Scan source").is_none());
         assert!(visible_text(&closed, "List tests · Done").is_none());
+        assert!(visible_text(&closed, "Approved once · Set up the sandbox").is_some());
 
         let chat = app.view.state.chat_id;
         app.open_steps.insert((chat, 1));

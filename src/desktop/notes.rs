@@ -347,6 +347,75 @@ pub(super) fn reply_notes(
     action
 }
 
+fn permission_label(event: &crate::state::PermissionEvent) -> String {
+    use crate::{policy::Level, state::PermissionDecision};
+    let decision = match &event.decision {
+        PermissionDecision::Requested => "Permission requested",
+        PermissionDecision::Approved(Level::Once) => "Approved once",
+        PermissionDecision::Approved(Level::Conversation) => "Approved for this chat",
+        PermissionDecision::Approved(Level::Project) => "Approved for this project",
+        PermissionDecision::Approved(Level::Always) => "Approved always",
+        PermissionDecision::UsedGrant { .. } => "Allowed by a saved approval",
+        PermissionDecision::Denied => "Denied by you",
+        PermissionDecision::Blocked => "Blocked by Spindle",
+        PermissionDecision::AlreadyDenied => "Skipped after denial",
+        PermissionDecision::Revoked => "Approval revoked",
+    };
+    let tool = match event.tool.as_str() {
+        "setup" => "Set up the sandbox".into(),
+        "python" => "Run Python".into(),
+        "test" => "Run tests".into(),
+        "build_binary" => "Build an executable".into(),
+        "test_binary" => "Test an executable".into(),
+        "apply" => "Apply sandbox edits".into(),
+        other => other.replace('_', " "),
+    };
+    format!("{decision} · {tool}")
+}
+
+pub(super) fn permission_history<'a>(ui: &mut egui::Ui, events: impl Iterator<Item = &'a crate::state::PermissionEvent>) {
+    use crate::state::PermissionDecision;
+    let events: Vec<_> = events.collect();
+    let Some(last) = events.last() else { return; };
+    let mut counts = [0; 4];
+    for event in &events {
+        match event.decision {
+            PermissionDecision::Requested => {}
+            PermissionDecision::Approved(_) | PermissionDecision::UsedGrant { .. } => counts[0] += 1,
+            PermissionDecision::Denied => counts[1] += 1,
+            PermissionDecision::Blocked | PermissionDecision::AlreadyDenied => counts[2] += 1,
+            PermissionDecision::Revoked => counts[3] += 1,
+        }
+    }
+    let label = if counts.iter().sum::<usize>() <= 1 {
+        permission_label(last)
+    } else {
+        let counts = counts.into_iter().zip(["allowed", "denied", "blocked", "revoked"])
+            .filter(|(count, _)| *count > 0).map(|(count, status)| format!("{count} {status}")).collect::<Vec<_>>();
+        format!("Permissions · {}", counts.join(" · "))
+    };
+    egui::CollapsingHeader::new(Text::new(label).size(13.).color(ink()))
+        .id_salt("permission-history")
+        .show(ui, |ui| {
+            for event in events {
+                ui.horizontal_wrapped(|ui| {
+                    symbol(ui, Icon::Shield, muted());
+                    ui.label(permission_label(event));
+                    ui.weak(crate::automation::local_time(event.time));
+                    if let Some(id) = event.request {
+                        ui.weak(format!("Request #{id}"));
+                    }
+                });
+                if let PermissionDecision::UsedGrant { scope, grant } = event.decision {
+                    ui.weak(format!("Permission #{grant} · {}", scope.label()));
+                }
+                if let Some(prerequisite) = &event.sandbox_prerequisite {
+                    ui.weak(format!("{} · {}", prerequisite.requested_tool, prerequisite.requirement.label()));
+                }
+            }
+        });
+}
+
 /// A tool result sent back to the model, shown collapsed instead of as a user message.
 pub(super) fn tool_result(ui: &mut egui::Ui, text: &str) {
     let mut lines = text.lines();
@@ -2043,6 +2112,8 @@ mod tests {
             trust: crate::policy::Trust::Standard,
             steps: 1,
             created: 0,
+            permission_row: None,
+            sandbox_prerequisite: None,
             approved: false,
             reason: String::new(),
             preview: String::new(),
@@ -2120,6 +2191,8 @@ mod tests {
             trust: crate::policy::Trust::Restricted,
             steps: 0,
             created: 0,
+            permission_row: None,
+            sandbox_prerequisite: None,
             approved: false,
             reason: String::new(),
             preview: "Downloads Python".into(),
