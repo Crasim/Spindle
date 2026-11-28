@@ -32,6 +32,7 @@ mod sync_view;
 mod tasks;
 mod thread_view;
 mod tool_activity;
+mod tool_syntax;
 
 pub fn spindle_icon(accent: Accent) -> egui::IconData {
     let png: &[u8] = match accent {
@@ -4143,7 +4144,7 @@ mod transcript_tests {
             }], 400.);
         }
         let details = draw_at_width(&ctx, &mut app, 5, vec![], 400.);
-        for text in ["Request", "Response", "Tool result · Scan source\nContents of the source"] {
+        for text in ["Request", "Tool", "read", "Arguments", "Response", "Tool result · Scan source\nContents of the source"] {
             assert!(visible_text(&details, text).is_some(), "Missing {text}");
         }
         assert!(visible_text(&details, "Tool result · List tests\nTest file names").is_none());

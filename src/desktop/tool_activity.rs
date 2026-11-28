@@ -1,8 +1,116 @@
+use super::tool_syntax::Syntax;
 use super::*;
 use crate::state::{State, Turn};
+use serde_json::Value;
 
 const ROW_HEIGHT: f32 = 34.;
 const PAGE_BYTES: usize = 16 * 1024;
+const MAX_FORMATTED_REQUEST: usize = 256 * 1024;
+
+struct RequestView {
+    tool: String,
+    blocks: Vec<RequestBlock>,
+}
+
+struct RequestBlock {
+    heading: &'static str,
+    text: String,
+    syntax: Syntax,
+}
+
+#[derive(Default)]
+struct RequestFormatter;
+
+impl egui::cache::ComputerMut<&str, Option<Arc<RequestView>>> for RequestFormatter {
+    fn compute(&mut self, raw: &str) -> Option<Arc<RequestView>> {
+        RequestView::parse(raw).map(Arc::new)
+    }
+}
+
+impl RequestView {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut json = serde_json::from_str::<Value>(raw).ok()?;
+        let envelope = json.as_object_mut()?;
+        let name_key = if envelope.get("name").and_then(Value::as_str).is_some() {
+            "name"
+        } else {
+            "tool"
+        };
+        let Value::String(tool) = envelope.remove(name_key)? else {
+            return None;
+        };
+        if tool.trim().is_empty() {
+            return None;
+        }
+        let mut args = envelope
+            .remove("args")
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let mut blocks = Vec::new();
+        if let Some(fields) = args.as_object_mut() {
+            let shell = match fields.get("shell").and_then(Value::as_str) {
+                Some("powershell" | "power_shell") => Syntax::PowerShell,
+                Some("cmd") => Syntax::Cmd,
+                _ => Syntax::Shell,
+            };
+            let source = match fields
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|path| path.rsplit_once('.'))
+                .map(|(_, extension)| extension.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("json") => Syntax::Json,
+                Some("ps1") => Syntax::PowerShell,
+                Some("sh" | "bash") => Syntax::Shell,
+                Some("bat" | "cmd") => Syntax::Cmd,
+                Some("py") => Syntax::Python,
+                Some("js" | "mjs" | "cjs") => Syntax::JavaScript,
+                _ => Syntax::Plain,
+            };
+            for (field, heading, syntax) in [
+                ("command", "Command", shell),
+                ("script", "Script", Syntax::JavaScript),
+                (
+                    "code",
+                    "Code",
+                    if tool == "python" {
+                        Syntax::Python
+                    } else {
+                        source
+                    },
+                ),
+                ("content", "File contents", source),
+                ("find", "Find", source),
+                ("replace", "Replace", source),
+            ] {
+                if fields.get(field).and_then(Value::as_str).is_some()
+                    && let Some(Value::String(text)) = fields.remove(field)
+                {
+                    blocks.push(RequestBlock {
+                        heading,
+                        text,
+                        syntax,
+                    });
+                }
+            }
+        }
+        if !args.as_object().is_some_and(|fields| fields.is_empty()) {
+            blocks.push(RequestBlock {
+                heading: "Arguments",
+                text: serde_json::to_string_pretty(&args).ok()?,
+                syntax: Syntax::Json,
+            });
+        }
+        if !envelope.is_empty() {
+            blocks.push(RequestBlock {
+                heading: "Metadata",
+                text: serde_json::to_string_pretty(envelope).ok()?,
+                syntax: Syntax::Json,
+            });
+        }
+        Some(Self { tool, blocks })
+    }
+}
 
 pub(super) fn is_step(turn: &Turn) -> bool {
     turn.tool.is_some() || turn.call.is_some()
@@ -119,17 +227,10 @@ fn step_details(ui: &mut egui::Ui, turn: &Turn, result: Option<&str>) -> bool {
     let mut sandbox = false;
     row(ui, icon(turn), &label, error, |ui| {
         if let Some(request) = turn.call.as_deref() {
-            let pretty = (request.len() <= PAGE_BYTES)
-                .then(|| {
-                    serde_json::from_str::<serde_json::Value>(request)
-                        .ok()
-                        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-                })
-                .flatten();
-            payload(ui, "Request", pretty.as_deref().unwrap_or(request), request);
+            request_payload(ui, request);
         }
         if let Some(text) = result {
-            payload(ui, "Response", text, text);
+            response_payload(ui, "Response", text);
         }
         if turn.call.is_none() && result.is_none() {
             ui.weak("Only the action status is available in this conversation.");
@@ -167,7 +268,7 @@ pub(super) fn standalone_result(ui: &mut egui::Ui, text: &str) {
         &label,
         response_failed(text),
         |ui| {
-            payload(ui, section, text, text);
+            response_payload(ui, section, text);
         },
     );
 }
@@ -232,52 +333,138 @@ fn row(ui: &mut egui::Ui, icon: Icon, label: &str, error: bool, show: impl FnOnc
     }
 }
 
-fn payload(ui: &mut egui::Ui, label: &str, display: &str, raw: &str) {
+fn request_payload(ui: &mut egui::Ui, raw: &str) {
+    let parsed = (raw.len() <= MAX_FORMATTED_REQUEST)
+        .then(|| {
+            ui.memory_mut(|memory| {
+                memory
+                    .caches
+                    .cache::<egui::cache::FrameCache<Option<Arc<RequestView>>, RequestFormatter>>()
+                    .get(raw)
+            })
+        })
+        .flatten();
+    payload(ui, "Request", raw, |ui| {
+        if let Some(request) = parsed {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Tool");
+                ui.label(
+                    Text::new(&request.tool)
+                        .monospace()
+                        .strong()
+                        .color(accent()),
+                );
+            });
+            for block in &request.blocks {
+                ui.push_id(block.heading, |ui| {
+                    let heading = match block.syntax.label() {
+                        Some(language)
+                            if block.syntax != Syntax::Json || block.heading == "File contents" =>
+                        {
+                            format!("{} · {language}", block.heading)
+                        }
+                        _ => block.heading.to_owned(),
+                    };
+                    ui.weak(heading);
+                    text_pages(ui, &block.text, block.syntax);
+                });
+            }
+        } else {
+            text_pages(ui, raw, json_syntax(raw));
+        }
+    });
+}
+
+fn response_payload(ui: &mut egui::Ui, label: &str, text: &str) {
+    let body = if text.starts_with("Tool result") {
+        text.split_once('\n').map_or(text, |(_, body)| body)
+    } else {
+        text
+    };
+    payload(ui, label, text, |ui| {
+        text_pages(ui, text, json_syntax(body))
+    });
+}
+
+fn json_syntax(text: &str) -> Syntax {
+    match text.trim() {
+        text if text.starts_with('{') && text.ends_with('}')
+            || text.starts_with('[') && text.ends_with(']') =>
+        {
+            Syntax::Json
+        }
+        _ => Syntax::Plain,
+    }
+}
+
+fn payload(ui: &mut egui::Ui, label: &str, raw: &str, show: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(panel())
         .corner_radius(6)
         .inner_margin(8)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let id = ui.make_persistent_id(label);
             ui.horizontal(|ui| {
                 ui.weak(label);
                 if small(ui, Icon::Copy, &format!("Copy {}", label.to_lowercase())) {
                     ui.ctx().copy_text(raw.to_owned());
                 }
             });
-            let last_page = display.len().saturating_sub(1) / PAGE_BYTES;
-            let page = ui
-                .data(|data| data.get_temp::<usize>(id).unwrap_or(0))
-                .min(last_page);
-            let offset = display.floor_char_boundary(page * PAGE_BYTES);
-            let end = display.floor_char_boundary(((page + 1) * PAGE_BYTES).min(display.len()));
-            egui::ScrollArea::vertical()
-                .id_salt((id, offset))
-                .max_height(200.)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(Text::new(&display[offset..end]).monospace().size(12.))
-                            .wrap()
-                            .selectable(true),
-                    );
-                });
-            if last_page > 0 {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(page > 0, egui::Button::new("Previous").small())
-                        .clicked()
-                    {
-                        ui.data_mut(|data| data.insert_temp(id, page.saturating_sub(1)));
-                    }
-                    ui.weak(format!("{} of {}", page + 1, last_page + 1));
-                    if ui
-                        .add_enabled(page < last_page, egui::Button::new("Next").small())
-                        .clicked()
-                    {
-                        ui.data_mut(|data| data.insert_temp(id, page + 1));
-                    }
-                });
+            ui.push_id(label, show);
+        });
+}
+
+fn text_pages(ui: &mut egui::Ui, display: &str, syntax: Syntax) {
+    let id = ui.make_persistent_id("payload-page");
+    let last_page = display.len().saturating_sub(1) / PAGE_BYTES;
+    let page = ui
+        .data(|data| data.get_temp::<usize>(id).unwrap_or(0))
+        .min(last_page);
+    let offset = display.floor_char_boundary(page * PAGE_BYTES);
+    let end = display.floor_char_boundary(((page + 1) * PAGE_BYTES).min(display.len()));
+    egui::ScrollArea::vertical()
+        .id_salt((id, offset))
+        .max_height(200.)
+        .show(ui, |ui| {
+            let layout = syntax.layout(&display[offset..end], ui.visuals().dark_mode);
+            ui.add(egui::Label::new(layout).wrap().selectable(true));
+        });
+    if last_page > 0 {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(page > 0, egui::Button::new("Previous").small())
+                .clicked()
+            {
+                ui.data_mut(|data| data.insert_temp(id, page.saturating_sub(1)));
+            }
+            ui.weak(format!("{} of {}", page + 1, last_page + 1));
+            if ui
+                .add_enabled(page < last_page, egui::Button::new("Next").small())
+                .clicked()
+            {
+                ui.data_mut(|data| data.insert_temp(id, page + 1));
             }
         });
+    }
+}
+
+#[test]
+fn request_view_decodes_command_lines_and_preserves_other_fields() {
+    let request = RequestView::parse(r#"{"v":1,"tool":"host_shell","args":{"shell":"powershell","command":"Get-Content -LiteralPath 'sample.txt'\nWrite-Output 'Ready'","enabled":true}}"#).unwrap();
+    assert_eq!(request.tool, "host_shell");
+    let [command, arguments, metadata] = request.blocks.as_slice() else {
+        panic!("unexpected request blocks");
+    };
+    assert_eq!(command.heading, "Command");
+    assert_eq!(command.syntax, Syntax::PowerShell);
+    assert_eq!(command.text.lines().count(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&arguments.text).unwrap(),
+        serde_json::json!({"shell":"powershell","enabled":true})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&metadata.text).unwrap(),
+        serde_json::json!({"v":1})
+    );
+    assert!(RequestView::parse("{\"name\":").is_none());
 }
