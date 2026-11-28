@@ -10,7 +10,7 @@
 //! device's screen. A pairing expires after ten minutes, is used once, and stops after five
 //! wrong codes or three wrong numbers.
 
-use super::core::{Member, SpaceKeys, b64, hex, hkdf32, unb64};
+use super::core::{MAX_RECORD, Member, SpaceKeys, b64, hex, hkdf32, unb64};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MAX_HANDSHAKE_FRAME: usize = 1 << 20;
-const MAX_WELCOME_FRAME: usize = 64 << 20;
+const MAX_LEGACY_WELCOME_FRAME: usize = 64 << 20;
+// Leave room for base64 and JSON under the relay's 1 MiB frame limit.
+const SNAPSHOT_CHUNK: usize = 512 << 10;
 
 const TRIES: usize = 5;
 /// Wrong numbers allowed on the existing device before the pairing stops.
@@ -162,16 +164,18 @@ enum Channel {
 
 impl Channel {
     async fn send(&mut self, v: &Value) -> Result<()> {
-        let text = v.to_string();
+        self.send_text(v.to_string()).await
+    }
+
+    async fn send_text(&mut self, mut text: String) -> Result<()> {
         match self {
             Channel::Ws(ws) => ws
                 .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
                 .await
                 .map_err(|e| anyhow!("{e}")),
             Channel::Tcp(s) => {
-                s.get_mut()
-                    .write_all(format!("{text}\n").as_bytes())
-                    .await?;
+                text.push('\n');
+                s.get_mut().write_all(text.as_bytes()).await?;
                 Ok(())
             }
         }
@@ -195,12 +199,20 @@ impl Channel {
             Channel::Tcp(s) => {
                 let mut line = String::new();
                 let n = s.take((max + 1) as u64).read_line(&mut line).await?;
-                ensure!(n <= max, "The pairing message exceeds the {} MiB limit", max >> 20);
+                ensure!(
+                    n <= max,
+                    "The pairing message exceeds the {} MiB limit",
+                    max >> 20
+                );
                 ensure!(n > 0 && line.ends_with('\n'), "The other device left");
                 line
             }
         };
-        ensure!(text.len() <= max, "The pairing message exceeds the {} MiB limit", max >> 20);
+        ensure!(
+            text.len() <= max,
+            "The pairing message exceeds the {} MiB limit",
+            max >> 20
+        );
         Ok(serde_json::from_str(&text)?)
     }
 }
@@ -285,6 +297,119 @@ fn open(key: &[u8; 32], s: &str) -> Result<Value> {
         b"spindle-pair",
         &unb64(s)?,
     )?)?)
+}
+
+async fn send_welcome(
+    ch: &mut Channel,
+    key: &[u8; 32],
+    keys: SpaceKeys,
+    links: Value,
+    mut records: Vec<Vec<u8>>,
+    batches: bool,
+) -> Result<()> {
+    // These records would be discarded by Space::receive on either protocol.
+    let total = records.len();
+    records.retain(|r| !r.is_empty() && r.len() <= MAX_RECORD);
+    if records.len() < total {
+        super::peer::note(format!(
+            "Pairing skipped {} records outside the sync record size limit",
+            total - records.len()
+        ));
+    }
+    if !batches {
+        let limit = match ch {
+            Channel::Ws(_) => MAX_HANDSHAKE_FRAME,
+            Channel::Tcp(_) => MAX_LEGACY_WELCOME_FRAME,
+        };
+        let too_large = "Update Spindle on the new device to transfer this sync history";
+        let encoded_len: usize = records.iter().map(|r| r.len().div_ceil(3) * 4 + 3).sum();
+        ensure!(encoded_len < limit * 3 / 4, "{too_large}");
+        let payload = json!({
+            "keys": keys, "links": links,
+            "records": records.iter().map(|r| b64(r)).collect::<Vec<_>>(),
+        });
+        let text = json!({"t": "welcome", "sealed": seal(key, &payload)?}).to_string();
+        ensure!(text.len() < limit, "{too_large}");
+        return ch.send_text(text).await;
+    }
+
+    let payload = json!({"keys": keys, "links": links, "snapshot_count": records.len()});
+    ch.send(&json!({"t": "welcome", "sealed": seal(key, &payload)?}))
+        .await?;
+    // Length-prefixed records may span chunks. Consume the snapshot as it is sent.
+    let mut bytes = records
+        .into_iter()
+        .flat_map(|r| (r.len() as u32).to_be_bytes().into_iter().chain(r));
+    for index in 0u64.. {
+        let data: Vec<u8> = bytes.by_ref().take(SNAPSHOT_CHUNK).collect();
+        if data.is_empty() {
+            break;
+        }
+        let seq = index.to_be_bytes();
+        let sealed = crate::vault::seal(key, &seq, data)?;
+        ch.send(&json!({"t": "snapshot", "sealed": b64(&sealed)}))
+            .await?;
+        // Wait for each chunk so a slow recipient cannot fill the relay's queue.
+        let ack = ch.recv().await?;
+        let receipt = snapshot_receipt(key, &seq);
+        ensure!(
+            ack["receipt"].as_str() == Some(receipt.as_str()),
+            "Sync history transfer interrupted"
+        );
+    }
+    Ok(())
+}
+
+fn snapshot_receipt(key: &[u8; 32], seq: &[u8; 8]) -> String {
+    hex(&hkdf32(key, seq, b"spindle-pair-snapshot-receipt"))
+}
+
+async fn recv_snapshot(ch: &mut Channel, key: &[u8; 32], count: u64) -> Result<Vec<Vec<u8>>> {
+    let mut records = Vec::new();
+    let mut pending = Vec::new();
+    let mut index = 0u64;
+    while (records.len() as u64) < count {
+        let frame = ch
+            .recv()
+            .await
+            .context("Sync history transfer interrupted")?;
+        ensure!(
+            frame["t"] == "snapshot",
+            "Expected the next sync history batch"
+        );
+        let seq = index.to_be_bytes();
+        let sealed = unb64(
+            frame["sealed"]
+                .as_str()
+                .context("Missing sync history batch")?,
+        )?;
+        let data = crate::vault::open(key, &seq, &sealed).context("Invalid sync history batch")?;
+        ensure!(
+            !data.is_empty() && data.len() <= SNAPSHOT_CHUNK,
+            "Invalid sync history batch size"
+        );
+        pending.extend_from_slice(&data);
+        let mut remaining = pending.as_slice();
+        while let Some(header) = remaining.first_chunk::<4>() {
+            let len = u32::from_be_bytes(*header) as usize;
+            ensure!((1..=MAX_RECORD).contains(&len), "Invalid sync record size");
+            let Some(record) = remaining.get(4..4 + len) else {
+                break;
+            };
+            records.push(record.to_vec());
+            remaining = &remaining[4 + len..];
+        }
+        let consumed = pending.len() - remaining.len();
+        pending.drain(..consumed);
+        ensure!(
+            (records.len() as u64) < count || (records.len() as u64 == count && pending.is_empty()),
+            "Unexpected data at the end of the sync history"
+        );
+        ch.send(&json!({"receipt": snapshot_receipt(key, &seq)}))
+            .await?;
+        index += 1;
+    }
+    Ok(records)
 }
 
 /// What the person sees on the existing device while pairing.
@@ -557,14 +682,24 @@ async fn host_loop(
                 }
             }
         }
-        view.lock().unwrap().status = "Sending the keys…".into();
+        {
+            let mut g = view.lock().unwrap();
+            g.asking = false;
+            g.status = "Transferring encrypted sync history…".into();
+        }
         let mut k = keys.clone();
         if !member.secrets {
             k.secrets.clear();
         }
-        let payload = json!({ "keys": k, "links": links, "records": records.iter().map(|r| b64(r)).collect::<Vec<_>>() });
-        ch.send(&json!({"t": "welcome", "sealed": seal(&key, &payload)?}))
-            .await?;
+        send_welcome(
+            &mut ch,
+            &key,
+            k,
+            links,
+            records,
+            who["snapshot_batches"] == true,
+        )
+        .await?;
         let ack = ch.recv().await.unwrap_or(Value::Null);
         ensure!(ack["t"] == "thanks", "The other device didn't finish");
         return Ok(member);
@@ -608,12 +743,14 @@ pub async fn join(
         }
     })?;
     on_number(number(&key));
-    let me_json =
-        json!({ "id": me.id, "name": me.name, "x25519": me.x_public()?, "secrets": secrets });
+    let me_json = json!({
+        "id": me.id, "name": me.name, "x25519": me.x_public()?, "secrets": secrets,
+        "snapshot_batches": true,
+    });
     ch.send(&json!({"t": "hello", "sealed": seal(&key, &me_json)?}))
         .await?;
     // Only the number-confirmed welcome carries the existing sync snapshot.
-    let welcome = tokio::time::timeout(EXPIRES, ch.recv_with_limit(MAX_WELCOME_FRAME))
+    let welcome = tokio::time::timeout(EXPIRES, ch.recv_with_limit(MAX_LEGACY_WELCOME_FRAME))
         .await
         .context("Nobody typed the number on the other device")??;
     ensure!(
@@ -622,13 +759,19 @@ pub async fn join(
     );
     let payload = open(&key, welcome["sealed"].as_str().unwrap_or(""))?;
     let keys: SpaceKeys = serde_json::from_value(payload["keys"].clone())?;
-    let records = payload["records"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.as_str().and_then(|s| unb64(s).ok()))
-        .collect();
-    let _ = ch.send(&json!({"t": "thanks"})).await;
+    let records = if let Some(count) = payload["snapshot_count"].as_u64() {
+        tokio::time::timeout(EXPIRES, recv_snapshot(&mut ch, &key, count))
+            .await
+            .context("Sync history transfer timed out")??
+    } else {
+        payload["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str().and_then(|s| unb64(s).ok()))
+            .collect()
+    };
+    ch.send(&json!({"t": "thanks"})).await?;
     Ok(Joined {
         keys,
         links: payload["links"].clone(),
@@ -680,20 +823,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pairing_over_the_lan_hands_over_keys_after_confirmation() {
+    async fn older_joiners_can_still_receive_a_small_welcome() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut joiner = Channel::Tcp(BufReader::new(stream));
+        let mut host = Channel::Tcp(BufReader::new(listener.accept().await.unwrap().0));
         let keys = SpaceKeys::generate().unwrap();
-        // A populated pool can exceed the small pre-authentication frame limit.
-        let records = vec![vec![b'r'; MAX_HANDSHAKE_FRAME]];
-        let host = host(
+        let key = [42; 32];
+        send_welcome(
+            &mut host,
+            &key,
             keys.clone(),
             json!([]),
-            records.clone(),
-            None,
-            true,
-            true,
+            vec![b"record".to_vec()],
+            false,
         )
         .await
         .unwrap();
+        let welcome = joiner
+            .recv_with_limit(MAX_LEGACY_WELCOME_FRAME)
+            .await
+            .unwrap();
+        assert_eq!(welcome["t"], "welcome");
+        let legacy = open(&key, welcome["sealed"].as_str().unwrap()).unwrap();
+        assert_eq!(legacy["keys"], json!(keys));
+        assert_eq!(legacy["records"], json!([b64(b"record")]));
+    }
+
+    #[tokio::test]
+    async fn pairing_over_the_lan_hands_over_keys_after_confirmation() {
+        let keys = SpaceKeys::generate().unwrap();
+        // The old welcome encoded each record and then the whole snapshot as base64.
+        // This history would exceed its 64 MiB limit, with each record below MAX_RECORD.
+        let records: Vec<_> = (0u8..4).map(|n| vec![n; 10 << 20]).collect();
+        let legacy_bytes = records
+            .iter()
+            .map(|r| r.len().div_ceil(3) * 4)
+            .sum::<usize>();
+        assert!(legacy_bytes.div_ceil(3) * 4 > MAX_LEGACY_WELCOME_FRAME);
+        let host = host(keys.clone(), json!([]), records.clone(), None, true, true)
+            .await
+            .unwrap();
         let mut invite = host.view.lock().unwrap().invite.clone();
         // The LAN address might be a real interface; connect over loopback in the test.
         let port = invite
@@ -826,10 +998,11 @@ mod tests {
                 .unwrap()
         });
         let keys = SpaceKeys::generate().unwrap();
+        let records = vec![vec![42; SNAPSHOT_CHUNK - 6], vec![7; 2 * SNAPSHOT_CHUNK]];
         let host = host(
             keys.clone(),
             json!([]),
-            vec![],
+            records.clone(),
             Some(url.clone()),
             false,
             true,
@@ -850,5 +1023,6 @@ mod tests {
         let joined = joiner.await.unwrap().unwrap();
         assert_eq!(joined.keys.space, keys.space);
         assert!(!joined.keys.secrets.is_empty());
+        assert_eq!(joined.records, records);
     }
 }
