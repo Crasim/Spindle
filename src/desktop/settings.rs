@@ -487,12 +487,17 @@ pub(super) struct ConnectorSetup {
     selected: Option<ConnectorPage>,
     job: Option<ConnectorJob>,
     status: Option<(crate::connectors::Service, String)>,
+    github_lookup: Option<std::sync::mpsc::Receiver<anyhow::Result<()>>>,
+    pub(super) github_error: Option<String>,
+    permissions: crate::connectors::Permissions,
+    saved_permissions: crate::connectors::Permissions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnectorAction {
     SignIn,
     Disconnect,
+    Restrict,
 }
 
 enum ConnectorEvent {
@@ -515,11 +520,38 @@ enum ConnectorPage {
 }
 
 impl ConnectorSetup {
+    fn check_github(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(receiver) = &self.github_lookup {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("GitHub connection check stopped.")),
+            };
+            self.github_lookup = None;
+            self.github_error = result.err().map(|error| error.to_string());
+        }
+        if self.github_error.is_some() || crate::connectors::Service::GitHub.sign_in_blocker().is_none() {
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        self.github_lookup = Some(receive);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| rt.block_on(crate::connectors::discover_github_registration()));
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+    }
+
     fn select(&mut self, page: Option<ConnectorPage>) {
         self.selected = page;
     }
 
     fn start(&mut self, ctx: &egui::Context, service: crate::connectors::Service, action: ConnectorAction) {
+        let permissions = self.permissions;
         let (send, events) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = cancel.clone();
@@ -529,11 +561,12 @@ impl ConnectorSetup {
                 .map_err(anyhow::Error::from)
                 .and_then(|runtime| runtime.block_on(async {
                     match action {
-                        ConnectorAction::SignIn => service.sign_in(&stop, |code| {
+                        ConnectorAction::SignIn => service.sign_in(permissions, &stop, |code| {
                             let _ = send.send(ConnectorEvent::Code(code));
                             ctx.request_repaint();
                         }).await,
                         ConnectorAction::Disconnect => service.disconnect().await,
+                        ConnectorAction::Restrict => service.restrict(permissions).await,
                     }
                 }));
             let _ = send.send(ConnectorEvent::Finished(result));
@@ -553,6 +586,7 @@ impl ConnectorSetup {
                     |()| match job.action {
                         ConnectorAction::SignIn => "Connected and verified".into(),
                         ConnectorAction::Disconnect => "Disconnected on this device".into(),
+                        ConnectorAction::Restrict => "Permissions saved".into(),
                     },
                 ),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -2201,8 +2235,10 @@ impl Desktop {
     }
 
     fn connector_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::connectors::Service;
         let form = &mut self.connector_setup;
         form.poll();
+        form.check_github(ui.ctx());
         if let Some(page) = form.selected {
             let title = match page {
                 ConnectorPage::Service(service) => service.label(),
@@ -2222,29 +2258,67 @@ impl Desktop {
             }
             return;
         }
-        for service in crate::connectors::Service::ALL {
+        for service in Service::ALL {
             let connected = service.connected();
             let blocker = service.sign_in_blocker();
             let pending = form.job.as_ref().is_some_and(|job| job.service == service);
-            let (status, action) = if pending {
-                ("Account operation in progress", "View")
+            let checking_github = service == Service::GitHub && blocker.is_some();
+            let finished = form.status.as_ref().filter(|(target, _)| *target == service);
+            let status = if pending {
+                let job = form.job.as_ref().unwrap();
+                if job.action == ConnectorAction::Disconnect { "Disconnecting…" }
+                else if job.action == ConnectorAction::Restrict { "Saving permissions…" }
+                else if job.cancel.load(std::sync::atomic::Ordering::Acquire) { "Cancelling…" }
+                else if job.code.is_some() { "Enter the code below on GitHub to approve access." }
+                else { "Waiting for browser authorization…" }
+            } else if let Some((_, status)) = finished {
+                status.as_str()
             } else if connected {
-                ("Connected", "Manage")
-            } else if let Some(blocker) = blocker {
-                (blocker.title(), "Details")
-            } else if form.job.is_some() {
-                ("Another account operation is in progress", "Details")
+                "Connected"
+            } else if checking_github {
+                form.github_error.as_deref().unwrap_or("Checking GitHub sign-in…")
             } else {
-                ("Ready to connect", "Sign in")
-            };
-            integration_card(ui, Icon::Plug, connected, service.label(), Some(status), |ui| {
-                if ui.button(action).clicked() {
-                    form.select(Some(ConnectorPage::Service(service)));
-                    if !connected && blocker.is_none() && form.job.is_none() {
+                blocker.map_or_else(|| service.scope(), |reason| reason.title())
+            }.to_owned();
+            integration_card(ui, Icon::Plug, connected, service.label(), Some(&status), |ui| {
+                if pending {
+                    if let Some(job) = &form.job
+                        && job.action == ConnectorAction::SignIn
+                        && ui.button("Cancel").clicked() {
+                        job.cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                } else if connected && ui.button("Manage").clicked() {
+                    match service.permissions() {
+                        Ok(saved) => { form.saved_permissions = saved; form.permissions = saved; form.select(Some(ConnectorPage::Service(service))); }
+                        Err(error) => {
+                            form.saved_permissions = Default::default();
+                            form.permissions = form.saved_permissions;
+                            form.status = Some((service, format!("Could not read saved permissions. {error}")));
+                            form.select(Some(ConnectorPage::Service(service)));
+                        }
+                    }
+                } else if !connected {
+                    if blocker.is_none() && ui.add_enabled(form.job.is_none(), egui::Button::new("Sign in")).clicked() {
+                        form.permissions = Default::default();
                         form.start(ui.ctx(), service, ConnectorAction::SignIn);
+                    } else if blocker.is_none() && service != Service::GitHub
+                        && ui.add_enabled(form.job.is_none(), egui::Button::new("Permissions")).clicked() {
+                        form.permissions = Default::default();
+                        form.select(Some(ConnectorPage::Service(service)));
+                    } else if checking_github && form.github_error.is_some() && ui.button("Retry").clicked() {
+                        form.github_error = None;
+                        form.check_github(ui.ctx());
                     }
                 }
             });
+            if let Some(job) = form.job.as_ref().filter(|job| job.service == service)
+                && let Some(code) = &job.code {
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(code);
+                    if ui.button("Copy code").clicked() { ui.ctx().copy_text(code.clone()); }
+                    ui.hyperlink_to("Open GitHub", crate::connectors::DEVICE_URL);
+                });
+            }
             ui.add_space(8.);
         }
         let connected = crate::notebook::vault().is_some();
@@ -2257,75 +2331,49 @@ impl Desktop {
     }
 
     fn connector_form(&mut self, ui: &mut egui::Ui, service: crate::connectors::Service) {
-        use crate::connectors::SignInBlocker;
         let form = &mut self.connector_setup;
         let connected = service.connected();
-        ui.weak("Used for approved, read-only lookups. Credentials stay on this device.");
-        ui.label(service.scope());
-        let blocker = service.sign_in_blocker();
-        let finished = form.status.as_ref().filter(|(target, _)| *target == service);
-        if let Some((_, status)) = finished {
-            ui.label(status);
+        if let Some((target, message)) = &form.status
+            && *target == service && message.starts_with("Could not read saved permissions") {
+            ui.label(message);
         }
+        ui.weak("Account permissions on this device");
+        if service != crate::connectors::Service::GitHub {
+            ui.checkbox(&mut form.permissions.read, if service.is_mail() { "Read inbox and messages" } else { "Read files" });
+            if service.is_mail() {
+                ui.checkbox(&mut form.permissions.drafts, "Create drafts");
+                ui.checkbox(&mut form.permissions.send, "Send email");
+                ui.checkbox(&mut form.permissions.organize, "Manage folders and organize messages");
+            } else { ui.checkbox(&mut form.permissions.edit, "Create and update files"); }
+        }
+        let blocker = service.sign_in_blocker();
         if let Some(url) = service.installation_url().filter(|_| blocker.is_none()) {
             ui.hyperlink_to("Choose GitHub repositories", url.as_str());
         }
-        if let Some(job) = form.job.as_ref().filter(|job| job.service == service) {
-            if job.action == ConnectorAction::Disconnect {
-                ui.label("Disconnecting…");
-                return;
-            }
-            if job.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                ui.label("Cancelling sign-in…");
-                return;
-            }
-            if let Some(code) = &job.code {
-                ui.label("Enter this one-time code on GitHub and approve access.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.monospace(code);
-                    if ui.button("Copy").on_hover_text("Copy one-time code").clicked() {
-                        ui.ctx().copy_text(code.clone());
-                    }
-                    ui.hyperlink_to("Open", crate::connectors::DEVICE_URL);
-                });
-            } else {
-                ui.label("Continue in your browser to approve access.");
-            }
-            if ui.button("Cancel").clicked() {
-                job.cancel.store(true, std::sync::atomic::Ordering::Release);
-            }
-            return;
-        }
-        if let Some(blocker) = blocker {
-            ui.add_space(8.);
-            ui.strong(blocker.title());
-            ui.label(blocker.guidance());
-            if blocker == SignInBlocker::PublisherSetup {
-                ui.hyperlink_to("Publisher setup", "https://github.com/Crasim/Spindle/blob/main/docs/connector-sign-in.md");
-            }
-        } else if form.job.is_some() {
-            ui.label("Finish the other account operation to sign in here.");
-        }
         ui.horizontal_wrapped(|ui| {
-            let label = if connected { "Reconnect" } else { "Sign in" };
-            if blocker.is_none() && form.job.is_none() && ui.button(label)
+            if !connected {
+                if ui.add_enabled(form.job.is_none() && blocker.is_none() && form.permissions.validate(service).is_ok(), egui::Button::new("Sign in")).clicked() {
+                    form.select(None);
+                    form.start(ui.ctx(), service, ConnectorAction::SignIn);
+                }
+                return;
+            } else if form.permissions != form.saved_permissions {
+                let restrict = form.permissions.subset(form.saved_permissions);
+                if ui.add_enabled(form.job.is_none() && (restrict || blocker.is_none()), egui::Button::new(if restrict {"Save"} else {"Authorize"})).clicked() {
+                    form.select(None);
+                    form.start(ui.ctx(), service, if restrict { ConnectorAction::Restrict } else { ConnectorAction::SignIn });
+                }
+            } else if blocker.is_none() && ui.add_enabled(form.job.is_none(), egui::Button::new("Reconnect"))
                 .on_hover_text("Open the service's sign-in page").clicked()
             {
+                form.select(None);
                 form.start(ui.ctx(), service, ConnectorAction::SignIn);
             }
-            if connected && ui.add_enabled(form.job.is_none(), egui::Button::new("Disconnect")).clicked() {
+            if ui.add_enabled(form.job.is_none(), egui::Button::new("Disconnect")).clicked() {
+                form.select(None);
                 form.start(ui.ctx(), service, ConnectorAction::Disconnect);
             }
         });
-        if blocker.is_some() {
-            ui.add_space(8.);
-            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-            if crate::updates::releases_configured() {
-                self.show_updates(ui);
-                return;
-            }
-            ui.hyperlink_to("Spindle updates", "https://github.com/Crasim/Spindle/releases");
-        }
     }
 
     fn local_server_settings(&mut self, ui: &mut egui::Ui) {

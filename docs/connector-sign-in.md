@@ -1,21 +1,26 @@
-# Register Spindle for connector sign-in
+# Connector sign-in and permissions
 
-Spindle opens the service's consent page in the system browser. Account credentials stay in the device vault. The release build needs public client identifiers from app registrations owned by the Spindle publisher.
+Users connect their own account in **Settings → Connectors**. **Sign in** opens the provider in the system browser. File and email connectors start with read access. **Permissions** lets a user choose access before connecting. After sign-in, **Manage** lets them turn an action off immediately or authorize additional permissions. Spindle stores the grant in the device vault and checks the saved choices again when executing an approved action.
 
-## Configure the build
+| Connector | User choices |
+| --- | --- |
+| OneDrive, Google Drive, Dropbox, Box | Browse folders and read files. Separately allow creating and updating files. Chat file transfers accept text and binary content up to 512 KiB. Updates use the item's revision to detect concurrent edits. Google Workspace document formats require a separate editor integration. |
+| Gmail, Outlook | Retrieve and read incoming mail, create drafts, send messages, or organize messages in folders or labels. Each permission can be selected independently of the other groups. The send prompt shows the recipient, subject and body. Inbox retrieval happens on request. |
+| GitHub | Select repositories on GitHub. Each clone, file read, push, branch, pull request or merge checks the installation's repository selection. Creating a repository or fork needs confirmation for the named destination. If the API declines creation, Spindle can open GitHub's creation form. |
 
-Set the variables below in the release repository's Actions variables. Use the same environment variable names for local Cargo and Android builds. Publish the client identifiers issued for Spindle. Keep developer console access, signing keys, client secrets, and user credentials outside the repository and binaries.
+## Publisher registration
 
-| Connector | Build variables | App registration |
+Register Spindle once per provider so users can sign in with their own accounts. Set the public identifiers below as repository Actions variables for desktop builds and as environment variables for local releases. Keep private keys, client secrets and user credentials on the systems that issue or store them.
+
+| Connector | Build variables | Provider configuration |
 | --- | --- | --- |
-| OneDrive | `SPINDLE_ONEDRIVE_CLIENT_ID` | Microsoft Entra public client for the supported Microsoft account types. Register `http://localhost/spindle/connect` as a mobile and desktop redirect and configure delegated Microsoft Graph `Files.Read`. |
-| GitHub | `SPINDLE_GITHUB_CONNECTOR_CLIENT_ID`, `SPINDLE_GITHUB_CONNECTOR_SLUG` | Installable GitHub App with device flow enabled, expiring user tokens, and read-only repository Metadata. The slug gives users a link to choose which repositories to share. |
-| Gmail | `SPINDLE_GMAIL_DESKTOP_CLIENT_ID` | Google Desktop app OAuth client with the Gmail API and `gmail.readonly` configured. |
-| Google Drive | `SPINDLE_GOOGLE_DRIVE_DESKTOP_CLIENT_ID` | Google Desktop app OAuth client with the Drive API and `drive.metadata.readonly` configured. |
-| Dropbox | `SPINDLE_DROPBOX_CLIENT_ID` | Scoped Dropbox app key with `files.metadata.read` and the exact redirect `http://localhost:51487/spindle/connect`. |
+| OneDrive, Outlook | `SPINDLE_ONEDRIVE_CLIENT_ID`, optionally a separate `SPINDLE_OUTLOOK_CLIENT_ID` | Microsoft Entra public client for supported account types. Register the mobile/desktop redirect `http://localhost/spindle/connect`. Enable delegated Graph permissions for Files.Read, Files.ReadWrite, Mail.Read, Mail.ReadWrite, Mail.Send and offline_access as appropriate. |
+| GitHub | Automatic public discovery. A custom build can specify `SPINDLE_GITHUB_CONNECTOR_CLIENT_ID` and `SPINDLE_GITHUB_CONNECTOR_SLUG`. | Run `python tools/setup-github-connector.py` and approve the public Spindle Connector app on GitHub with **Enable Device Flow**. Configure read access to Metadata and write access to Contents and Pull requests. Use `--check` to verify the public registration. The connector verifies the app owner and allowed permissions before using its client ID. |
+| Gmail | `SPINDLE_GMAIL_DESKTOP_CLIENT_ID` | Google Desktop app with the Gmail API and the gmail.readonly, gmail.compose, gmail.send and gmail.modify scopes. |
+| Google Drive | `SPINDLE_GOOGLE_DRIVE_DESKTOP_CLIENT_ID` | Google Desktop app with the Drive API and drive.readonly and drive scopes. |
+| Dropbox | `SPINDLE_DROPBOX_CLIENT_ID` | Scoped app key with files.metadata.read, files.content.read and files.content.write. Register the exact redirect `http://localhost:51487/spindle/connect`. |
+| Box | `SPINDLE_BOX_CLIENT_ID` and `SPINDLE_BOX_BROKER_URL` | Configure a Box OAuth app for reading and writing files. Deploy `deploy/box-oauth.php` on HTTPS with PHP 8.1+, OpenSSL and cURL. Register that endpoint as the Box redirect URI and supply BOX_CLIENT_ID, BOX_CLIENT_SECRET and BOX_CALLBACK_URL in the server environment. The desktop client uses PKCE with the broker. |
 
-Use separate Google Cloud projects for Gmail and Drive so disconnecting one does not revoke the other's grant. Complete Google's review for the requested scopes before making Google sign-in available to the public. The desktop build uses Google's loopback redirect. Google sign-in on Android requires a separate mobile authorization integration.
+Use separate Google Cloud projects for Gmail and Drive so revoking one grant leaves the other intact. Complete Google's verification for public distribution. Google browser sign-in currently supports Windows and Linux. GitHub displays a one-time device code on the connector card and opens its verification page. **Manage → Choose GitHub repositories** opens installation settings.
 
-When a build needs a registration, the connector's Details panel explains the publisher setup and provides the available update controls. Previous connections can still be used or disconnected. After registering accounts, test consent, denial, cancellation, reconnection, and a connector lookup with a dedicated test account before publishing.
-
-[Microsoft desktop client registration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration) · [GitHub App device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app) · [Google installed app OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Dropbox OAuth guide](https://developers.dropbox.com/oauth-guide)
+[Microsoft desktop registration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration) · [GitHub device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app) · [Google installed app OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Dropbox OAuth](https://developers.dropbox.com/oauth-guide) · [Box OAuth](https://developer.box.com/guides/authentication/oauth2/without-sdk/)

@@ -185,7 +185,7 @@ impl ApprovalPreferences {
     pub fn auto_approves(&self, risk: Risk, call: &crate::tools::Call) -> bool {
         use crate::{computer_use::Action, tools::Call};
         if risk == Risk::Destructive || matches!(call,
-            Call::Apply {} | Call::HostShell { .. } | Call::RunTool { .. }
+            Call::Apply {} | Call::GitHubProject(_) | Call::AccountAction(_) | Call::HostShell { .. } | Call::RunTool { .. }
             | Call::DesktopControl(Action::Click { .. } | Action::Type { .. })
         ) {
             return false;
@@ -214,7 +214,7 @@ impl Risk {
             Risk::SandboxBuild => "Build or test in the sandbox",
             Risk::Native => "Load, build or run executable tools",
             Risk::Browser => "Use the connected browser tab",
-            Risk::Connector => "Read from a connected account",
+            Risk::Connector => "Use a connected account",
             Risk::Install => "Download and install software for Spindle",
             Risk::Destructive => "Confirm this change",
         }

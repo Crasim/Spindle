@@ -1,5 +1,5 @@
 //! Browser consent for Spindle's registered public clients.
-use super::{Service, SignInBlocker};
+use super::{Permissions, Service, SignInBlocker};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Response, Url};
@@ -13,22 +13,30 @@ use std::{
 
 const CALLBACK: &str = "/spindle/connect";
 const GITHUB_DEVICE: &str = "https://github.com/login/device";
+const GITHUB_APP_SLUG: &str = "spindle-connector";
+// GitHub's immutable public account ID for the owner of Crasim/Spindle.
+const GITHUB_PUBLISHER: u64 = 219873036;
+static DISCOVERED_GITHUB_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[derive(Clone, Copy)]
-struct Provider {
-    authorize: &'static str,
-    token: &'static str,
+struct Provider<'a> {
+    authorize: &'a str,
+    token: &'a str,
     scope: &'static str,
     host: &'static str,
     port: u16,
 }
 
-fn provider(service: Service) -> Provider {
+fn provider(service: Service) -> Provider<'static> {
     match service {
-        Service::OneDrive => Provider {
+        Service::OneDrive | Service::Outlook => Provider {
             authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
             token: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-            scope: "https://graph.microsoft.com/Files.Read offline_access",
+            scope: if service == Service::OneDrive {
+                "https://graph.microsoft.com/Files.Read offline_access"
+            } else {
+                "https://graph.microsoft.com/Mail.Read offline_access"
+            },
             host: "localhost",
             port: 0,
         },
@@ -45,7 +53,7 @@ fn provider(service: Service) -> Provider {
             scope: if service == Service::Gmail {
                 "https://www.googleapis.com/auth/gmail.readonly"
             } else {
-                "https://www.googleapis.com/auth/drive.metadata.readonly"
+                "https://www.googleapis.com/auth/drive.readonly"
             },
             host: "127.0.0.1",
             port: 0,
@@ -53,9 +61,16 @@ fn provider(service: Service) -> Provider {
         Service::Dropbox => Provider {
             authorize: "https://www.dropbox.com/oauth2/authorize",
             token: "https://api.dropboxapi.com/oauth2/token",
-            scope: "files.metadata.read",
+            scope: "files.metadata.read files.content.read",
             host: "localhost",
             port: 51487,
+        },
+        Service::Box => Provider {
+            authorize: option_env!("SPINDLE_BOX_BROKER_URL").unwrap_or(""),
+            token: option_env!("SPINDLE_BOX_BROKER_URL").unwrap_or(""),
+            scope: "root_readonly",
+            host: "127.0.0.1",
+            port: 51488,
         },
     }
 }
@@ -63,10 +78,16 @@ fn provider(service: Service) -> Provider {
 fn client_id(service: Service) -> Option<&'static str> {
     match service {
         Service::OneDrive => option_env!("SPINDLE_ONEDRIVE_CLIENT_ID"),
-        Service::GitHub => option_env!("SPINDLE_GITHUB_CONNECTOR_CLIENT_ID"),
+        Service::GitHub => option_env!("SPINDLE_GITHUB_CONNECTOR_CLIENT_ID")
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| DISCOVERED_GITHUB_ID.get().map(String::as_str)),
         Service::Gmail => option_env!("SPINDLE_GMAIL_DESKTOP_CLIENT_ID"),
         Service::GoogleDrive => option_env!("SPINDLE_GOOGLE_DRIVE_DESKTOP_CLIENT_ID"),
         Service::Dropbox => option_env!("SPINDLE_DROPBOX_CLIENT_ID"),
+        Service::Box => option_env!("SPINDLE_BOX_CLIENT_ID"),
+        Service::Outlook => option_env!("SPINDLE_OUTLOOK_CLIENT_ID")
+            .filter(|id| !id.trim().is_empty())
+            .or(option_env!("SPINDLE_ONEDRIVE_CLIENT_ID")),
     }
     .map(str::trim)
     .filter(|id| !id.is_empty())
@@ -75,7 +96,15 @@ fn client_id(service: Service) -> Option<&'static str> {
 pub(super) fn sign_in_blocker(service: Service) -> Option<SignInBlocker> {
     if cfg!(target_os = "android") && matches!(service, Service::Gmail | Service::GoogleDrive) {
         Some(SignInBlocker::DesktopRequired)
-    } else if client_id(service).is_none() {
+    } else if client_id(service).is_none()
+        || (service == Service::Box
+            && !Url::parse(provider(service).authorize).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            }))
+    {
         Some(SignInBlocker::PublisherSetup)
     } else {
         None
@@ -83,15 +112,80 @@ pub(super) fn sign_in_blocker(service: Service) -> Option<SignInBlocker> {
 }
 
 pub(super) fn github_install_url() -> Option<Url> {
-    let slug = option_env!("SPINDLE_GITHUB_CONNECTOR_SLUG")?.trim();
+    let slug = if DISCOVERED_GITHUB_ID.get().is_some() {
+        GITHUB_APP_SLUG
+    } else {
+        option_env!("SPINDLE_GITHUB_CONNECTOR_SLUG")?.trim()
+    };
     if slug.is_empty() || !slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return None;
     }
     Url::parse(&format!("https://github.com/apps/{slug}/installations/new")).ok()
 }
 
+#[derive(Deserialize)]
+struct GitHubApp {
+    slug: String,
+    client_id: String,
+    owner: GitHubOwner,
+    permissions: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubOwner {
+    id: u64,
+}
+
+impl GitHubApp {
+    fn verified_client_id(self) -> Result<String> {
+        ensure!(
+            self.slug == GITHUB_APP_SLUG
+                && self.owner.id == GITHUB_PUBLISHER
+                && self
+                    .permissions
+                    .iter()
+                    .all(|(name, level)| match name.as_str() {
+                        "metadata" => level == "read",
+                        "contents" | "pull_requests" | "repository_creation" =>
+                            level == "read" || level == "write",
+                        _ => false,
+                    })
+                && self
+                    .permissions
+                    .get("metadata")
+                    .is_some_and(|level| level == "read")
+                && !self.client_id.is_empty()
+                && self.client_id.len() <= 128
+                && self
+                    .client_id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_'),
+            "Spindle could not verify the GitHub app or its repository permissions."
+        );
+        Ok(self.client_id)
+    }
+}
+
+pub(crate) async fn discover_github_registration() -> Result<()> {
+    let response = super::http()?
+        .get(format!("https://api.github.com/apps/{GITHUB_APP_SLUG}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("Could not reach GitHub")?;
+    ensure!(
+        response.status() != reqwest::StatusCode::NOT_FOUND,
+        "GitHub sign-in is awaiting Spindle’s app registration."
+    );
+    let app: GitHubApp = json(response).await?;
+    let _ = DISCOVERED_GITHUB_ID.set(app.verified_client_id()?);
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Credential {
+    #[serde(default)]
+    pub(super) permissions: Permissions,
     pub(super) access_token: String,
     pub(super) refresh_token: Option<String>,
     pub(super) expires: Option<i64>,
@@ -101,12 +195,32 @@ pub(super) struct Credential {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: Option<String>,
+    scope: Option<String>,
     refresh_token: Option<String>,
     expires_in: Option<u64>,
     error: Option<String>,
 }
 
 impl TokenResponse {
+    fn verify_scopes(&self, requested: &str) -> Result<()> {
+        if let Some(scopes) = &self.scope {
+            let normalize = |scope: &str| {
+                scope
+                    .trim_start_matches("https://graph.microsoft.com/")
+                    .to_owned()
+            };
+            let granted: Vec<_> = scopes.split_whitespace().map(normalize).collect();
+            ensure!(
+                requested
+                    .split_whitespace()
+                    .filter(|s| *s != "offline_access")
+                    .all(|s| granted.contains(&normalize(s))),
+                "Some selected permissions were declined. Choose the permissions you want and sign in again."
+            );
+        }
+        Ok(())
+    }
+
     fn credential(self, client_id: &str, prior_refresh: Option<String>) -> Result<Credential> {
         let access_token = self
             .access_token
@@ -118,6 +232,7 @@ impl TokenResponse {
             .expires_in
             .map(|age| crate::automation::now().saturating_add(age.min(i64::MAX as u64) as i64));
         Ok(Credential {
+            permissions: Permissions::default(),
             access_token,
             refresh_token: self
                 .refresh_token
@@ -162,19 +277,27 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
 }
 
 async fn device_sign_in(
+    app: Provider<'_>,
     http: &Client,
     client_id: &str,
     cancel: &AtomicBool,
     show_code: impl FnOnce(String),
+    open_browser: impl FnOnce(&str),
 ) -> Result<Credential> {
-    let app = provider(Service::GitHub);
     let response = http
         .post(app.authorize)
-        .form(&[("client_id", client_id), ("scope", "offline_access")])
+        .form(&[("client_id", client_id)])
         .header("Accept", "application/json")
         .send()
         .await?;
-    let challenge: DeviceChallenge = json(response).await?;
+    let body: serde_json::Value = json(response).await?;
+    if body.get("error").is_some() {
+        bail!(
+            "GitHub declined to start authorization. Check that Device Flow is enabled for the Spindle Connector app."
+        );
+    }
+    let challenge: DeviceChallenge =
+        serde_json::from_value(body).context("GitHub returned an incomplete sign-in challenge")?;
     ensure!(
         !challenge.user_code.is_empty()
             && challenge.user_code.len() <= 32
@@ -187,7 +310,7 @@ async fn device_sign_in(
     cancelled(cancel)?;
     show_code(challenge.user_code);
     // The sign-in panel also has Open in case the browser cannot launch automatically.
-    let _ = webbrowser::open(DEVICE_URL);
+    open_browser(DEVICE_URL);
     let deadline = Instant::now() + Duration::from_secs(challenge.expires_in.min(900));
     let mut interval = challenge.interval.clamp(5, 900);
     while Instant::now() < deadline {
@@ -227,6 +350,7 @@ async fn device_sign_in(
 
 fn authorization_url(
     service: Service,
+    permissions: Permissions,
     client_id: &str,
     redirect: &str,
     state: &str,
@@ -242,7 +366,7 @@ fn authorization_url(
         ("client_id", client_id),
         ("response_type", "code"),
         ("redirect_uri", redirect),
-        ("scope", app.scope),
+        ("scope", permissions.scope(service, app.scope).as_str()),
         ("state", state),
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
@@ -329,6 +453,7 @@ fn wait_callback(listener: TcpListener, state: &str, cancel: &AtomicBool) -> Res
 pub(super) async fn sign_in(
     service: Service,
     http: &Client,
+    permissions: Permissions,
     cancel: &AtomicBool,
     show_code: impl FnOnce(String),
 ) -> Result<Credential> {
@@ -337,7 +462,17 @@ pub(super) async fn sign_in(
     }
     let client_id = client_id(service).context("Spindle's sign-in registration is missing.")?;
     if service == Service::GitHub {
-        return device_sign_in(http, client_id, cancel, show_code).await;
+        return device_sign_in(
+            provider(service),
+            http,
+            client_id,
+            cancel,
+            show_code,
+            |url| {
+                let _ = webbrowser::open(url);
+            },
+        )
+        .await;
     }
     let app = provider(service);
     let listener =
@@ -349,7 +484,14 @@ pub(super) async fn sign_in(
     );
     let state = URL_SAFE_NO_PAD.encode(crate::vault::random::<32>()?);
     let verifier = URL_SAFE_NO_PAD.encode(crate::vault::random::<48>()?);
-    let url = authorization_url(service, client_id, &redirect, &state, &verifier)?;
+    let url = authorization_url(
+        service,
+        permissions,
+        client_id,
+        &redirect,
+        &state,
+        &verifier,
+    )?;
     webbrowser::open(url.as_str()).context("Open the system browser for sign-in")?;
     let code = wait_callback(listener, &state, cancel)?;
     cancelled(cancel)?;
@@ -365,6 +507,7 @@ pub(super) async fn sign_in(
         .send()
         .await?;
     let token: TokenResponse = json(response).await?;
+    token.verify_scopes(&permissions.scope(service, app.scope))?;
     token.credential(client_id, None)
 }
 
@@ -391,12 +534,112 @@ pub(super) async fn refresh(
         .send()
         .await?;
     let token: TokenResponse = json(response).await?;
-    token.credential(client_id, Some(refresh))
+    let mut renewed = token.credential(client_id, Some(refresh))?;
+    renewed.permissions = old.permissions;
+    Ok(renewed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declined_mail_scope_does_not_enable_sending() {
+        let token: TokenResponse =
+            serde_json::from_value(serde_json::json!({"scope":"Mail.Read"})).unwrap();
+        assert!(
+            token
+                .verify_scopes("https://graph.microsoft.com/Mail.Read offline_access")
+                .is_ok()
+        );
+        assert!(
+            token
+                .verify_scopes(
+                    "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn public_github_registration_is_bound_to_spindles_publisher_and_permissions() {
+        let mut sample = serde_json::json!({
+            "slug": GITHUB_APP_SLUG, "client_id": "Iv1.example",
+            "owner": {"id": GITHUB_PUBLISHER}, "permissions": {"metadata": "read"}
+        });
+        let id = |app| {
+            serde_json::from_value::<GitHubApp>(app)
+                .unwrap()
+                .verified_client_id()
+        };
+        assert_eq!(id(sample.clone()).unwrap(), "Iv1.example");
+        sample["permissions"]["administration"] = "write".into();
+        assert!(id(sample.clone()).is_err());
+        sample["permissions"] = serde_json::json!({"metadata":"read"});
+        sample["owner"]["id"] = 1.into();
+        assert!(id(sample).is_err());
+    }
+
+    #[tokio::test]
+    async fn github_device_consent_opens_github_and_uses_only_the_approved_grant() {
+        use axum::{Json, Router, routing::post};
+        let router = Router::new()
+            .route(
+                "/device",
+                post(|body: String| async move {
+                    assert_eq!(body, "client_id=local-test");
+                    Json(serde_json::json!({
+                        "user_code": "TEST-CODE", "device_code": "test-device",
+                        "expires_in": 60, "interval": 5
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                post(|body: String| async move {
+                    assert!(body.contains("device_code=test-device"));
+                    Json(serde_json::json!({"access_token": "test-only", "expires_in": 60}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let authorize = format!("{origin}/device");
+        let token = format!("{origin}/token");
+        let endpoints = Provider {
+            authorize: &authorize,
+            token: &token,
+            ..provider(Service::GitHub)
+        };
+        let http = Client::builder().no_proxy().build().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut displayed = String::new();
+        let mut opened = String::new();
+        let grant = device_sign_in(
+            endpoints,
+            &http,
+            "local-test",
+            &cancel,
+            |code| displayed = code,
+            |url| opened = url.to_owned(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened, "https://github.com/login/device");
+        assert_eq!(displayed, "TEST-CODE");
+        assert_eq!(grant.access_token, "test-only");
+        let stopped = device_sign_in(
+            endpoints,
+            &http,
+            "local-test",
+            &cancel,
+            |_| {},
+            |_| cancel.store(true, Ordering::Release),
+        )
+        .await;
+        assert!(stopped.err().unwrap().to_string().contains("cancelled"));
+        server.abort();
+    }
 
     #[test]
     fn callback_requires_one_matching_state_and_one_code() {
@@ -438,6 +681,7 @@ mod tests {
         ] {
             let address = authorization_url(
                 service,
+                Permissions::default(),
                 "public-id",
                 "http://127.0.0.1/spindle/connect",
                 "sample-state",

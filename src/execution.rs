@@ -750,6 +750,12 @@ impl Engine {
                 Call::ConnectorRead { service, query } if pending.approved && pending.risk == crate::policy::Risk::Connector => {
                     service.read(&query).await
                 }
+                Call::GitHubProject(action) if pending.approved && pending.risk == crate::policy::Risk::Connector => {
+                    action.execute(&pending.root, &cancel).await
+                }
+                Call::AccountAction(action) if pending.approved && pending.risk == crate::policy::Risk::Connector => {
+                    action.execute().await
+                }
                 Call::SearchNotes { library, query, tag } if pending.approved && pending.risk == crate::policy::Risk::Connector => {
                     let approved = pending.target.clone();
                     tokio::task::spawn_blocking(move || {

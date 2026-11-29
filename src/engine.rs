@@ -2755,6 +2755,11 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     }
     for service in crate::connectors::Service::ALL {
         if service.connected() {
+            if service == crate::connectors::Service::GitHub {
+                tools.push(r#"- Use github_project for selected repositories. Set repo to owner/name. Actions: create (private by default), fork (destination owner/name), clone into this project's folder, read (path and optional branch), branch (branch and starting commit sha), push (branch, path, content, message and prior blob sha for updates), push_commit (branch and exact local commit sha), pull_request (branch, base, title, body, optional source_repo for a fork), merge (number and reviewed head sha). Each operation needs approval. Use existing project build and test tools on the checkout before pushing. Example: {"name":"github_project","args":{"action":"read","repo":"owner/repo","path":"README.md"}}."#.into());
+            } else {
+                tools.push(format!("- Use account_action for {} with service {}. File actions: list_folder, read_file, create_file, update_file. Use a revision from read_file when updating. Mail actions: read_message, draft, send, folders, create_folder, organize. Use connector_read for the inbox and item IDs. Check the user's permissions for each action.",service.label(),service.id()));
+            }
             tools.push(format!("- Read {}: {{\"name\":\"connector_read\",\"args\":{{\"service\":\"{}\",\"query\":\"\"}}}}. User approval required.", service.label(), service.id()));
         } else if asked.contains(&service.label().to_lowercase()) {
             tools.push(format!("- Account access to {} requires a connection in Settings › Connectors.", service.label()));
@@ -3878,7 +3883,7 @@ fn route_resolved_call(
     );
     let browser_tab = matches!(env.call, crate::tools::Call::BrowserTab(_));
     let host_access = matches!(env.call, crate::tools::Call::HostShell { .. } | crate::tools::Call::DesktopControl(_));
-    let connector = matches!(env.call, crate::tools::Call::ConnectorRead { .. } | crate::tools::Call::SearchNotes { .. })
+    let connector = matches!(env.call, crate::tools::Call::ConnectorRead { .. } | crate::tools::Call::GitHubProject(_) | crate::tools::Call::AccountAction(_) | crate::tools::Call::SearchNotes { .. })
         || env.call.note_file_library().is_some();
     let applied_history = matches!(&env.call, crate::tools::Call::FileHistory { applied: true, .. });
     let tools_root = if sandboxed && project_chat && !is_bobbin && !catalog_lookup && !browser_tab && !connector && !host_access && !applied_history && !matches!(&env.call, crate::tools::Call::TestBinary { .. } | crate::tools::Call::SaveBuild { .. } | crate::tools::Call::LoadTool { .. }) {
@@ -3964,6 +3969,14 @@ fn route_resolved_call(
                 crate::policy::Risk::Destructive
             };
             Ok((risk, paired.target(model, operation)))
+        })
+    } else if let crate::tools::Call::AccountAction(action) = &env.call {
+        action.preview().map(|detail| {preview=detail; (crate::policy::Risk::Connector,tools_root.clone())})
+    } else if let crate::tools::Call::GitHubProject(action) = &env.call {
+        action.preview(&tools_root).and_then(|detail| {
+            ensure!(crate::connectors::Service::GitHub.connected(), "Sign in to GitHub in Settings › Connectors.");
+            preview = detail;
+            Ok((crate::policy::Risk::Connector, tools_root.clone()))
         })
     } else if let crate::tools::Call::ConnectorRead { service, query } = &env.call {
         if !service.connected() {
@@ -4657,7 +4670,7 @@ impl Engine {
                 }
                 continue;
             }
-            if p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}) {
+            if p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::GitHubProject(_)|crate::tools::Call::AccountAction(_)|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}) {
                 self.start_catalog(p);
                 continue;
             }

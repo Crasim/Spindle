@@ -97,6 +97,10 @@ pub enum Call {
     BrowserTab(crate::browser_link::Action),
     #[serde(rename = "connector_read")]
     ConnectorRead { service: crate::connectors::Service, #[serde(default)] query: String },
+    #[serde(rename = "github_project")]
+    GitHubProject(crate::connectors::github::Action),
+    #[serde(rename = "account_action")]
+    AccountAction(crate::connectors::account::Request),
     #[serde(rename = "search_notes")]
     SearchNotes {
         #[serde(default)] library: crate::notebook::Library,
@@ -226,7 +230,7 @@ impl Call {
             Call::Create { .. } => "create",
             Call::Test { .. } => "test",
             Call::Python { .. } => "python",
-            Call::WebSearch{..}=>"web_search", Call::WebOpen{..}=>"web_open", Call::BrowserTab(_)=>"browser_tab", Call::ConnectorRead{..}=>"connector_read", Call::FindTools{..}=>"find_tools", Call::LoadTool{..}=>"load_tool", Call::RunTool{..}=>"run_tool",
+            Call::WebSearch{..}=>"web_search", Call::WebOpen{..}=>"web_open", Call::BrowserTab(_)=>"browser_tab", Call::ConnectorRead{..}=>"connector_read", Call::GitHubProject(_)=>"github_project", Call::AccountAction(_)=> "account_action", Call::FindTools{..}=>"find_tools", Call::LoadTool{..}=>"load_tool", Call::RunTool{..}=>"run_tool",
             Call::RemoteJob{..} => "remote_job",
             Call::HostShell { .. } => "host_shell",
             Call::DesktopControl(_) => "desktop_control",
@@ -266,7 +270,7 @@ impl Call {
             Call::Image { path, .. } => path.as_deref().unwrap_or("image.png"),
             Call::Speak { path, .. } => path.as_deref().unwrap_or("speech.wav"),
             Call::Transcribe { path } => path,
-            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } => ".",
+            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } => ".",
         }
     }
 
@@ -290,7 +294,7 @@ impl Call {
         self.runs()
             || matches!(
                 self,
-                Call::Setup {} | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
+                Call::Setup {} | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
                     | Call::BuildApk { .. }
                     | Call::HostShell { .. } | Call::DesktopControl(_)
                     | Call::Install { .. }
@@ -305,6 +309,8 @@ impl Call {
     pub fn summary(&self) -> String {
         let p = self.raw_path();
         match self {
+            Call::GitHubProject(action) => action.summary(),
+            Call::AccountAction(action) => action.summary(),
             Call::List { .. } => format!("List {p}"),
             Call::Read { .. } => format!("Read {p}"),
             Call::FileHistory { .. } => format!("Review file history for {p}"),
@@ -701,10 +707,27 @@ pub fn definitions() -> serde_json::Value {
         ),
     ]);
     definitions.as_array_mut().unwrap().push(f(
+        "github_project",
+        "Work on an explicitly approved GitHub repository. Create is private by default. Clone into the project, read a file or directory, branch from a commit SHA, push one file to a branch using its prior blob SHA for replacements, push_commit from an existing local checkout using an exact commit SHA and branch, open a pull request, or merge its reviewed head. Fork uses destination owner/name.",
+        serde_json::json!({"action":{"type":"string","enum":["create","fork","clone","read","branch","push","push_commit","pull_request","merge"]},
+            "repo":s("Exact owner/name"),"public":{"type":"boolean"},"destination":s("Fork destination owner/name"),"source_repo":s("Optional selected source fork for a pull request"),
+            "path":s("Repository-relative file or directory"),"branch":s("Branch name"),"base":s("Base branch for a PR"),
+            "sha":s("Starting commit for branch, previous blob for push, or reviewed PR head for merge"),"content":s("Complete UTF-8 file"),
+            "message":s("Commit message"),"title":s("Pull request title"),"body":s("Pull request description"),"number":{"type":"integer"}}),
+        &["action","repo"],
+    ));
+    definitions.as_array_mut().unwrap().push(f(
         "connector_read",
         "Read a bounded catalog from a connected service. Gmail accepts a search or message:ID for metadata and a snippet. Other services filter the first page by name. Each read requires approval.",
-        serde_json::json!({"service":{"type":"string","enum":["onedrive","github","gmail","google_drive","dropbox"]},"query":s("Optional search or message:ID")}),
+        serde_json::json!({"service":{"type":"string","enum":["onedrive","github","gmail","outlook","google_drive","dropbox","box"]},"query":s("Optional search or message:ID")}),
         &["service"],
+    ));
+    definitions.as_array_mut().unwrap().push(f(
+        "account_action","Use a connected account within its permissions. Browse folders, read or create/update files up to 512 KiB, read inbox messages, draft or send mail, list/create mail folders or labels, and organize messages. Use connector_read to find item IDs. Every action requires confirmation.",
+        serde_json::json!({"service":{"type":"string","enum":["onedrive","google_drive","dropbox","box","gmail","outlook"]},
+            "action":{"type":"string","enum":["list_folder","read_file","create_file","update_file","read_message","draft","send","folders","create_folder","organize"]},
+            "id":s("File or message ID, or Dropbox path"),"parent":s("Folder ID, Dropbox path, or root"),"name":s("New file or folder name"),"content":{"anyOf":[{"type":"string"},{"type":"object","properties":{"base64":{"type":"string"},"mime_type":{"type":"string"}},"required":["base64","mime_type"],"additionalProperties":false}],"description":"Text or base64-encoded file bytes with MIME type"},"revision":s("ETag or Dropbox revision from a read"),"to":s("One recipient email address"),"subject":s("Email subject"),"body":s("Message body"),"folder":s("Mail folder or label ID"),"remove_from":s("Optional Gmail label to remove when organizing")}),
+        &["service","action"],
     ));
     definitions.as_array_mut().unwrap().push(f(
         "search_notes",
@@ -1947,7 +1970,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
         }
         Call::Test { .. }
         | Call::Python { .. }
-        | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::ReadSkill{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
+        | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::ReadSkill{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
         | Call::RemoteJob { .. } | Call::HostShell { .. } | Call::DesktopControl(_)
         | Call::BuildBinary { .. }
         | Call::TestBinary { .. }
