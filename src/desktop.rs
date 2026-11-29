@@ -1705,7 +1705,10 @@ impl Desktop {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     let icon_only = compact || ui.available_width() < 175.;
                     if compact {
-                        self.sync_indicator(ui, true);
+                        // Center the sync button in the narrow rail.
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                            self.sync_indicator(ui, true);
+                        });
                     }
                     ui.horizontal(|ui| {
                         if control(
@@ -1721,9 +1724,11 @@ impl Desktop {
                             self.open_settings();
                         }
                         if !compact {
-                            // The build in use, so it's clear which one is running.
-                            ui.add(egui::Label::new(Text::new(build_label()).size(11.).color(muted())).selectable(false))
-                                .on_hover_text(format!("Spindle {}", crate::version()));
+                            // With nerd stats on, the build in use, so it's clear which one is running.
+                            if self.view.state.preferences.nerd_stats {
+                                ui.add(egui::Label::new(Text::new(build_label()).size(11.).color(muted())).selectable(false))
+                                    .on_hover_text(format!("Spindle {}", crate::version()));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 self.sync_indicator(ui, icon_only);
                             });

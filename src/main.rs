@@ -50,6 +50,7 @@ mod packages;
 mod pastes;
 mod plan;
 mod policy;
+mod project_bundle;
 mod project_history;
 mod projects;
 mod providers;

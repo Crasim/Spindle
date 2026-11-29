@@ -689,7 +689,8 @@ impl ReaderPane {
         }
         self.poll(ctx);
         let bounds = ctx.available_rect();
-        let max = (bounds.width() - 405.).clamp(250., 900.);
+        // The panel can cover the whole window beside the sidebar.
+        let max = bounds.width().max(250.);
         let mut width = self.width.unwrap_or(400.).clamp(250., max);
         let edge = bounds.right() - width;
         // A fast drag may send press, movement and release before the next rendered frame.

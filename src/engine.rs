@@ -675,6 +675,11 @@ impl Engine {
                     context,
                 )
             }
+            "/project-bundle-chats" => {
+                let (archive, folder): (PathBuf, PathBuf) = serde_json::from_str(args)
+                    .context("Use /project-bundle-chats [export file, project folder]")?;
+                self.import_project_chats(&archive, &folder)
+            }
             "/project-import" => {
                 let shared: crate::projects::Snapshot = serde_json::from_str(args)?;
                 shared.validate()?;

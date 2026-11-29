@@ -24,6 +24,23 @@ pub(super) struct ProjectScreen {
     name: String,
     preview: Option<Snapshot>,
     passphrase: String,
+    exporting: Option<ExportProject>,
+    importing: Option<ImportProject>,
+    #[cfg(not(any(windows, target_os = "android")))]
+    import_path: String,
+}
+
+/// Export a project, its chats and optionally its files, for another Spindle install.
+struct ExportProject {
+    project: Project,
+    files: bool,
+}
+
+/// An export picked for import, waiting for a folder.
+struct ImportProject {
+    archive: PathBuf,
+    manifest: crate::project_bundle::Manifest,
+    folder: PathBuf,
 }
 
 struct NewProject {
@@ -70,7 +87,7 @@ fn default_folder(base: &str, name: &str) -> PathBuf {
 
 impl ProjectScreen {
     pub(super) fn has_dialog(&self) -> bool {
-        self.creating.is_some() || self.deleting.is_some()
+        self.creating.is_some() || self.deleting.is_some() || self.exporting.is_some() || self.importing.is_some()
     }
 
     pub(super) fn home_title(&self) -> &str {
@@ -90,6 +107,9 @@ enum Event {
     Loaded(Option<Project>, Vec<Project>, Vec<String>),
     Open(Project),
     Preview(Snapshot),
+    Exported(String),
+    /// An export unpacked into a new project; its chats still need adding.
+    Unpacked(Project, PathBuf, usize, usize),
 }
 
 fn load(root: &Path) -> Result<Event> {
@@ -161,6 +181,20 @@ impl Desktop {
             Ok(Event::Preview(s)) => {
                 screen.preview = Some(s);
             }
+            Ok(Event::Exported(note)) => screen.notice = note,
+            Ok(Event::Unpacked(p, archive, written, kept)) => {
+                let _ = self.tx.send(format!("/project-bundle-chats {}", serde_json::json!([archive, p.path])));
+                screen.notice = match (written, kept) {
+                    (0, 0) => format!("{} is ready.", p.name),
+                    (_, 0) => format!("{} is ready with {written} file{}.", p.name, if written == 1 { "" } else { "s" }),
+                    _ => format!("{} is ready. {kept} file{} already in the folder kept as they were.", p.name, if kept == 1 { "" } else { "s" }),
+                };
+                screen.refresh(self.root.clone());
+                screen.home = Some(p);
+                screen.details = None;
+                screen.instructions = None;
+                self.page = Page::Project;
+            }
             Ok(Event::Open(p)) => {
                 screen.refresh(self.root.clone());
                 if p.path == self.root {
@@ -225,6 +259,8 @@ impl Desktop {
             return;
         }
         let screen = &mut self.projects;
+        #[cfg_attr(target_os = "android", allow(unused_mut))]
+        let mut import_pick: Option<PathBuf> = None;
         ui.set_max_width(ui.available_width().min(810.));
         ui.label(Text::new("Projects").size(31.));
         ui.horizontal(|ui| {
@@ -241,10 +277,37 @@ impl Desktop {
                     screen.open(path);
                 }
             }
+            #[cfg(windows)]
+            if ui.button("Import project…").on_hover_text("Open a project exported from another Spindle").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import a Spindle project")
+                    .add_filter("Spindle project export", &["zip"])
+                    .pick_file()
+            {
+                import_pick = Some(path);
+            }
             if ui.button("Refresh").clicked() {
                 screen.refresh(self.root.clone());
             }
         });
+        #[cfg(not(any(windows, target_os = "android")))]
+        ui.horizontal(|ui| {
+            ui.label("Import a project export");
+            ui.text_edit_singleline(&mut screen.import_path);
+            let path = screen.import_path.trim();
+            if ui.add_enabled(!path.is_empty(), egui::Button::new("Open")).clicked() {
+                import_pick = Some(PathBuf::from(path));
+            }
+        });
+        if let Some(archive) = import_pick {
+            match crate::project_bundle::manifest(&archive) {
+                Ok(manifest) => {
+                    let folder = default_folder(&self.view.state.preferences.projects_dir, &manifest.name);
+                    screen.importing = Some(ImportProject { archive, manifest, folder });
+                }
+                Err(e) => screen.notice = format!("{e:#}"),
+            }
+        }
         if let Some(path) = screen.create_at.clone() {
             ui.group(|ui| {
                 ui.label(display_path(&path));
@@ -569,6 +632,10 @@ impl Desktop {
             if row(ui, Icon::Folder, "Files", "Open folder") {
                 action = Some("files");
             }
+            #[cfg(not(target_os = "android"))]
+            if row(ui, Icon::Archive, "Export project", "Export…") {
+                screen.exporting = Some(ExportProject { project: project.clone(), files: false });
+            }
             if row(ui, Icon::Copy, "Folder path", "Copy") {
                 ui.ctx().copy_text(projects::display_path(&project.path));
             }
@@ -700,6 +767,10 @@ impl Desktop {
 
     /// The create-project and delete-project dialogs.
     pub(super) fn project_dialogs(&mut self, ui: &mut egui::Ui) {
+        if self.projects.exporting.is_some() || self.projects.importing.is_some() {
+            self.bundle_dialogs(ui);
+            return;
+        }
         let base = self.view.state.preferences.projects_dir.clone();
         let mut created = None;
         if let Some(new) = &mut self.projects.creating {
@@ -937,6 +1008,115 @@ impl Desktop {
             self.projects.home = None;
             self.projects.loaded = false;
             self.page = Page::Chat;
+        }
+    }
+}
+
+impl Desktop {
+    /// The export and import dialogs for moving a project to another Spindle install.
+    fn bundle_dialogs(&mut self, ui: &mut egui::Ui) {
+        let chats = self.projects.exporting.as_ref().map(|e| crate::project_bundle::chats(&self.view.state, &e.project.path));
+        let screen = &mut self.projects;
+        if let (Some(export), Some(chats)) = (&mut screen.exporting, chats) {
+            let mut open = true;
+            let mut go = false;
+            super::detail_panel(ui, "Export project", "Back", &mut open, |ui| {
+                ui.label(Text::new(&export.project.name).size(22.));
+                ui.label(format!(
+                    "Saves the project's name, goal, instructions and its {} chat{} to one .zip file. Open it in another Spindle with Projects › Import project.",
+                    chats.len(),
+                    if chats.len() == 1 { "" } else { "s" }
+                ));
+                ui.add_space(6.);
+                ui.checkbox(&mut export.files, "Include the project's files");
+                ui.weak(if export.files {
+                    "Leaves out .git, target, node_modules and other build or private folders. Up to 4 GB."
+                } else {
+                    "The files stay here; the other Spindle gets an empty project folder."
+                });
+                ui.add_space(8.);
+                go = ui.button("Export…").clicked();
+            });
+            if go {
+                let name = crate::project_bundle::file_name(&export.project.name);
+                #[cfg(windows)]
+                let path = rfd::FileDialog::new()
+                    .set_title("Export a Spindle project")
+                    .set_file_name(name)
+                    .add_filter("Spindle project export", &["zip"])
+                    .save_file();
+                #[cfg(not(windows))]
+                let path = std::env::var_os("HOME").map(|home| {
+                    let folder = PathBuf::from(home).join("Downloads");
+                    let _ = std::fs::create_dir_all(&folder);
+                    folder.join(name)
+                });
+                if let Some(path) = path {
+                    let (project, files) = (export.project.clone(), export.files);
+                    screen.start(move || {
+                        let (chats, files) = crate::project_bundle::export_to(&project, &chats, files, &path)?;
+                        Ok(Event::Exported(format!(
+                            "Exported {} ({chats} chat{}{}) to {}",
+                            project.name,
+                            if chats == 1 { "" } else { "s" },
+                            if files > 0 { format!(", {files} file{}", if files == 1 { "" } else { "s" }) } else { String::new() },
+                            display_path(&path)
+                        )))
+                    });
+                    open = false;
+                }
+            }
+            if !open {
+                screen.exporting = None;
+                self.page = Page::Projects;
+            }
+            return;
+        }
+        if let Some(import) = &mut screen.importing {
+            let mut open = true;
+            let mut go = false;
+            super::detail_panel(ui, "Import project", "Back", &mut open, |ui| {
+                let m = &import.manifest;
+                ui.label(Text::new(&m.name).size(22.));
+                if !m.description.is_empty() {
+                    ui.label(Text::new(&m.description).color(muted()));
+                }
+                ui.label(format!(
+                    "{} chat{}, {} file{}{}",
+                    m.chats,
+                    if m.chats == 1 { "" } else { "s" },
+                    m.files,
+                    if m.files == 1 { "" } else { "s" },
+                    if m.app_version.is_empty() { String::new() } else { format!(" · exported from Spindle {}", m.app_version) }
+                ));
+                ui.add_space(8.);
+                ui.label(Text::new("Project folder").size(12.).color(muted()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(display_path(&import.folder));
+                    #[cfg(windows)]
+                    if ui.button("Change…").clicked()
+                        && let Some(folder) = rfd::FileDialog::new()
+                            .set_title("Choose the folder for the imported project")
+                            .pick_folder()
+                    {
+                        import.folder = folder;
+                    }
+                });
+                ui.weak("Files already in the folder are kept; the export's copies of them are skipped.");
+                ui.add_space(8.);
+                go = ui.button("Import project").clicked();
+            });
+            if go {
+                let (archive, folder) = (import.archive.clone(), import.folder.clone());
+                screen.start(move || {
+                    let (project, written, kept) = crate::project_bundle::unpack(&archive, &folder)?;
+                    Ok(Event::Unpacked(project, archive, written, kept))
+                });
+                open = false;
+            }
+            if !open {
+                screen.importing = None;
+            }
         }
     }
 }
