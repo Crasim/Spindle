@@ -439,6 +439,14 @@ fn quiet_notice(n: &str) -> bool {
         || n.starts_with("Ready")
 }
 
+/// The short build name beside Settings: the version, and on Android its build number.
+fn build_label() -> String {
+    match option_env!("SPINDLE_ANDROID_BUILD") {
+        Some(n) => format!("v{} · {n}", env!("CARGO_PKG_VERSION")),
+        None => format!("v{}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 impl Desktop {
     pub(crate) fn attach_shutdown(
         &mut self,
@@ -1703,6 +1711,9 @@ impl Desktop {
                             self.open_settings();
                         }
                         if !compact {
+                            // The build in use, so it's clear which one is running.
+                            ui.add(egui::Label::new(Text::new(build_label()).size(11.).color(muted())).selectable(false))
+                                .on_hover_text(format!("Spindle {}", crate::version()));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 self.sync_indicator(ui, icon_only);
                             });

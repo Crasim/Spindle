@@ -295,6 +295,14 @@ pub enum Icon {
     Shield,
     Mic,
     Speaker,
+    /// A page with a folded corner: the document viewer.
+    Document,
+    /// A globe: the web browser.
+    Globe,
+    /// The mirror of Back.
+    Forward,
+    /// An open circle with an arrowhead: reload.
+    Reload,
 }
 
 pub fn draw(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
@@ -605,6 +613,41 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
         Icon::Back => {
             path(&[(12., 5.), (5., 12.), (12., 19.)]);
             path(&[(5., 12.), (19., 12.)]);
+        }
+        Icon::Forward => {
+            path(&[(12., 5.), (19., 12.), (12., 19.)]);
+            path(&[(19., 12.), (5., 12.)]);
+        }
+        Icon::Reload => {
+            let points: Vec<(f32, f32)> = (0..=18)
+                .map(|i| {
+                    let a = (-80. + 300. * i as f32 / 18.).to_radians();
+                    (12. + 7.5 * a.cos(), 12. + 7.5 * a.sin())
+                })
+                .collect();
+            path(&points);
+            // The arrowhead at the open end (top right).
+            path(&[(13.8, 2.6), (14.3, 5.2), (11.6, 6.4)]);
+        }
+        Icon::Document => {
+            path(&[(6., 3.), (14., 3.), (19., 8.), (19., 21.), (6., 21.), (6., 3.)]);
+            path(&[(14., 3.), (14., 8.), (19., 8.)]);
+            path(&[(9., 12.), (16., 12.)]);
+            path(&[(9., 16.), (16., 16.)]);
+        }
+        Icon::Globe => {
+            circle(12., 12., 9.);
+            path(&[(3., 12.), (21., 12.)]);
+            let meridian = |w: f32| -> Vec<(f32, f32)> {
+                (0..=12)
+                    .map(|i| {
+                        let a = (-90. + 180. * i as f32 / 12.).to_radians();
+                        (12. + w * a.cos(), 12. + 9. * a.sin())
+                    })
+                    .collect()
+            };
+            path(&meridian(4.));
+            path(&meridian(-4.));
         }
         Icon::Undo => {
             path(&[(9., 5.), (4., 10.), (9., 15.)]);

@@ -17,6 +17,19 @@ pub(super) enum Tab {
 }
 
 impl Tab {
+    /// The icon in the side panel's tab row (the name is its tooltip and accessible label).
+    pub fn icon(self) -> crate::widgets::Icon {
+        use crate::widgets::Icon;
+        match self {
+            Tab::Viewer => Icon::Document,
+            Tab::Files => Icon::Attach,
+            Tab::Library => Icon::Folder,
+            Tab::Browser => Icon::Globe,
+            Tab::Plan => Icon::Plan,
+            Tab::Context => Icon::Chip,
+        }
+    }
+
     pub const ALL: [(Tab, &'static str, &'static str); 6] = [
         (Tab::Viewer, "Viewer", "Documents and source"),
         (
@@ -500,25 +513,26 @@ impl BrowserPane {
         self.select_for_chat(chat);
         let mut select = None;
         let mut close = None;
+        // One compact row: each tab is a chip holding its title and its ×, then + for a new tab.
         let new_tab = ui.horizontal(|ui| {
-            let new_tab = ui.small_button("+").on_hover_text("New browser tab").clicked();
-            egui::ScrollArea::horizontal().id_salt("browser-tabs").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (index, tab) in self.tabs.iter().enumerate() {
-                        if !tab.visible_in(chat) { continue; }
-                        let shown = tab.label();
-                        let label: String = shown.chars().take(32).collect();
-                        let label = if label.len() < shown.len() { format!("{label}…") } else { label };
-                        if ui.selectable_label(index == self.selected, label).on_hover_text(&tab.address).clicked() {
-                            select = Some(index);
+            ui.spacing_mut().item_spacing.x = 4.;
+            let room = (ui.available_width() - 30.).max(60.);
+            egui::ScrollArea::horizontal()
+                .id_salt("browser-tabs")
+                .max_width(room)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (index, tab) in self.tabs.iter().enumerate() {
+                            if !tab.visible_in(chat) { continue; }
+                            let (title, chip_close) = tab_chip(ui, index == self.selected, &tab.label(), &tab.address);
+                            if title { select = Some(index); }
+                            if chip_close { close = Some(index); }
                         }
-                        if ui.small_button("×").on_hover_text("Close browser tab").clicked() {
-                            close = Some(index);
-                        }
-                    }
+                    });
                 });
-            });
-            new_tab
+            crate::widgets::control(ui, crate::widgets::Icon::New, "", egui::vec2(26., 26.), false)
+                .on_hover_text("New browser tab")
+                .clicked()
         }).inner;
         if let Some(index) = close {
             #[cfg(windows)]
@@ -543,6 +557,44 @@ impl BrowserPane {
         } else { None };
         ui.push_id(self.selected, |ui| tab.show(ui, frame, retry, ready, prefs)).inner
     }
+}
+
+/// A browser tab's chip: its title and its close button in one rounded frame.
+/// Returns (title clicked, × clicked).
+fn tab_chip(ui: &mut egui::Ui, selected: bool, label: &str, address: &str) -> (bool, bool) {
+    let shown: String = label.chars().take(28).collect();
+    let shown = if shown.chars().count() < label.chars().count() { format!("{shown}…") } else { shown };
+    let mut title = false;
+    let mut close = false;
+    egui::Frame::new()
+        .fill(if selected { crate::widgets::highlight() } else { crate::widgets::raised() })
+        .corner_radius(7)
+        .inner_margin(egui::Margin { left: 8, right: 2, top: 1, bottom: 1 })
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            ui.horizontal(|ui| {
+                let text = egui::RichText::new(shown).size(12.5);
+                let text = if selected { text.color(crate::widgets::ink()) } else { text.color(crate::widgets::muted()) };
+                title = ui.add(egui::Label::new(text).selectable(false).sense(egui::Sense::click()))
+                    .on_hover_text(if address.is_empty() { label } else { address })
+                    .clicked();
+                close = ui.add(egui::Button::new(egui::RichText::new("×").size(14.)).frame(false).min_size(egui::vec2(18., 20.)))
+                    .on_hover_text("Close tab")
+                    .clicked();
+            });
+        });
+    (title, close)
+}
+
+/// A compact icon button in the browser's address row.
+fn nav_button(ui: &mut egui::Ui, icon: crate::widgets::Icon, label: &str, enabled: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        let response = crate::widgets::control(ui, icon, "", egui::vec2(26., 26.), false);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        response.on_hover_text(label)
+    })
+    .inner
+    .clicked()
 }
 
 impl BrowserTab {
@@ -650,26 +702,49 @@ impl BrowserTab {
         let mut direct = None;
         let mut typing = false;
         ui.horizontal(|ui| {
+            use crate::widgets::Icon;
+            ui.spacing_mut().item_spacing.x = 2.;
             #[cfg(windows)]
-            if self.activity.is_none() && let Some(web) = &self.web {
-                if ui.small_button("‹").on_hover_text("Back").clicked() {
-                    let _ = web.evaluate_script("history.back()");
-                }
-                if ui.small_button("›").on_hover_text("Forward").clicked() {
-                    let _ = web.evaluate_script("history.forward()");
-                }
-                if ui.small_button("⟳").on_hover_text("Reload").clicked() {
-                    let _ = web.reload();
+            let live = self.activity.is_none() && self.web.is_some();
+            #[cfg(not(windows))]
+            let live = false;
+            if nav_button(ui, Icon::Back, "Back", live) {
+                #[cfg(windows)]
+                if let Some(web) = &self.web { let _ = web.evaluate_script("history.back()"); }
+            }
+            if nav_button(ui, Icon::Forward, "Forward", live) {
+                #[cfg(windows)]
+                if let Some(web) = &self.web { let _ = web.evaluate_script("history.forward()"); }
+            }
+            let has_address = !self.address.trim().is_empty();
+            if nav_button(ui, Icon::Reload, "Reload", live || has_address) {
+                #[cfg(windows)]
+                let reloaded = live && self.web.as_ref().is_some_and(|web| web.reload().is_ok());
+                #[cfg(not(windows))]
+                let reloaded = false;
+                if !reloaded && has_address {
+                    go = Some(to_url(&self.address));
                 }
             }
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.address)
-                    .hint_text("Address or search")
-                    .desired_width(ui.available_width() - 40.),
-            );
+            ui.add_space(2.);
+            let output = egui::TextEdit::singleline(&mut self.address)
+                .hint_text("Address or search")
+                .desired_width((ui.available_width() - 30.).max(60.))
+                .show(ui);
+            let field = output.response;
+            // Like a browser: clicking into the address selects all of it, so typing replaces it.
+            if field.gained_focus() {
+                let mut state = output.state;
+                let all = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(self.address.chars().count()),
+                );
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), field.id);
+            }
             typing = field.has_focus();
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.small_button("Go").clicked() || enter) && !self.address.trim().is_empty() {
+            if (nav_button(ui, Icon::Forward, "Go", has_address) || enter) && has_address {
                 go = Some(to_url(&self.address));
             }
         });
@@ -977,6 +1052,10 @@ impl BrowserTab {
                         .map_err(anyhow::Error::from)
                         .and_then(|page| page.read(&pending.address))
                         .map(|_| snapshot))
+                }
+                // Too large to share: say so once, instead of re-reading the whole page each frame.
+                Ok(snapshot) if snapshot.len() > 300_000 => {
+                    Some(Err(anyhow::anyhow!("This page is too large to read ({} KB).", snapshot.len() / 1024)))
                 }
                 Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => { pending.result = None; None }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,

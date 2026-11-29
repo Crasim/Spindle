@@ -815,18 +815,32 @@ impl ReaderPane {
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.), tabs, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
                             for (tab, name, hint) in side_tabs::Tab::ALL {
-                                let hover = if tab == side_tabs::Tab::Plan {
+                                let mut hover = if tab == side_tabs::Tab::Plan {
                                     let Some((_, thread, _, _)) = plan.as_ref() else { continue };
-                                    format!("{hint} · {}/{} complete", thread.steps.iter().filter(|s| s.done).count(), thread.steps.len())
+                                    format!("{name} · {hint} · {}/{} complete", thread.steps.iter().filter(|s| s.done).count(), thread.steps.len())
                                 } else {
-                                    hint.to_owned()
+                                    format!("{name} · {hint}")
                                 };
-                                let label = if tab == side_tabs::Tab::Files && !self.chat_files.is_empty() {
-                                    format!("{name} {}", self.chat_files.len())
-                                } else {
-                                    name.to_owned()
-                                };
-                                ui.selectable_value(&mut self.tab, tab, label).on_hover_text(hover);
+                                let count = (tab == side_tabs::Tab::Files).then_some(self.chat_files.len()).filter(|n| *n > 0);
+                                if let Some(n) = count {
+                                    hover.push_str(&format!(" · {n}"));
+                                }
+                                let response = crate::widgets::control(ui, tab.icon(), "", egui::vec2(32., 30.), self.tab == tab);
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+                                let response = response.on_hover_text(hover);
+                                if let Some(n) = count {
+                                    // A small count in the corner, like a badge.
+                                    ui.painter().text(
+                                        response.rect.right_top() + egui::vec2(-3., 3.),
+                                        egui::Align2::RIGHT_TOP,
+                                        n.to_string(),
+                                        egui::FontId::proportional(9.),
+                                        accent(),
+                                    );
+                                }
+                                if response.clicked() {
+                                    self.tab = tab;
+                                }
                             }
                         });
                     });

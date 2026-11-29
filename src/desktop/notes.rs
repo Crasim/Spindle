@@ -2407,9 +2407,10 @@ mod tests {
         let file = "Tool result r · Read game.js\ngame.js · lines 4-4 of 8 · hash abc\n4  return 135;";
         app.view.prompt_context = Some(std::sync::Arc::new(crate::compaction::PromptSnapshot::capture(
             9, 3, "fixture", Some(8192), &[crate::ollama::Message::new("system", "Fixture instructions"), crate::ollama::Message::new("user", file)])));
+        // The side panel's tabs are icons: choose Context directly.
+        app.reader.tab = side_tabs::Tab::Context;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
-        let labels = click(&mut app, &ctx, labels["Context"]);
         assert!(labels.contains_key("Model context"));
         let labels = click(&mut app, &ctx, labels["File excerpts only"]);
         assert!(!labels.keys().any(|s| s.contains("Fixture instructions")));
@@ -2708,9 +2709,12 @@ mod tests {
         app.reader.open = true;
         run_at(&mut app, &ctx, vec![], phone);
         let labels = run_at(&mut app, &ctx, vec![], phone);
-        assert!(labels["Viewer"].x < labels["Files"].x);
-        assert!(labels["Browser"].x < labels["Plan"].x && labels["Plan"].x < labels["×"].x);
-        let labels = tap(&mut app, labels["Plan"]);
+        // The tab row is icons now, so the panel's header is just them and ×.
+        assert!(!labels.contains_key("Viewer") && !labels.contains_key("Library"));
+        assert!(labels["×"].x > 300.);
+        app.reader.tab = side_tabs::Tab::Plan;
+        run_at(&mut app, &ctx, vec![], phone);
+        let labels = run_at(&mut app, &ctx, vec![], phone);
         assert!(app.reader.tab == side_tabs::Tab::Plan && labels.contains_key("Add a step"));
         let labels = tap(&mut app, labels["Revise plan…"]);
         assert!(labels.contains_key("Apply change") && labels.contains_key("Replace the current objective"));
