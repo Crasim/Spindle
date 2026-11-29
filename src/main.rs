@@ -56,6 +56,7 @@ mod providers;
 mod runtime;
 mod sandbox;
 mod native;
+mod net_request;
 mod rust_build;
 #[cfg(target_os = "android")]
 mod scan;

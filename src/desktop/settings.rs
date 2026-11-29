@@ -894,6 +894,7 @@ impl Desktop {
             self.open_settings();
             self.preferences_tab = false;
             self.models_tab = false;
+            self.media_tab = false;
             self.memory_tab = false;
             self.sandbox_tab = false;
             self.sync_tab = false;
@@ -937,6 +938,7 @@ impl Desktop {
                 egui::vec2(162., 35.),
                 !self.preferences_tab
                     && !self.models_tab
+                    && !self.media_tab
                     && !self.memory_tab
                     && !self.sandbox_tab
                     && !self.sync_tab
@@ -946,6 +948,7 @@ impl Desktop {
             {
                 self.preferences_tab = false;
                 self.models_tab = false;
+                self.media_tab = false;
                 self.memory_tab = false;
                 self.sandbox_tab = false;
                 self.sync_tab = false;
@@ -962,6 +965,25 @@ impl Desktop {
             {
                 self.preferences_tab = false;
                 self.models_tab = true;
+                self.media_tab = false;
+                self.memory_tab = false;
+                self.sandbox_tab = false;
+                self.sync_tab = false;
+                self.integration_tab = None;
+            }
+            if control(
+                ui,
+                Icon::Eye,
+                "Images & voice",
+                egui::vec2(158., 35.),
+                self.media_tab,
+            )
+            .on_hover_text("Image generation, speech and transcription")
+            .clicked()
+            {
+                self.preferences_tab = false;
+                self.models_tab = false;
+                self.media_tab = true;
                 self.memory_tab = false;
                 self.sandbox_tab = false;
                 self.sync_tab = false;
@@ -978,6 +1000,7 @@ impl Desktop {
             {
                 self.preferences_tab = false;
                 self.models_tab = false;
+                self.media_tab = false;
                 self.memory_tab = true;
                 self.sandbox_tab = false;
                 self.sync_tab = false;
@@ -994,6 +1017,7 @@ impl Desktop {
             {
                 self.preferences_tab = false;
                 self.models_tab = false;
+                self.media_tab = false;
                 self.memory_tab = false;
                 self.sandbox_tab = true;
                 self.sync_tab = false;
@@ -1002,6 +1026,7 @@ impl Desktop {
             if control(ui, Icon::Cycle, "Sync", egui::vec2(96., 35.), self.sync_tab).clicked() {
                 self.preferences_tab = false;
                 self.models_tab = false;
+                self.media_tab = false;
                 self.memory_tab = false;
                 self.sandbox_tab = false;
                 self.sync_tab = true;
@@ -1018,6 +1043,7 @@ impl Desktop {
             {
                 self.preferences_tab = true;
                 self.models_tab = false;
+                self.media_tab = false;
                 self.memory_tab = false;
                 self.sandbox_tab = false;
                 self.sync_tab = false;
@@ -1033,6 +1059,7 @@ impl Desktop {
                 if control(ui, icon, label, egui::vec2(width, 35.), self.integration_tab == Some(tab)).clicked() {
                     self.preferences_tab = false;
                     self.models_tab = false;
+                    self.media_tab = false;
                     self.memory_tab = false;
                     self.sandbox_tab = false;
                     self.sync_tab = false;
@@ -1056,6 +1083,16 @@ impl Desktop {
         if self.models_tab {
             self.models_settings(ui);
             ui.add_space(12.);
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Image generation, speech and transcription are in");
+                if ui.link("Images & voice").clicked() {
+                    self.models_tab = false;
+                    self.media_tab = true;
+                }
+            });
+            return;
+        }
+        if self.media_tab {
             let prefs = self.view.state.preferences.clone();
             if let Some(c) = self.images.show(ui, &prefs) {
                 self.send(c);

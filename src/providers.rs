@@ -742,6 +742,14 @@ impl Provider {
                     {
                         let call = crate::tools::taught(&crate::tools::Call::BrowserTab(action));
                         answer = format!("{}\n\n```spindle-tool\n{call}\n```", answer.trim());
+                    } else if !tool_name.is_empty() && !obs.output_limited
+                        && crate::tools::extract(&answer).1.is_none()
+                        && messages.first().is_some_and(|m| m.role == "system"
+                            && m.content.contains(&format!("\"name\":\"{tool_name}\"")))
+                        && let Ok(args) = serde_json::from_str::<Value>(if tool_arguments.trim().is_empty() { "{}" } else { &tool_arguments })
+                    {
+                        let call = json!({"name": tool_name, "args": args});
+                        answer = format!("{}\n\n```spindle-tool\n{call}\n```", answer.trim());
                     }
                     if answer.trim().is_empty() {
                         if inkling && messages.iter().all(|m| m.images.is_empty())
@@ -835,12 +843,18 @@ impl Provider {
                         }
                         reasoning |= choice["delta"]["reasoning_content"].as_str().is_some_and(|s| !s.is_empty());
                         obs.output_limited |= choice["finish_reason"] == "length";
-                        if browser_tool && let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+                        // A native call (a server may parse the model's call syntax into one even
+                        // when no tools were sent): keep the first, to read as a taught call.
+                        if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
                             for call in calls.iter().filter(|call| call["index"].as_u64().unwrap_or(0) == 0) {
                                 let function = &call["function"];
                                 tool_name.push_str(function["name"].as_str().unwrap_or_default());
-                                tool_arguments.push_str(function["arguments"].as_str().unwrap_or_default());
-                                ensure!(tool_name.len() + tool_arguments.len() <= 16 * 1024, "Browser tool call exceeds limit");
+                                match &function["arguments"] {
+                                    Value::String(s) => tool_arguments.push_str(s),
+                                    Value::Null => {}
+                                    other => tool_arguments.push_str(&other.to_string()),
+                                }
+                                ensure!(tool_name.len() + tool_arguments.len() <= 1024 * 1024, "Tool call exceeds limit");
                             }
                         }
                         choice["delta"]["content"].as_str()
@@ -1475,6 +1489,65 @@ mod tests {
             assert_eq!(obs.output,99);
             assert_eq!(answer,"partial code");
             server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_call_from_a_text_protocol_server_becomes_a_taught_call() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        // Ollama's /v1 can turn a model's call syntax into tool_calls with no text, though no
+        // tools were sent. A taught tool is kept; one the system prompt never taught is not.
+        for (taught, expect) in [(true, true), (false, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = Provider {
+                base: format!("http://{}/v1", listener.local_addr().unwrap()),
+                protocol: Protocol::ChatCompletions, id: "test".into(), name: "Test".into(), models: vec!["tiny".into()],
+                model_limits: Default::default(), credential: None, catalog_warning: None, needs_auth: false,
+                #[cfg(any(windows, target_os = "android"))]
+                registration: None,
+                #[cfg(any(windows, target_os = "linux"))]
+                claude_login: None,
+            };
+            let events = [
+                json!({"choices":[{"delta":{"content":"","tool_calls":[{"index":0,"function":{"name":"http_request","arguments":"{\"url\":\"http://h:8188/"}}]}}]}).to_string(),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"system_stats\"}"}}]},"finish_reason":"tool_calls"}]}).to_string(),
+                "[DONE]".to_string(),
+            ];
+            let server = std::thread::spawn(move || loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut input = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") { assert!(input.read_line(&mut headers).unwrap() > 0); }
+                let catalog = headers.starts_with("GET ");
+                let body = if catalog {
+                    json!({"data":[{"id":"tiny"}]}).to_string()
+                } else {
+                    let length = headers.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").and_then(|n| n.parse::<usize>().ok())).unwrap();
+                    let mut request = vec![0; length];
+                    input.read_exact(&mut request).unwrap();
+                    events.iter().map(|e| format!("data: {e}\n\n")).collect()
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                if !catalog { break; }
+            });
+            let system = if taught {
+                r#"Tools: {"name":"http_request","args":{"url":"http://host/"}}"#
+            } else {
+                "No tools."
+            };
+            let mut obs = crate::automation::Observation::default();
+            let api = Ollama::with_client(Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap());
+            let result = p.chat(&api, "tiny", &[Message::new("system", system), Message::new("user", "check it")], 100, &mut obs).await;
+            server.join().unwrap();
+            if expect {
+                let answer = result.unwrap();
+                let (_, call) = crate::tools::extract(&answer);
+                let call = call.expect("a call").unwrap();
+                assert!(matches!(call.call, crate::tools::Call::HttpRequest(ref s) if s.url == "http://h:8188/system_stats"), "{answer}");
+            } else {
+                assert!(result.is_err(), "an untaught call stays rejected");
+            }
         }
     }
 

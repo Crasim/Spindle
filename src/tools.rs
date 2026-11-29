@@ -209,6 +209,9 @@ pub enum Call {
     /// List models and the configured workflows for the image server.
     #[serde(rename = "image_models")]
     ImageModels {},
+    /// A request Spindle makes for the model to a server outside the sandbox, after approval.
+    #[serde(rename = "http_request")]
+    HttpRequest(crate::net_request::Spec),
     /// Open the local conversation picker for the user to choose what to copy.
     #[serde(rename = "import_conversations")]
     ImportConversations { source: String },
@@ -248,6 +251,7 @@ impl Call {
             Call::PreviewHtml { .. } => "preview_html",
             Call::Image { .. } => "image",
             Call::ImageModels {} => "image_models",
+            Call::HttpRequest(_) => "http_request",
             Call::ImportConversations { .. } => "import_conversations",
             Call::SearchNotes { .. } => "search_notes",
             Call::ReadNote { .. } => "read_note",
@@ -272,7 +276,7 @@ impl Call {
             Call::Image { path, .. } => path.as_deref().unwrap_or("image.png"),
             Call::Speak { path, .. } => path.as_deref().unwrap_or("speech.wav"),
             Call::Transcribe { path } => path,
-            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } => ".",
+            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) => ".",
         }
     }
 
@@ -302,6 +306,7 @@ impl Call {
                     | Call::Install { .. }
                     | Call::Browser { .. }
                     | Call::Image { .. } | Call::ImageModels {}
+                    | Call::HttpRequest(_)
                     | Call::Speak { .. }
                     | Call::Transcribe { .. }
             )
@@ -363,6 +368,11 @@ impl Call {
             Call::PreviewHtml { .. } => format!("Present HTML preview of {p}"),
             Call::Image { prompt, .. } => format!("Make {p}: {}", short(prompt, 60)),
             Call::ImageModels {} => "List image models and workflows".into(),
+            Call::HttpRequest(spec) => format!(
+                "{} {}",
+                spec.method.trim().to_ascii_uppercase(),
+                short(spec.url.trim(), 70)
+            ),
             Call::ImportConversations { .. } => "Import conversations".into(),
             Call::Speak { text, .. } => format!("Say into {p}: {}", short(text, 60)),
             Call::Transcribe { .. } => format!("Transcribe {p}"),
@@ -751,6 +761,16 @@ pub fn definitions() -> serde_json::Value {
             &["action"],
         ));
     }
+    definitions.as_array_mut().unwrap().push(f(
+        "http_request",
+        "Ask Spindle to make an HTTP request for you to a server outside the sandbox, such as an API on the local network (ComfyUI, a home server) or a web API. The sandbox itself has no network. The user approves each server first. Redirects are reported, not followed. Use save to keep a binary reply (an image) as a file.",
+        serde_json::json!({"method": {"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"]},
+            "url": s("Complete http:// or https:// URL"),
+            "headers": {"type":"object","additionalProperties":{"type":"string"},"description":"Optional request headers"},
+            "body": {"description":"Optional body: a JSON object or array is sent as JSON, a string as text"},
+            "save": s("Optional file in the working folder for the reply body, such as images/result.png")}),
+        &["url"],
+    ));
     if crate::browser::SUPPORTED || cfg!(target_os = "android") {
         definitions.as_array_mut().unwrap().push(f(
             "web_open",
@@ -1101,11 +1121,20 @@ fn normalize(value: &mut serde_json::Value) {
         "stt" | "speech_to_text" | "transcribe_audio" | "whisper" | "transcription" => "transcribe",
         "generate_image" | "make_image" | "create_image" | "draw" | "comfyui" | "txt2img"
         | "image_generation" => "image",
+        name if crate::net_request::alias(name) => "http_request",
         other => other,
     }
     .to_owned();
     if let Some(args) = map.get_mut("args").and_then(|a| a.as_object_mut()) {
         args.retain(|_, v| !v.is_null());
+        if tool == "http_request" {
+            for (from, to) in [("json", "body"), ("data", "body"), ("payload", "body"), ("verb", "method"),
+                ("address", "url"), ("endpoint", "url"), ("output", "save"), ("save_as", "save"), ("path", "save")] {
+                if !args.contains_key(to) && let Some(v) = args.remove(from) {
+                    args.insert(to.into(), v);
+                }
+            }
+        }
         if tool == "desktop_control" && args.get("action").and_then(|value| value.as_str()) == Some("read")
             && args.get("url").and_then(|value| value.as_str()).is_some() && !args.contains_key("window")
         {
@@ -2043,7 +2072,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
         | Call::Install { .. }
         | Call::Browser { .. }
         | Call::PreviewHtml { .. }
-        | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. }
+        | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_)
         | Call::Speak { .. }
         | Call::Transcribe { .. } => {
             bail!("{} isn't a file tool", call.name())

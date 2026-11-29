@@ -132,6 +132,8 @@ pub enum Risk {
     SandboxBuild,
     Native,
     Browser,
+    /// Reach a server outside the sandbox (an API on the network), Spindle making the request.
+    Network,
     Connector,
     /// Download and install software for Spindle (its Python, or packages for the sandbox).
     Install,
@@ -169,9 +171,9 @@ pub struct ApprovalPreferences {
 }
 
 impl ApprovalPreferences {
-    pub const CATEGORIES: [Risk; 8] = [
+    pub const CATEGORIES: [Risk; 9] = [
         Risk::Write, Risk::SandboxBuild, Risk::ReadOutside, Risk::WriteOutside,
-        Risk::Browser, Risk::Connector, Risk::Install, Risk::Native,
+        Risk::Browser, Risk::Network, Risk::Connector, Risk::Install, Risk::Native,
     ];
 
     pub fn manual(&self, risk: Risk) -> bool {
@@ -214,6 +216,7 @@ impl Risk {
             Risk::SandboxBuild => "Build or test in the sandbox",
             Risk::Native => "Load, build or run executable tools",
             Risk::Browser => "Use the connected browser tab",
+            Risk::Network => "Reach a server outside the sandbox",
             Risk::Connector => "Use a connected account",
             Risk::Install => "Download and install software for Spindle",
             Risk::Destructive => "Confirm this change",
@@ -259,6 +262,8 @@ pub fn levels(risk: Risk, trust: Trust) -> &'static [Level] {
         (Risk::SandboxBuild, _) => &[Once, Conversation],
         (Risk::Native | Risk::Connector | Risk::Destructive, _) => &[Once],
         (Risk::Browser, _) => &[Once, Conversation, Project, Always],
+        (Risk::Network, Trust::Restricted) => &[Once, Conversation],
+        (Risk::Network, _) => &[Once, Conversation, Project],
     }
 }
 
@@ -271,6 +276,9 @@ pub fn warning(risk: Risk, level: Level) -> Option<&'static str> {
         (Risk::WriteOutside, Level::Conversation) | (Risk::Write, Level::Project) => {
             Some("Changes will be made without asking again. Each one is still logged.")
         }
+        (Risk::Network, Level::Conversation | Level::Project) => Some(
+            "Later requests to this server, of any kind, go ahead without asking. Each one is still logged.",
+        ),
         (Risk::SandboxBuild, Level::Conversation) => {
             Some("Covers local sandboxed builds and tests in this chat and its current workspace.")
         }
@@ -308,7 +316,10 @@ impl Grant {
         project: Option<&Path>,
         trust: Trust,
     ) -> bool {
-        let in_scope = if risk == Risk::SandboxBuild {
+        let in_scope = if risk == Risk::Network {
+            // One server exactly: never a broader address.
+            self.scope == target
+        } else if risk == Risk::SandboxBuild {
             self.scope == target && matches!(self.holder, Holder::Conversation(_))
         } else {
             target.starts_with(&self.scope)
@@ -400,7 +411,7 @@ pub fn scope_for(risk: Risk, target: &Path, project: Option<&Path>) -> PathBuf {
     if risk == Risk::Browser {
         return target.parent().unwrap_or(target).to_owned();
     }
-    if matches!(risk, Risk::Install | Risk::SandboxBuild) {
+    if matches!(risk, Risk::Install | Risk::SandboxBuild | Risk::Network) {
         return target.to_owned();
     }
     match (risk.outside(), project) {

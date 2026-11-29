@@ -247,7 +247,7 @@ pub fn inventory(state: &crate::state::State) -> String {
         lines.push(error.to_string());
     }
     if !crate::comfy::Settings::from(&state.preferences).ready() {
-        lines.push("Image generation needs a server in Settings › Models › Image generation.".into());
+        lines.push("Image generation needs a server in Settings › Images & voice › Image generation.".into());
     }
     let shells = crate::host_shell::available();
     if !shells.is_empty() {

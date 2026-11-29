@@ -1,4 +1,4 @@
-//! Settings › Models › Audio: which server and models speak and listen.
+//! Settings › Images & voice › Audio: which server and models speak and listen.
 
 use super::*;
 use anyhow::Result;

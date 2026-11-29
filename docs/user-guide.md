@@ -175,13 +175,21 @@ Use `/council` to get independent feedback on the latest response, or `/council 
 
 ## Images (ComfyUI)
 
-Spindle tries ComfyUI on this device at port 8188 when the address is blank. For another device, use the host's reachable LAN or VPN address in **Settings › Models › Image generation**, or use `/image server http://model-host.local:8188`. A bare hostname uses port 8188. **Refresh models** lists checkpoints and separate diffusion models and reports any unreadable part of the catalog.
+Spindle tries ComfyUI on this device at port 8188 when the address is blank. For another device, use the host's reachable LAN or VPN address in **Settings › Images & voice › Image generation**, or use `/image server http://model-host.local:8188`. A bare hostname uses port 8188. **Refresh models** lists checkpoints and separate diffusion models and reports any unreadable part of the catalog.
 
 - `/image a red fox in the snow` generates a PNG. Models can also generate pictures with the `image` tool.
 - Attach a PNG or JPEG and send `/image edit make the sky violet`, or use `/image edit "red fox.png" -- make the sky violet` with a workspace file or an image created in this chat. The edit saves a separate file.
 
 Both commands have built-in SDXL workflows in ComfyUI. To customize one, use **Workflow › Export (API)** in ComfyUI and set the corresponding workflow path in Spindle. Templates accept `{{prompt}}`, `{{negative}}`, `{{seed}}`, `{{width}}` and `{{height}}`. An edit workflow also needs `{{image}}` as an input value, such as the **Load Image** node's image field. You can also select Stable Diffusion WebUI with its API enabled. That backend uses its currently loaded checkpoint. The selected image server receives prompts and edit source files.
 
+## Servers outside the sandbox
+
+Code a model runs in the sandbox has no network. When a model needs a server (an API on your network such as ComfyUI or a home server, or a web API), it asks Spindle with `http_request`. The approval card shows the method, the full address, the server (scheme, host and port), the headers by name and the body. Choose **Allow once**, **Allow for this conversation** or **Allow for this project**. A standing approval covers only that exact server: another port, or another name for the same machine, asks again. Restricted models can be approved once or for the conversation.
+
+Spindle makes the request itself, to the addresses it looked up when it checked the request. It doesn't follow redirects; the model sees where a redirect points and has to ask for that address. Spindle sets the Host, Cookie and connection headers itself. Bodies are limited to 1 MB and replies to 16 MB. A reply the model asks to `save` (an image, for example) is written to the conversation's working folder. The model gets up to 12,000 characters of a text or JSON reply.
+
+**Settings › Sandbox › Block web access for the model browser** also blocks these requests. Bobbin runs can't use them. With the **Custom** approval profile, **Reach a server outside the sandbox** is its own category.
+
 ## Audio
 
-Spindle talks and listens through Ollama when you have a model that can (for example `ollama pull lfm3-omni`). Use the microphone button in the message box to dictate, or the speaker button on a reply to hear it. Attach a recording (.wav, .mp3, .m4a, …) and Spindle writes down what is said and attaches the transcript. `/speak some text` saves a WAV in the chat, and models can use `speak` and `transcribe` when you ask. Settings › Models › Audio picks the models and voice, turns on reading every reply aloud, or points Spindle at another server with the OpenAI audio API. You can also use Fish Audio (paid, many voices) for speaking, transcribing or both: choose it there and add your API key.
+Spindle talks and listens through Ollama when you have a model that can (for example `ollama pull lfm3-omni`). Use the microphone button in the message box to dictate, or the speaker button on a reply to hear it. Attach a recording (.wav, .mp3, .m4a, …) and Spindle writes down what is said and attaches the transcript. `/speak some text` saves a WAV in the chat, and models can use `speak` and `transcribe` when you ask. Settings › Images & voice › Audio picks the models and voice, turns on reading every reply aloud, or points Spindle at another server with the OpenAI audio API. You can also use Fish Audio (paid, many voices) for speaking, transcribing or both: choose it there and add your API key.

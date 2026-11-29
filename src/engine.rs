@@ -816,6 +816,8 @@ impl Engine {
                         .filter(|link| link.chat == p.chat && link.target(&p.model, action) == p.target)
                         .context("This browser pairing has ended")?;
                     Some(format!("{} · {} · {}", paired.rule, p.model, action.kind()))
+                } else if let crate::tools::Call::HttpRequest(spec) = &p.call.call {
+                    Some(format!("Reach {}", spec.origin()?))
                 } else { None };
                 ensure!(
                     self.state.preferences.approvals.levels(p.risk, p.trust).contains(&level),
@@ -830,6 +832,8 @@ impl Engine {
                     crate::policy::Level::Project => {
                         let project = if p.risk == crate::policy::Risk::Browser {
                             p.project.clone().context("Attach this chat to a project first")?
+                        } else if p.risk == crate::policy::Risk::Network {
+                            p.project.clone().unwrap_or_else(|| p.root.clone())
                         } else { p.root.clone() };
                         Some(crate::policy::Holder::Project(project))
                     }
@@ -2816,6 +2820,11 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     if !state.preferences.block_web && (browser || android) {
         tools.push(r#"- Read an HTTP(S) page permitted by the built-in browser policy: {"name":"web_open","args":{"url":"https://example.com/"}}. On desktop, diagnostics:true shows console and traffic."#.into());
     }
+    if !state.preferences.block_web && (code || mentions(&["api", "server", "endpoint", "http://", "https://", "localhost",
+        "comfy", "webhook", "rest ", "json", "network", "lan ", "port ", "request", "curl", "fetch"]))
+    {
+        tools.push(r#"- Call a server outside the sandbox (an API on the network or the web), made by Spindle after the user approves that server: {"name":"http_request","args":{"method":"POST","url":"http://host:8188/prompt","body":{"key":"value"}}}. Add "save":"images/out.png" to keep a binary reply as a file. Code in the sandbox can't reach the network, so use this instead of requests/urllib in Python."#.into());
+    }
     if state.preferences.block_web && mentions(&["web", "browse", "cart", "search online", "http://", "https://"]) {
         tools.push(format!("- {WEB_ACCESS_BLOCKED}"));
     }
@@ -2884,7 +2893,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         tools.push(if speech.0 {
             r#"- Read text aloud: {"name":"speak","args":{"text":"what to say","path":"speech.wav"}}"#.into()
         } else {
-            "- Speech needs a text-to-speech model. Choose one in Settings › Models › Audio.".into()
+            "- Speech needs a text-to-speech model. Choose one in Settings › Images & voice › Audio.".into()
         });
     }
     if mentions(&[
@@ -2900,21 +2909,21 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
             let audio = named.iter().find(|n| crate::speech::is_audio(n)).map_or("recording.mp3", String::as_str);
             tools.push(format!(r#"- Transcribe audio: {{"name":"transcribe","args":{{"path":"{audio}"}}}}"#));
         } else {
-            tools.push("- Transcription needs a speech-to-text model. Choose one in Settings › Models › Audio.".into());
+            tools.push("- Transcription needs a speech-to-text model. Choose one in Settings › Images & voice › Audio.".into());
         }
     }
     if crate::comfy::Settings::configured(&state.preferences)
         || (wants_image && crate::comfy::Settings::from(&state.preferences).ready()) {
         tools.push(IMAGE_TOOL_EXAMPLES.into());
     } else if wants_image {
-        tools.push("- Image generation needs a server. Set one in Settings › Models › Image generation.".into());
+        tools.push("- Image generation needs a server. Set one in Settings › Images & voice › Image generation.".into());
     }
     if (android || remote_here(WorkKind::Apk)) && (android_apk_request(request) || android_apk_request(&first_user)) {
         tools.push(r#"- Compile and sign a small Android app: {"name":"build_apk","args":{"package":"com.example.counter","activity":"com.example.counter.MainActivity","label":"Counter","sources":["MainActivity.java"]}}. Create the Java files first. This build profile uses plain Java 8 and programmatic Android UI. It supports multiple .java files, Android SDK APIs and no external dependencies. Each build requires approval."#.into());
     }
     if code {
         tools.push(
-            r#"- Run a Python script (no network): {"name":"python","args":{"file":"make.py"}}"#
+            r#"- Run a Python script (no network; use http_request for servers): {"name":"python","args":{"file":"make.py"}}"#
                 .into(),
         );
         if !remote_here(WorkKind::Python) {
@@ -4168,8 +4177,13 @@ fn route_resolved_call(
         crate::tool_catalog::preview(source,package,version,sha256,reason).map(|text|{preview=text;(crate::policy::Risk::Native,crate::runtime::data_dir())})
     } else if matches!(env.call,crate::tools::Call::RunTool{..}){
         if sandboxed {preview=crate::tools::taught(&env.call);Ok((crate::policy::Risk::Native,tools_root.clone()))} else {Err(anyhow::anyhow!(crate::execution::unavailable(state)))}
-    } else if state.preferences.block_web && (browser_tab || matches!(env.call, crate::tools::Call::WebOpen { .. } | crate::tools::Call::WebSearch { .. })) {
+    } else if state.preferences.block_web && (browser_tab || matches!(env.call, crate::tools::Call::WebOpen { .. } | crate::tools::Call::WebSearch { .. } | crate::tools::Call::HttpRequest(_))) {
         Err(anyhow::anyhow!("{WEB_ACCESS_BLOCKED}"))
+    } else if let crate::tools::Call::HttpRequest(spec) = &env.call {
+        spec.validate().and_then(|()| {
+            preview = spec.preview()?;
+            Ok((crate::policy::Risk::Network, crate::net_request::target(spec)?))
+        })
     } else if let crate::tools::Call::WebOpen { url, .. } = &env.call {
         crate::public_web::Policy::for_chat(state, chat).page(url)
             .map(|_| (crate::policy::Risk::Read, tools_root.clone()))
@@ -4419,7 +4433,9 @@ Error: {detail}",
             risk,
             target: pending.permission_target(),
             chat,
-            project: if browser_tab { project.as_deref() } else { Some(&root) },
+            project: if browser_tab { project.as_deref() }
+                else if risk == crate::policy::Risk::Network { project.as_deref().or(Some(&root)) }
+                else { Some(&root) },
             trust,
         },
     );
@@ -4893,7 +4909,7 @@ impl Engine {
                 }
                 continue;
             }
-            if p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::GitHubProject(_)|crate::tools::Call::AccountAction(_)|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}) {
+            if p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::GitHubProject(_)|crate::tools::Call::AccountAction(_)|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}|crate::tools::Call::HttpRequest(_)) {
                 self.start_catalog(p);
                 continue;
             }
@@ -8119,6 +8135,52 @@ mod tests {
         engine.command(&format!("/revoke {}", grant.id), false)?;
         assert!(engine.state.grants.is_empty());
         assert!(!engine.state.requests[0].approved);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_outside_the_sandbox_is_approved_once_per_server() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"queue\":\"ok\"}").await;
+            }
+        });
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        e.command("Check the queue on my ComfyUI server", false)?;
+        let ask = |e: &mut Engine, url: String| -> Result<()> {
+            let call = serde_json::json!({"name":"fetch","args":{"url": url, "method":"post", "json":{"x":1}}});
+            finish_turn(&mut e.state, call.to_string(), Turn::default(), Some(root.path()))?;
+            e.dispatch_ready(false)?;
+            Ok(())
+        };
+        ask(&mut e, format!("http://127.0.0.1:{port}/queue"))?;
+        let waiting = e.state.requests.iter().find(|p| !p.approved).context("asks first")?.clone();
+        assert_eq!(waiting.risk, crate::policy::Risk::Network);
+        assert!(waiting.preview.contains(&format!("POST http://127.0.0.1:{port}/queue")), "{}", waiting.preview);
+        assert!(e.jobs.started.is_none(), "nothing is sent before approval");
+        e.command(&format!("/approve {} conversation", waiting.id), false)?;
+        let grant = e.state.grants.last().context("a grant")?.clone();
+        assert_eq!(grant.scope, PathBuf::from(format!("network/http/127.0.0.1/{port}")));
+        assert!(grant.describe().contains(&format!("Reach http://127.0.0.1:{port}")));
+        let done = e.jobs.started.take().context("runs once approved")?.await?;
+        e.finish_job(done);
+        let reply = e.state.queue.iter().rev().find(|q| q.tool_result).context("a tool result")?;
+        assert!(reply.text.contains("200") && reply.text.contains("\"queue\": \"ok\""), "{}", reply.text);
+        // The same server again: no new question.
+        ask(&mut e, format!("http://127.0.0.1:{port}/history"))?;
+        assert!(e.state.requests.iter().all(|p| p.approved), "the conversation grant covers the server");
+        if let Some(job) = e.jobs.started.take() {
+            e.finish_job(job.await?);
+        }
+        // Another server (another port, or a name for the same machine): asks again.
+        ask(&mut e, format!("http://localhost:{port}/queue"))?;
+        assert!(e.state.requests.iter().any(|p| !p.approved && p.risk == crate::policy::Risk::Network));
         Ok(())
     }
 

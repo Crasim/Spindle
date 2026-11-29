@@ -939,6 +939,7 @@ impl Desktop {
             NoteAction::ShowSandbox => {
                 self.preferences_tab = false;
                 self.models_tab = false;
+                self.media_tab = false;
                 self.memory_tab = false;
                 self.sandbox_tab = true;
                 self.integration_tab = None;
@@ -1028,7 +1029,7 @@ impl Desktop {
                     &mut prefs.block_web,
                     "Block web access for the model browser",
                 )
-                .on_hover_text("Blocks public web search, public pages, connected tabs and internet requests from local tests. Local page tests can still run.")
+                .on_hover_text("Blocks public web search, public pages, connected tabs, requests to servers outside the sandbox and internet requests from local tests. Local page tests can still run.")
                 .changed()
             {
                 command = Some(format!("/preferences {}", serde_json::to_string(&prefs).unwrap()));
@@ -1379,6 +1380,7 @@ impl Desktop {
         self.memory.highlight.clear();
         self.preferences_tab = false;
         self.models_tab = false;
+        self.media_tab = false;
         self.memory_tab = true;
         self.sandbox_tab = false;
         self.integration_tab = None;
@@ -2615,8 +2617,12 @@ mod tests {
         check("provider setup form", &mut app);
         app.provider_setup = Default::default();
         app.models_tab = true;
+        app.media_tab = false;
         check("models", &mut app);
         app.models_tab = false;
+        app.media_tab = true;
+        check("images and voice", &mut app);
+        app.media_tab = false;
         app.memory_tab = true;
         check("memory", &mut app);
         app.memory_tab = false;

@@ -400,7 +400,7 @@ impl Engine {
         let settings = crate::comfy::Settings::from(&self.state.preferences);
         ensure!(
             settings.ready(),
-            "Set an image server in Settings › Models › Image generation."
+            "Set an image server in Settings › Images & voice › Image generation."
         );
         let request = crate::comfy::Request::configured(prompt, options, &settings)?;
         let source = source.as_deref().map(|path| -> Result<_> {
@@ -450,14 +450,14 @@ impl Engine {
             Call::Speak { text, .. } => {
                 ensure!(
                     !settings.tts_model.is_empty(),
-                    "No text-to-speech model is configured. Choose one in Settings › Models › Audio."
+                    "No text-to-speech model is configured. Choose one in Settings › Images & voice › Audio."
                 );
                 Ok(text.clone())
             }
             Call::Transcribe { .. } => {
                 ensure!(
                     !settings.stt_model.is_empty(),
-                    "No speech-to-text model is configured. Choose one in Settings › Models › Audio."
+                    "No speech-to-text model is configured. Choose one in Settings › Images & voice › Audio."
                 );
                 Err(std::fs::read(&p.target)?)
             }
@@ -495,7 +495,7 @@ impl Engine {
         let settings = self.speech();
         ensure!(
             !settings.tts_model.is_empty(),
-            "No text-to-speech model: pull one into Ollama (for example lfm3-omni) or set one in Settings › Models › Audio"
+            "No text-to-speech model: pull one into Ollama (for example lfm3-omni) or set one in Settings › Images & voice › Audio"
         );
         let chat = self.state.chat_id;
         let folder = crate::artifacts::folder(&self.state.files_root(&self.root, chat), chat)?;
@@ -564,7 +564,7 @@ impl Engine {
         let settings = crate::comfy::Settings::from(&self.state.preferences);
         ensure!(
             settings.ready(),
-            "Set an image server in Settings › Models › Image generation first"
+            "Set an image server in Settings › Images & voice › Image generation first"
         );
         let chat = self.state.chat_id;
         let folder = crate::artifacts::folder(&self.state.files_root(&self.root, chat), chat)?;
@@ -773,6 +773,13 @@ impl Engine {
                     let target = pending.target.clone();
                     tokio::task::spawn_blocking(move || crate::notebook::run_file_tool(library, &call, &target))
                         .await.map_err(anyhow::Error::from).and_then(|result| result)
+                }
+                Call::HttpRequest(spec) if pending.approved && pending.risk == crate::policy::Risk::Network => {
+                    // The server approved is the one requested.
+                    match crate::net_request::target(&spec) {
+                        Ok(target) if target == pending.target => crate::net_request::run(&spec, &pending.root, &cancel).await,
+                        _ => Err(anyhow::anyhow!("The server changed after approval. Ask again.")),
+                    }
                 }
                 Call::LoadTool { source, package, version, sha256, reason } if approved => {
                     crate::tool_catalog::load(&source, &package, &version, &sha256, &reason, &cancel).await
