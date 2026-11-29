@@ -369,6 +369,24 @@ impl State {
         } else {
             None
         };
+        // Reserve room for the latest requested excerpts before selecting ordinary history.
+        // Their bodies stay in the transcript. The prompt includes each selected body once.
+        let mut held = BTreeSet::new();
+        if let Some((request, _, _)) = &anchor {
+            let mut budget = (window / 8).min(8192).min(room / 3);
+            for (&i, turn) in thread.turns.range(*request..history.len()).rev() {
+                if !turn.read_span.as_ref().is_some_and(|s| s.context == Some(crate::tools::PageContext::Keep)) { continue; }
+                let result = i + 1;
+                let Some(message) = history.get(result) else { continue; };
+                if !thread.tool_results.contains(&result) || file_page_body(message).is_none() { continue; }
+                let cost = generation::message_tokens(std::slice::from_ref(message));
+                if cost <= budget {
+                    held.insert(result);
+                    budget -= cost;
+                    room -= cost;
+                }
+            }
+        }
         let mut start = 0;
         if let Some(summary) = &thread.summary
             && summary.covered <= history.len()
@@ -381,6 +399,19 @@ impl State {
                 recalled.extend(excerpt);
             }
         }
+        // Keep the latest verbatim copy of each file page that fits in this prompt.
+        // Compare the actual result (including revision, range and any appended corrections).
+        // A repeated read in an old export can benefit without new receipt metadata.
+        let read_body = |index: usize| index.checked_sub(1)
+            .and_then(|prior| thread.turns.get(&prior))
+            .is_some_and(|t| t.read_span.is_some() || t.call.as_deref()
+                .is_some_and(|call| call.starts_with(r#"{"name":"read""#)));
+        let mut pages = std::collections::HashSet::new();
+        if tool_chain && read_body(history.len())
+            && let Some(body) = messages.get(1).and_then(file_page_body) {
+            pages.insert(body);
+        }
+        let mut duplicate_pages = BTreeSet::new();
         let mut first_recent = history.len();
         for pair in history[start..].rchunks_exact(2) {
             let at = first_recent - pair.len();
@@ -391,6 +422,18 @@ impl State {
                 cost -= original;
             }
             for index in at..first_recent {
+                if held.contains(&index) {
+                    cost -= generation::message_tokens(std::slice::from_ref(&history[index]));
+                } else if let Some(short) = released_page(thread, index, &history[index]) {
+                    cost = cost - history[index].content.len().div_ceil(3) as u64
+                        + short.len().div_ceil(3) as u64;
+                } else if thread.tool_results.contains(&index) && read_body(index)
+                    && let Some(body) = file_page_body(&history[index])
+                    && !pages.insert(body) {
+                    let original = history[index].content.len().div_ceil(3);
+                    cost = cost - original as u64 + REPEATED_PAGE.len().div_ceil(3) as u64;
+                    duplicate_pages.insert(index);
+                }
                 if let Some(call) = thread.turns.get(&index).and_then(|turn| turn.call.as_ref()) {
                     cost += (call.len() + 2).div_ceil(3) as u64;
                 }
@@ -406,9 +449,20 @@ impl State {
         {
             recalled.push(request.clone());
         }
+        for &index in held.range(..first_recent) {
+            recalled.push(history[index].clone());
+        }
         // A reply that called a tool is sent back with its call: without it the model sees
         // itself announcing steps and stopping, and small models copy that.
         for (i, m) in history.iter().enumerate().skip(first_recent) {
+            if let Some(short) = released_page(thread, i, m) {
+                recalled.push(Message::new("user", short));
+                continue;
+            }
+            if duplicate_pages.contains(&i) {
+                recalled.push(Message::new("user", REPEATED_PAGE));
+                continue;
+            }
             if let Some((index, request, _)) = &anchor
                 && i == *index
             {
@@ -427,6 +481,26 @@ impl State {
         messages.splice(1..1, recalled);
         Ok(())
     }
+}
+
+const REPEATED_PAGE: &str = "Same file page as a later read in this context.";
+
+fn released_page(thread: &ThreadInfo, index: usize, message: &Message) -> Option<String> {
+    if !thread.tool_results.contains(&index) { return None; }
+    let span = thread.turns.get(&index.checked_sub(1)?)?.read_span.as_ref()?;
+    if span.context != Some(crate::tools::PageContext::Release) || file_page_body(message).is_none() { return None; }
+    let mut note = format!("Released excerpt from {} at line {}.", span.path, span.start.0);
+    if let Some((_, correction)) = message.content.split_once("\nCorrection: ") {
+        note.push_str("\nCorrection: ");
+        note.push_str(correction);
+    }
+    Some(note)
+}
+
+fn file_page_body(message: &Message) -> Option<&str> {
+    if message.role != "user" || !message.images.is_empty() { return None; }
+    let (header, body) = message.content.strip_prefix("Tool result ")?.split_once('\n')?;
+    (header.contains(" · Read ") && body.len() > REPEATED_PAGE.len()).then_some(body)
 }
 
 #[cfg(test)]
@@ -506,6 +580,60 @@ mod tests {
             serde_json::to_vec(&again).unwrap(),
             serde_json::to_vec(&after).unwrap()
         );
+    }
+
+    #[test]
+    fn a_kept_excerpt_survives_history_pressure_and_release_preserves_the_transcript() -> Result<()> {
+        use crate::tools::PageContext;
+        let mut state = State::default();
+        let excerpt = "game.js · lines 1-1 of 1 · hash 123456789abc\n    1  function uniqueFunction() {}";
+        state.history.extend([
+            Message::new("user", "Check the game"),
+            Message::new("assistant", "Reading the function"),
+            Message::new("user", format!("Tool result c · Read game.js\n{excerpt}\nCorrection: use metric units")),
+            Message::new("assistant", "Running tests"),
+            Message::new("user", "test output ".repeat(1400)),
+            Message::new("assistant", "Looking at results"),
+        ]);
+        let span = serde_json::from_value(serde_json::json!({
+            "path":"game.js","hash":"123456789abc","start":[1,0],"end":[2,0],"context":"keep"
+        }))?;
+        state.thread.turns.entry(1).or_default().read_span = Some(span);
+        state.thread.tool_results.extend([2, 4]);
+        let mut messages = prompt();
+        state.add_chat_history(0, 2048, &mut messages, true)?;
+        assert_eq!(messages.iter().filter(|m| m.content.contains(excerpt)).count(), 1);
+        assert!(generation::message_tokens(&messages) < 2048);
+        state.thread.turns.get_mut(&1).unwrap().read_span.as_mut().unwrap().context = Some(PageContext::Release);
+        let mut messages = prompt();
+        state.add_chat_history(0, 32_768, &mut messages, true)?;
+        assert!(messages.iter().all(|m| !m.content.contains(excerpt)));
+        assert!(messages.iter().any(|m| m.content.contains("Correction: use metric units")));
+        assert!(state.history[2].content.contains(excerpt));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_latest_identical_file_page_is_sent_and_the_full_log_is_kept() -> Result<()> {
+        let mut state = State::default();
+        state.history.push(Message::new("user", "Check the functions"));
+        let request = crate::state::Turn {
+            call: Some(r#"{"name":"read","args":{"path":"game.js"}}"#.into()), ..Default::default()
+        };
+        let body = format!("game.js · lines 1-30 of 30 · hash abcdef012345\n{}", "test data ".repeat(120));
+        for i in 0..3 {
+            state.thread.turns.insert(state.history.len(), request.clone());
+            state.history.push(Message::new("assistant", "Reading."));
+            state.thread.tool_results.insert(state.history.len());
+            state.history.push(Message::new("user", format!("Tool result {i} · Read game.js\n{body}")));
+        }
+        state.history.push(Message::new("assistant", "Done"));
+        let mut msgs = prompt();
+        state.add_chat_history(0, 32_000, &mut msgs, false)?;
+        assert_eq!(msgs.iter().filter(|m| m.content.contains(&body)).count(), 1);
+        assert_eq!(msgs.iter().filter(|m| m.content == REPEATED_PAGE).count(), 2);
+        assert_eq!(state.history.iter().filter(|m| m.content.contains(&body)).count(), 3);
+        Ok(())
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub enum Call {
         /// UTF-8 byte offset into the first line, returned when a line spans pages.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<PageContext>,
     },
     #[serde(rename = "file_history")]
     FileHistory {
@@ -312,6 +314,7 @@ impl Call {
             Call::GitHubProject(action) => action.summary(),
             Call::AccountAction(action) => action.summary(),
             Call::List { .. } => format!("List {p}"),
+            Call::Read { context: Some(PageContext::Release), .. } => format!("Release excerpts from {p}"),
             Call::Read { .. } => format!("Read {p}"),
             Call::FileHistory { .. } => format!("Review file history for {p}"),
             Call::Search { query, .. } => format!("Search {p} for \"{}\"", short(query, 40)),
@@ -571,8 +574,8 @@ pub fn definitions() -> serde_json::Value {
         ),
         f(
             "read",
-            "Read one page of a text file with line numbers and its hash. Follow the returned next cursor when more lines are needed.",
-            serde_json::json!({"path": s("File path"), "start": {"type": "integer"}, "lines": {"type": "integer"}, "offset": {"type": "integer", "description": "Use the byte offset from the next cursor for a long line"}}),
+            "Read a numbered page. Keep a useful range in working context; release its starting line, or all excerpts for the path, when finished.",
+            serde_json::json!({"path": s("File path"), "start": {"type": "integer"}, "lines": {"type": "integer"}, "offset": {"type": "integer", "description": "Byte offset from the next cursor"}, "context": {"type":"string","enum":["keep","release"]}}),
             &["path"]
         ),
         f(
@@ -1259,7 +1262,7 @@ fn normalize(value: &mut serde_json::Value) {
         // failing the whole call.
         let known: &[&str] = match tool.as_str() {
             "list" => &["path"],
-            "read" => &["path", "start", "lines", "offset"],
+            "read" => &["path", "start", "lines", "offset", "context"],
             "file_history" => &["path", "revision", "applied"],
             "search" => &["query", "path"],
             "patch" => &["path", "find", "replace", "hash"],
@@ -1668,7 +1671,7 @@ pub fn hash(bytes: &[u8]) -> String {
 
 const MAX_RESULT: usize = 6_000;
 const MAX_READ: u64 = 2 * 1024 * 1024;
-const READ_PAGE_BYTES: usize = 3_200;
+const READ_PAGE_BYTES: usize = 48 * 1024;
 
 fn skip_dir(name: &str) -> bool {
     matches!(
@@ -1677,7 +1680,7 @@ fn skip_dir(name: &str) -> bool {
     )
 }
 
-fn rel(root: &Path, path: &Path) -> String {
+pub(crate) fn rel(root: &Path, path: &Path) -> String {
     path.strip_prefix(root.canonicalize().unwrap_or_else(|_| root.to_owned()))
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.display().to_string())
@@ -1708,24 +1711,65 @@ fn cap(mut text: String) -> String {
 }
 
 pub(crate) fn read_chunk(root: &Path, call: &Call, path: &Path, window: u64) -> Result<String> {
-    let Call::Read { start, lines, offset, .. } = call else { bail!("Not a read request") };
+    read_file_page(root, call, path, window, &[], false).map(|(text, _)| text)
+}
+
+/// Coordinates are (one-based line, UTF-8 byte offset); the end is exclusive.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReadSpan {
+    pub(crate) path: String,
+    pub(crate) hash: String,
+    pub(crate) start: (usize, usize),
+    end: (usize, usize),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context: Option<PageContext>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageContext { Keep, Release }
+
+pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
+    prior: &[&ReadSpan], resume: bool) -> Result<(String, Option<ReadSpan>)> {
+    let Call::Read { start, lines, offset, context, .. } = call else { bail!("Not a read request") };
+    ensure!(*context != Some(PageContext::Release), "Release file excerpts through the active chat.");
     if !path.exists() {
         bail!("{}", missing_file(root, path));
     }
+    ensure!(!path.is_dir(), "{} is a folder. Use list for its entries or read a file inside it.", rel(root, path));
     let body = text_of(path)?;
-    let budget = (window / 4 * 3).clamp(256, READ_PAGE_BYTES as u64) as usize;
-    read_page(root, path, &body, start.unwrap_or(1).max(1),
-        lines.unwrap_or(80).clamp(1, 400), offset.unwrap_or(0), budget)
-}
-
-fn read_page(root: &Path, path: &Path, body: &str, start: usize, count: usize, offset: usize, budget: usize) -> Result<String> {
-    use std::fmt::Write as _;
+    let budget = if *context == Some(PageContext::Keep) {
+        (window / 16).saturating_mul(3).clamp(256, 12 * 1024) as usize
+    } else {
+        (window / 4 * 3).clamp(256, READ_PAGE_BYTES as u64) as usize
+    };
+    let count = lines.unwrap_or((budget / 48).clamp(80, 1024)).clamp(1, 4096);
     let name = rel(root, path);
     let all: Vec<_> = body.lines().collect();
     let hash = hash(body.as_bytes());
     if all.is_empty() {
-        return Ok(format!("{name} · empty file · hash {hash}"));
+        let text = format!("{name} · empty file · hash {hash}");
+        return Ok((text, Some(ReadSpan { path: name, hash, start: (1, 0), end: (1, 0), context: None })));
     }
+    let mut position = (start.unwrap_or(1).max(1), offset.unwrap_or(0));
+    let mut until = (all.len() + 1, 0);
+    let mut spans = Vec::new();
+    if resume && start.is_none() && offset.is_none() {
+        spans.extend(prior.iter().copied().filter(|s| s.path == name && s.hash == hash));
+        spans.sort_unstable_by_key(|s| s.start);
+        for span in &spans {
+            if span.start > position {
+                until = span.start;
+                break;
+            }
+            position = position.max(span.end);
+        }
+        if position.0 > all.len() {
+            return Ok((format!("{name} · all {} lines of revision {hash} have already been read for this request. Use the results above, or search for a symbol and read a specific range.", all.len()), None));
+        }
+    }
+    let (start, offset) = position;
+    use std::fmt::Write as _;
     ensure!(start <= all.len(), "{name} ends at line {}. Choose a start from 1 to {}.", all.len(), all.len());
     let first = all[start - 1];
     ensure!(offset <= first.len() && first.is_char_boundary(offset), "Use the byte offset returned by the previous page, or start at the beginning of the line");
@@ -1735,8 +1779,10 @@ fn read_page(root: &Path, path: &Path, body: &str, start: usize, count: usize, o
     for (index, line) in all.iter().enumerate().skip(start - 1).take(count) {
         let number = index + 1;
         let skip = if number == start { offset } else { 0 };
+        if (number, skip) >= until { break; }
         let prefix = if skip == 0 { format!("{number:>5}  ") } else { format!("{number:>5} +{skip}  ") };
-        let remaining = &line[skip..];
+        let limit = if number == until.0 { until.1.min(line.len()) } else { line.len() };
+        let remaining = &line[skip..line.floor_char_boundary(limit)];
         let room = budget.saturating_sub(page.len() + prefix.len() + 1);
         if remaining.len() > room && !page.is_empty() {
             break;
@@ -1744,13 +1790,18 @@ fn read_page(root: &Path, path: &Path, body: &str, start: usize, count: usize, o
         let end = remaining.floor_char_boundary(remaining.len().min(room));
         writeln!(page, "{prefix}{}", &remaining[..end])?;
         last = number;
-        if end < remaining.len() {
+        if skip + end < line.len() {
             next = (number, skip + end);
             break;
         }
         next = (number + 1, 0);
     }
     let mut text = format!("{name} · lines {start}-{last} of {} · hash {hash}\n{page}", all.len());
+    let delivered_end = next;
+    for span in spans {
+        if span.start > next { break; }
+        next = next.max(span.end);
+    }
     if next.0 <= all.len() {
         let mut args = serde_json::json!({"path": name, "start": next.0, "lines": count});
         if next.1 != 0 {
@@ -1758,10 +1809,15 @@ fn read_page(root: &Path, path: &Path, body: &str, start: usize, count: usize, o
         }
         let call = format!(r#"{{"name":"read","args":{args}}}"#);
         write!(text, "\nMore remains. Next page: {call}\nFor a specific term, search this file and start near the matching line.")?;
+    } else if delivered_end != next {
+        text.push_str("\nThe remaining lines were already read at this revision.");
     } else {
         text.push_str("\nEnd of file.");
     }
-    Ok(text)
+    if *context == Some(PageContext::Keep) {
+        text.push_str("\nMarked for working context. Recent marked excerpts have priority within the context budget.");
+    }
+    Ok((text, Some(ReadSpan { path: name, hash, start: position, end: delivered_end, context: *context })))
 }
 
 /// Run a call that the broker has allowed. `path` is the resolved target from `classify`.
@@ -2210,6 +2266,32 @@ mod tests {
     }
 
     #[test]
+    fn large_context_reads_hundreds_of_lines_and_resume_respects_revision_and_gaps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("game.js");
+        let rows = (1..=643).map(|i| format!("function step{i}() {{ return 'abcdefghijklmno'; }}"))
+            .collect::<Vec<_>>().join("\n");
+        std::fs::write(&path, &rows)?;
+        let read = |start, lines| Call::Read { path: "game.js".into(), start, lines, offset: None, context: None };
+        let first = read(None, None);
+        let (text, whole) = read_file_page(&root, &first, &path, 500_000, &[], false)?;
+        assert!(text.contains("lines 1-643 of 643") && text.contains("End of file."));
+        assert!(read_chunk(&root, &read(Some(10), Some(2)), &path, 500_000)?.contains("lines 10-11 of 643"));
+        let (_, middle) = read_file_page(&root, &read(Some(5), Some(8)), &path, 500_000, &[], false)?;
+        let (gap, front) = read_file_page(&root, &first, &path, 500_000, &[middle.as_ref().unwrap()], true)?;
+        assert!(gap.contains("lines 1-4 of 643") && gap.contains(r#""start":13"#));
+        let spans = [middle.as_ref().unwrap(), front.as_ref().unwrap()];
+        let (rest, _) = read_file_page(&root, &first, &path, 500_000, &spans, true)?;
+        assert!(rest.contains("lines 13-643 of 643"));
+        let done = [whole.as_ref().unwrap()];
+        assert!(read_file_page(&root, &first, &path, 500_000, &done, true)?.1.is_none());
+        std::fs::write(&path, format!("new first line\n{rows}"))?;
+        assert!(read_file_page(&root, &first, &path, 500_000, &done, true)?.0.contains("lines 1-644 of 644"));
+        Ok(())
+    }
+
+    #[test]
     fn file_pages_resume_exactly_at_the_unread_line_or_byte() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
@@ -2217,7 +2299,7 @@ mod tests {
         let rows = (1..=120).map(|i| format!("line-{i:03} {}", "text ".repeat(17))).collect::<Vec<_>>();
         let long = format!("{} unique-target {}", "é".repeat(2100), "ø".repeat(1800));
         std::fs::write(&path, format!("{}\n{long}\nlast line\n", rows.join("\n")))?;
-        let mut call = Call::Read { path: "paged.txt".into(), start: None, lines: Some(400), offset: None };
+        let mut call = Call::Read { path: "paged.txt".into(), start: None, lines: Some(400), offset: None, context: None };
         let mut completed = false;
         let mut previous = (0, 0);
         let mut receipts = String::new();
@@ -2373,6 +2455,7 @@ mod tests {
                 start: None,
                 lines: None,
                 offset: None,
+                context: None,
             }
         );
         let bad = |s: &str| {
@@ -2502,6 +2585,7 @@ mod tests {
             start: None,
             lines: None,
             offset: None,
+            context: None,
         };
         let (risk, path) = classify(&root, &read, false).unwrap();
         assert_eq!(risk, Risk::Read);
@@ -2546,6 +2630,7 @@ mod tests {
             start: None,
             lines: None,
             offset: None,
+            context: None,
         };
         assert_eq!(classify(&root, &abs, false).unwrap().0, Risk::ReadOutside);
         let create = Call::Create {

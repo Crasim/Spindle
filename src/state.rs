@@ -838,6 +838,9 @@ pub struct Turn {
     /// the history (the reply text shown keeps it out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
+    /// The range actually delivered by a successful workspace read at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_span: Option<crate::tools::ReadSpan>,
     /// Edits Spindle applied to the project when this reply finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Applied>,

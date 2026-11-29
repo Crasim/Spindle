@@ -78,13 +78,9 @@ fn excerpt(text: &str, center: usize) -> String {
     )
 }
 
-/// Use transcripts already available on this device, including ones imported through sync.
-/// The project binding is normalized by the engine and sync importer.
-pub fn related(state: &State, chat: u64, query: &str) -> Option<String> {
-    let project = state.thread_data(chat)?.0.project.as_ref()?;
-    let terms = query_terms(query);
+pub(crate) fn asks_for_history(query: &str) -> bool {
     let lower = query.to_lowercase();
-    let explicit = [
+    [
         "other chat",
         "other thread",
         "previous conversation",
@@ -105,7 +101,14 @@ pub fn related(state: &State, chat: u64, query: &str) -> Option<String> {
         "last time",
     ]
     .iter()
-    .any(|phrase| lower.contains(phrase));
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// Use transcripts already available on this device, including ones imported through sync.
+pub fn related(state: &State, chat: u64, query: &str) -> Option<String> {
+    let project = state.thread_data(chat)?.0.project.as_ref()?;
+    let terms = query_terms(query);
+    let explicit = asks_for_history(query);
     if !explicit && terms.len() < 2 {
         return None;
     }
