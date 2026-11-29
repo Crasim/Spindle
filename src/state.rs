@@ -789,6 +789,9 @@ pub struct ThreadInfo {
     /// Changes in this conversation's sandbox copy not yet applied to the project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_changes: Vec<String>,
+    /// The prompt whose tools last refreshed the local project copy.
+    #[serde(skip)]
+    pub(crate) sandbox_request: Option<usize>,
     /// User-role messages that carry tool results back to the model.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub tool_results: std::collections::BTreeSet<usize>,

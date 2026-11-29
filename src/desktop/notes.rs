@@ -2464,17 +2464,19 @@ mod tests {
         app.view.job_chat = Some(app.view.state.chat_id);
         app.page = Page::Chat;
         run(&mut app, &ctx, vec![]);
+        let running = run(&mut app, &ctx, vec![]);
+        assert!(running.contains_key("Run the tests…"));
+        assert!(!running.contains_key("Review and apply…"));
+        app.view.job = None;
         let labels = run(&mut app, &ctx, vec![]);
         assert!(
             labels.contains_key("2 changes in the sandbox copy, not yet in the project"),
             "{:?}",
             labels.keys()
         );
-        assert!(labels.contains_key("Run the tests…"));
         click(&mut app, &ctx, labels["Review and apply…"]);
         let sent: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
         assert_eq!(sent, vec!["/apply".to_owned()]);
-        app.view.job = None;
         app.view.state.sandbox = Some(crate::sandbox::Report {
             backend: "bubblewrap (/usr/bin/bwrap)".into(),
             checks: vec![crate::sandbox::Check {

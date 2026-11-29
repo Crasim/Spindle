@@ -127,7 +127,7 @@ impl Engine {
             seen.insert(chat) && !active.contains_key(&chat)
                 && task.hold_reason.as_deref() != Some(CHAT_PAUSED)
                 && !task.retry_at.is_some_and(|at| at > now)
-                && (task.tool_result || !self.awaiting_tool(chat))
+                && !self.awaiting_tool(chat)
                 && self.web_region_for(task).is_none()
                 && !(checking_cloud && std::iter::once(&task.model).chain(&task.chain).any(|m| route(m).0 == "ollama-cloud"))
         }).map(|task| task.id).min()
@@ -888,6 +888,9 @@ impl Engine {
                         ok: false,
                     },
                 );
+                if matches!(p.call.call, crate::tools::Call::Apply {}) {
+                    return Ok("Merge declined. The edits are still in the sandbox.".into());
+                }
                 set_tool_note(&mut self.state, p.chat, summary.clone(), "Denied by you");
                 continue_tool(
                     &mut self.state,
@@ -1194,35 +1197,13 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 Ok("Spindle's Python was removed; running code is off".into())
             }
             "/apply" => {
-                ensure!(
-                    self.state.thread.project.is_some(),
-                    "Open a project chat first"
-                );
-                ensure!(
-                    crate::execution::ready(&self.state),
-                    "{}",
-                    crate::execution::unavailable(&self.state)
-                );
-                let model = self.state.model.clone();
                 let chat = self.state.chat_id;
-                let workspace = self.root.clone();
-                route_call(
-                    &mut self.state,
-                    chat,
-                    &model,
-                    0,
-                    Some(&workspace),
-                    Ok(crate::tools::Envelope {
-                        v: 1,
-                        id: "user".into(),
-                        call: crate::tools::Call::Apply {},
-                    }),
-                    false,
-                );
-                self.dispatch_ready(busy)?;
+                self.require_idle_sandbox(chat, busy)?;
+                request_sandbox_apply(&mut self.state, chat)?;
                 Ok(String::new())
             }
             "/discard" => {
+                self.require_idle_sandbox(self.state.chat_id, busy)?;
                 let project = self
                     .state
                     .thread
@@ -2168,7 +2149,15 @@ The user denied this action. Continue with other work or explain the denial. Do 
             || self.jobs.after.as_ref().is_some_and(|after| after.chat == chat)
             || self.jobs.import_request.as_ref().is_some_and(|request| request.chat == chat)
             || self.state.browser_reads.contains_key(&chat)
+            || self.state.space.as_ref().is_some_and(|sync| sync.remote.waiting_in(chat))
             || self.state.requests.iter().any(|request| request.chat == chat)
+    }
+
+    fn require_idle_sandbox(&self, chat: u64, busy: bool) -> Result<()> {
+        ensure!(!self.inference_in_chat(chat, busy) && !self.awaiting_tool(chat)
+            && !self.state.queue.iter().any(|task| task.origin.unwrap_or(self.state.chat_id) == chat),
+            "Finish or stop this conversation’s work before merging or discarding its sandbox edits");
+        Ok(())
     }
 
     fn inference_in_chat(&self, chat: u64, busy: bool) -> bool {
@@ -2913,11 +2902,6 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
             r#"- Ask to install Python packages: {"name":"install","args":{"packages":["name"]}}"#
                 .into(),
         );
-        if project.is_some() && !state.preferences.auto_apply {
-            tools.push(
-                r#"- Ask to copy your changes into the project: {"name":"apply","args":{}}"#.into(),
-            );
-        }
     } else if !android {
         tools.push(r#"- Request sandbox setup if work needs code execution: {"name":"setup","args":{}}"#.into());
     }
@@ -3020,11 +3004,11 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         text.push_str("\n\nOn Android, use the file tools to inspect, edit, and verify source files. Choose a build workflow that fits the project, the user's requested execution host, and the tools available in this session. Continue source work when execution is unavailable. Report a binary as produced only after a tool confirms it.");
     }
     // Extras, each only when it applies.
-    if code && project.is_some() {
+    if project.as_ref().is_some_and(|project| code || sandbox_copy(chat, project).is_some()) {
         text.push_str(if state.preferences.auto_apply {
-            "\n\nYou work in a sandbox copy of the project. When you finish your reply, Spindle copies your changes into the project (the user can undo)."
+            "\n\nYour file tools and tests share one sandbox copy. They see edits immediately. Finish editing and testing there, then give the final answer. Spindle merges the batch into the project once at completion and asks about project file deletions."
         } else {
-            "\n\nYou work in a sandbox copy of the project. Your changes reach the project when you call apply and the user approves."
+            "\n\nYour file tools and tests share one sandbox copy. They see edits immediately. Finish editing and testing there, then give the final answer. The user can review and merge the batch from the chat."
         });
     }
     let lower = format!("{request} {first_user}").to_lowercase();
@@ -3101,31 +3085,75 @@ pub(crate) fn set_tool_note(state: &mut State, chat: u64, summary: String, statu
     }
 }
 
-/// Queue the message that carries a tool result back to the model, right after any work that
-/// is already running so it isn't interrupted.
-/// When a reply in a project chat finishes, copy its sandbox edits into the project, keeping
-/// the project's earlier versions so the user can undo.
+fn next_action_id(state: &State) -> u64 {
+    state.requests.iter().map(|p| p.id).chain(state.actions.iter().map(|a| a.id))
+        .max().unwrap_or(0) + 1
+}
+
+pub(crate) fn sandbox_copy(chat: u64, project: &Path) -> Option<PathBuf> {
+    let copy = crate::workcopy::folder(&crate::runtime::data_dir(), chat, project);
+    copy.join(crate::workcopy::MANIFEST).is_file().then_some(copy)
+}
+
+/// Offer a single review for a completed batch. Its outcome is recorded on the conversation
+/// without starting another model turn.
+fn request_sandbox_apply(state: &mut State, chat: u64) -> Result<()> {
+    let project = state.thread_data(chat).and_then(|(thread, _)| thread.project.clone())
+        .context("Open a project chat first")?;
+    let copy = sandbox_copy(chat, &project).context("This conversation has no sandbox copy")?;
+    crate::workcopy::check_project(&copy, &project)?;
+    let changes = crate::workcopy::changes(&copy)?;
+    ensure!(!changes.is_empty(), "There are no sandbox edits to merge");
+    offer_sandbox_apply(state, chat, project, copy, &changes, false);
+    Ok(())
+}
+
+fn offer_sandbox_apply(state: &mut State, chat: u64, project: PathBuf, copy: PathBuf,
+    changes: &[crate::workcopy::Change], automatic: bool)
+{
+    use crate::policy::Risk;
+    let (risk, preview) = match crate::workcopy::deletion_preview(changes) {
+        Some(deletions) => (Risk::Destructive, deletions),
+        None => (Risk::Write, crate::workcopy::preview(&copy, changes, 6_000)),
+    };
+    let model = state.thread_model(chat).to_owned();
+    let row = permission_row(state, chat);
+    let pending = Pending {
+        id: next_action_id(state), chat, project: Some(project.clone()), root: copy,
+        call: crate::tools::Envelope {
+            v: 1, id: if automatic { "apply-project" } else { "user" }.into(),
+            call: crate::tools::Call::Apply {},
+        },
+        risk, target: project, trust: crate::policy::trust(state, &model), model,
+        steps: 0, created: automation::now(), permission_row: row,
+        sandbox_prerequisite: None, approved: false, reason: String::new(), preview,
+        rewrite_base: None, remote: None, chat_read_only: false,
+    };
+    record_permission(state, chat, row, pending.permission_event(PermissionDecision::Requested));
+    state.requests.push(pending);
+}
+
+/// Commit sandbox source edits after the completed reply, with revisions for Undo.
 pub(crate) fn auto_apply(state: &mut State, chat: u64) {
+    if state.requests.iter().any(|p| p.chat == chat)
+        || state.browser_reads.contains_key(&chat)
+        || state.space.as_ref().is_some_and(|sync| sync.remote.waiting_in(chat))
+        || state.queue.iter().any(|q| q.origin.unwrap_or(state.chat_id) == chat && q.tool_result)
+    {
+        return;
+    }
     let Some(project) = state.thread_data(chat).and_then(|(t, _)| t.project.clone()) else {
         return;
     };
-    if !crate::execution::ready(state) {
-        return;
-    }
+    let Some(copy) = sandbox_copy(chat, &project) else { return; };
     let data = crate::runtime::data_dir();
-    let copy = crate::workcopy::folder(&data, chat, &project);
     let Ok(changes) = crate::workcopy::changes(&copy) else { return };
     if changes.is_empty() {
         return;
     }
     if crate::workcopy::deletion_preview(&changes).is_some() {
-        if !state.requests.iter().any(|p| p.chat == chat && matches!(p.call.call, crate::tools::Call::Apply {})) {
-            let model = state.thread_model(chat).to_owned();
-            route_resolved_call(state, chat, &model, 0, Some(&project), Ok(crate::tools::Envelope {
-                v: 1,
-                id: "apply-project".into(),
-                call: crate::tools::Call::Apply {},
-            }), false);
+        if crate::workcopy::check_project(&copy, &project).is_ok() {
+            offer_sandbox_apply(state, chat, project, copy, &changes, true);
         }
         return;
     }
@@ -3144,14 +3172,7 @@ pub(crate) fn auto_apply(state: &mut State, chat: u64) {
             false,
         ),
     };
-    let id = state
-        .requests
-        .iter()
-        .map(|p| p.id)
-        .chain(state.actions.iter().map(|a| a.id))
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let id = next_action_id(state);
     let model = state.thread_model(chat).to_owned();
     journal(
         state,
@@ -3356,8 +3377,8 @@ fn unsupported_capability_claim(reply: &str) -> bool {
             }))
 }
 
-/// Record a file the model changed, so a later reply is asked to check it.
-pub(crate) fn note_edit(state: &mut State, chat: u64, file: &str) {
+/// Stop retaining an earlier revision after a tool changes the file.
+pub(crate) fn invalidate_file_context(state: &mut State, chat: u64, file: &str) {
     let key = file_key(file);
     let first = latest_user_turn(state, chat);
     if let Some(t) = thread_of(state, chat) {
@@ -3369,10 +3390,17 @@ pub(crate) fn note_edit(state: &mut State, chat: u64, file: &str) {
         if let Some(first) = first {
             crate::compaction::release_attachment(t, first, &key);
         }
-        if !t.unchecked.contains(&key) { t.unchecked.push(key); }
     }
 }
 
+/// Record a file the model changed, so a later reply is asked to check it.
+pub(crate) fn note_edit(state: &mut State, chat: u64, file: &str) {
+    invalidate_file_context(state, chat, file);
+    let key = file_key(file);
+    if let Some(t) = thread_of(state, chat) && !t.unchecked.contains(&key) {
+        t.unchecked.push(key);
+    }
+}
 /// The model checked its work: a page in the browser covers web files, a run or test the rest.
 /// The model read a file it changed: that checks a plain text file (not a page or a script,
 /// which need running).
@@ -3436,12 +3464,7 @@ fn implied_read(
         return None;
     }
     let (root, project_chat) = tool_folder(state, chat, workspace)?;
-    let folder = if project_chat && crate::execution::ready(state) {
-        let copy = crate::workcopy::folder(&crate::runtime::data_dir(), chat, &root);
-        if copy.exists() { copy } else { root }
-    } else {
-        root
-    };
+    let folder = project_chat.then(|| sandbox_copy(chat, &root)).flatten().unwrap_or(root);
     // The last file named, since the sentence that says what it will do comes last.
     let named = answer
         .split(|c: char| c.is_whitespace() || "`'\"(),:;*".contains(c))
@@ -3906,6 +3929,19 @@ fn route_resolved_call(
             return;
         }
     };
+    if matches!(env.call, crate::tools::Call::Apply {}) {
+        let summary = env.call.summary();
+        set_tool_note(state, chat, summary.clone(), "Merge is handled at completion");
+        let instruction = if state.preferences.auto_apply {
+            "Finish the task with your final answer when ready. Spindle handles the merge then."
+        } else {
+            "Finish the task with your final answer when ready. The user can review and merge the batch from the chat."
+        };
+        continue_tool_result(state, chat, model, steps, chat_read_only,
+            format!("Tool result {} · {summary}\nFile tools and tests see your sandbox edits immediately. {instruction}", env.id),
+            false);
+        return;
+    }
     let access = match crate::bobbins::authorize(state, chat, &env.call) {
         Ok(access) => access,
         Err(error) => {
@@ -4013,7 +4049,6 @@ fn route_resolved_call(
     // With the sandbox on, a project chat works in its own copy of the project. Any other chat
     // works in its own file folder, which only Spindle uses, so its edits need no approval.
     let sandboxed = crate::execution::ready(state);
-    let contained = sandboxed || !project_chat;
     let catalog_lookup = matches!(
         env.call,
         crate::tools::Call::WebSearch { .. }
@@ -4028,16 +4063,23 @@ fn route_resolved_call(
     let connector = matches!(env.call, crate::tools::Call::ConnectorRead { .. } | crate::tools::Call::GitHubProject(_) | crate::tools::Call::AccountAction(_) | crate::tools::Call::SearchNotes { .. })
         || env.call.note_file_library().is_some();
     let applied_history = matches!(&env.call, crate::tools::Call::FileHistory { applied: true, .. });
-    let tools_root = if sandboxed && project_chat && !is_bobbin && !catalog_lookup && !browser_tab && !connector && !host_access && !applied_history && !matches!(&env.call, crate::tools::Call::TestBinary { .. } | crate::tools::Call::SaveBuild { .. } | crate::tools::Call::LoadTool { .. }) {
-        let refresh = (steps == 0 || matches!(env.call, crate::tools::Call::BuildBinary { .. }))
-            && !matches!(env.call, crate::tools::Call::Apply {});
+    let existing_copy = if project_chat && !is_bobbin { sandbox_copy(chat, &root) } else { None };
+    let tools_root = if (sandboxed || existing_copy.is_some()) && project_chat && !is_bobbin && !catalog_lookup && !browser_tab && !connector && !host_access && !applied_history && !matches!(&env.call, crate::tools::Call::TestBinary { .. } | crate::tools::Call::SaveBuild { .. } | crate::tools::Call::LoadTool { .. }) {
         let data = crate::runtime::data_dir();
-        let existed = crate::workcopy::folder(&data, chat, &root).join(crate::workcopy::MANIFEST).is_file();
-        match crate::workcopy::ensure(&data, chat, &root).and_then(|copy| {
-            if refresh && existed { crate::workcopy::refresh(&copy, &root)?; }
-            Ok(copy)
-        }) {
-            Ok(copy) => copy,
+        let request = latest_user_turn(state, chat);
+        let refresh = state.thread_data(chat).is_some_and(|(thread, _)| thread.sandbox_request != request);
+        let working = match existing_copy {
+            Some(copy) if refresh => crate::workcopy::refresh(&copy, &root).map(|()| copy),
+            Some(copy) => Ok(copy),
+            None => crate::workcopy::ensure(&data, chat, &root),
+        };
+        match working.and_then(|copy| copy.canonicalize().context("Open the sandbox copy")) {
+            Ok(copy) => {
+                if let Some(thread) = thread_of(state, chat) {
+                    thread.sandbox_request = request;
+                }
+                copy
+            }
             Err(e) => {
                 set_tool_note(
                     state,
@@ -4059,6 +4101,7 @@ fn route_resolved_call(
     } else {
         root.clone()
     };
+    let contained = tools_root != root || !project_chat;
     let mut preview = String::new();
     let mut remote=None;
     let classified = if let Some(access @ (crate::bobbins::Access::Project | crate::bobbins::Access::Output)) = access
@@ -4218,36 +4261,6 @@ fn route_resolved_call(
         } else {
             Ok((crate::policy::Risk::Read, root.clone()))
         }
-    } else if matches!(env.call, crate::tools::Call::Apply {}) {
-        if !project_chat {
-            Err(anyhow::anyhow!(
-                "Nothing to apply: files in this chat are saved directly and already appear in the conversation."
-            ))
-        } else if !sandboxed {
-            Err(anyhow::anyhow!(
-                "There is no sandbox copy; your edits were made in the project directly."
-            ))
-        } else {
-            match crate::workcopy::changes(&tools_root) {
-                Ok(changes) if changes.is_empty() => Err(anyhow::anyhow!(
-                    "Nothing to apply: the copy matches the project."
-                )),
-                Ok(changes) => match crate::workcopy::deletion_preview(&changes) {
-                    Some(deletions) => {
-                        preview = deletions;
-                        Ok((crate::policy::Risk::Destructive, root.clone()))
-                    }
-                    None if state.preferences.auto_apply => Err(anyhow::anyhow!(
-                        "Spindle copies your edits into the project when you finish your reply."
-                    )),
-                    None => {
-                        preview = crate::workcopy::preview(&tools_root, &changes, 6_000);
-                        Ok((crate::policy::Risk::Write, root.clone()))
-                    }
-                },
-                Err(e) => Err(e),
-            }
-        }
     } else if env.call.runs() && !sandboxed {
         Err(anyhow::anyhow!(crate::execution::unavailable(state)))
     } else if let crate::tools::Call::BuildBinary { path, inputs, args, .. } = &env.call {
@@ -4346,14 +4359,7 @@ Error: {detail}",
         }
     }
     let trust = crate::policy::trust(state, model);
-    let id = state
-        .requests
-        .iter()
-        .map(|p| p.id)
-        .chain(state.actions.iter().map(|a| a.id))
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let id = next_action_id(state);
     let mut pending = crate::state::Pending {
         rewrite_base,
         remote,
@@ -4691,6 +4697,7 @@ impl Engine {
         while let Some(at) =
             self.state.requests.iter().position(|p| {
                 p.approved && !(p.call.call.background() && self.jobs.running.is_some())
+                    && self.jobs.owner() != Some(p.chat)
             })
         {
             #[cfg(target_os = "android")]
@@ -4755,6 +4762,32 @@ impl Engine {
                     );
                     return Err(e);
                 }
+            }
+            if matches!(p.call.call, crate::tools::Call::Apply {}) {
+                let approved = p.confirmed_change().then_some(p.preview.as_str());
+                self.state.serial += 1;
+                let keep = crate::runtime::data_dir().join("checkpoints").join(format!("{}-{}", p.chat, self.state.serial));
+                let project = self.state.thread_data(p.chat).and_then(|(thread, _)| thread.project.as_deref());
+                let result = project.filter(|project| Some(*project) == p.project.as_deref())
+                    .context("The conversation’s project changed before the merge")
+                    .and_then(|project| crate::workcopy::check_project(&p.root, project))
+                    .and_then(|()| crate::workcopy::apply_approved(&p.root, approved, &keep));
+                let (note, ok) = match result {
+                    Ok(note) => (note, true),
+                    Err(error) => (crate::state::Applied {
+                        summary: format!("Couldn’t merge the sandbox edits: {error:#}"),
+                        ..Default::default()
+                    }, false),
+                };
+                record_outcome(&mut self.state, p.id, &note.summary, ok);
+                if let Some(index) = p.permission_row.or_else(|| permission_row(&self.state, p.chat))
+                    && let Some(turn) = thread_of(&mut self.state, p.chat).and_then(|t| t.turns.get_mut(&index))
+                {
+                    turn.applied = Some(note);
+                }
+                refresh_changes(&mut self.state, p.chat);
+                self.state.note_thread_update(p.chat);
+                continue;
             }
             if let crate::tools::Call::ReadSkill { name } = &p.call.call {
                 let name = name.trim().trim_start_matches('/');
@@ -4971,7 +5004,6 @@ impl Engine {
             };
             let mut output_preview = None;
             let mut edit = None;
-            let mut applied = None;
             let mut repeated_read = false;
             let result = if matches!(p.call.call, crate::tools::Call::PreviewHtml { .. }) {
                 preview(&p.root, &p.target).map(|artifact| {
@@ -4990,17 +5022,6 @@ impl Engine {
                     let files = crate::native::outputs(&self.root, p.chat);
                     Ok(if files.is_empty() { "This chat has no local tested executables in Build outputs.".into() } else { files.join("\n") })
                 }
-            } else if matches!(p.call.call, crate::tools::Call::Apply {}) {
-                let approved = p.confirmed_change().then_some(p.preview.as_str());
-                self.state.serial += 1;
-                let keep = crate::runtime::data_dir().join("checkpoints").join(format!("{}-{}", p.chat, self.state.serial));
-                p.project.as_deref().context("Choose a project to apply these edits")
-                    .and_then(|project| crate::workcopy::check_project(&p.root, project))
-                    .and_then(|()| crate::workcopy::apply_approved(&p.root, approved, &keep)).map(|note| {
-                    let text = note.summary.clone();
-                    if !note.edits.is_empty() { applied = Some(note); }
-                    text
-                })
             } else if matches!(p.call.call, crate::tools::Call::Read { .. }) {
                 let result = run_chat_read(&mut self.state, &p);
                 repeated_read = result.as_ref().is_ok_and(|text| text.starts_with(REPEAT_NOTE));
@@ -5022,12 +5043,11 @@ impl Engine {
             {
                 output_preview = preview(&p.root, &p.target).ok();
             }
-            if output_preview.is_some() || edit.is_some() || applied.is_some() {
+            if output_preview.is_some() || edit.is_some() {
                 let index = self.state.thread_data(p.chat).map_or(0, |(_, h)| h.len().saturating_sub(1));
                 if let Some(turn) = thread_of(&mut self.state, p.chat).and_then(|t| t.turns.get_mut(&index)) {
                     turn.html_previews.extend(output_preview);
                     turn.edits.extend(edit);
-                    if applied.is_some() { turn.applied = applied; }
                 }
             }
             let (text, ok) = match &result {
@@ -5064,9 +5084,7 @@ impl Engine {
                     vec![rel.to_string_lossy().replace('\\', "/")],
                 );
             }
-            if matches!(p.risk, crate::policy::Risk::Sandboxed | crate::policy::Risk::Destructive)
-                || matches!(p.call.call, crate::tools::Call::Apply {})
-            {
+            if matches!(p.risk, crate::policy::Risk::Sandboxed | crate::policy::Risk::Destructive) {
                 refresh_changes(&mut self.state, p.chat);
             }
             set_tool_note(
@@ -5560,6 +5578,8 @@ fn finish_turn(
     thread.turns.insert(history.len() + 1, turn);
     if task.tool_result {
         thread.tool_results.insert(history.len());
+    } else {
+        thread.sandbox_request = None;
     }
     history.push(Message {
         images,
@@ -5681,9 +5701,15 @@ fn finish_turn(
         route_call(state, origin, &model, task.steps, root, Ok(call), false);
     } else if !is_bobbin && matches!(task.mode, Mode::Chat) {
         let model = task.actual.clone().unwrap_or_else(|| task.model.clone());
+        let unfinished_goal = state.thread_data(origin).is_some_and(|(t, _)| !t.goal_done)
+            && if origin == state.chat_id { !state.goal.is_empty() }
+                else { state.chats.get(&origin).is_some_and(|c| !c.goal.is_empty()) };
         match can_continue.then(|| follow_up(state, origin, &answer, was_nudge)).flatten() {
             Some(note) => continue_with(state, origin, &model, task.steps + 1, note, false),
-            None if state.preferences.auto_apply => auto_apply(state, origin),
+            None if state.preferences.auto_apply && !stalled(&answer)
+                && (!unfinished_goal || state.thread_data(origin).is_some_and(|(t, _)| t.goal_done))
+                && !answer.starts_with(crate::generation::LOOPED)
+                && !answer.to_ascii_uppercase().contains("NEEDS USER") => auto_apply(state, origin),
             None => {}
         }
     }
@@ -7128,6 +7154,73 @@ mod tests {
         })
     }
 
+    #[test]
+    fn project_tools_keep_the_sandbox_until_one_final_merge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().canonicalize()?;
+        let mut e = fixture(&project);
+        let chat = e.state.chat_id;
+        e.state.thread.project = Some(project.clone());
+        e.state.goal = "Verify and finish the file changes".into();
+        std::fs::write(project.join("source.txt"), "project version\n")?;
+        let data = crate::runtime::data_dir();
+        let copy = crate::workcopy::ensure(&data, chat, &project)?;
+        e.command("Finish the file changes.", false)?;
+        let tool = |body: &str| format!("\x60\x60\x60spindle-tool\n{body}\n\x60\x60\x60");
+        finish(&mut e.state,
+            tool(r#"{"name":"create","args":{"path":"scratch.txt","content":"temporary"}}"#))?;
+        e.dispatch_ready(false)?;
+        assert!(copy.join("scratch.txt").is_file());
+        assert!(!project.join("scratch.txt").exists());
+
+        e.jobs.catalog_chat = Some(chat);
+        e.jobs.running = Some("Testing the sandbox".into());
+        let other_chat = chat + 1;
+        continue_with(&mut e.state, other_chat, "one", 1, "Other chat result".into(), false);
+        let active = Default::default();
+        assert_eq!(e.next_reply_task(&active, false, automation::now()), Some(e.state.queue[0].id));
+        assert_eq!(e.state.queue.pop_front().unwrap().origin, Some(other_chat));
+        assert_eq!(e.next_reply_task(&active, false, automation::now()), None);
+        let queued = e.state.queue.len();
+        assert!(e.command("/apply", false).is_err());
+        assert_eq!(e.state.queue.len(), queued);
+        e.jobs.catalog_chat = None;
+        e.jobs.running = None;
+        assert!(e.next_reply_task(&active, false, automation::now()).is_some());
+
+        std::fs::write(copy.join("source.txt"), "latest sandbox version\n")?;
+        finish(&mut e.state,
+            tool(r#"{"name":"read","args":{"path":"source.txt"}}"#))?;
+        e.dispatch_ready(false)?;
+        assert!(e.state.queue[0].text.contains("latest sandbox version"));
+        assert!(!e.state.queue[0].text.contains("project version"));
+        finish(&mut e.state, tool(r#"{"id":"user","name":"apply","args":{}}"#))?;
+        assert!(e.state.requests.is_empty());
+        assert!(e.state.queue[0].text.contains("see your sandbox edits immediately"));
+        assert_eq!(std::fs::read_to_string(project.join("source.txt"))?, "project version\n");
+        std::fs::remove_file(copy.join("scratch.txt"))?;
+        note_check(&mut e.state, chat, false);
+        finish(&mut e.state, "GOAL COMPLETE\nThe staged file was checked.".into())?;
+        assert_eq!(std::fs::read_to_string(project.join("source.txt"))?, "latest sandbox version\n");
+        assert!(!project.join("scratch.txt").exists());
+        assert!(e.state.requests.is_empty() && e.state.queue.is_empty());
+        assert_eq!(e.state.actions.iter().filter(|action| action.tool == "apply").count(), 1);
+
+        e.command("Remove the old source file.", false)?;
+        std::fs::remove_file(copy.join("source.txt"))?;
+        finish(&mut e.state, "Removed the old source file in the sandbox.".into())?;
+        assert_eq!(e.state.requests.len(), 1, "Queued after deletion: {:?}",
+            e.state.queue.iter().map(|task| &task.text).collect::<Vec<_>>());
+        assert_eq!(e.state.requests[0].risk, crate::policy::Risk::Destructive);
+        assert!(project.join("source.txt").is_file());
+        let id = e.state.requests[0].id;
+        e.command(&format!("/approve {id} once"), false)?;
+        assert!(!project.join("source.txt").exists());
+        assert!(e.state.queue.is_empty());
+        assert_eq!(e.state.actions.iter().filter(|action| action.tool == "apply").count(), 2);
+        Ok(())
+    }
+
     /// The whole loop on this machine's sandbox: edit the copy, run the tests there, apply
     /// back. Skipped where bubblewrap or Python is missing.
     #[tokio::test(flavor = "multi_thread")]
@@ -7209,12 +7302,9 @@ mod tests {
             passed.contains("exit code 0") && passed.contains("OK"),
             "{passed}"
         );
-        // Applying asks first, shows the change, then writes the project.
-        finish(
-            &mut e.state,
-            tool(r#"{"v":1,"id":"a1","tool":"apply","args":{}}"#),
-        )
-        .unwrap();
+        // The finished reply leaves a single batch to review.
+        finish(&mut e.state, "The range test passes with the edited source.".into()).unwrap();
+        e.command("/apply", false).unwrap();
         assert_eq!(e.state.requests.len(), 1);
         assert!(
             e.state.requests[0]
@@ -7231,8 +7321,9 @@ mod tests {
                 .contains("x <= 10")
         );
         assert!(e.state.thread.sandbox_changes.is_empty());
-        assert!(e.state.queue[0].text.contains("Applied 1 change"));
+        assert!(e.state.queue.is_empty());
         // A Word document and a workbook from a script, with only the standard library.
+        e.command("Make a document and a workbook.", false).unwrap();
         let script = "from spindle_docs import write_docx, write_xlsx\nwrite_docx('why.docx', '# Why the sky is blue\\n\\nSunlight **scatters** off air.\\n\\n- Blue scatters most\\n\\n| Colour | Scatter |\\n|---|---|\\n| Blue | High |')\nwrite_xlsx('data.xlsx', [['Colour', 'Scatter'], ['Blue', 5.5]])\nprint('made')\n";
         let create = serde_json::json!({"v":1,"id":"c9","tool":"create","args":{"path":"make_doc.py","content":script}}).to_string();
         finish(&mut e.state, tool(&create)).unwrap();
@@ -7249,11 +7340,8 @@ mod tests {
             "{}",
             e.state.queue[0].text
         );
-        finish(
-            &mut e.state,
-            tool(r#"{"v":1,"id":"a2","tool":"apply","args":{}}"#),
-        )
-        .unwrap();
+        finish(&mut e.state, "The document and workbook are ready.".into()).unwrap();
+        e.command("/apply", false).unwrap();
         let id = e.state.requests[0].id;
         e.command(&format!("/approve {id} once"), false).unwrap();
         let doc = crate::documents::parse("docx", std::fs::read(plans.join("why.docx")).unwrap())
@@ -7278,6 +7366,7 @@ mod tests {
         // With automatic apply on, a finished reply's edits reach the project, and Undo
         // puts the project back.
         e.state.preferences.auto_apply = true;
+        e.command("Make a text note.", false).unwrap();
         let create = serde_json::json!({"v":1,"id":"c10","tool":"create","args":{"path":"notes.txt","content":"hi\n"}}).to_string();
         finish(&mut e.state, tool(&create)).unwrap();
         e.dispatch_ready(false).unwrap();
@@ -9512,7 +9601,7 @@ impl Engine {
             while may_work && !self.state.held && active.len() < if background { 1 } else { 4 } {
                 let next = if background {
                     self.state.queue.front().filter(|q| admitted_front && active.is_empty() &&
-                        (q.tool_result || !self.awaiting_tool(q.origin.unwrap_or(self.state.chat_id)))).map(|q| q.id)
+                        !self.awaiting_tool(q.origin.unwrap_or(self.state.chat_id))).map(|q| q.id)
                 } else {
                     self.next_reply_task(&active, usage_fetch.is_some(), time)
                 };

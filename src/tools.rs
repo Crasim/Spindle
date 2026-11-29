@@ -650,12 +650,6 @@ pub fn definitions() -> serde_json::Value {
         f("save_build", "List this conversation’s tested builds or copy one into its project’s artifacts/builds folder. A named copy requests approval and needs no rebuild.",
             serde_json::json!({"name":s("Exact filename returned by build_binary. Omit to list outputs.")}), &[]),
         f(
-            "apply",
-            "Project chats only: copy the sandbox copy's changes into the project.",
-            serde_json::json!({}),
-            &[]
-        ),
-        f(
             "setup",
             "Ask the user to set up the sandbox when code can't run yet.",
             serde_json::json!({}),

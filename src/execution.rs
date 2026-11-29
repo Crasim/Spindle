@@ -1071,11 +1071,19 @@ impl Engine {
                     Ok(out) => (out.report(&work, 6_000), out.ok()),
                     Err(e) => (format!("Error: {e:#}"), false),
                 };
-                let written: Vec<String> = snapshot(&work)
-                    .into_iter()
-                    .filter(|(name, meta)| before.get(name) != Some(meta))
-                    .map(|(name, _)| name)
+                let after = snapshot(&work);
+                let written: Vec<String> = after.iter()
+                    .filter(|(name, meta)| before.get(*name) != Some(*meta))
+                    .map(|(name, _)| name.clone())
                     .collect();
+                let removed: Vec<&str> = before.keys().filter(|name| !after.contains_key(*name))
+                    .map(String::as_str).collect();
+                for name in written.iter().map(String::as_str).chain(removed.iter().copied()) {
+                    crate::engine::invalidate_file_context(&mut self.state, p.chat, name);
+                }
+                if !removed.is_empty() {
+                    text.push_str(&format!("\nFiles removed: {}", removed.join(", ")));
+                }
                 if !written.is_empty() {
                     text.push_str(&format!("\nFiles written: {}", written.join(", ")));
                     if p.project.is_none() {

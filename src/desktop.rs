@@ -2613,10 +2613,12 @@ impl Desktop {
                     ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req,&state.preferences.approvals) {decision=Some(c);});
                 }
                 let applying=state.requests.iter().any(|r|r.chat==state.chat_id && matches!(r.call.call,crate::tools::Call::Apply{}));
-                // With automatic apply on, changes made during a run are applied when it finishes: no bar.
-                let live=self.view.reply_in(state.chat_id).is_some()
+                // A merge review belongs to the completed batch of work.
+                let live=self.view.working_in(state.chat_id)
+                    || state.requests.iter().any(|request| request.chat == state.chat_id)
+                    || state.browser_reads.contains_key(&state.chat_id)
                     || state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
-                let changes: &[String]=if state.preferences.auto_apply && live {&[]} else {&state.thread.sandbox_changes};
+                let changes: &[String]=if live {&[]} else {&state.thread.sandbox_changes};
                 if let Some(c)=notes::sandbox_bar(ui,changes,self.view.job_in(state.chat_id),state.chat_id,applying,&mut self.discarding) {decision=Some(c);}
                 self.browser_access_card(ui);
                 if review_approval {
@@ -4072,9 +4074,8 @@ fn preview_disk(state: &crate::state::State, workspace: &Path, name: &str) -> Op
         let (path, inside) = crate::tools::resolve(root, name).ok()?;
         (inside && path.is_file() && crate::html_preview::is_html(&path)).then_some(path)
     };
-    if project && crate::execution::ready(state) {
-        let copy = crate::workcopy::folder(&crate::runtime::data_dir(), state.chat_id, &root);
-        if let Some(path) = resolve(&copy) { return Some(path); }
+    if project && let Some(copy) = crate::engine::sandbox_copy(state.chat_id, &root) {
+        return resolve(&copy);
     }
     resolve(&root)
 }
