@@ -62,6 +62,10 @@ pub(super) struct Summary<'a> {
 }
 
 impl<'a> Summary<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.applied.is_empty()
+    }
+
     pub fn add_attachments(&mut self, attachments: &'a [Attachment]) {
         for file in attachments {
             self.files.entry(&file.path).or_default().snapshot = Some(&file.text);
@@ -123,7 +127,8 @@ impl Click {
                     return None;
                 }
                 let (path, inside) = crate::tools::resolve(&root, &self.name).ok()?;
-                (inside && path.is_file()).then_some(path)
+                (inside && (path.is_file() || self.action == reader::FileAction::History))
+                    .then_some(path)
             }
         }
     }

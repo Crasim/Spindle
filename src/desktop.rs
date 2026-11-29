@@ -2381,12 +2381,14 @@ impl Desktop {
                                 for (&at, turn) in turns {
                                     files.add_turn(at, turn);
                                 }
-                                let (click, undo) = ui.push_id(("run-files", start), |ui| {
-                                    show_reply_images(ui, &files, &self.transcript.file_images, Some(&mut missing_thumbnails));
-                                    notes::file_summary(ui, &files, can_undo_edits)
-                                }).inner;
-                                file_click = click.or(file_click.take());
-                                undo_at = undo.or(undo_at);
+                                if !files.is_empty() {
+                                    let (click, undo) = ui.push_id(("run-files", start), |ui| {
+                                        show_reply_images(ui, &files, &self.transcript.file_images, Some(&mut missing_thumbnails));
+                                        notes::file_summary(ui, &files, can_undo_edits)
+                                    }).inner;
+                                    file_click = click.or(file_click.take());
+                                    undo_at = undo.or(undo_at);
+                                }
                             }
                             if !open {
                                 close_group_box(ui,slot,group_box.take().unwrap().1);
@@ -2501,7 +2503,7 @@ impl Desktop {
                     if !message.images.is_empty() {
                         self.transcript.sent_images.show(ui, attachments::Key::Message(index), &message.images);
                     }
-                    if groups[index].is_none() {
+                    if groups[index].is_none() && !files.is_empty() {
                         let (click, undo) = ui.push_id(("reply-files", index), |ui| {
                             if !user {
                                 show_reply_images(ui, &files, &self.transcript.file_images, (!copy_row).then_some(&mut missing_thumbnails));
