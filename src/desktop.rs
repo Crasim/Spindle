@@ -1772,6 +1772,29 @@ impl Desktop {
     fn composer_contents(&mut self, ui: &mut egui::Ui) {
                 let context = ui.ctx().clone();
                 let ctx = &context;
+                let chat = self.view.state.chat_id;
+                if let Some(snapshot) = self.view.prompt_context.as_deref()
+                    && snapshot.model == self.view.state.model
+                    && self.view.context.is_none_or(|window| snapshot.window == Some(window))
+                    && let Some(guidance) = snapshot.guidance.filter(|g| g.offer_larger)
+                    && let Some(window) = snapshot.window.filter(|w| *w > guidance.window)
+                    && self.view.state.source_size_policy(chat).is_none_or(|p| p == crate::compaction::SourceSizePolicy::Automatic)
+                {
+                    use crate::compaction::{SourceSizePolicy, source_size_label};
+                    let thread = &self.view.state.thread;
+                    let project = thread.project.is_some() && thread.source_size_policy.is_none();
+                    let location = if project { "this project" } else { "this conversation" };
+                    ui.label(format!("You’ve been using a larger model. Raise the suggested source file size from about {} to {} for {location}?",
+                        source_size_label(guidance.window), source_size_label(window)));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Use active model").clicked() {
+                            self.send(prompt_context::source_size_command(chat, project, Some(SourceSizePolicy::ActiveModel)));
+                        }
+                        if ui.button("Keep smaller").clicked() {
+                            self.send(prompt_context::source_size_command(chat, project, Some(SourceSizePolicy::KeepWithin(guidance.window))));
+                        }
+                    });
+                }
                 if let Some(warning) = self.view.prompt_context.as_ref().and_then(|p| p.files.warning.as_deref()) {
                     if ui.link(Text::new("Compaction may shorten this task’s history").color(Color::from_rgb(204, 144, 48)))
                         .on_hover_text(warning).clicked() {

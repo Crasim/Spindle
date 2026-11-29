@@ -297,6 +297,8 @@ pub struct State {
     /// Explicitly attached snapshots used in chats for the matching project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_notes: BTreeMap<PathBuf, Vec<Attachment>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) project_source_sizes: BTreeMap<PathBuf, crate::compaction::SourceSizePolicy>,
     #[serde(default, skip_serializing_if = "crate::bobbins::Registry::is_empty")]
     pub bobbins: crate::bobbins::Registry,
     #[serde(default, skip_serializing_if = "crate::sync::placement::Placement::is_empty")]
@@ -456,7 +458,7 @@ pub struct Tuning {
     pub price_in: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_out: Option<f64>,
-    /// Context window to request from a local Ollama model, in tokens.
+    /// Maximum context Spindle should use, also requested from local Ollama models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
     /// How far this model is trusted to act on the computer; `None` uses its size and age.
@@ -467,6 +469,8 @@ fn is_default_thinking(t: &Thinking) -> bool {
     *t == Thinking::Default
 }
 impl Tuning {
+    pub(crate) const CONTEXT_RANGE: std::ops::RangeInclusive<u64> = 2_048..=1_048_576;
+
     pub fn validate(&self) -> Result<()> {
         if let Some(p) = &self.compaction {
             p.validate()?;
@@ -479,7 +483,7 @@ impl Tuning {
         }
         if let Some(c) = self.context {
             ensure!(
-                (2_048..=1_048_576).contains(&c),
+                Self::CONTEXT_RANGE.contains(&c),
                 "Context window must be between 2,048 and 1,048,576 tokens"
             );
         }
@@ -748,6 +752,8 @@ pub struct PromptVersion {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_size_policy: Option<crate::compaction::SourceSizePolicy>,
     /// The note this local writing conversation was opened from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<crate::notebook::Link>,
@@ -884,6 +890,8 @@ pub struct Turn {
     pub output: u64,
     pub tokens_per_second: Option<f64>,
     pub window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_override: Option<u64>,
     pub files: Vec<String>,
 }
 

@@ -3155,19 +3155,25 @@ impl Desktop {
                         .checkbox(&mut custom_context, Text::new("Context window").strong())
                         .changed()
                     {
-                        tuning.context = custom_context.then_some(16_384);
+                        tuning.context = custom_context.then(|| {
+                            let known = if model == &self.view.state.model { self.view.context } else { None };
+                            let default = known.or_else(|| self.view.state.providers.iter()
+                                .find(|p| p.id == provider).and_then(|p| p.catalog_window(name)))
+                                .unwrap_or(crate::ollama::Ollama::DEFAULT_CONTEXT);
+                            default.clamp(*crate::state::Tuning::CONTEXT_RANGE.start(), *crate::state::Tuning::CONTEXT_RANGE.end())
+                        });
                     }
                     if let Some(c) = &mut tuning.context {
                         ui.add(
                             egui::DragValue::new(c)
-                                .range(2_048..=2_097_152)
+                                .range(crate::state::Tuning::CONTEXT_RANGE)
                                 .speed(512)
                                 .suffix(" tokens"),
                         );
                         ui.weak(if local_ollama {
-                            "Larger windows hold more conversation but use more GPU memory and load slower. Spindle never asks for more than the model supports."
+                            "Spindle sizes prompts and source-file guidance using this window. Locally run Ollama models receive it as their requested window."
                         } else {
-                            "The context window the server runs this model with. Spindle reads it from the server when it can; set it here when the server doesn't say. It doesn't change the server: set the server's own context there (in Project Maya, Settings › Model › Context size)."
+                            "Spindle uses this window to size prompts and source-file guidance. A lower provider limit still applies. Change the server’s own context in its settings."
                         });
                     }
                 }

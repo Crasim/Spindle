@@ -1092,6 +1092,24 @@ impl Desktop {
                                     ui.weak(format!("{} exchanges summarized", summary.covered / 2));
                                 }
                             });
+                            ui.add_space(10.);
+                            heading(ui, "Source file size");
+                            ui.weak("Automatic keeps a smaller recommendation while you switch models. The size is guidance for new files.");
+                            let window = (id == state.chat_id).then(|| self.view.prompt_context.as_ref()
+                                .and_then(|p| p.guidance).map(|guidance| guidance.window)).flatten()
+                                .or_else(|| info.turns.values().rev().find_map(|turn| turn.window));
+                            if let Some(command) = super::prompt_context::source_size_picker(
+                                ui, id, false, info.project.is_some(), info.source_size_policy, window,
+                            ) {
+                                let _ = self.tx.send(command);
+                            }
+                            if let Some(project) = info.project.as_ref()
+                                && let Some(command) = super::prompt_context::source_size_picker(
+                                    ui, id, true, true, state.project_source_sizes.get(project).copied(), window,
+                                )
+                            {
+                                let _ = self.tx.send(command);
+                            }
                             if let Some(summary) = &info.summary {
                                 egui::CollapsingHeader::new(Text::new("View summary").size(13.).color(muted()))
                                     .id_salt(("thread-summary", id))

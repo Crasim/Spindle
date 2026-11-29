@@ -12,10 +12,90 @@ mod files;
 pub(crate) const ATTACHED_FILE: &str = "User-attached file ";
 
 pub const UNKNOWN_WINDOW: u64 = 4096;
+const FILE_CONTEXT_PERCENT: u64 = 25;
+const SOURCE_FILES_TO_FIT: u64 = 2;
+/// Ask after a sustained run on the larger model. A tool chain counts as one request.
+const REQUESTS_BEFORE_LARGER_OFFER: usize = 12;
+
+pub(crate) fn file_token_budget(window: u64) -> u64 {
+    window.saturating_mul(FILE_CONTEXT_PERCENT) / 100
+}
 
 pub(crate) fn source_size_target(window: u64) -> u64 {
-    // Leave room for two sources and their headings. Stay within one ordinary read.
-    (window / 8).saturating_mul(3).min(crate::tools::READ_PAGE_BYTES as u64)
+    // Aim to fit a source file and its companion in the shared file budget.
+    (file_token_budget(window) / SOURCE_FILES_TO_FIT).saturating_mul(generation::TEXT_BYTES_PER_TOKEN)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SourceSizePolicy {
+    Automatic,
+    ActiveModel,
+    KeepWithin(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SourceGuidance {
+    pub window: u64,
+    pub offer_larger: bool,
+}
+
+pub(crate) fn source_size_label(window: u64) -> String {
+    let bytes = source_size_target(window);
+    if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{} KiB", bytes / 1024)
+    }
+}
+
+impl State {
+    pub(crate) fn source_size_policy(&self, id: u64) -> Option<SourceSizePolicy> {
+        let (thread, _) = self.thread_data(id)?;
+        thread.source_size_policy.or_else(|| {
+            self.project_source_sizes.get(thread.project.as_ref()?).copied()
+        })
+    }
+
+    pub(crate) fn source_guidance(&self, id: u64, model: &str, active: u64, tool_chain: bool) -> SourceGuidance {
+        let mut guidance = SourceGuidance { window: active, offer_larger: false };
+        match self.source_size_policy(id) {
+            Some(SourceSizePolicy::ActiveModel) => return guidance,
+            Some(SourceSizePolicy::KeepWithin(window)) => {
+                guidance.window = active.min(window);
+                return guidance;
+            }
+            None | Some(SourceSizePolicy::Automatic) => {}
+        }
+        let Some((thread, history)) = self.thread_data(id) else { return guidance; };
+        let requests = history.iter().enumerate().rev()
+            .filter(|(i, msg)| msg.role == "user" && !thread.tool_results.contains(i));
+        let mut end = history.len();
+        let mut consecutive = 0;
+        let mut still_consecutive = true;
+        for (position, (request, _)) in requests.enumerate() {
+            let turns = thread.turns.range(request + 1..end);
+            end = request;
+            let mut same_model = true;
+            let mut smallest = active;
+            for (_, turn) in turns.clone().filter(|(_, turn)| !turn.failed && turn.window.is_some()) {
+                if turn.model != model {
+                    smallest = smallest.min(turn.window.unwrap_or(active));
+                    same_model = false;
+                }
+            }
+            if smallest < active {
+                guidance.window = smallest;
+                guidance.offer_larger = consecutive >= REQUESTS_BEFORE_LARGER_OFFER;
+                break;
+            }
+            if position == 0 && tool_chain { continue; }
+            let finished = turns.last().is_some_and(|(_, turn)| !turn.failed && turn.call.is_none() && turn.window.is_some());
+            still_consecutive &= same_model && finished;
+            consecutive += usize::from(still_consecutive);
+        }
+        guidance
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +133,7 @@ pub(crate) struct PromptSnapshot {
     pub tokens: u64,
     pub entries: Vec<PromptEntry>,
     pub files: FileContext,
+    pub guidance: Option<SourceGuidance>,
 }
 
 pub(crate) struct PromptEntry {
@@ -66,6 +147,7 @@ impl PromptSnapshot {
         Self {
             task, step, model: model.into(), window, tokens: generation::message_tokens(messages),
             files: FileContext::default(),
+            guidance: None,
             entries: messages.iter().map(|m| PromptEntry {
                 role: m.role.clone(), text: m.content.clone(), images: m.images.len(),
             }).collect(),
@@ -475,7 +557,7 @@ impl State {
         for file in attachments {
             working.add_attachment(file);
         }
-        let (mut allocation, file_messages) = working.select((window / 4).min(room));
+        let (mut allocation, file_messages) = working.select(file_token_budget(window).min(room));
         room -= allocation.used;
         let fixed = fixed + allocation.used;
         if !tool_chain && checkpoint(thread, history, fixed, gate.min(input_limit), false) {
@@ -674,6 +756,60 @@ mod tests {
             serde_json::to_vec(&again).unwrap(),
             serde_json::to_vec(&after).unwrap()
         );
+    }
+
+    #[test]
+    fn recommended_sizes_scale_with_the_effective_window_without_a_fixed_kib_ceiling() {
+        for (reported, chosen, window, kib) in [
+            (32_768, Some(2048), 2048, "768 bytes"),
+            (32_768, Some(16_384), 16_384, "6 KiB"),
+            (32_768, None, 32_768, "12 KiB"),
+            (32_768, Some(65_536), 32_768, "12 KiB"),
+            (1_048_576, Some(500_000), 500_000, "183 KiB"),
+            (1_048_576, None, 1_048_576, "384 KiB"),
+        ] {
+            let effective = generation::effective_window(Some(reported), chosen).unwrap();
+            assert_eq!((effective, source_size_label(effective).as_str()), (window, kib));
+        }
+    }
+
+    #[test]
+    fn guidance_waits_for_a_sustained_model_change_and_honors_scope_overrides() {
+        fn exchange(state: &mut State, model: &str, window: u64, tool: bool) {
+            let row = state.history.len();
+            if tool { state.thread.tool_results.insert(row); }
+            state.history.extend([Message::new("user", "Test"), Message::new("assistant", "Finished")]);
+            state.thread.turns.insert(row + 1, crate::state::Turn {
+                model: model.into(), window: Some(window), ..Default::default()
+            });
+        }
+        let mut state = State::default();
+        let small = 16_384;
+        let large = 500_000;
+        exchange(&mut state, "small", small, false);
+        for i in 0..REQUESTS_BEFORE_LARGER_OFFER {
+            let proposed = state.source_guidance(0, "large", large, false);
+            assert_eq!(proposed.window, small);
+            assert!(!proposed.offer_larger);
+            exchange(&mut state, "large", large, false);
+            for _ in 0..REQUESTS_BEFORE_LARGER_OFFER {
+                exchange(&mut state, "large", large, true);
+            }
+            assert!(!state.source_guidance(0, "large", large, true).offer_larger, "tools in request {i} aren't new requests");
+        }
+        assert!(state.source_guidance(0, "large", large, false).offer_larger);
+        exchange(&mut state, "small", small, false);
+        assert!(!state.source_guidance(0, "large", large, false).offer_larger);
+        let project = std::path::PathBuf::from("project");
+        state.thread.project = Some(project.clone());
+        state.project_source_sizes.insert(project, SourceSizePolicy::ActiveModel);
+        assert_eq!(state.source_guidance(0, "large", large, false).window, large);
+        state.thread.source_size_policy = Some(SourceSizePolicy::KeepWithin(small));
+        assert_eq!(state.source_guidance(0, "large", large, false).window, small);
+        assert_eq!(state.source_guidance(0, "large", small / 2, false).window, small / 2);
+        state.thread.project = None;
+        state.thread.source_size_policy = None;
+        assert_eq!(state.source_guidance(0, "small", 8192, false).window, 8192);
     }
 
     #[test]

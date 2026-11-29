@@ -1421,6 +1421,28 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 let path = crate::native::save_to_project(&self.root, chat, project, &name)?;
                 Ok(format!("Saved project copy: {path}"))
             }
+            "/source-size" => {
+                use crate::compaction::SourceSizePolicy;
+                let (chat, project, setting): (u64, bool, Option<SourceSizePolicy>) =
+                    serde_json::from_str(args).context("Choose a source file size policy")?;
+                if let Some(SourceSizePolicy::KeepWithin(window)) = setting {
+                    ensure!(window > 0, "Choose a positive context window");
+                }
+                if project {
+                    let folder = self.state.thread_data(chat).and_then(|(thread, _)| thread.project.clone())
+                        .context("Open a conversation in the project")?;
+                    if let Some(setting) = setting {
+                        self.state.project_source_sizes.insert(folder, setting);
+                    } else {
+                        self.state.project_source_sizes.remove(&folder);
+                    }
+                } else {
+                    thread_of(&mut self.state, chat).context("Conversation no longer exists")?
+                        .source_size_policy = setting;
+                    self.state.note_thread_update(chat);
+                }
+                Ok(format!("Thread #{chat} · Source file guidance saved"))
+            }
             "/compact" => {
                 use crate::threads::Action;
                 let id = self.state.chat_id;
@@ -3467,9 +3489,11 @@ fn run_chat_read(state: &mut State, pending: &Pending) -> Result<String> {
     }
 
     let (thread, history) = state.thread_data(chat).context("Conversation no longer exists")?;
-    let window = thread.turns.values().rev().filter(|turn| turn.model == pending.model)
+    let configured = state.tuning.get(&pending.model).and_then(|t| t.context);
+    let window = thread.turns.values().rev()
+        .filter(|turn| turn.model == pending.model && turn.window_override == configured)
         .find_map(|turn| turn.window)
-        .or_else(|| state.tuning.get(&pending.model).and_then(|tuning| tuning.context))
+        .or(configured)
         .unwrap_or(crate::compaction::UNKNOWN_WINDOW);
     let resume = pending.call.id == AUTO_READ;
     let prior = if resume {
@@ -9164,30 +9188,23 @@ impl Engine {
     fn model_window(&self, model: &str) -> impl std::future::Future<Output = Option<u64>> + use<> {
         let api = self.api.clone();
         let model = model.to_owned();
-        let tuning = self.state.tuning.get(&model).and_then(|t| t.context);
+        let configured = self.state.tuning.get(&model).and_then(|t| t.context);
         let provider = self.state.providers.iter().find(|p| p.id == route(&model).0).cloned();
         async move {
             let (scope, tag) = route(&model);
             if matches!(scope, "ollama-cloud" | "ollama") {
-                let reported = api.limits(&model).await.context;
-                return if scope == "ollama" {
-                    Some(reported.unwrap_or(16_384).min(16_384))
-                } else {
-                    reported
-                };
+                return api.context_window(&model, configured).await;
             }
-            if let Some(n) = tuning {
-                return Some(n);
-            }
-            let provider = provider.as_ref()?;
+            let Some(provider) = provider.as_ref() else { return configured; };
             if provider.protocol == crate::providers::Protocol::Ollama {
                 let base = crate::local_servers::address(&provider.base).ok()?;
                 return api.scoped(&provider.id, &base, provider.key().ok()?)
-                    .limits(&model).await.context;
+                    .context_window(&model, configured).await;
             }
-            crate::providers::context_window(&api.0, &model, Some(provider))
+            let reported = crate::providers::context_window(&api.0, &model, Some(provider))
                 .await
-                .or(provider.catalog_window(tag))
+                .or(provider.catalog_window(tag));
+            crate::generation::effective_window(reported, configured)
         }
     }
 
@@ -9249,6 +9266,7 @@ impl Engine {
             self.state.held = false;
         }
         let mut window_for = String::new();
+        let mut window_override = None;
         let mut current_window = None;
         let mut window_fetch: Option<JoinHandle<Option<u64>>> = None;
         let mut usage_fetch = None;
@@ -9301,8 +9319,10 @@ impl Engine {
                 cpu.set(!active.is_empty() || self.jobs.running.is_some());
             }
             let time = automation::now();
-            if window_for != self.state.model {
+            let configured = self.state.tuning.get(&self.state.model).and_then(|t| t.context);
+            if window_for != self.state.model || window_override != configured {
                 window_for = self.state.model.clone();
+                window_override = configured;
                 if let Some(previous) = window_fetch.take() { previous.abort(); }
                 current_window = None;
                 window_fetch = Some(tokio::spawn(self.model_window(&window_for)));
@@ -9541,18 +9561,21 @@ impl Engine {
                                     }
                                     let use_history =
                                         matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_));
+                                    let tuning = self.state.tuning.get(&model).cloned().unwrap_or_default();
                                     let provider = self
                                         .state
                                         .providers
                                         .iter()
                                         .find(|p| p.id == route(&model).0)
                                         .cloned();
-                                    let known_window = if window_for == model && window_fetch.is_none() {
+                                    let known_window = if window_for == model && window_override == tuning.context
+                                        && window_fetch.is_none() {
                                         current_window
                                     } else {
                                         self.model_window(&model).await
                                     };
                                     let mut file_context = crate::compaction::FileContext::default();
+                                    let mut source_guidance = None;
                                     let mut request_window = known_window;
                                     if use_history {
                                         let previous =
@@ -9560,18 +9583,24 @@ impl Engine {
                                                 t.turns
                                                     .values()
                                                     .rev()
-                                                    .filter(|t| t.model == model)
+                                                    .filter(|t| t.model == model && t.window_override == tuning.context)
                                                     .find_map(|t| t.window)
                                             });
                                         request_window = known_window.or(previous);
                                         let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
-                                        let task = self.state.queue.front_mut().unwrap();
+                                        let task = self.state.queue.front().unwrap();
                                         let tool_chain = task.tool_result;
                                         if matches!(task.mode, Mode::Chat) {
-                                            let target = crate::compaction::source_size_target(window) / 1024;
+                                            let guidance = self.state.source_guidance(origin, &model, window, tool_chain);
+                                            let target = crate::compaction::source_size_label(guidance.window);
                                             use std::fmt::Write as _;
-                                            let _ = write!(msgs[0].content, "\nFor new multi-file code, aim for about {target} KiB per source file when the design allows. Keep required single-file outputs; search or read ranges of larger files.");
+                                            let _ = write!(msgs[0].content, "\nYour working context budget is {window} tokens. For new multi-file code, aim for about {target} per source file when the design allows. Keep required single-file outputs. Search or read ranges of larger files.");
+                                            if guidance.window < window {
+                                                let _ = write!(msgs[0].content, " The suggested size also fits a {}-token context window.", guidance.window);
+                                            }
+                                            source_guidance = Some(guidance);
                                         }
+                                        let task = self.state.queue.front_mut().unwrap();
                                         let read = (tool_chain && crate::compaction::file_page_body(&task.text).is_some()).then(|| task.text.clone());
                                         let pastes = std::mem::take(&mut task.pastes);
                                         msgs[1].images = task.images.clone();
@@ -9597,6 +9626,7 @@ impl Engine {
                                             id, task.steps + 1, &model, request_window, &msgs,
                                         );
                                         snapshot.files = file_context;
+                                        snapshot.guidance = source_guidance;
                                         prompts.insert(origin, std::sync::Arc::new(snapshot));
                                     }
                                     let (sender, preview) = tokio::sync::watch::channel(crate::ollama::ReplyPreview {
@@ -9605,14 +9635,12 @@ impl Engine {
                                     let mut api = self.api.clone();
                                     api.1 = Some(sender);
                                     let threshold = self.state.automation.reported_percent;
-                                    let tuning =
-                                        self.state.tuning.get(&model).cloned().unwrap_or_default();
                                     let handle = inference.spawn(async move {
                                         let mut obs = Observation {
                                             tuning,
                                             ..Default::default()
                                         };
-                                        obs.window = known_window;
+                                        obs.window = request_window;
                                         let started = std::time::Instant::now();
                                         let (id, tag) = route(&model);
                                         let result = if matches!(id, "ollama" | "ollama-cloud") {
@@ -9957,8 +9985,10 @@ impl Engine {
                         {
                             return Ok(message);
                         }
-                        if model==window_for && obs.window.is_some(){current_window=obs.window;}
-                        let turn = Turn {model,input:obs.input,output:obs.output,tokens_per_second:obs.rate,window:obs.window,output_budget:obs.output_budget,..Default::default()};
+                        if model == window_for && obs.tuning.context == window_override && obs.window.is_some() {
+                            current_window = obs.window;
+                        }
+                        let turn = Turn {model,input:obs.input,output:obs.output,tokens_per_second:obs.rate,window:obs.window,window_override:obs.tuning.context,output_budget:obs.output_budget,..Default::default()};
                         accept_segment(&mut self.state, answer?, obs.output_limited, turn, Some(&self.root))
                     });
                     match outcome {

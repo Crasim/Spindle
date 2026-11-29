@@ -1,8 +1,44 @@
-use crate::compaction::{PromptEntry, PromptSnapshot};
+use crate::compaction::{PromptEntry, PromptSnapshot, SourceSizePolicy, source_size_label};
 use eframe::egui;
 
 const ENTRIES_PER_PAGE: usize = 20;
 const TEXT_PAGE: usize = 4096;
+
+pub(super) fn source_size_command(chat: u64, project: bool, policy: Option<SourceSizePolicy>) -> String {
+    format!("/source-size {}", serde_json::json!([chat, project, policy]))
+}
+
+pub(super) fn source_size_picker(
+    ui: &mut egui::Ui, chat: u64, project: bool, has_project: bool,
+    policy: Option<SourceSizePolicy>, window: Option<u64>,
+) -> Option<String> {
+    use SourceSizePolicy::{ActiveModel, Automatic, KeepWithin};
+    let default = if has_project && !project { "Project default" } else { "Automatic" };
+    let label = match policy {
+        None => default.into(),
+        Some(Automatic) => "Automatic".into(),
+        Some(ActiveModel) => "Use active model".into(),
+        Some(KeepWithin(window)) => format!("Keep about {} per file", source_size_label(window)),
+    };
+    let mut selected = policy;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(if project { "Project" } else { "Conversation" });
+        crate::widgets::InlineChoice::from_id_salt(("source-size", chat, project))
+            .selected_text(label).width(ui.available_width().clamp(160., 280.))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, None, default);
+                if has_project && !project {
+                    ui.selectable_value(&mut selected, Some(Automatic), "Automatic");
+                }
+                ui.selectable_value(&mut selected, Some(ActiveModel), "Use active model");
+                if let Some(window) = window {
+                    ui.selectable_value(&mut selected, Some(KeepWithin(window)),
+                        format!("Keep about {} per file", source_size_label(window)));
+                }
+            });
+    });
+    (selected != policy).then(|| source_size_command(chat, project, selected))
+}
 
 fn file_header(entry: &PromptEntry) -> Option<&str> {
     let mut lines = entry.text.lines();
@@ -46,6 +82,9 @@ pub(super) fn show(ui: &mut egui::Ui, snapshot: Option<&PromptSnapshot>) {
         let files = &request.files;
         ui.weak(format!("Working files ≈{} / {} tokens", files.used, files.budget))
             .on_hover_text("Attachments and file reads share up to 25% of the model window.");
+    }
+    if let Some(guidance) = request.guidance {
+        ui.weak(format!("Suggested source size ≈{} per file", source_size_label(guidance.window)));
     }
     if let Some(warning) = &request.files.warning {
         ui.colored_label(egui::Color32::from_rgb(204, 144, 48), warning);

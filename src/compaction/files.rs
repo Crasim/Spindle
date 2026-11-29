@@ -82,7 +82,8 @@ impl<'a> WorkingFiles<'a> {
         let mut messages = Vec::new();
         for (excerpts, mut share) in files.into_iter().zip(shares) {
             for (header, body) in excerpts {
-                let max_bytes = share.saturating_sub(MESSAGE_TOKENS).saturating_mul(3) as usize;
+                let max_bytes = share.saturating_sub(MESSAGE_TOKENS)
+                    .saturating_mul(generation::TEXT_BYTES_PER_TOKEN) as usize;
                 let mut text = header;
                 if text.len() + body.len() <= max_bytes {
                     text.push_str(body);
@@ -116,7 +117,7 @@ impl<'a> WorkingFiles<'a> {
 }
 
 fn text_cost(bytes: usize) -> u64 {
-    bytes.div_ceil(3) as u64 + MESSAGE_TOKENS
+    (bytes as u64).div_ceil(generation::TEXT_BYTES_PER_TOKEN) + MESSAGE_TOKENS
 }
 
 pub(super) fn read_reference(text: &str, released: bool) -> String {

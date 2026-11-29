@@ -1671,7 +1671,7 @@ pub fn hash(bytes: &[u8]) -> String {
 
 const MAX_RESULT: usize = 6_000;
 const MAX_READ: u64 = 2 * 1024 * 1024;
-pub(crate) const READ_PAGE_BYTES: usize = 48 * 1024;
+const READ_PAGE_BYTES: usize = 48 * 1024;
 
 fn skip_dir(name: &str) -> bool {
     matches!(
@@ -1741,7 +1741,9 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
     let budget = if *context == Some(PageContext::Keep) {
         (window / 16).saturating_mul(3).clamp(256, 12 * 1024) as usize
     } else {
-        (window / 4 * 3).clamp(256, READ_PAGE_BYTES as u64) as usize
+        crate::compaction::file_token_budget(window)
+            .saturating_mul(crate::generation::TEXT_BYTES_PER_TOKEN)
+            .clamp(256, READ_PAGE_BYTES as u64) as usize
     };
     let count = lines.unwrap_or((budget / 48).clamp(80, 1024)).clamp(1, 4096);
     let name = rel(root, path);

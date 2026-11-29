@@ -81,7 +81,9 @@ Spindle reads text files in pages sized for the model's context window. It can s
 
 Attached source and file reads from the current task share up to 25% of the selected model’s context window. Small files can fit in full and leave unused space for larger files. A model can use `"context":"keep"` to prioritize an exact range and `"context":"release"` to drop it from subsequent steps. Omitting the starting line releases the whole file for this task. Edits retire older excerpts and the chat export preserves the original tool results.
 
-Spindle gives models a suggested size for new source files based on the active context window. For a 32,768-token model, the starting point for two working files is about 12 KiB each. This is guidance for natural module boundaries. Models can still create larger files or honor a requested single-file deliverable.
+Spindle suggests a source file size based on the effective context window, including the model’s configured limit. It estimates the size of two files that could share the working file budget. A model set to 16,384 tokens gets a suggestion of about 6 KiB per file. A model set to 500,000 tokens gets about 183 KiB. Models can still create larger files or honor a requested single-file deliverable.
+
+In **Conversation settings → Source file size**, use the project default, choose **Automatic**, follow the active model, or keep the current suggested size. Automatic stays compatible with a smaller model used in the chat. After 12 completed requests in a row on the larger model, Spindle offers to raise the recommendation. Tool steps count as part of their original request. A conversation setting can override its project default.
 
 Open **Panel → Context** while a task runs to inspect the latest request for that chat. Select **File excerpts only** to see included file ranges and revisions. Expand a row to read the text Spindle passed to the provider. Image entries show attachment counts. Spindle displays a warning when a low compaction threshold and the task’s file context leave little room for chat history. The inspector keeps recent requests in memory for the current session.
 

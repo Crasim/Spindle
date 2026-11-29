@@ -637,6 +637,8 @@ impl Provider {
         } else {
             self.model_limits.get(model).copied().unwrap_or_default()
         };
+        let available = crate::generation::effective_window(limits.context, obs.window);
+        obs.window = crate::generation::effective_window(available, obs.tuning.context);
         let allowance = limits.allowance(obs.window, messages);
         let (path, mut body) = match self.protocol {
             Protocol::Responses | Protocol::ChatGpt => (
@@ -1200,11 +1202,12 @@ mod tests {
                 .route("/api/tags", get(move || async move {
                     Json(json!({"models":[{"name":"same:latest","remote_model":if cloud { "remote" } else { "" }}]}))
                 }))
-                .route("/api/show", post(|| async { Json(json!({"model_info":{"test.context_length":8192}})) }))
-                .route("/api/ps", get(|| async { Json(json!({"models":[{"name":"same:latest","context_length":8192}]})) }))
+                .route("/api/show", post(|| async { Json(json!({"context_length":32768})) }))
+                .route("/api/ps", get(|| async { Json(json!({"models":[{"name":"same:latest","context_length":32768}]})) }))
                 .route("/api/chat", post(move |Json(body): Json<Value>| async move {
                     assert_eq!(body["model"], "same:latest");
                     assert_eq!(body["options"]["num_ctx"].is_null(), cloud);
+                    if !cloud { assert_eq!(body["options"]["num_ctx"], 8192); }
                     Json(json!({"message":{"role":"assistant","content":answer},"done":true}))
                 }));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -1220,8 +1223,15 @@ mod tests {
             let name = state.available_provider_name("Ollama");
             let profile = Provider::connect(Connection { name, base, protocol: Protocol::Ollama, key: String::new() },
                 Provider::new_id()?, String::new(), &api.0).await?;
-            let result = profile.chat(&api, "same:latest", &[Message::new("user","Hello")],
-                100, &mut crate::automation::Observation::default()).await?;
+            let model = format!("@{}/same:latest", profile.id);
+            let scoped = api.scoped(&profile.id, &profile.base, String::new());
+            assert_eq!(scoped.context_window(&model, None).await,
+                Some(if cloud { 32768 } else { Ollama::DEFAULT_CONTEXT }));
+            assert_eq!(scoped.context_window(&model, Some(8192)).await, Some(8192));
+            let mut observed = crate::automation::Observation::default();
+            observed.tuning.context = Some(8192);
+            let result = profile.chat(&api, "same:latest", &[Message::new("user","Hello")], 100, &mut observed).await?;
+            assert_eq!(observed.window, Some(8192));
             assert_eq!(result, answer);
             state.providers.push(profile);
             fixture.abort();

@@ -426,6 +426,8 @@ mod tests {
 }
 
 impl Ollama {
+    pub(crate) const DEFAULT_CONTEXT: u64 = 16_384;
+
     pub fn new() -> Result<Self> {
         Ok(Self::with_client(
             Client::builder()
@@ -540,6 +542,27 @@ impl Ollama {
             .as_u64().filter(|n| *n > 0)
     }
 
+    fn planned_window(remote: bool, reported: Option<u64>, configured: Option<u64>) -> Option<u64> {
+        let configured = if remote { configured } else { Some(configured.unwrap_or(Self::DEFAULT_CONTEXT)) };
+        crate::generation::effective_window(reported, configured)
+    }
+
+    pub(crate) async fn context_window(&self, id: &str, configured: Option<u64>) -> Option<u64> {
+        let reported = self.limits(id).await.context;
+        if self.6.is_none() {
+            return Self::planned_window(crate::providers::route(id).0 == "ollama-cloud", reported, configured);
+        }
+        // Named Ollama connections can serve local models and remote aliases together.
+        let remote = tokio::time::timeout(Duration::from_secs(2), self.catalog()).await.ok()
+            .and_then(Result::ok)
+            .and_then(|models| models.into_iter().find(|(model, _)| model == id))
+            .map(|(_, remote)| remote);
+        match remote {
+            Some(remote) => Self::planned_window(remote, reported, configured),
+            None => crate::generation::effective_window(reported, configured),
+        }
+    }
+
     pub(crate) async fn limits(&self, id: &str) -> Limits {
         if let Some((_, limits)) = self
             .2
@@ -621,17 +644,14 @@ impl Ollama {
             .with_context(|| format!("Model changed or is unavailable in this Ollama catalog: {id}"))?;
         let model = crate::providers::route(id).1;
         let limits = self.limits(id).await;
-        let local_context = (!remote).then(|| match obs.tuning.context {
-            Some(n) => limits.context.map_or(n, |max| n.min(max)),
-            None => limits.context.unwrap_or(16_384).min(16_384),
-        });
-        let allowance = limits.allowance(local_context, messages);
+        let window = Self::planned_window(remote, limits.context, obs.tuning.context);
+        let local_context = if remote { None } else { window };
+        obs.window = crate::generation::effective_window(window, obs.window);
+        let allowance = limits.allowance(obs.window, messages);
         obs.output_budget = Some(allowance);
         let mut options = json!({"num_predict": allowance});
         if let Some(n) = local_context {
             options["num_ctx"] = json!(n);
-        } else if obs.window.is_none() {
-            obs.window = limits.context;
         }
         if let Some(t) = obs.tuning.temperature {
             options["temperature"] = json!(t);
@@ -791,7 +811,7 @@ impl Ollama {
                             .filter(|n| *n > 0 && obs.output > 0)
                             .map(|n| obs.output as f64 * 1e9 / n as f64);
                         if !remote {
-                            obs.window = self.running_context(model).await.or(obs.window);
+                            obs.window = crate::generation::effective_window(self.running_context(model).await, obs.window);
                         }
                         obs.output_limited = reply.done_reason.as_deref() == Some("length");
                         // Only when the reply text doesn't already carry the call.
