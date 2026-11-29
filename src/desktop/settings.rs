@@ -530,7 +530,7 @@ impl ConnectorSetup {
                 Service::OneDrive | Service::Outlook => "Register a mobile and desktop app. Include its public client ID in the next Spindle release.",
                 Service::Gmail | Service::GoogleDrive => "Create a Desktop app client in the connector’s Google Cloud project. Include its public client ID in the next release.",
                 Service::Dropbox => "Create a scoped Dropbox app. Include its public app key in the next Spindle release.",
-                Service::Box => "Create a Platform App with user authentication. Include its public client ID and hosted callback service URL in the next release.",
+                Service::Box => "In Box, choose New App, then User. Include its public client ID and hosted callback service URL in the next release.",
             };
             self.status = Some((service, guidance.into()));
         }

@@ -115,7 +115,7 @@ impl Service {
             Self::OneDrive | Self::Outlook => "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/CreateApplicationBlade/isMSAApp~/false",
             Self::Gmail | Self::GoogleDrive => "https://console.cloud.google.com/auth/clients/create",
             Self::Dropbox => "https://www.dropbox.com/developers/apps/create",
-            Self::Box => "https://app.box.com/developers/console/newapp",
+            Self::Box => "https://app.box.com/developers/console",
         }
     }
     pub fn installation_url(self) -> Option<Url> {
