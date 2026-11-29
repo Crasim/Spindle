@@ -248,7 +248,7 @@ fn chunks(text: &str) -> Vec<String> {
 pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
     ensure!(
         !s.tts_model.is_empty(),
-        "No text-to-speech model. Pull one into Ollama (for example lfm3-omni) or choose one in Settings › Images & voice › Audio."
+        "No text-to-speech model. Pull one into Ollama (for example lfm3-omni) or choose one in Settings › Model providers › Voice."
     );
     let text = text.trim();
     ensure!(!text.is_empty(), "Nothing to read aloud");
@@ -303,7 +303,7 @@ pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
 pub async fn transcribe(s: &Settings, audio: Vec<u8>, name: &str) -> Result<String> {
     ensure!(
         !s.stt_model.is_empty(),
-        "No speech-to-text model. Pull one into Ollama (for example lfm3-omni) or choose one in Settings › Images & voice › Audio."
+        "No speech-to-text model. Pull one into Ollama (for example lfm3-omni) or choose one in Settings › Model providers › Voice."
     );
     ensure!(!audio.is_empty(), "The recording is empty");
     let mime = match name

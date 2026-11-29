@@ -1,4 +1,4 @@
-//! Settings › Images & voice › Image generation
+//! Settings › Model providers › Image
 
 use super::*;
 use crate::comfy::{ASPECT_RATIOS, Backend, Catalog, Workflow};

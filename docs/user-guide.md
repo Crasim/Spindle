@@ -175,7 +175,7 @@ Use `/council` to get independent feedback on the latest response, or `/council 
 
 ## Images (ComfyUI)
 
-Spindle tries ComfyUI on this device at port 8188 when the address is blank. For another device, use the host's reachable LAN or VPN address in **Settings › Images & voice › Image generation**, or use `/image server http://model-host.local:8188`. A bare hostname uses port 8188. **Refresh models** lists checkpoints and separate diffusion models and reports any unreadable part of the catalog.
+Spindle tries ComfyUI on this device at port 8188 when the address is blank. For another device, use the host's reachable LAN or VPN address in **Settings › Model providers › Image**, or use `/image server http://model-host.local:8188`. A bare hostname uses port 8188. **Refresh models** lists checkpoints and separate diffusion models and reports any unreadable part of the catalog.
 
 - `/image a red fox in the snow` generates a PNG. Models can also generate pictures with the `image` tool.
 - Attach a PNG or JPEG and send `/image edit make the sky violet`, or use `/image edit "red fox.png" -- make the sky violet` with a workspace file or an image created in this chat. The edit saves a separate file.
@@ -192,4 +192,4 @@ Spindle makes the request itself, to the addresses it looked up when it checked 
 
 ## Audio
 
-Spindle talks and listens through Ollama when you have a model that can (for example `ollama pull lfm3-omni`). Use the microphone button in the message box to dictate, or the speaker button on a reply to hear it. Attach a recording (.wav, .mp3, .m4a, …) and Spindle writes down what is said and attaches the transcript. `/speak some text` saves a WAV in the chat, and models can use `speak` and `transcribe` when you ask. Settings › Images & voice › Audio picks the models and voice, turns on reading every reply aloud, or points Spindle at another server with the OpenAI audio API. You can also use Fish Audio (paid, many voices) for speaking, transcribing or both: choose it there and add your API key.
+Spindle talks and listens through Ollama when you have a model that can (for example `ollama pull lfm3-omni`). Use the microphone button in the message box to dictate, or the speaker button on a reply to hear it. Attach a recording (.wav, .mp3, .m4a, …) and Spindle writes down what is said and attaches the transcript. `/speak some text` saves a WAV in the chat, and models can use `speak` and `transcribe` when you ask. Settings › Model providers › Voice picks the models and voice, turns on reading every reply aloud, or points Spindle at another server with the OpenAI audio API. You can also use Fish Audio (paid, many voices) for speaking, transcribing or both: choose it there and add your API key.

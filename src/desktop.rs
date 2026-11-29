@@ -369,8 +369,8 @@ pub struct Desktop {
     share_pending: bool,
     preferences_tab: bool,
     models_tab: bool,
-    /// Settings › Images & voice: image generation, speech and transcription.
-    media_tab: bool,
+    /// Settings › Model providers: which kind of provider is shown (chat, image or voice).
+    provider_kind: settings::ProviderKind,
     memory_tab: bool,
     sandbox_tab: bool,
     integration_tab: Option<settings::IntegrationTab>,
@@ -1288,7 +1288,7 @@ impl Desktop {
             share_pending: false,
             preferences_tab: false,
             models_tab: false,
-            media_tab: false,
+            provider_kind: Default::default(),
             memory_tab: false,
             sandbox_tab: false,
             integration_tab: None,
@@ -2942,7 +2942,6 @@ impl Desktop {
                 if ui.button("Configure roster").clicked() {
                     self.preferences_tab = true;
                     self.models_tab = false;
-                    self.media_tab = false;
                     self.memory_tab = false;
                     self.sandbox_tab = false;
                     self.integration_tab = None;

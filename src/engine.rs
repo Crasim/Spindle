@@ -2893,7 +2893,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         tools.push(if speech.0 {
             r#"- Read text aloud: {"name":"speak","args":{"text":"what to say","path":"speech.wav"}}"#.into()
         } else {
-            "- Speech needs a text-to-speech model. Choose one in Settings › Images & voice › Audio.".into()
+            "- Speech needs a text-to-speech model. Choose one in Settings › Model providers › Voice.".into()
         });
     }
     if mentions(&[
@@ -2909,14 +2909,14 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
             let audio = named.iter().find(|n| crate::speech::is_audio(n)).map_or("recording.mp3", String::as_str);
             tools.push(format!(r#"- Transcribe audio: {{"name":"transcribe","args":{{"path":"{audio}"}}}}"#));
         } else {
-            tools.push("- Transcription needs a speech-to-text model. Choose one in Settings › Images & voice › Audio.".into());
+            tools.push("- Transcription needs a speech-to-text model. Choose one in Settings › Model providers › Voice.".into());
         }
     }
     if crate::comfy::Settings::configured(&state.preferences)
         || (wants_image && crate::comfy::Settings::from(&state.preferences).ready()) {
         tools.push(IMAGE_TOOL_EXAMPLES.into());
     } else if wants_image {
-        tools.push("- Image generation needs a server. Set one in Settings › Images & voice › Image generation.".into());
+        tools.push("- Image generation needs a server. Set one in Settings › Model providers › Image.".into());
     }
     if (android || remote_here(WorkKind::Apk)) && (android_apk_request(request) || android_apk_request(&first_user)) {
         tools.push(r#"- Compile and sign a small Android app: {"name":"build_apk","args":{"package":"com.example.counter","activity":"com.example.counter.MainActivity","label":"Counter","sources":["MainActivity.java"]}}. Create the Java files first. This build profile uses plain Java 8 and programmatic Android UI. It supports multiple .java files, Android SDK APIs and no external dependencies. Each build requires approval."#.into());

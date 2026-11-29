@@ -939,7 +939,6 @@ impl Desktop {
             NoteAction::ShowSandbox => {
                 self.preferences_tab = false;
                 self.models_tab = false;
-                self.media_tab = false;
                 self.memory_tab = false;
                 self.sandbox_tab = true;
                 self.integration_tab = None;
@@ -1380,7 +1379,6 @@ impl Desktop {
         self.memory.highlight.clear();
         self.preferences_tab = false;
         self.models_tab = false;
-        self.media_tab = false;
         self.memory_tab = true;
         self.sandbox_tab = false;
         self.integration_tab = None;
@@ -2617,12 +2615,13 @@ mod tests {
         check("provider setup form", &mut app);
         app.provider_setup = Default::default();
         app.models_tab = true;
-        app.media_tab = false;
         check("models", &mut app);
         app.models_tab = false;
-        app.media_tab = true;
-        check("images and voice", &mut app);
-        app.media_tab = false;
+        for kind in [settings::ProviderKind::Image, settings::ProviderKind::Voice] {
+            app.provider_kind = kind;
+            check(kind.label(), &mut app);
+        }
+        app.provider_kind = settings::ProviderKind::Chat;
         app.memory_tab = true;
         check("memory", &mut app);
         app.memory_tab = false;
@@ -2778,6 +2777,57 @@ mod tests {
             let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
             assert!(sent.contains(&format!("/council set {kept}")), "{sent:?}");
         }
+    }
+
+    /// Image and voice set-up lives under Model providers, beside chat providers, not in a
+    /// tab of its own; Models only points there.
+    #[test]
+    fn image_and_voice_providers_are_sub_categories_of_model_providers() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Settings;
+        run(&mut app, &ctx, vec![]);
+        let labels = run(&mut app, &ctx, vec![]);
+        assert!(!labels.contains_key("Images & voice"), "no separate tab");
+        for kind in ["Chat models", "Image", "Voice"] {
+            assert!(labels.contains_key(kind), "{kind}: {:?}", labels.keys());
+        }
+        assert!(labels.contains_key("+  Add provider"));
+        click(&mut app, &ctx, labels["Image"]);
+        let labels = run(&mut app, &ctx, vec![]);
+        assert_eq!(app.provider_kind, settings::ProviderKind::Image);
+        assert!(labels.contains_key("Image generation") && labels.contains_key("ComfyUI"), "{:?}", labels.keys());
+        assert!(!labels.contains_key("+  Add provider"));
+        click(&mut app, &ctx, labels["Voice"]);
+        let labels = run(&mut app, &ctx, vec![]);
+        assert!(labels.contains_key("Speak with") && labels.contains_key("Transcribe with"), "{:?}", labels.keys());
+        // Models links to the image providers.
+        app.models_tab = true;
+        run(&mut app, &ctx, vec![]);
+        let labels = run(&mut app, &ctx, vec![]);
+        assert!(!labels.contains_key("Image generation"));
+        // Text in a wrapped row reports the row's start, so click the link's right end.
+        let out = draw_at(&mut app, &ctx, vec![], egui::vec2(1280., 1200.));
+        fn find(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(c) => c.iter().find_map(|c| find(c, text)),
+                _ => None,
+            }
+        }
+        let link = out.shapes.iter().find_map(|c| find(&c.shape, "Model providers › Image")).unwrap();
+        click(&mut app, &ctx, Pos2::new(link.max.x - 20., link.center().y));
+        run(&mut app, &ctx, vec![]);
+        assert!(!app.models_tab);
+        assert_eq!(app.provider_kind, settings::ProviderKind::Image);
     }
 
     /// A project from another device: Spindle asks where projects go, and the folder can be

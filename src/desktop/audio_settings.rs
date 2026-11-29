@@ -1,4 +1,4 @@
-//! Settings › Images & voice › Audio: which server and models speak and listen.
+//! Settings › Model providers › Voice: which server and models speak and listen.
 
 use super::*;
 use anyhow::Result;
@@ -183,7 +183,7 @@ impl VoiceForm {
             .corner_radius(10)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(Text::new("Audio").strong().size(18.));
+                ui.label(Text::new("Voice").strong().size(18.));
                 ui.weak("Dictate with the microphone button, hear replies with the speaker button, and attach recordings to have them written down. Ollama does this with models that speak and hear, such as lfm3-omni; Fish Audio does it as a paid service with many voices.");
                 ui.add_space(6.);
                 let auto = |chosen: &str, effective: &str| {

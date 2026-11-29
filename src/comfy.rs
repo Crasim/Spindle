@@ -79,7 +79,7 @@ impl Settings {
     pub async fn describe(&self) -> Result<String> {
         ensure!(
             self.ready(),
-            "Set an image server in Settings › Images & voice › Image generation"
+            "Set an image server in Settings › Model providers › Image"
         );
         let mut lines = vec![format!(
             "{} · default aspect {}",
@@ -559,7 +559,7 @@ async fn catalog_at(http: &reqwest::Client, url: &str) -> Result<Catalog> {
     let diffusion = model_choices(&diffusion.unwrap_or_default(), "unet_name", diffusion_files);
     ensure!(
         missing.is_empty() || !checkpoints.is_empty() || !diffusion.is_empty(),
-        "Couldn't read the ComfyUI catalog at {url} (missing {}). If ComfyUI is on another device, use its reachable LAN or VPN address in Settings › Images & voice › Image generation.",
+        "Couldn't read the ComfyUI catalog at {url} (missing {}). If ComfyUI is on another device, use its reachable LAN or VPN address in Settings › Model providers › Image.",
         missing.join(" and "),
     );
     Ok(Catalog {
@@ -886,7 +886,7 @@ pub async fn run(
 ) -> Result<Image> {
     ensure!(
         settings.ready(),
-        "Set the image server in Settings › Images & voice › Image generation"
+        "Set the image server in Settings › Model providers › Image"
     );
     ensure!(!r.prompt.is_empty(), "Describe the image to make");
     let mut request = r.clone();
