@@ -208,6 +208,9 @@ pub(super) struct BrowserSetup {
     url: String,
     page_address: String,
     page_request: Option<u64>,
+    builtin_manage: bool,
+    builtin_rule: String,
+    builtin_error: String,
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
@@ -1519,11 +1522,23 @@ impl Desktop {
             self.app_control_management(ui);
             return;
         }
+        if self.browser_setup.builtin_manage {
+            self.builtin_web_access(ui);
+            return;
+        }
         if let Some(browser) = self.browser_setup.manage {
             self.poll_browser_setup(ui);
             self.browser_management(ui, browser);
             return;
         }
+        let prefs = &self.view.state.preferences;
+        let status = if prefs.block_web { "Web access blocked" } else { prefs.web_access.mode.label() };
+        integration_card(ui, Icon::Reader, !prefs.block_web, "Built-in browser", Some(status), |ui| {
+            if ui.button("Access").on_hover_text("Manage built-in browser access").clicked() {
+                self.browser_setup.builtin_manage = true;
+            }
+        });
+        ui.add_space(8.);
         if !crate::browser::SUPPORTED {
             self.app_control_card(ui);
             ui.add_space(8.);
@@ -1553,6 +1568,78 @@ impl Desktop {
                 self.sync_tab = true;
             }
         });
+    }
+
+    fn builtin_web_access(&mut self, ui: &mut egui::Ui) {
+        use crate::public_web::{Mode, Site};
+        if super::panel_header(ui, "Built-in browser", "Back") {
+            self.browser_setup.builtin_manage = false;
+            return;
+        }
+        let mut policy = self.view.state.preferences.web_access.clone();
+        let mut changed = false;
+        ui.weak("These rules govern the sites the model can read from this device.");
+        if self.view.state.preferences.block_web {
+            ui.weak("The Sandbox setting currently blocks all model web access.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            for mode in [Mode::PublicOnly, Mode::Allowlist, Mode::Blocklist, Mode::AllowAll] {
+                if ui.selectable_label(policy.mode == mode, mode.label()).clicked() && policy.mode != mode {
+                    policy.mode = mode;
+                    changed = true;
+                    self.browser_setup.builtin_error.clear();
+                }
+            }
+        });
+        ui.weak(match policy.mode {
+            Mode::PublicOnly => "Read public sites on standard web ports.",
+            Mode::Allowlist => "Read only listed sites, including internal sites you add.",
+            Mode::Blocklist => "Read public and internal sites except the entries below.",
+            Mode::AllowAll => "Read public and internal sites reachable from this device.",
+        });
+        let rules = match policy.mode {
+            Mode::Allowlist => Some(&mut policy.allowlist),
+            Mode::Blocklist => Some(&mut policy.blocklist),
+            _ => None,
+        };
+        if let Some(rules) = rules {
+            ui.weak("A hostname matches exactly. Include the protocol and port to limit access to one origin.");
+            ui.horizontal_wrapped(|ui| {
+                let width = ui.available_width().clamp(100., 330.);
+                self.android_ime.field(ui, "builtin-browser-site", &mut self.browser_setup.builtin_rule, Default::default(), |edit| {
+                    edit.hint_text("intranet or http://server.local:8080").desired_width(width)
+                });
+                if ui.add_enabled(!self.browser_setup.builtin_rule.trim().is_empty() && rules.len() < 128,
+                    egui::Button::new("Add")).clicked()
+                {
+                    match Site::parse(&self.browser_setup.builtin_rule) {
+                        Ok(site) => {
+                            if !rules.contains(&site) {
+                                rules.push(site);
+                                changed = true;
+                            }
+                            self.browser_setup.builtin_rule.clear();
+                            self.browser_setup.builtin_error.clear();
+                        }
+                        Err(error) => self.browser_setup.builtin_error = error.to_string(),
+                    }
+                }
+            });
+            if !self.browser_setup.builtin_error.is_empty() {
+                ui.colored_label(accent(), &self.browser_setup.builtin_error);
+            }
+            rules.retain(|site| {
+                let removed = ui.horizontal_wrapped(|ui| {
+                    ui.label(site.label());
+                    ui.small_button("Remove").clicked()
+                }).inner;
+                changed |= removed;
+                !removed
+            });
+        }
+        if changed {
+            self.send(format!("/web-access {}", serde_json::json!(policy)));
+        }
     }
 
     fn app_control_card(&mut self, ui: &mut egui::Ui) {

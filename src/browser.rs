@@ -926,23 +926,25 @@ pub fn check(
     Ok(c.report)
 }
 
-/// Open one public page in an isolated Chromium profile. Only Spindle issues network
+/// Open one allowed page in an isolated Chromium profile. Only Spindle issues network
 /// requests. The model supplies a URL and a read offset, and gets text and link URLs.
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) fn open_public(
+pub(crate) fn open_page(
     exe: &Path,
     address: &str,
     start: usize,
     diagnostics: bool,
+    policy: &crate::public_web::Policy,
     runtime: &tokio::runtime::Handle,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<String> {
-    let mut network = crate::public_web::Network::default();
-    open_public_tab(
+    let mut network = crate::public_web::Network::new(policy.clone());
+    open_page_tab(
         exe,
         address,
         start,
         diagnostics,
+        policy,
         cancelled,
         |url, method, accept, max, budget| {
             runtime.block_on(async {
@@ -951,18 +953,19 @@ pub(crate) fn open_public(
                     network.read(url, method, accept, max),
                 )
                 .await
-                .context("The public site did not respond in time")?
+                .context("The site did not respond in time")?
             })
         },
     )
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn open_public_tab(
+fn open_page_tab(
     exe: &Path,
     address: &str,
     start: usize,
     diagnostics: bool,
+    policy: &crate::public_web::Policy,
     cancelled: &std::sync::atomic::AtomicBool,
     mut read: impl FnMut(
         &str,
@@ -972,9 +975,8 @@ fn open_public_tab(
         Duration,
     ) -> Result<crate::public_web::Response>,
 ) -> Result<String> {
-    use crate::public_web;
     use std::sync::atomic::Ordering;
-    let address = public_web::url(address)?;
+    let address = policy.page(address)?;
     let (_browser, port) = launch(exe, true)?;
     let mut ws = connect_tab(port)?;
     for method in ["Page.enable", "Network.enable"] {
@@ -1065,7 +1067,7 @@ fn open_public_tab(
                     .unwrap_or(deadline)
                     .saturating_duration_since(Instant::now());
                 let result = if !matches!(method, "GET" | "HEAD") {
-                    Err(anyhow::anyhow!("Public browsing uses GET and HEAD"))
+                    Err(anyhow::anyhow!("Built-in browsing uses GET and HEAD"))
                 } else if count < 80 && bytes_left > 0 && !render_budget.is_zero() {
                     count += 1;
                     read(
@@ -1123,7 +1125,7 @@ fn open_public_tab(
             _ => {}
         }
     }
-    let final_url = public_web::url(
+    let final_url = policy.page(
         document
             .as_deref()
             .context("The page did not finish opening")?,
@@ -1163,8 +1165,10 @@ fn open_public_tab(
         let content: String = chars.by_ref().take(6000).collect();
         (content, chars.next().is_some())
     };
+    let public = policy.mode == crate::public_web::Mode::PublicOnly;
+    let page_label = if public { "Public page" } else { "Web page" };
     let mut output = format!(
-        "Public page: {final_url}\nHTTP {} · {}\n\n",
+        "{page_label}: {final_url}\nHTTP {} · {}\n\n",
         status.unwrap_or(200),
         page["title"].as_str().unwrap_or_default()
     );
@@ -1201,11 +1205,11 @@ fn open_public_tab(
     }
     if let Some(links) = page["links"].as_array() {
         let mut seen = std::collections::HashSet::new();
-        output.push_str("\n\nPublic links (use web_open with the URL):\n");
+        output.push_str("\n\nLinks (use web_open with the URL):\n");
         for link in links
             .iter()
             .filter_map(|link| {
-                let url = public_web::url(link[0].as_str()?).ok()?;
+                let url = policy.page(link[0].as_str()?).ok()?;
                 let label = link[1].as_str()?.trim();
                 (!label.is_empty() && seen.insert(url.clone())).then_some((label, url))
             })
@@ -1308,6 +1312,41 @@ mod tests {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn built_in_reader_opens_an_allowlisted_internal_page() -> Result<()> {
+        use crate::public_web::{Mode, Policy, Site};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(exe) = resolve("") else { return Ok(()) };
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 { return Ok(()); }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let address = format!("{origin}/intranet");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 8192);
+                headers.push(socket.read_u8().await?);
+            }
+            assert!(headers.starts_with(b"GET /intranet "));
+            let body = r#"<!doctype html><title>Local portal</title><main>Internal fixture text
+                <a href="/report">Internal report</a><a href="https://example.com/">Unlisted site</a></main>"#;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut policy = Policy::default();
+        policy.mode = Mode::Allowlist;
+        policy.allowlist.push(Site::parse(&origin)?);
+        let text = crate::execution::open_page(address, 0, false, false, &exe.to_string_lossy(),
+            Default::default(), policy).await?;
+        assert!(text.contains("Internal fixture text") && text.contains(&format!("{origin}/report")), "{text}");
+        assert!(!text.contains("https://example.com"), "{text}");
+        server.await??;
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn public_browser_follows_redirects_and_reads_rendered_content() {
         let Ok(exe) = resolve("") else { return };
@@ -1316,11 +1355,12 @@ mod tests {
             return;
         }
         let mut requests = Vec::new();
-        let result = open_public_tab(
+        let result = open_page_tab(
             &exe,
             "https://www.example.com/start",
             0,
             true,
+            &Default::default(),
             &Default::default(),
             |url, method, _, _, _| {
                 let parsed = crate::public_web::url(url)?;

@@ -3,26 +3,34 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Method, Url};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-pub(crate) fn url(value: &str) -> Result<Url> {
+fn http_url(value: &str) -> Result<Url> {
     ensure!(value.len() <= 4096, "The web address is too long");
-    let url = Url::parse(value).context("Enter a complete public HTTP or HTTPS URL")?;
+    let url = Url::parse(value.trim()).context("Enter a complete HTTP or HTTPS URL")?;
     ensure!(
-        matches!(url.scheme(), "http" | "https"),
-        "Use a public HTTP or HTTPS URL"
+        matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+        "Use an HTTP or HTTPS URL with a hostname"
     );
     ensure!(
-        url.username().is_empty() && url.password().is_none() && url.port().is_none(),
-        "Public pages use standard web ports and no credentials in the address"
+        url.username().is_empty() && url.password().is_none(),
+        "Web addresses must omit credentials"
     );
-    let host = url.host_str().context("The URL has no host")?;
+    Ok(url)
+}
+
+pub(crate) fn url(value: &str) -> Result<Url> {
+    Policy::default().page(value)
+}
+
+fn public_destination(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
     let name = host.trim_end_matches('.').trim_matches(['[', ']']);
-    if let Ok(ip) = name.parse::<IpAddr>() {
-        ensure!(public_ip(ip), "The address is not on the public web");
-    } else {
-        ensure!(
+    url.port().is_none()
+        && if let Ok(ip) = name.parse::<IpAddr>() {
+            public_ip(ip)
+        } else {
             name.contains('.')
                 && ![
                     "local",
@@ -33,11 +41,142 @@ pub(crate) fn url(value: &str) -> Result<Url> {
                     "onion"
                 ]
                 .iter()
-                .any(|suffix| name == *suffix || name.ends_with(&format!(".{suffix}"))),
-            "Use a public hostname"
-        );
+                .any(|suffix| name == *suffix || name.ends_with(&format!(".{suffix}")))
+        }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mode {
+    #[default]
+    PublicOnly,
+    Allowlist,
+    Blocklist,
+    AllowAll,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PublicOnly => "Public only",
+            Self::Allowlist => "Allowlist",
+            Self::Blocklist => "Blocklist",
+            Self::AllowAll => "Allow all",
+        }
     }
-    Ok(url)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct Site {
+    host: String,
+    origin: Option<(String, u16)>,
+}
+
+impl Site {
+    pub fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if let Ok(ip) = value.parse::<IpAddr>() {
+            return Ok(Self { host: ip.to_canonical().to_string(), origin: None });
+        }
+        let full_origin = value.contains("://");
+        let address = if full_origin { value.to_owned() } else { format!("http://{value}") };
+        let page = http_url(&address)?;
+        ensure!(page.path() == "/" && page.query().is_none() && page.fragment().is_none()
+            && !value.contains('*') && (full_origin || !value.contains(':') || value.starts_with('[') && value.ends_with(']')),
+            "Enter an exact hostname or an HTTP(S) origin such as http://intranet:8080");
+        let host = site_host(page.host_str().unwrap_or_default());
+        let origin = full_origin.then(|| (page.scheme().to_owned(), page.port_or_known_default().unwrap()));
+        Ok(Self { host, origin })
+    }
+
+    pub fn label(&self) -> String {
+        let Some((scheme, port)) = &self.origin else { return self.host.clone(); };
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        format!("{scheme}://{host}:{port}")
+    }
+
+    fn matches(&self, host: &str, page: &Url) -> bool {
+        self.host == host && self.origin.as_ref().is_none_or(|(scheme, port)| {
+            scheme == page.scheme() && Some(*port) == page.port_or_known_default()
+        })
+    }
+}
+
+impl TryFrom<String> for Site {
+    type Error = anyhow::Error;
+    fn try_from(value: String) -> Result<Self> { Self::parse(&value) }
+}
+
+impl From<Site> for String {
+    fn from(site: Site) -> Self { site.label() }
+}
+
+fn site_host(host: &str) -> String {
+    let host = host.trim_end_matches('.').trim_matches(['[', ']']);
+    host.parse::<IpAddr>().map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_canonical().to_string())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Policy {
+    pub mode: Mode,
+    pub allowlist: Vec<Site>,
+    pub blocklist: Vec<Site>,
+    #[serde(skip)]
+    public_task: bool,
+}
+
+impl Policy {
+    pub fn for_chat(state: &crate::state::State, chat: u64) -> Self {
+        let mut policy = state.preferences.web_access.clone();
+        policy.public_task = state.bobbins.runs.contains_key(&chat);
+        policy
+    }
+
+    pub fn page(&self, value: &str) -> Result<Url> {
+        let page = http_url(value)?;
+        ensure!(!self.public_task || public_destination(&page), "This Bobbin has access to public pages only.");
+        let host = site_host(page.host_str().unwrap_or_default());
+        let allowed = match self.mode {
+            Mode::PublicOnly => public_destination(&page),
+            Mode::Allowlist => self.allowlist.iter().any(|site| site.matches(&host, &page)),
+            Mode::Blocklist => !self.blocklist.iter().any(|site| site.matches(&host, &page)),
+            Mode::AllowAll => true,
+        };
+        ensure!(allowed, "Built-in browser access denied by {}. Review Settings › Computer use › Built-in browser.", self.mode.label());
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            self.check_ip(&page, ip)?;
+        }
+        Ok(page)
+    }
+
+    fn check_ip(&self, page: &Url, ip: IpAddr) -> Result<()> {
+        let address_ok = if self.mode == Mode::PublicOnly || self.public_task { public_ip(ip) } else { web_ip(ip.to_canonical()) };
+        ensure!(address_ok, "The web address resolves to an unavailable destination under {}. Review Settings › Computer use › Built-in browser.", self.mode.label());
+        ensure!(self.mode != Mode::Blocklist || !self.blocklist.iter().any(|site| {
+            site.matches(&ip.to_canonical().to_string(), page)
+        }), "A resolved address matches the built-in browser blocklist. Review Settings › Computer use › Built-in browser.");
+        Ok(())
+    }
+
+    async fn resolve(&self, page: &Url) -> Result<Vec<SocketAddr>> {
+        let host = page.host_str().context("The URL has no host")?.trim_matches(['[', ']']);
+        let port = page.port_or_known_default().context("The URL has no web port")?;
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+        ensure!(!addresses.is_empty(), "The site has no network address");
+        for address in &addresses { self.check_ip(page, address.ip())?; }
+        Ok(addresses)
+    }
+}
+
+fn web_ip(ip: IpAddr) -> bool {
+    public_ip(ip) || match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private()
+            || matches!(ip.octets(), [100, 64..=127, ..]) && ip.octets() != [100, 100, 100, 200],
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local()
+            && ip.segments() != [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254],
+    }
 }
 
 fn public_ip(ip: IpAddr) -> bool {
@@ -72,11 +211,15 @@ impl PartialEq for PanelProxy {
 
 #[cfg(windows)]
 impl Drop for PanelProxy {
-    fn drop(&mut self) { self.task.abort(); }
+    fn drop(&mut self) { self.stop(); }
 }
 
 #[cfg(windows)]
 impl PanelProxy {
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+
     pub fn start() -> Result<Self> {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -115,10 +258,7 @@ async fn public_tunnel(mut browser: tokio::net::TcpStream) -> Result<()> {
     let host = authority.strip_suffix(":443").context("Only HTTPS port 443 is available")?;
     ensure!(!host.contains(['/', '?', '#', '@', '\\']), "Invalid tunnel destination");
     let page = url(&format!("https://{host}/"))?;
-    let host = page.host_str().context("Missing hostname")?.trim_matches(['[', ']']);
-    let addresses: Vec<_> = tokio::net::lookup_host((host, 443)).await?.collect();
-    ensure!(!addresses.is_empty() && addresses.iter().all(|a| public_ip(a.ip())),
-        "Only public destinations are accessible");
+    let addresses = Policy::default().resolve(&page).await?;
     let mut remote = tokio::net::TcpStream::connect(&addresses[..]).await?;
     browser.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
     tokio::io::copy_bidirectional(&mut browser, &mut remote).await?;
@@ -147,12 +287,16 @@ pub(crate) struct Response {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Default)]
 pub(crate) struct Network {
+    policy: Policy,
     clients: HashMap<String, Client>,
 }
 
 impl Network {
+    pub fn new(policy: Policy) -> Self {
+        Self { policy, clients: HashMap::new() }
+    }
+
     pub async fn read(
         &mut self,
         address: &str,
@@ -160,13 +304,14 @@ impl Network {
         accept: Option<&str>,
         max_bytes: usize,
     ) -> Result<Response> {
-        let url = url(address)?;
+        let url = self.policy.page(address)?;
         ensure!(
             matches!(method, "GET" | "HEAD"),
-            "Public browsing uses GET and HEAD"
+            "Built-in browsing uses GET and HEAD"
         );
         let host = url.host_str().context("The URL has no host")?;
-        let client = if let Some(client) = self.clients.get(host) {
+        let origin = url.origin().ascii_serialization();
+        let client = if let Some(client) = self.clients.get(&origin) {
             client
         } else {
             ensure!(self.clients.len() < 32, "The page reaches too many hosts");
@@ -177,26 +322,11 @@ impl Network {
                 .timeout(Duration::from_secs(5))
                 .user_agent("Mozilla/5.0 (compatible; SpindleBrowser/1.0)");
             if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
-                let port = url
-                    .port_or_known_default()
-                    .context("The URL has no web port")?;
-                let addresses = tokio::net::lookup_host((host, port))
-                    .await?
-                    .collect::<Vec<_>>();
-                ensure!(
-                    !addresses.is_empty()
-                        && addresses.iter().all(|address| public_ip(address.ip())),
-                    "The hostname does not resolve exclusively to public addresses"
-                );
-                // A zero port lets reqwest select 80 or 443 when reusing this host.
-                let mut addresses = addresses;
-                for address in &mut addresses {
-                    address.set_port(0);
-                }
+                let addresses = self.policy.resolve(&url).await?;
                 builder = builder.resolve_to_addrs(host, &addresses);
             }
             self.clients
-                .entry(host.to_owned())
+                .entry(origin)
                 .or_insert(builder.build()?)
         };
         let mut request = client
@@ -279,5 +409,72 @@ mod tests {
         }
         assert!(url("https://example.com/links?q=test#section").is_ok());
         assert!(public_ip("2606:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn internal_rules_match_exact_hosts_and_origins() {
+        let mut policy = Policy {
+            mode: Mode::Allowlist,
+            allowlist: vec![Site::parse("http://intranet.local:8080").unwrap(), Site::parse("files").unwrap()],
+            ..Default::default()
+        };
+        assert!(policy.page("http://INTRANET.LOCAL.:8080/docs").is_ok());
+        assert!(policy.page("https://files/reports").is_ok());
+        for denied in ["https://intranet.local:8080", "http://intranet.local:8081",
+            "http://sub.intranet.local:8080", "http://intranet.local.attacker.test:8080", "https://example.com"]
+        {
+            assert!(policy.page(denied).is_err(), "{denied}");
+        }
+        assert_eq!(serde_json::from_value::<Policy>(serde_json::to_value(&policy).unwrap()).unwrap(), policy);
+        for invalid in ["intranet:8080", "https://intranet.local/a", "*.example.com",
+            "http://user:secret@intranet.local", "http://intranet.local/?key=secret"]
+        {
+            assert!(Site::parse(invalid).is_err(), "{invalid}");
+        }
+        policy.mode = Mode::AllowAll;
+        for allowed in ["http://localhost:8080", "https://192.168.10.1", "http://100.101.10.1", "http://[fd00::2]"] {
+            assert!(policy.page(allowed).is_ok(), "{allowed}");
+        }
+        for denied in ["file:///tmp/demo", "http://user:secret@intranet.local",
+            "http://169.254.169.254", "http://100.100.100.200", "http://[fd00:ec2::254]",
+            "http://[::ffff:169.254.169.254]"]
+        {
+            assert!(policy.page(denied).is_err(), "{denied}");
+        }
+    }
+
+    #[tokio::test]
+    async fn network_reads_an_allowed_internal_service_and_rechecks_every_origin() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let address = format!("http://localhost:{port}");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 8192);
+                request.push(socket.read_u8().await?);
+            }
+            assert!(request.starts_with(b"GET /start "));
+            socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let start = format!("{address}/start");
+        assert!(Network::new(Policy::default()).read(&start, "GET", None, 1024).await.is_err());
+        let blocklist = Policy { mode: Mode::Blocklist,
+            blocklist: vec![Site::parse("127.0.0.1")?, Site::parse("::1")?], ..Default::default() };
+        assert!(Network::new(blocklist).read(&start, "GET", None, 1024).await.is_err(),
+            "the local server should be inaccessible via DNS aliases");
+        let allowlist = Policy { mode: Mode::Allowlist, allowlist: vec![Site::parse(&address)?], ..Default::default() };
+        let mut net = Network::new(allowlist);
+        assert!(net.read(&start, "POST", None, 1024).await.is_err());
+        let response = net.read(&start, "GET", None, 1024).await?;
+        assert_eq!(response.status, 302);
+        let location = response.headers.iter().find(|(name, _)| name == "location").unwrap();
+        assert!(net.read(&location.1, "GET", None, 1024).await.is_err());
+        assert!(net.read(&format!("http://localhost:{}/start", port ^ 1), "GET", None, 1024).await.is_err());
+        server.await??;
+        Ok(())
     }
 }

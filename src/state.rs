@@ -571,6 +571,9 @@ pub struct Preferences {
     /// Block network access for the model browser while allowing local page tests.
     #[serde(default)]
     pub block_web: bool,
+    /// Local permissions for reads from this device's built-in browser.
+    #[serde(default)]
+    pub(crate) web_access: crate::public_web::Policy,
     /// Country explicitly shared with models for regional web tasks on this device.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub web_country: String,
@@ -694,6 +697,7 @@ impl Default for Preferences {
             project_memory: true,
             auto_apply: true,
             block_web: false,
+            web_access: Default::default(),
             web_country: String::new(),
             use_os_location: None,
             browser_path: String::new(),

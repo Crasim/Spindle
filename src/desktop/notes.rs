@@ -1977,6 +1977,41 @@ mod tests {
     }
 
     #[test]
+    fn built_in_browser_has_its_own_website_policy() {
+        use crate::public_web::{Mode, Policy, Site};
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Settings;
+        app.integration_tab = Some(settings::IntegrationTab::ComputerUse);
+        run(&mut app, &ctx, vec![]);
+        let labels = run(&mut app, &ctx, vec![]);
+        assert!(labels.contains_key("Built-in browser") && labels.contains_key("Public only"));
+        let labels = click(&mut app, &ctx, labels["Access"]);
+        for mode in ["Public only", "Allowlist", "Blocklist", "Allow all"] {
+            assert!(labels.contains_key(mode), "Missing {mode}");
+        }
+        click(&mut app, &ctx, labels["Allowlist"]);
+        let policy = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+            let command = commands.try_recv().unwrap();
+            serde_json::from_str::<Policy>(command.strip_prefix("/web-access ").unwrap()).unwrap()
+        };
+        let mut selected = policy(&mut commands);
+        assert_eq!(selected.mode, Mode::Allowlist);
+        selected.allowlist.push(Site::parse("http://intranet.local:8080").unwrap());
+        app.view.state.preferences.web_access = selected;
+        let labels = run(&mut app, &ctx, vec![]);
+        assert!(labels.contains_key("http://intranet.local:8080"));
+        click(&mut app, &ctx, labels["Remove"]);
+        assert!(policy(&mut commands).allowlist.is_empty());
+        assert_eq!(app.view.state.preferences.browser_mode, crate::browser_link::Mode::default());
+    }
+
+    #[test]
     #[cfg(any(windows, target_os = "linux"))]
     fn app_control_management_exposes_workspace_permissions() {
         let ctx = egui::Context::default();

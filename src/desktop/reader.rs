@@ -685,7 +685,7 @@ impl ReaderPane {
         root: &std::path::Path,
         attach: &mut Option<String>,
         plan: Option<(&mut notes::PlanPane, &crate::state::ThreadInfo, &str, &mut android_ime::ComposerIme)>,
-        browser_path: &str,
+        browser_prefs: &crate::state::Preferences,
         browser_chat: (u64, &[(u64, String)], bool),
         can_restore: bool,
     ) {
@@ -874,7 +874,7 @@ impl ReaderPane {
                     }
                     side_tabs::Tab::Browser => {
                         let (chat, fallbacks, ready) = browser_chat;
-                        self.picked = self.browser.show(ui, frame, chat, fallbacks, ready, browser_path);
+                        self.picked = self.browser.show(ui, frame, chat, fallbacks, ready, browser_prefs);
                         return;
                     }
                 }
@@ -895,7 +895,7 @@ impl ReaderPane {
                     {
                         self.load_document(self.file.clone());
                     } else {
-                        self.preview.show(ui, frame, browser_path);
+                        self.preview.show(ui, frame, &browser_prefs.browser_path);
                         return;
                     }
                 }

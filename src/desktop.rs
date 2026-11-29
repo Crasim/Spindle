@@ -3626,10 +3626,14 @@ impl eframe::App for Desktop {
             self.reader.browser.hide();
         } else if !detail {
             let plan = (self.page == Page::Chat).then_some((&mut self.plan, &self.view.state.thread, self.view.state.goal.as_str(), &mut self.android_ime));
-            let browser_chat = (self.view.state.chat_id, self.view.browser_fallbacks.as_slice(),
-                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !self.view.state.preferences.block_web);
+            let prefs = &self.view.state.preferences;
+            let fallbacks = if prefs.web_access.mode == crate::public_web::Mode::PublicOnly {
+                self.view.browser_fallbacks.as_slice()
+            } else { &[] };
+            let browser_chat = (self.view.state.chat_id, fallbacks,
+                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !prefs.block_web);
             self.reader.show(ctx, frame, &self.root, &mut attachment, plan,
-                &self.view.state.preferences.browser_path, browser_chat,
+                prefs, browser_chat,
                 self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && self.view.state.requests.is_empty());
         }
         match self.reader.picked.take() {

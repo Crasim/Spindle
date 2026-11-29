@@ -750,10 +750,12 @@ pub fn definitions() -> serde_json::Value {
             serde_json::json!({"action": {"type":"string","enum":["read","click","fill"]}, "url": s("Optional HTTP(S) page to find or open for a read"), "target": s("Exact control reference from the latest read"), "text": s("Text to enter when action is fill")}),
             &["action"],
         ));
+    }
+    if crate::browser::SUPPORTED || cfg!(target_os = "android") {
         definitions.as_array_mut().unwrap().push(f(
             "web_open",
-            "Open a public HTTP or HTTPS page in a read-only browser. Returns rendered text and links. Follow links with another web_open call. Use public addresses with no credentials or private data.",
-            serde_json::json!({"url": s("Complete public URL"), "start": {"type":"integer", "description":"Optional character offset returned by a previous web_open call"}, "diagnostics": {"type":"boolean","description":"Include browser console errors, warnings, and request methods, URLs, outcomes and sizes"}}),
+            "Read an HTTP or HTTPS page permitted by the built-in browser settings. Follow links with another web_open call. Use a URL without credentials. Use known internal URLs directly and keep them out of public searches.",
+            serde_json::json!({"url": s("Complete allowed HTTP(S) URL"), "start": {"type":"integer", "description":"Optional character offset returned by a previous web_open call"}, "diagnostics": {"type":"boolean","description":"On desktop, include browser console errors and network outcomes"}}),
             &["url"],
         ));
     }

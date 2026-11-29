@@ -916,8 +916,8 @@ impl crate::engine::Engine {
         self.jobs.started =
             Some(tokio::task::spawn_blocking(move || {
                 let outcome = if let Operation::PublicPage { url } = &r.operation {
-                    tokio::runtime::Handle::current().block_on(crate::execution::open_public(
-                        url.clone(), 0, false, block_web, &browser, cancel.clone()))
+                    tokio::runtime::Handle::current().block_on(crate::execution::open_page(
+                        url.clone(), 0, false, block_web, &browser, cancel.clone(), Default::default()))
                         .map(|text| Receipt { ok: true, text: text.chars().take(2600).collect(), ..Default::default() })
                 } else { perform(&r, &crate::runtime::data_dir(), ready, &cancel) };
                 let result = outcome

@@ -496,7 +496,7 @@ impl BrowserPane {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame,
-        chat: u64, fallbacks: &[(u64, String)], ready: bool, browser_path: &str) -> Option<Pick> {
+        chat: u64, fallbacks: &[(u64, String)], ready: bool, prefs: &crate::state::Preferences) -> Option<Pick> {
         self.select_for_chat(chat);
         let mut select = None;
         let mut close = None;
@@ -541,7 +541,7 @@ impl BrowserPane {
             && *owner == chat {
             fallbacks.iter().find(|(_, url)| url == address)
         } else { None };
-        ui.push_id(self.selected, |ui| tab.show(ui, frame, retry, ready, browser_path)).inner
+        ui.push_id(self.selected, |ui| tab.show(ui, frame, retry, ready, prefs)).inner
     }
 }
 
@@ -630,13 +630,11 @@ impl BrowserTab {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame,
-        retry: Option<&(u64, String)>, ready: bool, browser_path: &str) -> Option<Pick> {
+        retry: Option<&(u64, String)>, ready: bool, prefs: &crate::state::Preferences) -> Option<Pick> {
         if let Some(local) = &mut self.local {
-            local.show(ui, frame, browser_path);
+            local.show(ui, frame, &prefs.browser_path);
             return None;
         }
-        #[cfg(windows)]
-        let _ = browser_path;
         #[cfg(not(windows))]
         let _ = (retry, ready);
         #[cfg(windows)]
@@ -730,6 +728,12 @@ impl BrowserTab {
                     {
                         return Some(Pick::DisconnectBrowser(chat));
                     }
+                }
+                BrowserActivity::Snapshot(text) => {
+                    ui.weak("Page snapshot");
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add(egui::Label::new(text).wrap().selectable(true));
+                    });
                 }
                 BrowserActivity::Loaded(_) => {}
             }
@@ -888,11 +892,14 @@ impl BrowserTab {
                 self.error.clear();
                 let (send, receive) = std::sync::mpsc::channel();
                 self.navigating = Some(receive);
-                let browser_path = browser_path.to_owned();
+                let browser_path = prefs.browser_path.clone();
+                let policy = prefs.web_access.clone();
+                let blocked = prefs.block_web;
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
                     let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from)
-                        .and_then(|rt| rt.block_on(crate::execution::open_public(url, 0, false, false, &browser_path, Default::default())));
+                        .and_then(|rt| rt.block_on(crate::execution::open_page(url, 0, false, blocked,
+                            &browser_path, Default::default(), policy)));
                     let _ = send.send(result);
                     ctx.request_repaint();
                 });
@@ -917,7 +924,7 @@ impl BrowserTab {
                     ui.add(egui::Label::new(text).wrap().selectable(true));
                 });
             } else {
-                ui.weak("Enter a public address to read the page here.");
+                ui.weak("Enter an HTTP(S) address to read the page here.");
             }
         }
         #[cfg(windows)]

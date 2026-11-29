@@ -143,6 +143,7 @@ pub enum BrowserActivity {
     #[cfg(windows)]
     Reading { id: u64, proxy: Arc<crate::public_web::PanelProxy> },
     Loaded(String),
+    Snapshot(String),
     Unavailable(String),
     Linked,
 }
@@ -650,9 +651,11 @@ impl Engine {
         let cancel = self.jobs.cancel.clone();
         self.jobs.track_tool(&pending);
         let block_web = self.state.preferences.block_web;
+        let web_policy = crate::public_web::Policy::for_chat(&self.state, pending.chat);
         let image_settings = matches!(pending.call.call, Call::ImageModels {}).then(|| crate::comfy::Settings::from(&self.state.preferences));
         #[cfg(windows)]
         if !block_web && self.jobs.web_region_ui && self.state.chat_id == pending.chat
+            && web_policy.mode == crate::public_web::Mode::PublicOnly
             && !self.state.bobbins.runs.contains_key(&pending.chat)
             && crate::engine::builtin_browser_request(&self.state, pending.chat)
             && let Call::WebOpen { url, start: 0, diagnostics: false } = &pending.call.call
@@ -686,7 +689,7 @@ impl Engine {
             return;
         }
         if !block_web && let Call::WebOpen { url, start: 0, .. } = &pending.call.call
-            && let Ok(address) = crate::browser::public_page(url) {
+            && let Ok(address) = web_policy.page(url) {
             self.jobs.browser_panel = Some(BrowserPanel {
                 chat: pending.chat, address: address.to_string(), activity: BrowserActivity::Opening,
             });
@@ -738,7 +741,7 @@ impl Engine {
                     }
                 },
                 Call::WebOpen { url, start, diagnostics } => {
-                    open_public(url, start, diagnostics, block_web, &browser_path, cancel).await
+                    open_page(url, start, diagnostics, block_web, &browser_path, cancel, web_policy).await
                 }
                 Call::BrowserTab(operation) if pending.approved && (pending.risk == crate::policy::Risk::Browser || pending.confirmed_change()) => {
                     match (tab_block, tab) {
@@ -851,7 +854,7 @@ impl Engine {
                     self.jobs.panel_read = None;
                 }
                 if let Call::WebOpen { url, start: 0, .. } = &p.call.call
-                    && let Ok(address) = crate::browser::public_page(url)
+                    && let Ok(address) = self.state.preferences.web_access.page(url)
                 {
                     self.jobs.browser_panel = Some(BrowserPanel { chat: p.chat,
                         address: address.to_string(), activity: BrowserActivity::Unavailable("Browsing stopped".into()) });
@@ -889,13 +892,18 @@ impl Engine {
                     || matches!(failure, Some(Reason::Timeout | Reason::Disconnected | Reason::Unavailable));
                 let mut offered = false;
                 let mut text = result.unwrap_or_else(|e|format!("Tool failed: {e:#}"));
+                let web_policy = crate::public_web::Policy::for_chat(&self.state, p.chat);
+                let public = web_policy.mode == crate::public_web::Mode::PublicOnly;
                 if let Call::WebOpen { url, start: 0, .. } = &p.call.call
-                    && let Ok(address) = crate::browser::public_page(url)
+                    && let Ok(address) = web_policy.page(url)
                 {
                     self.jobs.browser_panel = Some(BrowserPanel {
                         chat: p.chat, address: address.to_string(),
-                        activity: if ok { BrowserActivity::Loaded(text.clone()) }
-                            else { BrowserActivity::Unavailable(text.clone()) },
+                        activity: match (ok, public) {
+                            (true, true) => BrowserActivity::Loaded(text.clone()),
+                            (true, false) => BrowserActivity::Snapshot(text.clone()),
+                            (false, _) => BrowserActivity::Unavailable(text.clone()),
+                        },
                     });
                     let message = crate::engine::latest_user_turn(&self.state, p.chat);
                     self.jobs.browser_retries.retain(|old| old.chat != p.chat
@@ -904,8 +912,8 @@ impl Engine {
                     let bobbin = self.state.bobbins.runs.contains_key(&p.chat);
                     let regular_browser = !bobbin && retry && crate::engine::can_request_browser(&self.state)
                         && (policy.mode != crate::browser_link::Mode::Blocklist
-                            || crate::browser::public_page(url).is_ok_and(|page| policy.rule_for(&page).is_some()));
-                    let visible_browser = !bobbin && restricted && !self.state.preferences.block_web && cfg!(windows) && !panel_read;
+                            || policy.rule_for(&address).is_some());
+                    let visible_browser = public && !bobbin && restricted && !self.state.preferences.block_web && cfg!(windows) && !panel_read;
                     if (regular_browser || visible_browser) && let Some(index) = message {
                         offered = regular_browser;
                         self.jobs.browser_retries.push(BrowserRetry { chat: p.chat, message: index,
@@ -1382,34 +1390,36 @@ impl Engine {
     }
 }
 
-pub(crate) async fn open_public(
+pub(crate) async fn open_page(
     url: String,
     start: usize,
     diagnostics: bool,
     blocked: bool,
     browser_path: &str,
     cancel: Arc<AtomicBool>,
+    policy: crate::public_web::Policy,
 ) -> Result<String> {
     ensure!(!blocked, "{}", crate::engine::WEB_ACCESS_BLOCKED);
+    let address = policy.page(&url)?;
     #[cfg(any(windows, target_os = "linux"))]
     {
         let exe = crate::browser::resolve(browser_path)?;
         let runtime = tokio::runtime::Handle::current();
         return tokio::task::spawn_blocking(move || {
-            crate::browser::open_public(&exe, &url, start, diagnostics, &runtime, &cancel)
+            crate::browser::open_page(&exe, address.as_str(), start, diagnostics, &policy, &runtime, &cancel)
         }).await?;
     }
     #[cfg(target_os = "android")]
     {
         let _ = (diagnostics, browser_path);
-        let mut address = crate::public_web::url(&url)?;
-        let mut net = crate::public_web::Network::default();
+        let mut address = address;
+        let mut net = crate::public_web::Network::new(policy.clone());
         for _ in 0..6 {
             ensure!(!cancel.load(Ordering::Relaxed), "Browsing stopped");
             let response = net.read(address.as_str(), "GET", Some("text/html,text/plain"), 2 * 1024 * 1024).await?;
             if (300..400).contains(&response.status) {
                 let next = response.headers.iter().find(|(k, _)| k == "location").context("Redirect without a destination")?;
-                address = crate::public_web::url(address.join(&next.1)?.as_str())?;
+                address = policy.page(address.join(&next.1)?.as_str())?;
                 continue;
             }
             if response.status >= 400 { return Err(crate::browser::PageAccess::Http(response.status).into()); }
@@ -1417,13 +1427,14 @@ pub(crate) async fn open_public(
             let text = html2text::from_read(response.bytes.as_slice(), 100)?;
             ensure!(!text.trim().is_empty(), "The page returned no readable text");
             if crate::browser::verification_page("", &text) { return Err(crate::browser::PageAccess::Challenge.into()); }
-            return Ok(format!("Public page: {address}\n{}", text.chars().skip(start).take(14000).collect::<String>()));
+            let label = if policy.mode == crate::public_web::Mode::PublicOnly { "Public page" } else { "Web page" };
+            return Ok(format!("{label}: {address}\n{}", text.chars().skip(start).take(14000).collect::<String>()));
         }
         bail!("The site redirected too many times")
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
-        let _ = (url, start, diagnostics, browser_path, cancel);
+        let _ = (address, start, diagnostics, browser_path, cancel);
         bail!("Public Chromium browsing is available on Windows and Linux");
     }
 }
