@@ -1772,6 +1772,13 @@ impl Desktop {
     fn composer_contents(&mut self, ui: &mut egui::Ui) {
                 let context = ui.ctx().clone();
                 let ctx = &context;
+                if let Some(warning) = self.view.prompt_context.as_ref().and_then(|p| p.files.warning.as_deref()) {
+                    if ui.link(Text::new("Compaction may shorten this task’s history").color(Color::from_rgb(204, 144, 48)))
+                        .on_hover_text(warning).clicked() {
+                        self.reader.open = true;
+                        self.reader.tab = side_tabs::Tab::Context;
+                    }
+                }
                 if let Some(file) = &self.view.state.pending {
                     let label = format!(
                         "Attach {} · {} bytes to {}?",

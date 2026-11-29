@@ -869,6 +869,8 @@ pub struct Turn {
     pub html_previews: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pastes: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]

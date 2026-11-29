@@ -1671,7 +1671,7 @@ pub fn hash(bytes: &[u8]) -> String {
 
 const MAX_RESULT: usize = 6_000;
 const MAX_READ: u64 = 2 * 1024 * 1024;
-const READ_PAGE_BYTES: usize = 48 * 1024;
+pub(crate) const READ_PAGE_BYTES: usize = 48 * 1024;
 
 fn skip_dir(name: &str) -> bool {
     matches!(
@@ -1720,7 +1720,7 @@ pub struct ReadSpan {
     pub(crate) path: String,
     pub(crate) hash: String,
     pub(crate) start: (usize, usize),
-    end: (usize, usize),
+    pub(crate) end: (usize, usize),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) context: Option<PageContext>,
 }

@@ -1,8 +1,6 @@
 use crate::{
     artifacts,
     engine::Engine,
-    generation,
-    ollama::Message,
     providers::route,
     state::Attachment,
 };
@@ -203,44 +201,11 @@ impl Engine {
     }
 }
 
-pub fn add_evidence(files: &[Attachment], window: u64, messages: &mut [Message]) {
-    if files.is_empty() {
-        return;
-    }
-    let room = window.saturating_mul(2) / 3;
-    let budget = (room.saturating_sub(generation::message_tokens(messages) + 128) * 3)
-        .min(96 * 1024) as usize;
-    let per_file = budget / files.len();
-    let current = &mut messages[1].content;
-    for file in files {
-        current.push_str(&format!(
-            "\n\nUser-attached file {} ({} bytes):\n",
-            file.path,
-            file.text.len()
-        ));
-        if file.text.len() <= per_file {
-            current.push_str(&file.text);
-            continue;
-        }
-        let mut head = per_file / 2;
-        let mut tail = file.text.len() - per_file / 2;
-        while !file.text.is_char_boundary(head) {
-            head -= 1;
-        }
-        while !file.text.is_char_boundary(tail) {
-            tail += 1;
-        }
-        current.push_str(&file.text[..head]);
-        current.push_str("\n[… middle omitted to fit this request; full text is in the file …]\n");
-        current.push_str(&file.text[tail..]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn pasted_text_is_saved_exactly_and_excerpted_on_unicode_boundaries() {
+    fn pasted_text_is_saved_exactly() {
         assert!(!large("short string"));
         assert!(large(&"x".repeat(4096)));
         assert!(large(&"x\n".repeat(40)));
@@ -254,17 +219,5 @@ mod tests {
             fs::read_to_string(path.join("artifacts").join(&name)).unwrap(),
             body
         );
-        let files = [Attachment {
-            path: name,
-            text: body,
-        }];
-        let mut messages = [
-            Message::new("system", "rules"),
-            Message::new("user", "Review it"),
-        ];
-        add_evidence(&files, 2048, &mut messages);
-        assert!(messages[1].content.contains("START") && messages[1].content.ends_with("END"));
-        assert!(messages[1].content.contains("middle omitted"));
-        assert!(messages[1].content.len() < files[0].text.len());
     }
 }

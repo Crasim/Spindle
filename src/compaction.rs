@@ -1,13 +1,48 @@
 use crate::{
     generation,
     ollama::Message,
-    state::{State, ThreadInfo},
+    state::{Attachment, State, ThreadInfo},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+#[path = "compaction/files.rs"]
+mod files;
+pub(crate) const ATTACHED_FILE: &str = "User-attached file ";
+
 pub const UNKNOWN_WINDOW: u64 = 4096;
+
+pub(crate) fn source_size_target(window: u64) -> u64 {
+    // Leave room for two sources and their headings. Stay within one ordinary read.
+    (window / 8).saturating_mul(3).min(crate::tools::READ_PAGE_BYTES as u64)
+}
+
+#[derive(Default)]
+pub(crate) struct FileContext {
+    pub budget: u64,
+    pub wanted: u64,
+    pub used: u64,
+    pub warning: Option<String>,
+}
+
+fn attachment_at(path: &str, name: &str, project: bool) -> bool {
+    let path = crate::engine::file_key(path);
+    if project {
+        ["artifacts/", "_attachments/"].into_iter().any(|prefix|
+            path.strip_prefix(prefix) == Some(name))
+    } else {
+        path == name
+    }
+}
+
+pub(crate) fn release_attachment(thread: &mut ThreadInfo, request: usize, path: &str) -> bool {
+    let Some(turn) = thread.turns.get_mut(&(request + 1)) else { return false; };
+    let Some(file) = turn.pastes.iter().find(|f| attachment_at(path, &f.path, thread.project.is_some())) else { return false; };
+    if turn.released_attachments.contains(&file.path) { return false; }
+    turn.released_attachments.push(file.path.clone());
+    true
+}
 
 /// Text handed to the provider adapter. Keep images out of the inspector's memory.
 pub(crate) struct PromptSnapshot {
@@ -17,6 +52,7 @@ pub(crate) struct PromptSnapshot {
     pub window: Option<u64>,
     pub tokens: u64,
     pub entries: Vec<PromptEntry>,
+    pub files: FileContext,
 }
 
 pub(crate) struct PromptEntry {
@@ -29,6 +65,7 @@ impl PromptSnapshot {
     pub fn capture(task: u64, step: u32, model: &str, window: Option<u64>, messages: &[Message]) -> Self {
         Self {
             task, step, model: model.into(), window, tokens: generation::message_tokens(messages),
+            files: FileContext::default(),
             entries: messages.iter().map(|m| PromptEntry {
                 role: m.role.clone(), text: m.content.clone(), images: m.images.len(),
             }).collect(),
@@ -356,7 +393,9 @@ impl State {
         window: u64,
         messages: &mut Vec<Message>,
         tool_chain: bool,
-    ) -> Result<()> {
+        attachments: &[Attachment],
+        current_read: Option<&str>,
+    ) -> Result<FileContext> {
         let defaults = self.default_compaction(id);
         let pressure = self.automation.pressure(self.thread_model(id));
         let (thread, history) = self.context_parts(id)?;
@@ -365,23 +404,35 @@ impl State {
             .unwrap_or(defaults)
             .effective(pressure)
             .threshold(window);
-        let fixed = generation::message_tokens(messages) + 64;
-        // Reserve a little output space even when the chosen trigger is 100%.
+        // Reserve reply space and charge the latest read to the shared file budget.
         let input_limit = window.saturating_sub((window / 10).min(1024));
-        if !tool_chain && checkpoint(thread, history, fixed, gate.min(input_limit), false) {
-            let covered = thread.summary.as_ref().map_or(0, |s| s.covered / 2);
-            thread.compactions.insert(history.len(), covered);
+        let mut working = files::WorkingFiles::default();
+        let mut seen = std::collections::HashSet::new();
+        let active_request = if tool_chain {
+            history.iter().enumerate().rev()
+                .find(|(i, m)| m.role == "user" && !thread.tool_results.contains(i))
+        } else {
+            None
+        };
+        let saved = active_request.and_then(|(i, _)| thread.turns.get(&(i + 1)));
+        let attached = saved.map_or(&[][..], |turn| turn.pastes.as_slice());
+        let file_group = |path: &str| attached.iter()
+            .find(|f| attachment_at(path, &f.path, thread.project.is_some()))
+            .map(|f| f.path.as_str());
+        if let Some((text, start, span)) = current_read.and_then(|text| {
+            let span = thread.turns.get(&history.len().checked_sub(1)?)?.read_span.as_ref()?;
+            Some((text, messages.get(1)?.content.find(text)?, span))
+        }) {
+            working.add_read(file_group(&span.path).unwrap_or(&span.path), text);
+            seen.insert((&span.path, &span.hash, span.start, span.end));
+            messages[1].content.replace_range(start..start + text.len(), &files::read_reference(text, false));
         }
-        let mut recalled = Vec::new();
+        let fixed = generation::message_tokens(messages) + 64;
         let mut room = input_limit.saturating_sub(fixed);
         // A tool result is a continuation of the last real request. Reserve its
         // goal before the summary and the working history compete for space.
-        let anchor = if tool_chain && room >= 48 {
-            history
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(index, m)| m.role == "user" && !thread.tool_results.contains(index))
+        let anchor = if room >= 48 {
+            active_request
                 .map(|(index, m)| {
                     let max_bytes =
                         usize::try_from((room - 12).saturating_mul(3)).unwrap_or(usize::MAX);
@@ -396,24 +447,48 @@ impl State {
         } else {
             None
         };
-        // Reserve room for the latest requested excerpts before selecting ordinary history.
-        // Their bodies stay in the transcript. The prompt includes each selected body once.
-        let mut held = BTreeSet::new();
         if let Some((request, _, _)) = &anchor {
-            let mut budget = (window / 8).min(8192).min(room / 3);
-            for (&i, turn) in thread.turns.range(*request..history.len()).rev() {
-                if !turn.read_span.as_ref().is_some_and(|s| s.context == Some(crate::tools::PageContext::Keep)) { continue; }
-                let result = i + 1;
-                let Some(message) = history.get(result) else { continue; };
-                if !thread.tool_results.contains(&result) || file_page_body(message).is_none() { continue; }
-                let cost = generation::message_tokens(std::slice::from_ref(message));
-                if cost <= budget {
-                    held.insert(result);
-                    budget -= cost;
-                    room -= cost;
+            let turns = thread.turns.range(*request + 1..history.len());
+            // Recent exact ranges marked keep take priority within their file's share.
+            for keep in [true, false] {
+                if !keep && let Some(saved) = saved {
+                    for file in attached {
+                        if !saved.released_attachments.contains(&file.path) {
+                            working.add_attachment(file);
+                        }
+                    }
+                }
+                for (&i, turn) in turns.clone().rev() {
+                    let Some(span) = turn.read_span.as_ref() else { continue; };
+                    use crate::tools::PageContext::{Keep, Release};
+                    if span.context == Some(Release) || (span.context == Some(Keep)) != keep {
+                        continue;
+                    }
+                    let result = i + 1;
+                    let Some(message) = history.get(result).filter(|_| thread.tool_results.contains(&result)) else { continue; };
+                    if file_page_body(&message.content).is_some() && seen.insert((&span.path, &span.hash, span.start, span.end)) {
+                        working.add_read(file_group(&span.path).unwrap_or(&span.path), &message.content);
+                    }
                 }
             }
         }
+        for file in attachments {
+            working.add_attachment(file);
+        }
+        let (mut allocation, file_messages) = working.select((window / 4).min(room));
+        room -= allocation.used;
+        let fixed = fixed + allocation.used;
+        if !tool_chain && checkpoint(thread, history, fixed, gate.min(input_limit), false) {
+            let covered = thread.summary.as_ref().unwrap().covered / 2;
+            thread.compactions.insert(history.len(), covered);
+        }
+        let goal_cost = anchor.as_ref().map_or(0, |(_, message, _)| generation::message_tokens(std::slice::from_ref(message)));
+        if allocation.wanted > 0 && gate <= window / 3 && fixed + goal_cost >= gate * 3 / 5 {
+            allocation.warning = Some(format!(
+                "Compaction starts at about {gate} tokens for this chat. File context leaves less room for earlier messages and tool results. Use Conversation settings → Context compaction to keep more history for this task."
+            ));
+        }
+        let mut recalled = Vec::new();
         let mut start = 0;
         if let Some(summary) = &thread.summary
             && summary.covered <= history.len()
@@ -435,10 +510,11 @@ impl State {
                 .is_some_and(|call| call.starts_with(r#"{"name":"read""#)));
         let mut pages = std::collections::HashSet::new();
         if tool_chain && read_body(history.len())
-            && let Some(body) = messages.get(1).and_then(file_page_body) {
+            && let Some(body) = messages.get(1).and_then(|m| file_page_body(&m.content)) {
             pages.insert(body);
         }
         let mut duplicate_pages = BTreeSet::new();
+        let mut file_references = std::collections::BTreeMap::new();
         let mut first_recent = history.len();
         for pair in history[start..].rchunks_exact(2) {
             let at = first_recent - pair.len();
@@ -449,13 +525,12 @@ impl State {
                 cost -= original;
             }
             for index in at..first_recent {
-                if held.contains(&index) {
-                    cost -= generation::message_tokens(std::slice::from_ref(&history[index]));
-                } else if let Some(short) = released_page(thread, index, &history[index]) {
+                if let Some(short) = prior_read_reference(thread, index, &history[index]) {
                     cost = cost - history[index].content.len().div_ceil(3) as u64
                         + short.len().div_ceil(3) as u64;
+                    file_references.insert(index, short);
                 } else if thread.tool_results.contains(&index) && read_body(index)
-                    && let Some(body) = file_page_body(&history[index])
+                    && let Some(body) = file_page_body(&history[index].content)
                     && !pages.insert(body) {
                     let original = history[index].content.len().div_ceil(3);
                     cost = cost - original as u64 + REPEATED_PAGE.len().div_ceil(3) as u64;
@@ -476,13 +551,10 @@ impl State {
         {
             recalled.push(request.clone());
         }
-        for &index in held.range(..first_recent) {
-            recalled.push(history[index].clone());
-        }
         // A reply that called a tool is sent back with its call: without it the model sees
         // itself announcing steps and stopping, and small models copy that.
         for (i, m) in history.iter().enumerate().skip(first_recent) {
-            if let Some(short) = released_page(thread, i, m) {
+            if let Some(short) = file_references.remove(&i) {
                 recalled.push(Message::new("user", short));
                 continue;
             }
@@ -505,28 +577,23 @@ impl State {
                 _ => recalled.push(m.clone()),
             }
         }
+        recalled.extend(file_messages);
         messages.splice(1..1, recalled);
-        Ok(())
+        Ok(allocation)
     }
 }
 
 const REPEATED_PAGE: &str = "Same file page as a later read in this context.";
 
-fn released_page(thread: &ThreadInfo, index: usize, message: &Message) -> Option<String> {
+fn prior_read_reference(thread: &ThreadInfo, index: usize, message: &Message) -> Option<String> {
     if !thread.tool_results.contains(&index) { return None; }
     let span = thread.turns.get(&index.checked_sub(1)?)?.read_span.as_ref()?;
-    if span.context != Some(crate::tools::PageContext::Release) || file_page_body(message).is_none() { return None; }
-    let mut note = format!("Released excerpt from {} at line {}.", span.path, span.start.0);
-    if let Some((_, correction)) = message.content.split_once("\nCorrection: ") {
-        note.push_str("\nCorrection: ");
-        note.push_str(correction);
-    }
-    Some(note)
+    file_page_body(&message.content)?;
+    Some(files::read_reference(&message.content, span.context == Some(crate::tools::PageContext::Release)))
 }
 
-fn file_page_body(message: &Message) -> Option<&str> {
-    if message.role != "user" || !message.images.is_empty() { return None; }
-    let (header, body) = message.content.strip_prefix("Tool result ")?.split_once('\n')?;
+pub(crate) fn file_page_body(text: &str) -> Option<&str> {
+    let (header, body) = text.strip_prefix("Tool result ")?.split_once('\n')?;
     (header.contains(" · Read ") && body.len() > REPEATED_PAGE.len()).then_some(body)
 }
 
@@ -582,13 +649,13 @@ mod tests {
         let original = serde_json::to_vec(&state.history).unwrap();
         let mut before = prompt();
         state
-            .add_chat_history(0, size * 2 + 2, &mut before, false)
+            .add_chat_history(0, size * 2 + 2, &mut before, false, &[], None)
             .unwrap();
         assert!(state.thread.summary.is_none());
         assert_eq!(before.len(), 18);
         let mut after = prompt();
         state
-            .add_chat_history(0, size * 2, &mut after, false)
+            .add_chat_history(0, size * 2, &mut after, false, &[], None)
             .unwrap();
         let summary = state.thread.summary.as_ref().unwrap();
         assert!(summary.text.contains("ORCHARD"));
@@ -601,12 +668,69 @@ mod tests {
         assert_eq!(serde_json::to_vec(&state.history).unwrap(), original);
         let mut again = prompt();
         state
-            .add_chat_history(0, size * 2, &mut again, false)
+            .add_chat_history(0, size * 2, &mut again, false, &[], None)
             .unwrap();
         assert_eq!(
             serde_json::to_vec(&again).unwrap(),
             serde_json::to_vec(&after).unwrap()
         );
+    }
+
+    #[test]
+    fn working_files_share_a_quarter_and_survive_followups_under_aggressive_compaction() -> Result<()> {
+        let mut state = State::default();
+        state.preferences.compaction.percent = 25;
+        let html = Attachment { path: "index.html".into(), text: "<header>HTML fixture</header>".into() };
+        let js = Attachment {
+            path: "game.js".into(),
+            text: format!("START\n{}\nEND", "const lantern = '猫';\n".repeat(5_000)),
+        };
+        let files = [html.clone(), js.clone()];
+        let mut first = prompt();
+        let allocation = state.add_chat_history(0, 32_768, &mut first, false, &files, None)?;
+        assert_eq!(allocation.budget, 8_192);
+        assert!(allocation.used > 8_000 && allocation.used <= allocation.budget);
+        assert!(allocation.warning.is_some());
+        let js_context = first.iter().find(|m| m.content.starts_with("User-attached file game.js")).unwrap();
+        assert!(js_context.content.len() > 23_000, "the larger file inherits the small file's share");
+        assert!(js_context.content.contains("START") && js_context.content.ends_with("END"));
+        assert!(js_context.content.contains("middle omitted"));
+        assert!(first.iter().any(|m| m.content.ends_with(&html.text)));
+        assert_eq!(source_size_target(32_768), 12 * 1024);
+
+        state.history.extend([Message::new("user", "Work on both files."), Message::new("assistant", "Running a test.")]);
+        state.thread.turns.entry(1).or_default().pastes = files.to_vec();
+        let mut continuation = prompt();
+        let later = state.add_chat_history(0, 32_768, &mut continuation, true, &[], None)?;
+        assert_eq!(later.used, allocation.used);
+        assert!(continuation.iter().any(|m| m.content.ends_with(&html.text)));
+        assert!(continuation.iter().any(|m| m.content.ends_with("END")));
+        assert!(release_attachment(&mut state.thread, 0, "game.js"));
+        let mut after_release = prompt();
+        let released = state.add_chat_history(0, 32_768, &mut after_release, true, &[], None)?;
+        assert!(released.used < 100 && released.warning.is_none());
+        assert!(after_release.iter().all(|m| !m.content.starts_with("User-attached file game.js")));
+        assert_eq!(state.thread.turns[&1].pastes[1].text, js.text);
+        Ok(())
+    }
+
+    #[test]
+    fn active_read_and_attachment_use_the_same_budget_and_keep_current_steering() -> Result<()> {
+        let mut state = State::default();
+        state.history.extend([Message::new("user", "Inspect both files."), Message::new("assistant", "Reading JS.")]);
+        let turn = state.thread.turns.entry(1).or_default();
+        turn.pastes = vec![Attachment { path: "index.html".into(), text: "<title>Small file</title>".into() }];
+        turn.read_span = Some(serde_json::from_value(serde_json::json!({
+            "path":"game.js","hash":"123456789abc","start":[1,0],"end":[2,0]
+        }))?);
+        let body = format!("Tool result r · Read game.js\ngame.js · lines 1-1 of 1 · hash 123456789abc\n{}", "LONG_LINE".repeat(3000));
+        let mut messages = vec![Message::new("system", "Rules"), Message::new("user", format!("{body}\nUser correction: check the timer"))];
+        let files = state.add_chat_history(0, 32_768, &mut messages, true, &[], Some(&body))?;
+        assert!(files.used <= 8192);
+        assert!(messages.iter().any(|m| m.content.ends_with("<title>Small file</title>")));
+        assert_eq!(messages.iter().filter(|m| m.content.contains("LONG_LINE")).count(), 1);
+        assert!(messages.last().unwrap().content.ends_with("User correction: check the timer"));
+        Ok(())
     }
 
     #[test]
@@ -628,12 +752,12 @@ mod tests {
         state.thread.turns.entry(1).or_default().read_span = Some(span);
         state.thread.tool_results.extend([2, 4]);
         let mut messages = prompt();
-        state.add_chat_history(0, 2048, &mut messages, true)?;
+        state.add_chat_history(0, 2048, &mut messages, true, &[], None)?;
         assert_eq!(messages.iter().filter(|m| m.content.contains(excerpt)).count(), 1);
         assert!(generation::message_tokens(&messages) < 2048);
         state.thread.turns.get_mut(&1).unwrap().read_span.as_mut().unwrap().context = Some(PageContext::Release);
         let mut messages = prompt();
-        state.add_chat_history(0, 32_768, &mut messages, true)?;
+        state.add_chat_history(0, 32_768, &mut messages, true, &[], None)?;
         assert!(messages.iter().all(|m| !m.content.contains(excerpt)));
         assert!(messages.iter().any(|m| m.content.contains("Correction: use metric units")));
         assert!(state.history[2].content.contains(excerpt));
@@ -656,7 +780,7 @@ mod tests {
         }
         state.history.push(Message::new("assistant", "Done"));
         let mut msgs = prompt();
-        state.add_chat_history(0, 32_000, &mut msgs, false)?;
+        state.add_chat_history(0, 32_000, &mut msgs, false, &[], None)?;
         assert_eq!(msgs.iter().filter(|m| m.content.contains(&body)).count(), 1);
         assert_eq!(msgs.iter().filter(|m| m.content == REPEATED_PAGE).count(), 2);
         assert_eq!(state.history.iter().filter(|m| m.content.contains(&body)).count(), 3);
@@ -694,7 +818,7 @@ mod tests {
                 ),
                 Message::new("user", page.clone()),
             ];
-            state.add_chat_history(0, 4096, &mut msgs, true).unwrap();
+            state.add_chat_history(0, 4096, &mut msgs, true, &[], None).unwrap();
             assert_eq!(msgs.iter().filter(|m| m.content == request).count(), 1);
             assert_eq!(msgs.last().unwrap().content, page);
             assert!(generation::message_tokens(&msgs) < 4096);
@@ -704,13 +828,13 @@ mod tests {
         state.compact_now(0, 4096).unwrap();
         let before = state.thread.compactions.clone();
         let mut resumed = prompt();
-        state.add_chat_history(0, 4096, &mut resumed, true).unwrap();
+        state.add_chat_history(0, 4096, &mut resumed, true, &[], None).unwrap();
         assert!(resumed.iter().any(|m| m.content == request));
         assert_eq!(state.thread.compactions, before);
         // At the next user message the normal trigger is enabled again.
         state.thread.summary = None;
         state
-            .add_chat_history(0, 4096, &mut prompt(), false)
+            .add_chat_history(0, 4096, &mut prompt(), false, &[], None)
             .unwrap();
         assert!(state.thread.summary.is_some());
     }

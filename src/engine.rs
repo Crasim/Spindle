@@ -3337,11 +3337,15 @@ fn unsupported_capability_claim(reply: &str) -> bool {
 /// Record a file the model changed, so a later reply is asked to check it.
 pub(crate) fn note_edit(state: &mut State, chat: u64, file: &str) {
     let key = file_key(file);
+    let first = latest_user_turn(state, chat);
     if let Some(t) = thread_of(state, chat) {
         for span in t.turns.values_mut().filter_map(|turn| turn.read_span.as_mut()) {
-            if span.context == Some(crate::tools::PageContext::Keep) && file_key(&span.path) == key {
+            if file_key(&span.path) == key {
                 span.context = Some(crate::tools::PageContext::Release);
             }
+        }
+        if let Some(first) = first {
+            crate::compaction::release_attachment(t, first, &key);
         }
         if !t.unchecked.contains(&key) { t.unchecked.push(key); }
     }
@@ -3456,6 +3460,9 @@ fn run_chat_read(state: &mut State, pending: &Pending) -> Result<String> {
                 released += 1;
             }
         }
+        if start.is_none() && offset.is_none() {
+            released += usize::from(crate::compaction::release_attachment(thread, first, &path));
+        }
         return Ok(format!("Released {released} file excerpt(s) for {path} from working context."));
     }
 
@@ -3479,8 +3486,7 @@ fn run_chat_read(state: &mut State, pending: &Pending) -> Result<String> {
     let index = history.len().saturating_sub(1);
     let thread = thread_of(state, chat).context("Conversation no longer exists")?;
     for old in thread.turns.range_mut(first..index).filter_map(|(_, turn)| turn.read_span.as_mut()) {
-        if old.path == span.path && old.context == Some(PageContext::Keep)
-            && (old.hash != span.hash || (old.start == span.start && span.context.is_some())) {
+        if old.path == span.path && old.context != Some(PageContext::Release) && old.hash != span.hash {
             old.context = Some(PageContext::Release);
         }
     }
@@ -7406,7 +7412,7 @@ mod tests {
         let (_, mut messages) = request(&e.state, &e.state.queue[0]).unwrap();
         let chat = e.state.chat_id;
         e.state
-            .add_chat_history(chat, 32_000, &mut messages, true)
+            .add_chat_history(chat, 32_000, &mut messages, true, &[], None)
             .unwrap();
         let earlier = messages.iter().find(|m| m.role == "assistant").unwrap();
         assert!(
@@ -8362,7 +8368,7 @@ mod tests {
         let (_, mut messages) = request(&e.state, task).unwrap();
         let chat = e.state.chat_id;
         e.state
-            .add_chat_history(chat, 32_000, &mut messages, false)
+            .add_chat_history(chat, 32_000, &mut messages, false, &[], None)
             .unwrap();
         let sent: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
         assert!(
@@ -9546,6 +9552,8 @@ impl Engine {
                                     } else {
                                         self.model_window(&model).await
                                     };
+                                    let mut file_context = crate::compaction::FileContext::default();
+                                    let mut request_window = known_window;
                                     if use_history {
                                         let previous =
                                             self.state.thread_data(origin).and_then(|(t, _)| {
@@ -9555,18 +9563,21 @@ impl Engine {
                                                     .filter(|t| t.model == model)
                                                     .find_map(|t| t.window)
                                             });
-                                        let window = known_window
-                                            .or(previous)
-                                            .unwrap_or(crate::compaction::UNKNOWN_WINDOW);
-                                        crate::pastes::add_evidence(
-                                            &self.state.queue.front().unwrap().pastes,
-                                            window,
-                                            &mut msgs,
-                                        );
-                                        msgs[1].images =
-                                            self.state.queue.front().unwrap().images.clone();
-                                        let tool_chain = self.state.queue.front().unwrap().tool_result;
-                                        self.state.add_chat_history(origin, window, &mut msgs, tool_chain)?;
+                                        request_window = known_window.or(previous);
+                                        let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
+                                        let task = self.state.queue.front_mut().unwrap();
+                                        let tool_chain = task.tool_result;
+                                        if matches!(task.mode, Mode::Chat) {
+                                            let target = crate::compaction::source_size_target(window) / 1024;
+                                            use std::fmt::Write as _;
+                                            let _ = write!(msgs[0].content, "\nFor new multi-file code, aim for about {target} KiB per source file when the design allows. Keep required single-file outputs; search or read ranges of larger files.");
+                                        }
+                                        let read = (tool_chain && crate::compaction::file_page_body(&task.text).is_some()).then(|| task.text.clone());
+                                        let pastes = std::mem::take(&mut task.pastes);
+                                        msgs[1].images = task.images.clone();
+                                        let context = self.state.add_chat_history(origin, window, &mut msgs, tool_chain, &pastes, read.as_deref());
+                                        self.state.queue.front_mut().unwrap().pastes = pastes;
+                                        file_context = context?;
                                     }
                                     self.state.queue.front_mut().unwrap().actual =
                                         Some(model.clone());
@@ -9582,9 +9593,11 @@ impl Engine {
                                                 .min_by_key(|(_, s)| s.task).map(|(c, _)| *c) {
                                             prompts.remove(&chat);
                                         }
-                                        prompts.insert(origin, std::sync::Arc::new(crate::compaction::PromptSnapshot::capture(
-                                            id, task.steps + 1, &model, known_window, &msgs,
-                                        )));
+                                        let mut snapshot = crate::compaction::PromptSnapshot::capture(
+                                            id, task.steps + 1, &model, request_window, &msgs,
+                                        );
+                                        snapshot.files = file_context;
+                                        prompts.insert(origin, std::sync::Arc::new(snapshot));
                                     }
                                     let (sender, preview) = tokio::sync::watch::channel(crate::ollama::ReplyPreview {
                                         owner: Some((origin, id)), text: task.continuation.text.clone(),

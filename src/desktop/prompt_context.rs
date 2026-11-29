@@ -7,9 +7,12 @@ const TEXT_PAGE: usize = 4096;
 fn file_header(entry: &PromptEntry) -> Option<&str> {
     let mut lines = entry.text.lines();
     let first = lines.next()?;
-    if first.starts_with("Released excerpt from ") { return Some(first); }
+    if first.starts_with(crate::compaction::ATTACHED_FILE) { return Some(first); }
     if !first.starts_with("Tool result ") || !first.contains(" · Read ") { return None; }
-    lines.next().filter(|s| s.contains(" · lines ") && s.contains(" · hash "))
+    let range = lines.next()?;
+    let body = lines.next()?;
+    (range.contains(" · lines ") && range.contains(" · hash ")
+        && !body.starts_with("Use the file context included") && body != "Excerpt released.").then_some(range)
 }
 
 fn excerpt(text: &str, page: usize) -> &str {
@@ -39,6 +42,14 @@ pub(super) fn show(ui: &mut egui::Ui, snapshot: Option<&PromptSnapshot>) {
     ui.label(format!("{} · Step {}", request.model, request.step));
     let capacity = request.window.map(|n| format!(" · {n} token window")).unwrap_or_default();
     ui.weak(format!("{} messages · ≈{} text tokens{capacity}", request.entries.len(), request.tokens));
+    if request.files.budget > 0 {
+        let files = &request.files;
+        ui.weak(format!("Working files ≈{} / {} tokens", files.used, files.budget))
+            .on_hover_text("Attachments and file reads share up to 25% of the model window.");
+    }
+    if let Some(warning) = &request.files.warning {
+        ui.colored_label(egui::Color32::from_rgb(204, 144, 48), warning);
+    }
     ui.weak("Latest request, before provider formatting. Open a message to inspect its text.");
     let filter = ui.make_persistent_id("context-file-filter");
     let mut files = ui.data(|d| d.get_temp::<bool>(filter)).unwrap_or(false);
