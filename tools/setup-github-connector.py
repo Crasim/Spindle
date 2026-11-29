@@ -3,8 +3,8 @@ import argparse
 import json
 import sys
 import webbrowser
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
@@ -43,19 +43,8 @@ def main():
         return
     if args.check:
         sys.exit("GitHub has no public Spindle Connector registration yet.")
-    query = urlencode({
-        "name": "Spindle Connector",
-        "url": "https://github.com/Crasim/Spindle",
-        "description": "Build and maintain the repositories you choose in Spindle.",
-        "public": "true",
-        "webhook_active": "false",
-        "metadata": "read",
-        "contents": "write",
-        "pull_requests": "write",
-        "repository_creation": "write",
-    })
     print("On GitHub, use the Crasim account, check Enable Device Flow, and click Create GitHub App.")
-    url = f"https://github.com/settings/apps/new?{query}"
+    url = (Path(__file__).resolve().parents[1] / "assets/github-app-registration.txt").read_text().strip()
     if not webbrowser.open(url):
         sys.exit(f"Open the GitHub form in your browser: {url}")
 

@@ -10,6 +10,8 @@ Users connect their own account in **Settings → Connectors**. **Sign in** open
 
 ## Publisher registration
 
+When a cloud connector needs registration, its **Set up** button opens the provider's app creation page in the system browser. On GitHub, enable Device Flow on the prefilled form and return to the card to choose **Retry**. For the other providers, include the public identifiers below in the next build.
+
 Register Spindle once per provider so users can sign in with their own accounts. Set the public identifiers below as repository Actions variables for desktop builds and as environment variables for local releases. Keep private keys, client secrets and user credentials on the systems that issue or store them.
 
 | Connector | Build variables | Provider configuration |

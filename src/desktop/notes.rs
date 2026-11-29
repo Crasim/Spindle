@@ -2006,7 +2006,7 @@ mod tests {
                 assert!(labels.iter().any(|(name, _)| name == title), "missing {title}");
             }
             let actions: Vec<_> = labels.iter()
-                .filter_map(|(name, pos)| matches!(name.as_str(), "Connect" | "Manage" | "Retry" | "Sign in").then_some(*pos))
+                .filter_map(|(name, pos)| matches!(name.as_str(), "Connect" | "Manage" | "Retry" | "Sign in" | "Set up").then_some(*pos))
                 .collect();
             let one_drive = labels.iter().find(|(name, _)| name == "OneDrive").unwrap().1;
             assert!(actions.iter().all(|pos| pos.x > one_drive.x && pos.x < width));
@@ -2023,6 +2023,45 @@ mod tests {
         assert!(labels.contains_key("Tool discovery") && labels.contains_key("Installed tools"));
         click(&mut app, &ctx, labels["Find"]);
         assert!(app.page == Page::Chat && app.draft == "Find an external tool for ");
+    }
+
+    #[test]
+    fn connector_cards_open_the_matching_provider_registration() {
+        use crate::connectors::{Service, SignInBlocker};
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Settings;
+        app.integration_tab = Some(settings::IntegrationTab::Connectors);
+        app.connector_setup.github_error = Some("Fixture registration missing".into());
+        let size = egui::vec2(1280., 1600.);
+        run_at(&mut app, &ctx, vec![], size);
+        for service in Service::ALL {
+            let labels = label_positions(&draw_at(&mut app, &ctx, vec![], size));
+            let title_y = labels.iter().find(|(text, _)| text == service.label()).unwrap().1.y;
+            let row = |label: &str| labels.iter().find(|(text, pos)| text == label && (pos.y - title_y).abs() < 24.);
+            if service.sign_in_blocker() != Some(SignInBlocker::PublisherSetup) {
+                assert!(row("Set up").is_none());
+                if service.sign_in_blocker().is_none() { assert!(row("Sign in").is_some()); }
+                continue;
+            }
+            let pos = row("Set up").expect(service.label()).1;
+            assert!(row("Sign in").is_none());
+            let mut targets = Vec::new();
+            for pressed in [true, false] {
+                let output = draw_at(&mut app, &ctx, vec![Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }], size);
+                for command in output.platform_output.commands {
+                    if let egui::OutputCommand::OpenUrl(url) = command { targets.push(url.url); }
+                }
+            }
+            assert_eq!(targets, [service.registration_url()], "{}", service.label());
+        }
     }
 
     #[test]

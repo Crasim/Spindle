@@ -520,6 +520,22 @@ enum ConnectorPage {
 }
 
 impl ConnectorSetup {
+    fn registration_button(&mut self, ui: &mut egui::Ui, service: crate::connectors::Service) {
+        use crate::connectors::Service;
+        let tip = format!("Open app registration for {} in your browser", service.label());
+        if ui.button("Set up").on_hover_text(tip).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(service.registration_url()));
+            let guidance = match service {
+                Service::GitHub => "Enable Device Flow on the GitHub form, create the app, then choose Retry here.",
+                Service::OneDrive | Service::Outlook => "Register a mobile and desktop app. Include its public client ID in the next Spindle release.",
+                Service::Gmail | Service::GoogleDrive => "Create a Desktop app client in the connector’s Google Cloud project. Include its public client ID in the next release.",
+                Service::Dropbox => "Create a scoped Dropbox app. Include its public app key in the next Spindle release.",
+                Service::Box => "Create a Platform App with user authentication. Include its public client ID and hosted callback service URL in the next release.",
+            };
+            self.status = Some((service, guidance.into()));
+        }
+    }
+
     fn check_github(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError;
         if let Some(receiver) = &self.github_lookup {
@@ -2298,6 +2314,10 @@ impl Desktop {
                         }
                     }
                 } else if !connected {
+                    if blocker == Some(crate::connectors::SignInBlocker::PublisherSetup)
+                        && (!checking_github || form.github_error.is_some()) {
+                        form.registration_button(ui, service);
+                    }
                     if blocker.is_none() && ui.add_enabled(form.job.is_none(), egui::Button::new("Sign in")).clicked() {
                         form.permissions = Default::default();
                         form.start(ui.ctx(), service, ConnectorAction::SignIn);
@@ -2307,6 +2327,7 @@ impl Desktop {
                         form.select(Some(ConnectorPage::Service(service)));
                     } else if checking_github && form.github_error.is_some() && ui.button("Retry").clicked() {
                         form.github_error = None;
+                        form.status = None;
                         form.check_github(ui.ctx());
                     }
                 }
@@ -2334,7 +2355,7 @@ impl Desktop {
         let form = &mut self.connector_setup;
         let connected = service.connected();
         if let Some((target, message)) = &form.status
-            && *target == service && message.starts_with("Could not read saved permissions") {
+            && *target == service {
             ui.label(message);
         }
         ui.weak("Account permissions on this device");
@@ -2351,13 +2372,17 @@ impl Desktop {
             ui.hyperlink_to("Choose GitHub repositories", url.as_str());
         }
         ui.horizontal_wrapped(|ui| {
+            if blocker == Some(crate::connectors::SignInBlocker::PublisherSetup) {
+                form.registration_button(ui, service);
+            }
             if !connected {
                 if ui.add_enabled(form.job.is_none() && blocker.is_none() && form.permissions.validate(service).is_ok(), egui::Button::new("Sign in")).clicked() {
                     form.select(None);
                     form.start(ui.ctx(), service, ConnectorAction::SignIn);
                 }
                 return;
-            } else if form.permissions != form.saved_permissions {
+            }
+            if form.permissions != form.saved_permissions {
                 let restrict = form.permissions.subset(form.saved_permissions);
                 if ui.add_enabled(form.job.is_none() && (restrict || blocker.is_none()), egui::Button::new(if restrict {"Save"} else {"Authorize"})).clicked() {
                     form.select(None);

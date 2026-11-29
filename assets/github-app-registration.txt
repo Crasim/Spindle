@@ -1,0 +1,1 @@
+https://github.com/settings/apps/new?name=Spindle%20Connector&url=https%3A%2F%2Fgithub.com%2FCrasim%2FSpindle&description=Build%20and%20maintain%20the%20repositories%20you%20choose%20in%20Spindle.&public=true&webhook_active=false&metadata=read&contents=write&pull_requests=write&repository_creation=write

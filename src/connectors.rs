@@ -52,14 +52,14 @@ pub enum SignInBlocker {
 impl SignInBlocker {
     pub fn title(self) -> &'static str {
         match self {
-            Self::PublisherSetup => "Sign-in isn’t available yet",
+            Self::PublisherSetup => "Publisher registration required",
             Self::DesktopRequired => "Sign in on desktop",
         }
     }
 
     pub fn guidance(self) -> &'static str {
         match self {
-            Self::PublisherSetup => "Sign-in isn’t available for this connector yet.",
+            Self::PublisherSetup => "Open Settings › Connectors › Set up to register Spindle with the provider.",
             Self::DesktopRequired => "Sign in to this connector on Windows or Linux.",
         }
     }
@@ -108,6 +108,15 @@ impl Service {
     }
     pub fn sign_in_blocker(self) -> Option<SignInBlocker> {
         oauth::sign_in_blocker(self)
+    }
+    pub fn registration_url(self) -> &'static str {
+        match self {
+            Self::GitHub => include_str!("../assets/github-app-registration.txt").trim(),
+            Self::OneDrive | Self::Outlook => "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/CreateApplicationBlade/isMSAApp~/false",
+            Self::Gmail | Self::GoogleDrive => "https://console.cloud.google.com/auth/clients/create",
+            Self::Dropbox => "https://www.dropbox.com/developers/apps/create",
+            Self::Box => "https://app.box.com/developers/console/newapp",
+        }
     }
     pub fn installation_url(self) -> Option<Url> {
         if self == Self::GitHub {

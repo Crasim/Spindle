@@ -94,9 +94,7 @@ fn client_id(service: Service) -> Option<&'static str> {
 }
 
 pub(super) fn sign_in_blocker(service: Service) -> Option<SignInBlocker> {
-    if cfg!(target_os = "android") && matches!(service, Service::Gmail | Service::GoogleDrive) {
-        Some(SignInBlocker::DesktopRequired)
-    } else if client_id(service).is_none()
+    if client_id(service).is_none()
         || (service == Service::Box
             && !Url::parse(provider(service).authorize).is_ok_and(|u| {
                 u.scheme() == "https"
@@ -106,6 +104,8 @@ pub(super) fn sign_in_blocker(service: Service) -> Option<SignInBlocker> {
             }))
     {
         Some(SignInBlocker::PublisherSetup)
+    } else if cfg!(target_os = "android") && matches!(service, Service::Gmail | Service::GoogleDrive) {
+        Some(SignInBlocker::DesktopRequired)
     } else {
         None
     }
