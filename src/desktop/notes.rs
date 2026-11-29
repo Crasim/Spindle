@@ -558,10 +558,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
 /// indicator for code running in the sandbox. Returns a command.
 /// The note under a reply whose edits Spindle applied to the project. Returns true when the
 /// user clicks Undo.
-pub(super) fn applied_note(ui: &mut egui::Ui, applied: &crate::state::Applied, can_undo: bool) -> bool {
-    if !applied.edits.is_empty() {
-        return edit_summary(ui, applied.edits.iter(), Some(applied), can_undo);
-    }
+fn legacy_applied_note(ui: &mut egui::Ui, applied: &crate::state::Applied, can_undo: bool) -> bool {
     let mut undo = false;
     ui.add_space(4.);
     let failed = applied.keep.as_os_str().is_empty();
@@ -636,66 +633,89 @@ fn edit_counts(ui: &mut egui::Ui, edits: &[&crate::edit_summary::Edit]) {
     }
 }
 
-pub(super) fn edit_summary<'a>(ui: &mut egui::Ui, edits: impl IntoIterator<Item = &'a crate::edit_summary::Edit>, applied: Option<&crate::state::Applied>, can_undo: bool) -> bool {
-    let edits: Vec<_> = edits.into_iter().collect();
-    if edits.is_empty() { return false; }
-    let mut files = std::collections::BTreeMap::<&str, Vec<_>>::new();
-    for edit in &edits { files.entry(&edit.path).or_default().push(*edit); }
-    let id = ui.id().with("edit-summary");
+pub(super) fn file_summary(
+    ui: &mut egui::Ui, summary: &super::reply_files::Summary<'_>, can_undo: bool,
+) -> (Option<super::reply_files::Click>, Option<usize>) {
+    let mut undo = None;
+    for &(index, applied) in &summary.applied {
+        if applied.edits.is_empty() && ui.push_id(index, |ui| legacy_applied_note(ui, applied, can_undo)).inner {
+            undo = Some(index);
+        }
+    }
+    let files = &summary.files;
+    if files.is_empty() { return (None, undo); }
+    let edits: Vec<_> = files.values().flat_map(|file| file.edits.iter().copied()).collect();
+    let id = ui.id().with("file-summary");
     let (mut show_all, mut selected, mut confirming) = ui.data(|data| (
         data.get_temp::<bool>(id.with("all")).unwrap_or(false),
         data.get_temp::<String>(id.with("selected")),
-        data.get_temp::<bool>(id.with("undo")).unwrap_or(false),
+        data.get_temp::<usize>(id.with("undo")),
     ));
-    let mut undo = false;
+    let mut click = None;
     egui::Frame::new().fill(raised()).corner_radius(10).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
+            if edits.is_empty() {
+                symbol(ui, Icon::Reader, accent());
+                ui.strong("Files");
+                return;
+            }
             symbol(ui, Icon::Rename, accent());
-            let count = files.len();
+            let count = files.values().filter(|file| !file.edits.is_empty()).count();
             ui.strong(format!("Edited {count} file{}", if count == 1 { "" } else { "s" }));
             edit_counts(ui, &edits);
-            if applied.is_some_and(|apply| apply.undone.is_none() && !apply.keep.as_os_str().is_empty()) {
-                if ui.add_enabled_ui(can_undo, |ui| small_control(ui, Icon::Undo, "Undo edits", false)).inner
-                    .on_disabled_hover_text("Finish work in this conversation before undoing edits")
-                    .clicked() { confirming = true; }
+            for &(index, applied) in &summary.applied {
+                if !applied.edits.is_empty() && applied.undone.is_none() && !applied.keep.as_os_str().is_empty()
+                    && ui.push_id(index, |ui| ui.add_enabled_ui(can_undo, |ui| small_control(ui, Icon::Undo, "Undo edits", false)).inner
+                        .on_hover_text(applied.summary.lines().next().unwrap_or("Undo edits"))
+                        .on_disabled_hover_text("Finish work in this conversation before undoing edits")
+                        .clicked()).inner
+                {
+                    confirming = Some(index);
+                }
             }
             let diff_open = selected.is_some();
             let diff_label = if diff_open { "Hide changes" } else { "View changes" };
             if small_control(ui, Icon::Diff, diff_label, diff_open).clicked() {
-                selected = if selected.is_some() { None } else { files.keys().next().map(|name| (*name).to_owned()) };
+                selected = if selected.is_some() { None } else {
+                    files.iter().find(|(_, file)| !file.edits.is_empty()).map(|(name, _)| (*name).to_owned())
+                };
             }
         });
         ui.separator();
-        for (name, changes) in files.iter().take(if show_all { files.len() } else { 3 }) {
-            ui.push_id(name, |ui| ui.horizontal(|ui| {
-                edit_counts(ui, changes);
-                if ui.add(egui::Button::new(*name).selected(selected.as_deref() == Some(*name)).truncate())
-                    .on_hover_text(*name).clicked() { selected = Some((*name).to_owned()); }
-            }));
+        for (name, file) in files.iter().take(if show_all { files.len() } else { 3 }) {
+            if let Some(action) = ui.push_id(name, |ui| {
+                super::reply_files::rows(ui, name, file, &mut selected, |ui| edit_counts(ui, &file.edits))
+            }).inner {
+                click = Some(action);
+            }
         }
         if files.len() > 3 {
             let extra = files.len() - 3;
             let label = if show_all { "Show fewer files".to_owned() } else { format!("Show {extra} more file{}", if extra == 1 { "" } else { "s" }) };
             if ui.small_button(label).clicked() { show_all = !show_all; }
         }
-        if let Some(apply) = applied {
+        for &(_, apply) in &summary.applied {
+            if apply.edits.is_empty() { continue; }
             for issue in apply.summary.lines().skip(1) { ui.weak(issue); }
             if let Some(undone) = &apply.undone { ui.weak(undone); }
         }
-        if confirming {
+        if let Some(index) = confirming {
             ui.label("Undo this batch of edits? Files changed since then will be left alone.");
             ui.horizontal_wrapped(|ui| {
-                undo = ui.add_enabled(can_undo, egui::Button::new("Undo edits")).clicked();
-                if undo || ui.button("Cancel").clicked() { confirming = false; }
+                if ui.add_enabled(can_undo, egui::Button::new("Undo edits")).clicked() {
+                    undo = Some(index);
+                    confirming = None;
+                }
+                if ui.button("Cancel").clicked() { confirming = None; }
             });
         }
-        if let Some(name) = selected.as_deref() && let Some(changes) = files.get(name) {
+        if let Some(name) = selected.as_deref() && let Some(file) = files.get(name) {
             ui.separator();
             ui.strong(name);
             egui::ScrollArea::both().id_salt(id.with("diff")).max_height(320.).show(ui, |ui| {
                 let mut job = egui::text::LayoutJob::default();
-                for edit in changes {
+                for edit in &file.edits {
                     let patch = edit.patch.as_deref().filter(|patch| !patch.is_empty())
                         .unwrap_or("Text diff unavailable for this change.");
                     for line in patch.lines() {
@@ -716,9 +736,10 @@ pub(super) fn edit_summary<'a>(ui: &mut egui::Ui, edits: impl IntoIterator<Item 
         data.insert_temp(id.with("all"), show_all);
         if let Some(name) = selected { data.insert_temp(id.with("selected"), name); }
         else { data.remove::<String>(id.with("selected")); }
-        data.insert_temp(id.with("undo"), confirming);
+        if let Some(index) = confirming { data.insert_temp(id.with("undo"), index); }
+        else { data.remove::<usize>(id.with("undo")); }
     });
-    undo
+    (click, undo)
 }
 
 pub(super) fn sandbox_bar(
@@ -2915,7 +2936,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_made_by_a_script_shows_as_a_card() {
+    fn a_file_made_by_a_script_has_open_and_more_in_the_summary() {
         let ctx = egui::Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -2941,21 +2962,19 @@ mod tests {
         );
         app.page = Page::Chat;
         run(&mut app, &ctx, vec![]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let labels = loop {
-            let labels = run(&mut app, &ctx, vec![]);
-            if labels.contains_key("DOCX · 3.7 KB") || std::time::Instant::now() >= deadline {
-                break labels;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        let labels = run(&mut app, &ctx, vec![]);
         assert!(labels.contains_key("why.docx"), "{:?}", labels.keys());
         assert!(
             !labels.keys().any(|k| k.contains("Saved file:")),
             "{:?}",
             labels.keys()
         );
-        assert!(labels.contains_key("DOCX · 3.7 KB"), "{:?}", labels.keys());
+        assert!(labels.contains_key("Files") && labels.contains_key("Open"));
+        assert!(!labels.contains_key("Download…"));
+        let menu = click(&mut app, &ctx, labels["More"]);
+        for action in ["Download…", "File history", "Show in folder"] {
+            assert!(menu.contains_key(action), "missing {action}");
+        }
     }
 
     #[test]

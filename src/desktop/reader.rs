@@ -19,6 +19,7 @@ pub(super) struct ReaderPane {
     error: String,
     edit_excerpt: Option<String>,
     page_image: Option<egui::TextureHandle>,
+    artifact_image: Option<(String, egui::TextureHandle)>,
     rendering: Option<Receiver<Result<egui::ColorImage>>>,
     pdf_text: bool,
     snapshot: bool,
@@ -67,6 +68,7 @@ impl ReaderPane {
     }
 
     pub fn open_output(&mut self, name: String, source: String) {
+        self.artifact_image = None;
         self.browser.hide();
         self.open = true;
         self.tab = side_tabs::Tab::Viewer;
@@ -74,10 +76,24 @@ impl ReaderPane {
     }
 
     pub fn open_html(&mut self, name: String, source: String, disk: Option<PathBuf>) {
+        self.artifact_image = None;
         self.preview.hide();
         self.open = true;
         self.tab = side_tabs::Tab::Browser;
         self.browser.open_html(name, source, disk);
+    }
+
+    pub fn open_image(&mut self, name: String, image: egui::TextureHandle) {
+        self.preview.hide();
+        self.browser.hide();
+        *self = Self {
+            open: true,
+            width: self.width,
+            artifact_image: Some((name, image)),
+            browser: std::mem::take(&mut self.browser),
+            library: std::mem::take(&mut self.library),
+            ..Default::default()
+        };
     }
 
     pub fn load(&mut self, file: PathBuf) {
@@ -862,6 +878,12 @@ impl ReaderPane {
                         return;
                     }
                 }
+                if let Some((name, image)) = &self.artifact_image {
+                    let size = image.size_vec2();
+                    let scale = (ui.available_width() / size.x).min(ui.available_height() / size.y).min(1.);
+                    ui.add(egui::Image::new((image.id(), size * scale)).alt_text(name));
+                    return;
+                }
                 if self.preview.active() {
                     if !self.open {
                         self.preview.hide();
@@ -1118,7 +1140,7 @@ pub(super) enum CodeAction {
     DownloadBuild(String),
 }
 
-/// What the user chose on a generated-file card.
+/// What the user chose in the reply's file summary.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum FileAction {
     Open,
@@ -1129,105 +1151,6 @@ pub(super) enum FileAction {
     SaveCopy,
     Download,
     Reveal,
-}
-
-/// One compact card per generated file: icon, name, type and size, a primary action and a
-/// menu for the rest.
-pub(super) fn file_card(ui: &mut egui::Ui, name: &str, bytes: Option<usize>) -> Option<FileAction> {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    let html = matches!(ext.as_str(), "html" | "htm");
-    let apk = ext == "apk";
-    let readable = crate::documents::readable(name);
-    let editable = crate::editing::editable(std::path::Path::new(name));
-    let mut chosen = None;
-    ui.add_space(4.);
-    egui::Frame::new()
-        .fill(raised())
-        .stroke(egui::Stroke::new(1_f32, line()))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            ui.set_max_width(ui.available_width().min(460.));
-            if apk {
-                ui.horizontal(|ui| {
-                    if ui.button("Download APK").clicked() {
-                        chosen = Some(FileAction::Download);
-                    }
-                    ui.add(egui::Label::new(Text::new(name).strong()).truncate())
-                        .on_hover_text(name);
-                });
-                return;
-            }
-            let options_id = ui.make_persistent_id(("file-actions", name));
-            let mut options = ui
-                .data(|data| data.get_temp::<bool>(options_id))
-                .unwrap_or(false);
-            ui.horizontal(|ui| {
-                symbol(ui, Icon::Reader, accent());
-                let response = ui
-                    .add(
-                        egui::Label::new(Text::new(name).strong())
-                            .truncate()
-                            .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text("Open in the side panel");
-                if response.clicked() {
-                    chosen = Some(FileAction::Open);
-                }
-                let kind = ext.to_ascii_uppercase();
-                ui.weak(bytes.map_or_else(|| kind.clone(), |n| format!("{kind} · {:.1} KB", n as f64 / 1024.)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("More").clicked() {
-                        options = !options;
-                    }
-                    let primary = if html {
-                        "Preview"
-                    } else if readable {
-                        "Open"
-                    } else {
-                        "View"
-                    };
-                    if ui.button(primary).clicked() {
-                        chosen = Some(FileAction::Open);
-                    }
-                });
-            });
-            if options {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    if crate::widgets::close_button(ui, "Close file options").clicked() {
-                        options = false;
-                    }
-                    if (readable || html) && ui.button("View source").clicked() {
-                        chosen = Some(FileAction::Source);
-                    }
-                    if editable && ui.button("Edit").clicked() {
-                        chosen = Some(FileAction::Edit);
-                    }
-                    if ui.button("File history").clicked() {
-                        chosen = Some(FileAction::History);
-                    }
-                    if ui.button("Download…").clicked() {
-                        chosen = Some(FileAction::Download);
-                    }
-                    if ui.button("Show in folder").clicked() {
-                        chosen = Some(FileAction::Reveal);
-                    }
-                    ui.separator();
-                    if ui.button("Copy path").clicked() {
-                        chosen = Some(FileAction::CopyPath);
-                    }
-                    if ui.button("Save a copy").clicked() {
-                        chosen = Some(FileAction::SaveCopy);
-                    }
-                });
-            }
-            ui.data_mut(|data| data.insert_temp(options_id, options && chosen.is_none()));
-        });
-    chosen
 }
 
 pub(super) fn markdown(ui: &mut egui::Ui, text: &str, actions: bool) -> Option<CodeAction> {
@@ -1368,7 +1291,7 @@ pub(crate) fn file_marker(line: &str) -> Option<&str> {
     })
 }
 
-/// Put each "Saved file:" marker in its own paragraph so it can become a card.
+/// Put each supported saved-file marker in its own paragraph.
 fn isolate_file_markers<'a>(text: &'a str, files: &[String]) -> std::borrow::Cow<'a, str> {
     if files.is_empty() {
         return text.into();
@@ -1388,7 +1311,7 @@ fn isolate_file_markers<'a>(text: &'a str, files: &[String]) -> std::borrow::Cow
 }
 
 /// Render Markdown. Files named in `files` become links where mentioned in code spans or
-/// links, and a "Saved file: NAME" paragraph is replaced by `card(ui, NAME)`.
+/// links, and saved-file markers call the supplied file renderer.
 pub(super) fn markdown_with_files(
     ui: &mut egui::Ui,
     text: &str,
@@ -1437,7 +1360,7 @@ impl Markdown {
         let clip = ui.clip_rect().expand(96.);
         let mut skipped = 0.;
         for (index, (block, height)) in self.blocks.iter().zip(&mut self.heights).enumerate() {
-            // File markers also tell the caller not to repeat a card below the message.
+            // File markers and note images can use custom rendering through the callback.
             let top = ui.cursor().top() + skipped;
             if virtualize && !matches!(block, MarkdownBlock::File(_))
                 && (top + *height <= clip.top() || top >= clip.bottom())

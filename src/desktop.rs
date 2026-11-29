@@ -29,6 +29,7 @@ mod remote_work;
 mod settings;
 mod side_tabs;
 mod prompt_context;
+mod reply_files;
 mod sync_view;
 mod tasks;
 mod thread_view;
@@ -536,14 +537,13 @@ struct TranscriptRows {
     repeated: Vec<bool>,
     groups: Vec<Option<usize>>,
     markdown: std::collections::BTreeMap<usize, reader::Markdown>,
-    file_sizes: std::collections::HashMap<String, Option<usize>>,
     file_images: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     sent_images: attachments::SentImages,
     file_metadata: Option<Receiver<Vec<ArtifactMetadata>>>,
     context_estimate: Option<crate::compaction::HistoryEstimate>,
 }
 
-type ArtifactMetadata = (String, Option<usize>, Option<egui::ColorImage>);
+type ArtifactMetadata = (String, Option<egui::ColorImage>);
 const TRANSCRIPT_BLOCK: usize = 64;
 const TOOL_GROUP_TOP_GAP: f32 = 12.;
 const TOOL_GROUP_HEADER_HEIGHT: f32 = 32.;
@@ -590,15 +590,6 @@ fn artifact_thumbnail(path: &Path, size: u64) -> Option<egui::ColorImage> {
     ))
 }
 
-fn artifact_card(ui: &mut egui::Ui, name: &str, bytes: Option<usize>, image: Option<&egui::TextureHandle>) -> Option<reader::FileAction> {
-    if let Some(texture) = image {
-        let size = texture.size_vec2();
-        let scale = (ui.available_width() / size.x).min(350. / size.y).min(1.);
-        ui.add(egui::Image::new((texture.id(), size * scale)).alt_text(name));
-    }
-    reader::file_card(ui, name, bytes)
-}
-
 fn artifact_gallery(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -641,6 +632,36 @@ fn artifact_gallery(
     selected
 }
 
+fn show_reply_images(
+    ui: &mut egui::Ui, files: &reply_files::Summary<'_>,
+    images: &std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    missing: Option<&mut std::collections::BTreeSet<String>>,
+) {
+    let mut gallery = Vec::new();
+    let mut missing = missing;
+    for &name in files.files.keys().filter(|name| image_artifact(name)) {
+        match images.get(name) {
+            Some(Some(texture)) => gallery.push((name, texture)),
+            None => {
+                if let Some(missing) = missing.as_deref_mut() { missing.insert(name.to_owned()); }
+            }
+            _ => {}
+        }
+    }
+    match gallery.as_slice() {
+        [(name, texture)] => {
+            let size = texture.size_vec2();
+            let scale = (ui.available_width() / size.x).min(350. / size.y).min(1.);
+            ui.add(egui::Image::new((texture.id(), size * scale)).alt_text(*name));
+        }
+        [_, _, ..] => {
+            let id = ui.make_persistent_id("artifact-gallery");
+            artifact_gallery(ui, id, &gallery);
+        }
+        [] => {}
+    }
+}
+
 impl TranscriptRows {
     fn observe(&mut self, before: &crate::state::State, after: &crate::state::State) {
         self.context_estimate = None;
@@ -650,7 +671,6 @@ impl TranscriptRows {
         }
         if self.heights.is_empty() { return; }
         if before.thread.project != after.thread.project {
-            self.file_sizes.clear();
             self.file_images.clear();
             self.file_metadata = None;
         }
@@ -661,7 +681,6 @@ impl TranscriptRows {
         };
         self.sent_images.retain_before(common, after.queue.iter().find(|q| q.origin.unwrap_or(after.chat_id) == after.chat_id).map(|q| q.id));
         for name in after.thread.turns.range(common..).flat_map(|(_, turn)| &turn.files) {
-            self.file_sizes.remove(name);
             self.file_images.remove(name);
         }
         if common != before.history.len() || common != after.history.len() {
@@ -694,7 +713,6 @@ impl TranscriptRows {
                 self.markdown.remove(&index);
                 if let Some(turn) = after.thread.turns.get(&index) {
                     for file in &turn.files {
-                        self.file_sizes.remove(file);
                         self.file_images.remove(file);
                     }
                 }
@@ -725,11 +743,7 @@ impl TranscriptRows {
         if let Some(pending) = &self.file_metadata {
             match pending.try_recv() {
                 Ok(files) => {
-                    for (name, size, image) in files {
-                        self.file_sizes.insert(name.clone(), size);
-                        if !image_artifact(&name) {
-                            continue;
-                        }
+                    for (name, image) in files {
                         if self.file_images.len() >= 32 {
                             self.file_images.retain(|_, image| image.is_some());
                             if self.file_images.len() >= 32
@@ -825,7 +839,7 @@ impl TranscriptRows {
         }
     }
 
-    fn read_file_sizes(&mut self, ui: &egui::Ui, workspace: &Path, state: &crate::state::State,
+    fn load_artifact_thumbnails(&mut self, ui: &egui::Ui, workspace: &Path, state: &crate::state::State,
         names: std::collections::BTreeSet<String>) {
         if names.is_empty() || self.file_metadata.is_some() { return; }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -836,13 +850,9 @@ impl TranscriptRows {
         std::thread::spawn(move || {
             let root = crate::threads::files_root(&workspace, project.as_deref());
             let files = names.into_iter().take(32).map(|name| {
-                let (bytes, image) = crate::artifacts::existing_file(&root, chat, &name).ok()
-                    .and_then(|path| {
-                        let bytes = std::fs::metadata(&path).ok()?.len();
-                        let image = image_artifact(&name).then(|| artifact_thumbnail(&path, bytes)).flatten();
-                        Some((bytes.try_into().ok(), image))
-                    }).unwrap_or_default();
-                (name, bytes, image)
+                let image = crate::artifacts::existing_file(&root, chat, &name).ok()
+                    .and_then(|path| artifact_thumbnail(&path, std::fs::metadata(&path).ok()?.len()));
+                (name, image)
             }).collect();
             if tx.send(files).is_ok() { ctx.request_repaint(); }
         });
@@ -2271,10 +2281,8 @@ impl Desktop {
                     });
                 }
                 let mut action=None;
-                let mut open_file=None;
-                let mut open_document=None;
+                let mut file_click = None;
                 let mut build_download=None;
-                let mut file_versions=None;
                 let state=&self.view.state;
                 let pending_result = state.queue.iter().find(|task| task.origin.unwrap_or(state.chat_id) == state.chat_id).filter(|task| task.tool_result).map(|task| task.text.as_str());
                 let pending_result_is_paired = pending_result.is_some_and(tool_activity::is_result)
@@ -2287,7 +2295,7 @@ impl Desktop {
                 }
                 self.transcript.begin(ui, state);
                 let copy_rows = self.chat_selection.copy_rows(ui, copy_selection.as_ref());
-                let mut missing_sizes = std::collections::BTreeSet::new();
+                let mut missing_thumbnails = std::collections::BTreeSet::new();
                 let mut visible_row = None;
                 let mut first_visible_row = None;
                 let editing_row = self.message_editors.editing_row(state.chat_id);
@@ -2367,15 +2375,18 @@ impl Desktop {
                                     notes::permission_history(ui, turns.clone().flat_map(|(_, turn)| &turn.permissions));
                                 });
                             }
-                            if turns.clone().any(|(_, turn)| !turn.edits.is_empty() || turn.applied.is_some()) {
-                                ui.push_id(("tool-edit-summary",start), |ui| {
-                                    notes::edit_summary(ui, turns.clone().flat_map(|(_, turn)| &turn.edits), None, false);
-                                    for (&at, turn) in turns {
-                                        if let Some(applied) = &turn.applied {
-                                            ui.push_id(at, |ui| if notes::applied_note(ui, applied, can_undo_edits) { undo_at = Some(at); });
-                                        }
-                                    }
-                                });
+                            // A completed tool run shares the file summary below its final reply.
+                            if !state.history.get(end).is_some_and(|message| message.role == "assistant") {
+                                let mut files = reply_files::Summary::default();
+                                for (&at, turn) in turns {
+                                    files.add_turn(at, turn);
+                                }
+                                let (click, undo) = ui.push_id(("run-files", start), |ui| {
+                                    show_reply_images(ui, &files, &self.transcript.file_images, Some(&mut missing_thumbnails));
+                                    notes::file_summary(ui, &files, can_undo_edits)
+                                }).inner;
+                                file_click = click.or(file_click.take());
+                                undo_at = undo.or(undo_at);
                             }
                             if !open {
                                 close_group_box(ui,slot,group_box.take().unwrap().1);
@@ -2449,144 +2460,68 @@ impl Desktop {
                             }
                         }
                     });
-                    let snapshots: &[crate::state::Attachment] = if user {
-                        state.thread.turns.get(&(index+1)).map(|t|t.pastes.as_slice())
-                    } else { turn.map(|t|t.artifacts.as_slice()) }.unwrap_or(&[]);
-                    let previews = turn.map(|t| t.html_previews.as_slice()).unwrap_or(&[]);
-                    // Files made by tools or scripts (a .docx, say) have no text snapshot; they are
-                    // shown from the chat's folder.
-                    let extra: Vec<crate::state::Attachment> = if user { vec![] } else {
-                        turn.map(|t|t.files.iter().enumerate().filter(|(i,n)|!snapshots.iter().chain(previews).any(|f|&f.path==*n) && !t.files[..*i].contains(n)).map(|(_,n)|n).map(|n|crate::state::Attachment{path:n.clone(),text:String::new()}).collect()).unwrap_or_default()
-                    };
-                    let files = || snapshots.iter().chain(previews).chain(extra.iter());
-                    let sizes = &self.transcript.file_sizes;
-                    let images = &self.transcript.file_images;
-                    let mut size_of=|f:&crate::state::Attachment| {
-                        if !user && image_artifact(&f.path) && !images.contains_key(&f.path) && !copy_row {
-                            missing_sizes.insert(f.path.clone());
+                    let mut files = reply_files::Summary::default();
+                    if user {
+                        if let Some(turn) = state.thread.turns.get(&(index + 1)) {
+                            files.add_attachments(&turn.pastes);
                         }
-                        if !f.text.is_empty() { return Some(f.text.len()); }
-                        if !sizes.contains_key(&f.path) && !copy_row { missing_sizes.insert(f.path.clone()); }
-                        sizes.get(&f.path).copied().flatten()
-                    };
-                    let names: Vec<String> = files().map(|f|f.path.clone()).collect();
-                    let gallery: Vec<_> = names.iter()
-                        .filter_map(|name| Some((name.as_str(), images.get(name)?.as_ref()?))).collect();
-                    let grouped = !user && gallery.len() > 1;
-                    let mut shown: Vec<String> = if grouped {
-                        gallery.iter().map(|(name, _)| (*name).into()).collect()
-                    } else { vec![] };
-                    let mut chosen: Vec<(String, reader::FileAction)> = vec![];
-                    let clicked=ui.push_id((state.chat_id,index),|ui| {
-                        if self.message_editors.field(ui, state.chat_id, index, &message.content, &self.tx, &mut self.android_ime) { None }
-                        // A reply word for word the same as an earlier one: one line, not the text again.
-                        else if !failed && self.transcript.repeated[index] {
+                    } else {
+                        let start = if groups[index].is_none() {
+                            index.checked_sub(1).and_then(|prior| groups[prior]).unwrap_or(index)
+                        } else {
+                            index
+                        };
+                        for (&at, turn) in state.thread.turns.range(start..=index) {
+                            files.add_turn(at, turn);
+                        }
+                    }
+                    let names: Vec<_> = files.files.keys().map(|name| (*name).to_owned()).collect();
+                    let clicked = ui.push_id((state.chat_id, index), |ui| {
+                        if self.message_editors.field(ui, state.chat_id, index, &message.content, &self.tx, &mut self.android_ime) {
+                            None
+                        } else if !failed && self.transcript.repeated[index] {
                             ui.label(Text::new("Repeated an earlier reply word for word").size(13.).italics().color(muted()));
                             None
-                        }
-                        else {
-                            let mut card = |ui: &mut egui::Ui, name: &str| {
-                                if shown.iter().any(|s|s==name) {return;}
-                                let bytes=files().find(|f|f.path==name).and_then(&mut size_of);
-                                if let Some(a)=artifact_card(ui,name,bytes,images.get(name).and_then(Option::as_ref)) {chosen.push((name.to_owned(),a));}
-                                shown.push(name.to_owned());
-                            };
-                            if copy_row {
-                                reader::markdown_with_files(ui, &message.content, !user, &names, &mut chat_text, &mut card)
-                            } else {
-                                self.transcript.markdown.entry(index)
-                                    .or_insert_with(|| reader::Markdown::parse(ui, &message.content, &names))
-                                    .show(ui, !user, &mut chat_text, &mut card, true)
-                            }
+                        } else if copy_row {
+                            reader::markdown_with_files(ui, &message.content, !user, &names, &mut chat_text, &mut |_, _| {})
+                        } else {
+                            self.transcript.markdown.entry(index)
+                                .or_insert_with(|| reader::Markdown::parse(ui, &message.content, &names))
+                                .show(ui, !user, &mut chat_text, &mut |_, _| {}, true)
                         }
                     }).inner;
-                    if grouped {
-                        let id = ui.make_persistent_id(("artifact-gallery", state.chat_id, index));
-                        let selected = artifact_gallery(ui, id, &gallery);
-                        let name = gallery[selected].0;
-                        let bytes = files().find(|f| f.path == name).and_then(&mut size_of);
-                        ui.push_id(id.with("file"), |ui| {
-                            if let Some(action) = reader::file_card(ui, name, bytes) {
-                                chosen.push((name.to_owned(), action));
-                            }
+                    if let Some(turn) = turn.filter(|_| !user) {
+                        ui.push_id(("reply-notes", index), |ui| {
+                            note = notes::reply_notes(ui, turn, &state.memories).or(note.take());
                         });
-                    }
-                    if let Some(turn)=turn.filter(|_|!user) {
-                        ui.push_id(("reply-notes",index),|ui| if let Some(a)=notes::reply_notes(ui,turn,&state.memories) {note=Some(a);});
                         if groups[index].is_none() {
                             notes::permission_history(ui, turn.permissions.iter());
-                            if let Some(applied)=&turn.applied {
-                                ui.push_id(("applied",index),|ui| if notes::applied_note(ui,applied,can_undo_edits) {undo_at=Some(index);});
-                            }
-                            ui.push_id(("direct-edits",index), |ui| { notes::edit_summary(ui, &turn.edits, None, false); });
                         }
                     }
-                    if !message.images.is_empty() { self.transcript.sent_images.show(ui, attachments::Key::Message(index), &message.images); }
+                    if !message.images.is_empty() {
+                        self.transcript.sent_images.show(ui, attachments::Key::Message(index), &message.images);
+                    }
+                    if groups[index].is_none() {
+                        let (click, undo) = ui.push_id(("reply-files", index), |ui| {
+                            if !user {
+                                show_reply_images(ui, &files, &self.transcript.file_images, (!copy_row).then_some(&mut missing_thumbnails));
+                            }
+                            notes::file_summary(ui, &files, can_undo_edits)
+                        }).inner;
+                        file_click = click.or(file_click.take());
+                        undo_at = undo.or(undo_at);
+                    }
                     match clicked {
-                        Some(reader::CodeAction::OpenFile(name))=>chosen.push((name,reader::FileAction::Open)),
-                        Some(reader::CodeAction::DownloadBuild(name))=>build_download=Some(name),
-                        Some(cmd)=>action=Some((cmd,state.history.get(index.saturating_sub(1)).map(|m|m.content.clone()).unwrap_or_default())),
-                        None=>{}
-                    }
-                    for file in files() {
-                        if shown.contains(&file.path) {continue;}
-                        shown.push(file.path.clone());
-                        ui.push_id(("file-card",&file.path),|ui|{
-                            let bytes = size_of(file);
-                            if let Some(a)=artifact_card(ui,&file.path,bytes,images.get(&file.path).and_then(Option::as_ref)) {chosen.push((file.path.clone(),a));}
-                        });
-                    }
-                    for (name,choice) in chosen {
-                        let files_root=state.files_root(&self.root,state.chat_id);
-                        let Some(file)=files().find(|f|f.path==name) else {
-                            if let Some(path) = preview_disk(state, &self.root, &name).or_else(|| {
-                                crate::artifacts::existing_file(&files_root, state.chat_id, &name).ok()
-                            }) {
-                                open_document = Some((Some(path), name, String::new(), false));
-                            } else {
-                                self.notice = format!("HTML preview file is unavailable: {name}");
-                            }
-                            continue;
-                        };
-                        let local=if user {true} else {turn.is_some_and(|t|t.files.contains(&file.path))};
-                        let disk=if previews.iter().any(|a| a.path == file.path) {
-                            preview_disk(state, &self.root, &file.path)
-                        } else {
-                            local.then(||crate::artifacts::existing_file(&files_root,state.chat_id,&file.path).ok()).flatten()
-                        };
-                        let html=crate::html_preview::is_html(Path::new(&name));
-                        let source=||disk.as_ref().and_then(|p|std::fs::metadata(p).ok().filter(|m|m.len()<=2*1024*1024).and_then(|_|std::fs::read_to_string(p).ok())).unwrap_or_else(||file.text.clone());
-                        match choice {
-                            reader::FileAction::Open if html => open_file=Some((name.clone(),source(),false,disk.clone())),
-                            reader::FileAction::Open if crate::documents::readable(&name) => open_document=Some((disk.clone(),name.clone(),file.text.clone(),false)),
-                            reader::FileAction::Open | reader::FileAction::Source => open_file=Some((name.clone(),source(),true,disk.clone())),
-                            reader::FileAction::Edit => open_document=Some((disk.clone(),name.clone(),file.text.clone(),true)),
-                            reader::FileAction::History => match disk {
-                                Some(path) => file_versions=Some(path),
-                                None => self.notice="Save this chat snapshot as a file to track its versions.".into(),
-                            },
-                            reader::FileAction::Download => {
-                                self.notice=match super_download(&name,disk.as_deref(),&file.text) {
-                                    Ok(Some(path))=>format!("Downloaded to {}",crate::projects::display_path(&path)),
-                                    Ok(None)=>String::new(),
-                                    Err(e)=>format!("Download failed: {e:#}"),
-                                };
-                            }
-                            reader::FileAction::Reveal => {
-                                self.notice=match &disk {
-                                    Some(path)=>reveal(path).map(|()|String::new()).unwrap_or_else(|e|format!("Could not open the folder: {e}")),
-                                    None=>"This file is available as a thread snapshot. Use Download or Save a copy first.".into(),
-                                };
-                            }
-                            reader::FileAction::CopyPath => {
-                                if let Some(path)=&disk { ui.ctx().copy_text(crate::projects::display_path(path)); self.notice="Path copied".into(); }
-                                else {self.notice="This file is available as a thread snapshot. Use Save a copy to put it in this workspace.".into();}
-                            }
-                            reader::FileAction::SaveCopy => match crate::artifacts::save(&files_root,state.chat_id,&file.path,&file.text) {
-                                Ok(path)=>{ui.ctx().copy_text(crate::projects::display_path(&path));self.notice=format!("Saved {} · path copied",path.display());}
-                                Err(err)=>self.notice=err.to_string(),
-                            },
+                        Some(reader::CodeAction::OpenFile(name)) => {
+                            file_click = Some(files.files.get(name.as_str()).map_or_else(
+                                || reply_files::Click::unlisted(name.clone()),
+                                |file| file.click(&name, reader::FileAction::Open),
+                            ));
                         }
+                        Some(reader::CodeAction::DownloadBuild(name)) => build_download = Some(name),
+                        Some(cmd) => action = Some((cmd, state.history.get(index.saturating_sub(1))
+                            .map(|m| m.content.clone()).unwrap_or_default())),
+                        None => {}
                     }
                     });
                     });
@@ -2613,7 +2548,7 @@ impl Desktop {
                 if let Some(first) = first_visible_row {
                     self.transcript.prefetch_near(ui, first);
                 }
-                self.transcript.read_file_sizes(ui, &self.root, state, missing_sizes);
+                self.transcript.load_artifact_thumbnails(ui, &self.root, state, missing_thumbnails);
                 if let Some(update)=state.thread.plan_notes.get(&state.history.len()) {
                     if let Some(a)=notes::user_plan_note(ui,update) {note=Some(a);}
                 }
@@ -2641,29 +2576,12 @@ impl Desktop {
                     else { let settings=self.speech_settings(); self.voice.speak(ui.ctx(),settings,text,at); }
                 }
                 if let Some(key)=toggle_steps { if !self.open_steps.remove(&key) {self.open_steps.insert(key);} }
-                if let Some(path)=file_versions { self.open_file_history(path); }
+                if let Some(click) = file_click { self.open_reply_file(ui.ctx(), click); }
                 if let Some(name) = build_download {
                     let project = self.view.state.thread.project.as_deref();
                     if let Some(notice) = download_build(&self.root, self.view.state.chat_id, project, &name) {
                         self.notice = notice;
                     }
-                }
-                if let Some((name,source,raw,disk))=open_file {
-                    if raw {
-                        self.reader.open_output(name, source);
-                        self.reader.preview.set_disk(disk);
-                        self.reader.preview.show_source();
-                    } else {
-                        self.reader.open_html(name, source, disk);
-                    }
-                }
-                if let Some((disk,name,text,edit))=open_document {
-                    match disk {
-                        Some(path) if edit => self.reader.load_document(path),
-                        Some(path) => self.reader.load(path),
-                        None => self.reader.load_snapshot(name,text),
-                    }
-                    self.reader.edit_when_loaded=edit;
                 }
                 if let Some((cmd,prompt))=action {
                     match cmd {
@@ -3869,6 +3787,102 @@ fn super_download(
 
 /// Open a folder in the system file manager.
 impl Desktop {
+    fn open_reply_file(&mut self, ctx: &egui::Context, click: reply_files::Click) {
+        use reader::FileAction::*;
+        let disk = click.disk(&self.view.state, &self.root);
+        let reply_files::Click { name, snapshot, action, .. } = click;
+        if disk.is_none() && snapshot.is_none() {
+            if action == Download && let Some(build) = crate::native::download_name(&name) {
+                let state = &self.view.state;
+                if let Some(notice) = download_build(&self.root, state.chat_id, state.thread.project.as_deref(), build) {
+                    self.notice = notice;
+                }
+            } else {
+                self.notice = format!("File is unavailable in this chat or workspace: {name}");
+            }
+            return;
+        }
+        let basename = name.rsplit(['/', '\\']).next().unwrap_or(&name);
+        match action {
+            Open if image_artifact(&name) => {
+                let image = self.transcript.file_images.get(&name).cloned().flatten().or_else(|| {
+                    let path = disk.as_ref()?;
+                    let pixels = artifact_thumbnail(path, std::fs::metadata(path).ok()?.len())?;
+                    Some(ctx.load_texture(&name, pixels, egui::TextureOptions::LINEAR))
+                });
+                if let Some(image) = image {
+                    self.reader.open_image(name, image);
+                } else {
+                    self.notice = format!("Could not preview {name}");
+                }
+            }
+            Open if crate::html_preview::is_html(Path::new(&name)) => match disk {
+                Some(path) => self.reader.load(path),
+                None => self.reader.open_html(name, snapshot.unwrap_or_default(), None),
+            },
+            Open if crate::documents::readable(&name) => match disk {
+                Some(path) => self.reader.load(path),
+                None => self.reader.load_snapshot(name, snapshot.unwrap_or_default()),
+            },
+            Open | Source => {
+                let text = disk.as_ref().and_then(|path| {
+                    let metadata = std::fs::metadata(path).ok()?;
+                    (metadata.len() <= 2 * 1024 * 1024).then(|| std::fs::read_to_string(path).ok()).flatten()
+                }).or(snapshot);
+                if let Some(text) = text {
+                    self.reader.open_output(name, text);
+                    self.reader.preview.set_disk(disk);
+                    self.reader.preview.show_source();
+                } else {
+                    self.notice = format!("Source preview is unavailable for {name}. Use Download to save the file.");
+                }
+            }
+            Edit => {
+                match disk {
+                    Some(path) => self.reader.load_document(path),
+                    None => self.reader.load_snapshot(name, snapshot.unwrap_or_default()),
+                }
+                self.reader.edit_when_loaded = true;
+            }
+            History => match disk {
+                Some(path) => self.open_file_history(path),
+                None => self.notice = "Save this chat snapshot as a file to track its versions.".into(),
+            },
+            Download => {
+                self.notice = match super_download(basename, disk.as_deref(), snapshot.as_deref().unwrap_or("")) {
+                    Ok(Some(path)) => format!("Downloaded to {}", crate::projects::display_path(&path)),
+                    Ok(None) => String::new(),
+                    Err(error) => format!("Download failed: {error:#}"),
+                };
+            }
+            Reveal => {
+                self.notice = match disk {
+                    Some(path) => reveal(&path).map(|()| String::new()).unwrap_or_else(|e| format!("Could not open the folder: {e}")),
+                    None => "Save a copy of this chat snapshot to open its containing folder.".into(),
+                };
+            }
+            CopyPath => {
+                if let Some(path) = disk {
+                    ctx.copy_text(crate::projects::display_path(&path));
+                    self.notice = "Path copied".into();
+                } else {
+                    self.notice = "Save a copy of this chat snapshot to copy a workspace path.".into();
+                }
+            }
+            SaveCopy => {
+                let state = &self.view.state;
+                let files_root = state.files_root(&self.root, state.chat_id);
+                self.notice = match crate::artifacts::save(&files_root, state.chat_id, basename, snapshot.as_deref().unwrap_or("")) {
+                    Ok(path) => {
+                        ctx.copy_text(crate::projects::display_path(&path));
+                        format!("Saved {} · path copied", path.display())
+                    }
+                    Err(error) => error.to_string(),
+                };
+            }
+        }
+    }
+
     fn open_file_history(&mut self, path: PathBuf) {
         if let Err(error) = self.reader.open_history(path) {
             self.notice = format!("{error:#}");
@@ -4288,6 +4302,49 @@ mod transcript_tests {
         click(&mut app, 5);
         let out = draw(&ctx, &mut app, 7, vec![]);
         assert!(visible_text(&out, &patch).is_none());
+    }
+
+    #[test]
+    fn an_edited_html_row_keeps_actions_on_the_right_and_opens_the_project_file() {
+        use egui::{Event, Modifiers, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let (ctx, mut app) = fixture(&project, 0);
+        let name = "site/index.html";
+        let body = "<title>Latest project version</title>";
+        std::fs::create_dir(project.join("site")).unwrap();
+        std::fs::write(project.join(name), body).unwrap();
+        app.view.state.thread.project = Some(project.clone());
+        for (role, text) in [
+            ("user", "Update the page"), ("assistant", "Editing"),
+            ("user", "Tool result"), ("assistant", "It’s ready.\n\nSaved file: site/index.html"),
+        ] {
+            app.view.state.history.push(crate::ollama::Message::new(role, text));
+        }
+        app.view.state.thread.tool_results.insert(2);
+        let turn = app.view.state.thread.turns.entry(1).or_default();
+        turn.tool = Some(crate::state::ToolNote { summary: "Edit index.html".into(), status: "Done".into() });
+        turn.edits.push(crate::edit_summary::Edit::between(name, b"old\n", body.as_bytes()));
+        app.view.state.thread.turns.entry(3).or_default().html_previews.push(crate::state::Attachment {
+            path: name.into(), text: "<title>Old snapshot</title>".into(),
+        });
+        let width = 400.;
+        draw_at_width(&ctx, &mut app, 0, vec![], width);
+        let out = draw_at_width(&ctx, &mut app, 1, vec![], width);
+        let filename = visible_text_rect(&out, name).unwrap();
+        let preview = visible_text_rect(&out, "Preview").unwrap();
+        let more = visible_text_rect(&out, "More").unwrap();
+        assert!(filename.right() < preview.left() && preview.right() < more.left());
+        assert!((filename.center().y - more.center().y).abs() < 3.);
+        assert!(visible_text(&out, "Download…").is_none());
+        assert!(visible_text(&out, "It’s ready.").unwrap().y < filename.center().y);
+        let pos = preview.center();
+        for (frame, pressed) in [(2, true), (3, false)] {
+            draw_at_width(&ctx, &mut app, frame, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }], width);
+        }
+        assert!(app.reader.open && app.reader.browser.showing_html());
     }
 
     #[test]
