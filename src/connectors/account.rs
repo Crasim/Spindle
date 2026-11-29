@@ -240,6 +240,21 @@ fn url(base: &str, parts: &[&str]) -> Result<Url> {
 fn safe_line(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
 }
+
+fn single_revision(value: &str) -> bool {
+    if !safe_line(value) || value.trim() != value {
+        return false;
+    }
+    if let Some(tag) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        // An opaque entity tag can contain commas. Multiple If-Match tags have
+        // a closing and opening quote between the revisions.
+        return tag.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'"');
+    }
+    // Box, Dropbox and some Graph accounts return an unquoted revision.
+    value
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !b",*\"".contains(&b))
+}
 fn address(to: &str) -> bool {
     to.split_once('@')
         .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty() && !right.contains('@'))
@@ -308,10 +323,7 @@ impl Request {
             } => (
                 false,
                 p.edit,
-                id_ok(id)
-                    && content.valid()
-                    && safe_line(revision)
-                    && !revision.contains([',', '*']),
+                id_ok(id) && content.valid() && single_revision(revision),
             ),
             ReadMessage { id } => (true, p.read, segment(id)),
             Draft { to, subject, body } | Send { to, subject, body } => (
@@ -798,6 +810,9 @@ mod tests {
 
     #[test]
     fn file_edits_require_opt_in_and_build_conditional_requests() {
+        for invalid in ["*", " *", "\"first\", \"second\"", "\r\n", "one,two"] {
+            assert!(!single_revision(invalid));
+        }
         let client = reqwest::Client::new();
         for s in [
             Service::OneDrive,
@@ -812,7 +827,12 @@ mod tests {
                     "item".into()
                 },
                 content: FileContent::Text("new".into()),
-                revision: "old-revision".into(),
+                revision: if s == Service::OneDrive {
+                    r#""{file-id},3""#
+                } else {
+                    "old-revision"
+                }
+                .into(),
             };
             let r = Request {
                 service: s,
@@ -837,7 +857,14 @@ mod tests {
                         .unwrap();
                 assert_eq!(args["mode"]["update"], "old-revision");
             } else {
-                assert_eq!(built.headers()["If-Match"], "old-revision");
+                assert_eq!(
+                    built.headers()["If-Match"],
+                    if s == Service::OneDrive {
+                        r#""{file-id},3""#
+                    } else {
+                        "old-revision"
+                    }
+                );
             }
         }
         assert!(
