@@ -439,6 +439,16 @@ fn quiet_notice(n: &str) -> bool {
         || n.starts_with("Ready")
 }
 
+/// A page in a native child window (the browser or an HTML preview) keeps Windows keyboard
+/// focus after a click in it. Clicks inside the page never reach Spindle, so when Spindle
+/// sees a press, the user clicked its own UI: hand the keyboard back to Spindle's window.
+#[cfg(windows)]
+pub(crate) fn take_keyboard_back(ui: &egui::Ui, web: &wry::WebView) {
+    if ui.input(|i| i.pointer.any_pressed()) {
+        let _ = web.focus_parent();
+    }
+}
+
 /// The short build name beside Settings: the version, and on Android its build number.
 fn build_label() -> String {
     match option_env!("SPINDLE_ANDROID_BUILD") {

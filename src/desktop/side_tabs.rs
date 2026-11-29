@@ -895,6 +895,9 @@ impl BrowserTab {
                 if !self.visible {
                     self.visible = web.set_visible(true).is_ok();
                 }
+                // A click Spindle sees is outside the page, so take the keyboard back from it:
+                // otherwise typing in the address bar or the chat goes to the page.
+                crate::desktop::take_keyboard_back(ui, web);
             } else if let Some(url) = go {
                 let current = self.current.clone();
                 let ctx = ui.ctx().clone();

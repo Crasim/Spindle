@@ -163,6 +163,8 @@ impl HtmlPreview {
                 if !self.visible {
                     self.visible = web.set_visible(true).is_ok();
                 }
+                // A click Spindle sees is outside the page, so take the keyboard back from it.
+                crate::desktop::take_keyboard_back(ui, web);
             } else if self.error.is_empty()
                 && let Some(server) = &self.server
             {
