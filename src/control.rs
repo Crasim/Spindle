@@ -382,21 +382,19 @@ pub fn status(v: &View, root: &Path, chat: u64) -> Result<Value> {
     let st = &v.state;
     let (t, h) = st.thread_data(chat).context("No such chat")?;
     let mine = |o: Option<u64>| o.unwrap_or(st.chat_id) == chat;
-    let front = st.queue.front().is_some_and(|q| mine(q.origin));
-    let queued = st.queue.iter().any(|q| mine(q.origin));
+    let queued = st.queue.iter().find(|q| mine(q.origin));
     let waiting: Vec<Value> = st
         .requests
         .iter()
         .filter(|r| r.chat == chat && !r.approved)
         .map(|r| json!({"id": r.id, "what": r.call.call.summary(), "risk": r.risk.label()}))
         .collect();
-    let running_tool = st.requests.iter().any(|r| r.chat == chat && r.approved);
     let state = if !waiting.is_empty() {
         "waiting_for_approval"
-    } else if (front && v.busy) || running_tool || (front && v.job.is_some()) {
+    } else if v.working_in(chat) {
         "running"
-    } else if queued {
-        if st.held { "held" } else { "queued" }
+    } else if let Some(task) = queued {
+        if st.held || task.hold_reason.is_some() { "held" } else { "queued" }
     } else {
         "idle"
     };

@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 SLUG = "spindle-connector"
 OWNER_ID = 219873036
-VISIBILITY = f"https://github.com/settings/apps/{SLUG}/advanced"
+GENERAL = f"https://github.com/settings/apps/{SLUG}"
 
 
 class PrivateApp(Exception):
@@ -33,7 +33,7 @@ def registration():
         with urlopen(page, timeout=15) as response:
             body = response.read(1024 * 1024 + 1)
             if len(body) <= 1024 * 1024 and b"Spindle Connector is a private GitHub App" in b" ".join(body.split()):
-                raise PrivateApp("Spindle Connector is already registered as private. Under Advanced, choose Make public.")
+                raise PrivateApp("Spindle Connector is private. Copy the Client ID from General, enable Device Flow, and choose Settings > Connectors > GitHub > Use app in Spindle.")
     except HTTPError as error:
         if error.code == 404:
             return None
@@ -49,10 +49,10 @@ def main():
         app = registration()
     except PrivateApp as error:
         if args.check:
-            sys.exit(f"{error} {VISIBILITY}")
+            sys.exit(f"{error} {GENERAL}")
         print(error)
-        if not webbrowser.open(VISIBILITY):
-            sys.exit(f"Open {VISIBILITY}")
+        if not webbrowser.open(GENERAL):
+            sys.exit(f"Open {GENERAL}")
         return
     if app:
         if app["owner"]["id"] != OWNER_ID or app["slug"] != SLUG:

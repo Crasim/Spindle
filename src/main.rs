@@ -658,7 +658,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let runtime = tokio::runtime::Runtime::new()?;
-    let mut api = Ollama::new()?;
+    let api = Ollama::new()?;
     match args.first().map(String::as_str) {
         Some("--read") if args.len() > 1 => {
             println!(
@@ -851,8 +851,7 @@ fn main() -> Result<()> {
         }
         other => other?,
     };
-    let (partial, preview) = tokio::sync::watch::channel(Default::default());
-    api.1 = Some(partial);
+    let (_, preview) = tokio::sync::watch::channel(Default::default());
     let initial_accent = state.preferences.accent;
     let engine = Engine {
         root: root.clone(),
@@ -878,14 +877,34 @@ fn main() -> Result<()> {
     let forward_control = control.clone();
     let desktop_context = std::sync::Arc::new(std::sync::OnceLock::<eframe::egui::Context>::new());
     let repaint = desktop_context.clone();
+    let ui_runtime = runtime.handle().clone();
     #[cfg(windows)]
     let notification_workspace = (args.is_empty() || service).then(|| root.clone());
     thread::spawn(move || {
+        let mut watched: Option<(tokio::sync::watch::Receiver<ollama::ReplyPreview>, tokio::task::JoinHandle<()>)> = None;
         #[cfg(target_os = "android")]
         let mut delivered_notice = String::new();
         #[cfg(windows)]
         let mut notifications = windows_notifications::Notifications::default();
         for view in engine_views {
+            let stream = view.replies.get(&view.state.chat_id).map(|(_, stream)| stream);
+            if watched.as_ref().is_some_and(|(old, _)| stream.is_none_or(|new| !old.same_channel(new))) {
+                if let Some((_, watcher)) = watched.take() { watcher.abort(); }
+            }
+            if !serving && watched.is_none() && let Some(stream) = stream {
+                let mut changes = stream.clone();
+                let repaint = repaint.clone();
+                let watcher = ui_runtime.spawn(async move {
+                    while changes.changed().await.is_ok() {
+                        tokio::time::sleep(std::time::Duration::from_millis(33)).await;
+                        drop(changes.borrow_and_update());
+                        #[cfg(target_os = "android")]
+                        if !android_background::activity().visible { continue; }
+                        if let Some(ctx) = repaint.get() { ctx.request_repaint(); }
+                    }
+                });
+                watched = Some((stream.clone(), watcher));
+            }
             #[cfg(windows)]
             if let Some(workspace) = &notification_workspace {
                 notifications.attention(workspace, &view);
@@ -919,7 +938,6 @@ fn main() -> Result<()> {
     });
     let desktop_shutdown = std::sync::Arc::new(desktop::DesktopShutdown::default());
     let shutdown = desktop_shutdown.clone();
-    let ui_runtime = runtime.handle().clone();
     let runner = thread::spawn(move || {
         let result = runtime.block_on(engine.run(input, engine_out, false));
         drop(runtime);
@@ -1034,17 +1052,6 @@ fn main() -> Result<()> {
             Box::new(move |cc| {
                 let ctx = cc.egui_ctx.clone();
                 let _ = desktop_context.set(ctx.clone());
-                let mut stream = preview.clone();
-                ui_runtime.spawn(async move {
-                    // Wake the UI for new text, coalescing providers that send many small chunks.
-                    while stream.changed().await.is_ok() {
-                        tokio::time::sleep(std::time::Duration::from_millis(33)).await;
-                        drop(stream.borrow_and_update());
-                        #[cfg(target_os = "android")]
-                        if !android_background::activity().visible { continue; }
-                        ctx.request_repaint();
-                    }
-                });
                 let mut app = desktop::Desktop::new(
                     cc,
                     workspace,

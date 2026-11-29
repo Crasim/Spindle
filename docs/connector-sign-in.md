@@ -10,7 +10,7 @@ Users connect their own account in **Settings → Connectors**. **Sign in** open
 
 ## Publisher registration
 
-When a cloud connector needs registration, **Set up** opens its provider's app creation page. On GitHub, select **Any account** and enable **Device Flow**. If GitHub already lists Spindle Connector as private, **Visibility** opens the existing app's **Advanced** settings. The publisher can choose **Make public** there. Spindle rechecks when you return from setup. **Retry** also checks on demand.
+When a cloud connector needs registration, **Set up** opens its provider's app creation page. On GitHub, enable **Device Flow**. A private GitHub App can be installed on its owner’s account or organization. In Spindle choose **GitHub → Use app**, enter the **Client ID** from the app’s General page and its name from the app URL, then **Save → Sign in**. This registration stays on the device. For a shared app that anyone can install, its publisher can select **Any account**. Either type can work with selected private or public repositories. Spindle rechecks when you return from setup. **Retry** also checks on demand.
 
 Choose **Sign in** to authorize your own account. If GitHub reports that Device Flow is disabled, **General** opens the app settings where the publisher can enable it and save changes. If GitHub requires a private key before installation, the publisher generates it on GitHub and stores the downloaded file privately. Under **Manage → Choose GitHub repositories**, each user can install the app for selected repositories. Other providers need the public identifiers below in the next build.
 

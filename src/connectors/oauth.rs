@@ -18,6 +18,58 @@ const GITHUB_APP_SLUG: &str = "spindle-connector";
 const GITHUB_PUBLISHER: u64 = 219873036;
 static DISCOVERED_GITHUB_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct GitHubRegistration {
+    pub client_id: String,
+    pub slug: String,
+}
+
+impl GitHubRegistration {
+    fn validate(&self) -> Result<()> {
+        ensure!((self.client_id.starts_with("Iv1.") || self.client_id.starts_with("Iv23"))
+            && (12..=128).contains(&self.client_id.len())
+            && self.client_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.'),
+            "Copy the Client ID from your GitHub App’s General page.");
+        ensure!(!self.slug.is_empty() && self.slug.len() <= 100
+            && self.slug.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+            "Enter the app name from its github.com/apps/ address.");
+        Ok(())
+    }
+    fn path() -> std::path::PathBuf {
+        crate::runtime::data_dir().join("connectors/github-app.json")
+    }
+}
+
+static LOCAL_GITHUB: std::sync::LazyLock<std::sync::RwLock<Option<GitHubRegistration>>> = std::sync::LazyLock::new(|| {
+    let saved: Option<GitHubRegistration> = std::fs::read(GitHubRegistration::path()).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    std::sync::RwLock::new(saved.filter(|app| app.validate().is_ok()))
+});
+
+pub(crate) fn local_github_app() -> Option<GitHubRegistration> {
+    LOCAL_GITHUB.read().unwrap().clone()
+}
+
+pub(crate) fn set_local_github_app(app: Option<GitHubRegistration>) -> Result<()> {
+    ensure!(!Service::GitHub.connected(), "Disconnect GitHub before changing apps.");
+    let mut current = LOCAL_GITHUB.write().unwrap();
+    let path = GitHubRegistration::path();
+    if let Some(registration) = &app {
+        registration.validate()?;
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut file, registration)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+    } else if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound {
+        return Err(e.into());
+    }
+    *current = app;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct Provider<'a> {
     authorize: &'a str,
@@ -75,7 +127,10 @@ fn provider(service: Service) -> Provider<'static> {
     }
 }
 
-fn client_id(service: Service) -> Option<&'static str> {
+fn client_id(service: Service) -> Option<std::borrow::Cow<'static, str>> {
+    if service == Service::GitHub && let Some(local) = local_github_app() {
+        return Some(local.client_id.into());
+    }
     match service {
         Service::OneDrive => option_env!("SPINDLE_ONEDRIVE_CLIENT_ID"),
         Service::GitHub => option_env!("SPINDLE_GITHUB_CONNECTOR_CLIENT_ID")
@@ -91,6 +146,7 @@ fn client_id(service: Service) -> Option<&'static str> {
     }
     .map(str::trim)
     .filter(|id| !id.is_empty())
+    .map(std::borrow::Cow::Borrowed)
 }
 
 pub(super) fn sign_in_blocker(service: Service) -> Option<SignInBlocker> {
@@ -112,7 +168,10 @@ pub(super) fn sign_in_blocker(service: Service) -> Option<SignInBlocker> {
 }
 
 pub(super) fn github_install_url() -> Option<Url> {
-    let slug = if DISCOVERED_GITHUB_ID.get().is_some() {
+    let local = local_github_app();
+    let slug = if let Some(registration) = &local {
+        registration.slug.as_str()
+    } else if DISCOVERED_GITHUB_ID.get().is_some() {
         GITHUB_APP_SLUG
     } else {
         option_env!("SPINDLE_GITHUB_CONNECTOR_SLUG")?.trim()
@@ -177,7 +236,7 @@ impl std::fmt::Display for GitHubSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Missing => "GitHub could not find the Spindle Connector app. Its publisher can register it with Set up.",
-            Self::Private => "Spindle Connector is registered as private. Its owner can open Visibility and choose Make public.",
+            Self::Private => "Spindle Connector is private. Choose Use app to sign in with the owner’s registration.",
             Self::DeviceFlow => "GitHub reports that Device Flow is disabled. The app owner must enable it in General and save changes, then you can sign in.",
         })
     }
@@ -511,6 +570,7 @@ pub(super) async fn sign_in(
         bail!("{}", blocker.guidance());
     }
     let client_id = client_id(service).context("Spindle's sign-in registration is missing.")?;
+    let client_id = client_id.as_ref();
     if service == Service::GitHub {
         return device_sign_in(
             provider(service),
@@ -629,6 +689,38 @@ mod tests {
             assert_eq!(error.downcast_ref::<GitHubSetup>().copied(), expected);
         }
         server.abort();
+    }
+
+    #[test]
+    fn private_github_app_survives_restart_and_can_be_reset() -> Result<()> {
+        const FIXTURE: &str = "SPINDLE_TEST_GITHUB_REGISTRATION";
+        if let Ok(phase) = std::env::var(FIXTURE) {
+            let app = GitHubRegistration { client_id: "Iv23fixtureClientId".into(), slug: "my-private-app".into() };
+            if phase == "save" {
+                assert!(local_github_app().is_none());
+                let wrong = GitHubRegistration { client_id: "123456".into(), ..app.clone() };
+                assert!(set_local_github_app(Some(wrong)).is_err());
+                set_local_github_app(Some(app))?;
+            }
+            assert_eq!(client_id(Service::GitHub).as_deref(), Some("Iv23fixtureClientId"));
+            assert!(sign_in_blocker(Service::GitHub).is_none());
+            assert_eq!(github_install_url().unwrap().as_str(), "https://github.com/apps/my-private-app/installations/new");
+            if phase == "reopen" {
+                set_local_github_app(None)?;
+                assert!(local_github_app().is_none());
+                assert!(!GitHubRegistration::path().exists());
+            }
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        for phase in ["save", "reopen"] {
+            let run = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "connectors::oauth::tests::private_github_app_survives_restart_and_can_be_reset"])
+                .env("SPINDLE_DATA_DIR", dir.path()).env(FIXTURE, phase).output()?;
+            ensure!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+                "Private registration {phase} failed: {}", String::from_utf8_lossy(&run.stdout));
+        }
+        Ok(())
     }
 
     #[test]

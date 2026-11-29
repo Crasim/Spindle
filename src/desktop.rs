@@ -658,7 +658,7 @@ impl TranscriptRows {
         } else {
             before.history.iter().zip(&after.history).take_while(|(a, b)| a == b).count()
         };
-        self.sent_images.retain_before(common, after.queue.front().map(|task| task.id));
+        self.sent_images.retain_before(common, after.queue.iter().find(|q| q.origin.unwrap_or(after.chat_id) == after.chat_id).map(|q| q.id));
         for name in after.thread.turns.range(common..).flat_map(|(_, turn)| &turn.files) {
             self.file_sizes.remove(name);
             self.file_images.remove(name);
@@ -1884,7 +1884,7 @@ impl Desktop {
                         // Allocate the message controls before optional toolbar items can take their space.
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 33.),
                             egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if active || self.view.busy || self.view.state.held {
+                            let label = if active || self.view.state.held {
                                 "Queue"
                             } else {
                                 "Send"
@@ -1928,7 +1928,7 @@ impl Desktop {
                                 if small(ui, Icon::Stop, "Stop the running task") {
                                     self.send(target.command());
                                 }
-                            } else if self.view.state.held && ui.button("Resume").clicked() {
+                            } else if (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && (t.hold_reason.as_deref() == Some(crate::engine::CHAT_PAUSED) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
                                 self.send("/resume");
                             }
                             if active {
@@ -1943,7 +1943,7 @@ impl Desktop {
                                     self.capability_icons(ui, &current, 16., false);
                                 }
                                 self.thinking_toggle(ui, compact);
-                                if !compact || (!self.view.busy && !self.view.state.held
+                                if !compact || (!active && !self.view.state.held
                                     && self.voice.recording().is_none() && ui.available_width() >= 202.)
                                 {
                                     self.usage_rings(ui);
@@ -2099,7 +2099,7 @@ impl Desktop {
                             .on_hover_text("Estimated tokens for the saved summary and messages after it. The next request also includes instructions, attachments, and the new prompt.");
                     }
                     if let Some((_,start,base))=self.generating {
-                        let count=self.view.preview_for(state.chat_id, &self.preview.borrow()).chars().count().saturating_sub(base);
+                        let count=self.view.preview_for(state.chat_id, &self.view.preview_stream(self.view.state.chat_id, &self.preview).borrow()).chars().count().saturating_sub(base);
                         if count>0 {ui.weak(format!("≈{:.1} tok/s",count as f64/4./start.elapsed().as_secs_f64().max(0.1))).on_hover_text("Streaming estimate from visible characters");}
                     } else if let Some(rate)=last.and_then(|t|t.tokens_per_second) {ui.weak(format!("{rate:.1} tok/s")).on_hover_text("Provider generation timing when available, otherwise output tokens per elapsed request second");}
                     else {ui.weak("— tok/s");}
@@ -2242,9 +2242,7 @@ impl Desktop {
                 let mut build_download=None;
                 let mut file_versions=None;
                 let state=&self.view.state;
-                let pending_result = state.queue.front().filter(|task| {
-                    task.origin.unwrap_or(state.chat_id) == state.chat_id && task.tool_result
-                }).map(|task| task.text.as_str());
+                let pending_result = state.queue.iter().find(|task| task.origin.unwrap_or(state.chat_id) == state.chat_id).filter(|task| task.tool_result).map(|task| task.text.as_str());
                 let pending_result_is_paired = pending_result.is_some_and(tool_activity::is_result)
                     && state.history.len().checked_sub(1).and_then(|i| tool_activity::at(state, i)).is_some();
                 if let Some(work)=state.sync.as_ref().and_then(|p|p.remote_work.get(&state.chat_id)) {
@@ -2649,13 +2647,13 @@ impl Desktop {
                     }
                 }
                 let pending_selection = self.view.state.thread.model_selection.as_ref();
-                let active_task = self.view.state.queue.front().filter(|t|t.origin.unwrap_or(self.view.state.chat_id)==self.view.state.chat_id);
+                let active_task = self.view.state.queue.iter().find(|t|t.origin.unwrap_or(self.view.state.chat_id)==self.view.state.chat_id);
                 if let Some(change) = pending_selection.filter(|c| active_task.is_none_or(|t| t.model == c.to)) {
                     self.model_divider(ui, &change.from, &change.to, false);
                 }
                 if let Some(t) = active_task {
                     let replying = self.view.reply_in(self.view.state.chat_id) == Some(t.id);
-                    let partial = self.view.preview_for(self.view.state.chat_id, &self.preview.borrow()).to_owned();
+                    let partial = self.view.preview_for(self.view.state.chat_id, &self.view.preview_stream(self.view.state.chat_id, &self.preview).borrow()).to_owned();
                     ui.add_space(12.);
                     if t.tool_result {
                         // A tool result or Spindle note on its way to the model, not the user's words.
@@ -2808,10 +2806,12 @@ impl Desktop {
         if self.view.state.queue.is_empty() {
             ui.label("No outstanding tasks.");
         }
-        for (i, t) in self.view.state.queue.clone().into_iter().enumerate() {
+        for t in self.view.state.queue.clone() {
+            let chat = t.origin.unwrap_or(self.view.state.chat_id);
+            let running = self.view.reply_in(chat) == Some(t.id);
             ui.group(|ui| {
                 ui.label(
-                    Text::new(format!("#{}  ·  {}", t.id, t.model))
+                    Text::new(format!("#{} · {} · {} · {}", t.id, self.view.state.thread_data(chat).map(|(thread, _)| thread.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("New chat"), if running { "Running" } else { t.hold_reason.as_deref().unwrap_or("Queued") }, t.model))
                         .strong()
                         .color(accent()),
                 );
@@ -2831,15 +2831,15 @@ impl Desktop {
                     }
                 }
                 ui.horizontal(|ui| {
-                    if i == 0 && self.view.busy {
+                    if running {
                         if small(ui, Icon::Stop, "Stop the running task") {
-                            self.send("/cancel");
+                            self.send(format!("/queue stop {}", t.id));
                         }
                     } else {
                         if ui.button("Remove").clicked() {
                             self.send(format!("/queue remove {}", t.id));
                         }
-                        if self.view.reply_in(t.origin.unwrap_or(self.view.state.chat_id)).is_some()
+                        if chat == self.view.state.chat_id && self.view.reply_in(chat).is_some()
                             && small(
                                 ui,
                                 Icon::Steer,
@@ -3441,7 +3441,7 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         let chat = self.view.state.chat_id;
-        let preview = self.preview.borrow();
+        let preview = self.view.preview_stream(chat, &self.preview).borrow();
         let partial = self.view.preview_for(chat, &preview);
         if let Some(task) = self.view.reply_in(chat)
             && self.view.state.preferences.nerd_stats && !partial.is_empty()
@@ -3609,10 +3609,10 @@ impl eframe::App for Desktop {
         } else if !detail {
             let plan = (self.page == Page::Chat).then_some((&mut self.plan, &self.view.state.thread, self.view.state.goal.as_str(), &mut self.android_ime));
             let browser_chat = (self.view.state.chat_id, self.view.browser_fallbacks.as_slice(),
-                !self.view.busy && self.view.job.is_none() && !self.view.state.preferences.block_web);
+                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !self.view.state.preferences.block_web);
             self.reader.show(ctx, frame, &self.root, &mut attachment, plan,
                 &self.view.state.preferences.browser_path, browser_chat,
-                !self.view.busy && self.view.job.is_none() && self.view.state.requests.is_empty());
+                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && self.view.state.requests.is_empty());
         }
         match self.reader.picked.take() {
             #[cfg(windows)]

@@ -164,17 +164,14 @@ impl State {
 
     pub fn forget_thread(&mut self, id: u64) -> Result<()> {
         ensure!(self.thread_data(id).is_some(), "Thread no longer exists");
-        let removes_front = self
-            .queue
-            .front()
-            .is_some_and(|t| t.origin.unwrap_or(self.chat_id) == id);
         self.queue
             .retain(|t| t.origin.unwrap_or(self.chat_id) != id);
         self.automation.schedules.retain(|s| s.chat != id);
-        if removes_front {
+        if self.automation.wake.as_ref().is_some_and(|wake| !self.queue.iter().any(|q| q.id == wake.task)) {
             self.automation.wake = None;
-            self.held = !self.queue.is_empty();
+            self.held = false;
         }
+        if self.queue.is_empty() { self.held = false; }
         self.unread.remove(&id);
         if id == self.chat_id {
             let next = self

@@ -30,7 +30,7 @@ pub struct View {
     pub sync_devices: Vec<(String, String, bool, bool)>,
     pub models: Vec<String>,
     pub busy: bool,
-    pub reply: Option<(u64, u64)>,
+    pub replies: std::collections::BTreeMap<u64, (u64, tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>)>,
     pub can_steer: bool,
     pub stop: Option<StopTarget>,
     pub notice: String,
@@ -57,7 +57,12 @@ pub struct View {
 
 impl View {
     pub(crate) fn reply_in(&self, chat: u64) -> Option<u64> {
-        self.reply.filter(|(owner, _)| *owner == chat).map(|(_, task)| task)
+        self.replies.get(&chat).map(|(task, _)| *task)
+    }
+
+    pub(crate) fn preview_stream<'a>(&'a self, chat: u64, fallback: &'a tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>)
+        -> &'a tokio::sync::watch::Receiver<crate::ollama::ReplyPreview> {
+        self.replies.get(&chat).map_or(fallback, |(_, stream)| stream)
     }
 
     pub(crate) fn preview_for<'a>(&self, chat: u64, preview: &'a crate::ollama::ReplyPreview) -> &'a str {
@@ -103,6 +108,42 @@ pub struct Engine {
     pub store: Option<Store>,
     pub api: Ollama,
     pub jobs: crate::execution::Jobs,
+}
+
+struct RunningReply {
+    task: u64,
+    handle: tokio::task::AbortHandle,
+    preview: tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
+}
+
+pub(crate) const CHAT_PAUSED: &str = "Stopped in this chat. Resume to continue.";
+
+impl Engine {
+    fn next_reply_task(&self, active: &std::collections::BTreeMap<u64, RunningReply>, checking_cloud: bool, now: i64) -> Option<u64> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.state.queue.iter().filter(|task| {
+            let chat = task.origin.unwrap_or(self.state.chat_id);
+            seen.insert(chat) && !active.contains_key(&chat)
+                && task.hold_reason.as_deref() != Some(CHAT_PAUSED)
+                && !task.retry_at.is_some_and(|at| at > now)
+                && (task.tool_result || !self.awaiting_tool(chat))
+                && self.web_region_for(task).is_none()
+                && !(checking_cloud && std::iter::once(&task.model).chain(&task.chain).any(|m| route(m).0 == "ollama-cloud"))
+        }).map(|task| task.id).min()
+    }
+
+    fn cancel_reply(&mut self, chat: u64, task: u64) -> Result<String> {
+        let index = self.state.queue.iter().position(|q| q.id == task && q.origin.unwrap_or(self.state.chat_id) == chat)
+            .context("This task has already stopped")?;
+        if self.state.bobbins.runs.contains_key(&chat) {
+            return self.bobbin_command(&serde_json::json!({"action":"cancel","chat":chat}).to_string());
+        }
+        self.state.queue.remove(index);
+        for queued in &mut self.state.queue {
+            if queued.origin.unwrap_or(self.state.chat_id) == chat { queued.hold_reason = Some(CHAT_PAUSED.into()); }
+        }
+        Ok(format!("Stopped task #{task}"))
+    }
 }
 
 fn need<'a>(value: &'a str, usage: &str) -> Result<&'a str> {
@@ -268,6 +309,7 @@ impl Engine {
                     images: vec![],
                     continuation: Default::default(),
                     hold_reason: None,
+                    retry_at: None,
                     chain: vec![],
                     disconnected: vec![],
                     origin: Some(chat),
@@ -360,6 +402,7 @@ impl Engine {
             images: vec![],
             continuation: Default::default(),
             hold_reason: None,
+            retry_at: None,
             chain,
             disconnected: vec![],
             origin: Some(self.state.chat_id),
@@ -1288,7 +1331,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
             }
             "/review" => {
                 ensure!(
-                    self.state.queue.is_empty(),
+                    !self.state.queue.iter().any(|q| q.origin.unwrap_or(self.state.chat_id) == self.state.chat_id),
                     "Finish the active work before a review"
                 );
                 let folder = self
@@ -1804,7 +1847,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
             "/goal" if args.starts_with("replace ") => self.revise_plan(&args[8..], true),
             "/goal" => {
                 ensure!(
-                    self.state.queue.is_empty(),
+                    !self.state.queue.iter().any(|q| q.origin.unwrap_or(self.state.chat_id) == self.state.chat_id),
                     "Finish or remove outstanding tasks before replacing the goal"
                 );
                 ensure!(args.len() <= 1500, "Goal is too long");
@@ -1840,7 +1883,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 .context("No completed plan"),
             "/plan" if args.starts_with("accept ") => {
                 ensure!(
-                    self.state.queue.is_empty(),
+                    !self.state.queue.iter().any(|q| q.origin.unwrap_or(self.state.chat_id) == self.state.chat_id),
                     "Wait for outstanding tasks before accepting"
                 );
                 let r = args[7..].parse::<u64>()?;
@@ -1855,7 +1898,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
             "/plan" if split(args).0 == "revise" => self.revise_plan(split(args).1, false),
             "/plan" => {
                 ensure!(
-                    self.state.queue.is_empty(),
+                    !self.state.queue.iter().any(|q| q.origin.unwrap_or(self.state.chat_id) == self.state.chat_id),
                     "Finish the active work before drafting a plan"
                 );
                 let text = if args.is_empty() {
@@ -1938,14 +1981,8 @@ The user denied this action. Continue with other work or explain the denial. Do 
             }
             "/cancel" => {
                 ensure!(busy, "No active request");
-                if let Some(chat) = self.state.queue.front().and_then(|q| q.origin)
-                    && self.state.bobbins.runs.contains_key(&chat)
-                {
-                    return self.bobbin_command(&serde_json::json!({"action":"cancel","chat":chat}).to_string());
-                }
-                self.state.queue.pop_front();
-                self.state.held = !self.state.queue.is_empty();
-                Ok("Cancelled current task; remaining queue held".into())
+                let task = self.state.queue.front().context("No active request")?.id;
+                self.cancel_reply(self.state.chat_id, task)
             }
             "/stop-task" => {
                 let target = self.stop_target(busy).context("This task has already stopped")?;
@@ -1959,6 +1996,12 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 }
             }
             "/resume" => {
+                for task in &mut self.state.queue {
+                    if task.origin.unwrap_or(self.state.chat_id) == self.state.chat_id {
+                        task.hold_reason = None;
+                        task.retry_at = None;
+                    }
+                }
                 self.state.automation.wake = None;
                 if self.state.held {
                     if let Some(task) = self.state.queue.front_mut() {
@@ -3470,7 +3513,7 @@ pub(crate) fn continue_with(
     text: String,
     busy: bool,
 ) {
-    let mut at = usize::from(busy).min(state.queue.len());
+    let mut at = usize::from(busy && state.queue.front().is_some_and(|q| q.origin.unwrap_or(state.chat_id) == chat));
     if let Some(planner) = state.queue.get(at)
         && planner.origin.unwrap_or(state.chat_id) == chat && matches!(planner.mode, Mode::Plan(_)) {
         at += 1;
@@ -3505,6 +3548,7 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
         images: vec![],
         continuation: Default::default(),
         hold_reason: None,
+        retry_at: None,
         chain: vec![],
         disconnected: vec![],
         origin: Some(chat),
@@ -4304,12 +4348,15 @@ Denied: {reason}",
 
 impl Engine {
     fn web_region_prompt(&self) -> Option<(u64, crate::location::WebRegionPrompt)> {
+        let task = self.state.queue.iter().find(|q| q.origin.unwrap_or(self.state.chat_id) == self.state.chat_id)?;
+        self.web_region_for(task)
+    }
+
+    fn web_region_for(&self, task: &Task) -> Option<(u64, crate::location::WebRegionPrompt)> {
         use crate::location::WebRegionPrompt::{Ask, ChooseCountry, Locate};
-        let task = self.state.queue.front()?;
         let prefs = &self.state.preferences;
         if !self.jobs.web_region_ui || self.state.held || prefs.block_web
             || !prefs.web_country.is_empty() || task.schedule.is_some() || task.tool_result
-            || task.origin.unwrap_or(self.state.chat_id) != self.state.chat_id
             || !matches!(task.mode, Mode::Chat | Mode::Conversation)
             || !needs_web_address(&task.text) || !needs_web_region(&task.text)
         {
@@ -5015,11 +5062,14 @@ fn stop_failed_task(state: &mut State, reason: &str) -> String {
     crate::diagnostics::log(state, task.origin.unwrap_or(state.chat_id), task.actual.as_deref().unwrap_or(&task.model),
         "model_request", crate::diagnostics::Reason::classify(reason), false);
     let fallback_from = task.actual.as_deref().and_then(|actual| task.fallback_from(actual)).map(str::to_owned);
-    state.held = false;
+    let chat = task.origin.unwrap_or(state.chat_id);
+    if !state.queue.iter().any(|q| q.origin.unwrap_or(state.chat_id) != chat) {
+        state.held = false;
+    }
     if state.automation.wake.as_ref().is_some_and(|wake| wake.task == task.id) {
+        state.held = false;
         state.automation.wake = None;
     }
-    let chat = task.origin.unwrap_or(state.chat_id);
     crate::bobbins::finish(state, chat, crate::bobbins::Status::Failed, reason);
     let target = if chat == state.chat_id {
         Some((&mut state.history, &mut state.thread, &state.goal))
@@ -5940,6 +5990,91 @@ mod tests {
         engine.command(&format!("/bobbin {value}"), false)
     }
 
+    #[tokio::test]
+    async fn running_chats_overlap_and_finish_independently_of_the_open_chat() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use std::time::Duration;
+        let dir = tempfile::tempdir()?;
+        let mut engine = fixture(dir.path());
+        let (requests, mut received) = channel::unbounded_channel();
+        let router = Router::new()
+            .route("/models", get(|| async { Json(serde_json::json!({"data":[{"id":"fixture"}]})) }))
+            .route("/chat/completions", post(move |Json(body): Json<serde_json::Value>| {
+                let requests = requests.clone();
+                async move {
+                    let (release, wait) = tokio::sync::oneshot::channel::<String>();
+                    let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+                    requests.send((prompt, release)).unwrap();
+                    let answer = wait.await.unwrap_or_default();
+                    let chunk = serde_json::json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]});
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        engine.state.preferences.ollama_on = false;
+        engine.state.providers.push(serde_json::from_value(serde_json::json!({
+            "id":"mock","name":"Fixture","base":base,"protocol":"ChatCompletions","models":["fixture"]
+        }))?);
+        let model = "@mock/fixture";
+        engine.models = vec![model.into()];
+        engine.state.model = model.into();
+        engine.state.tuning.entry(model.into()).or_default().context = Some(8192);
+        engine.command("First orchard request", false)?;
+        let orchard = engine.state.chat_id;
+        let first_task = engine.state.queue[0].id;
+        engine.command("Second orchard request", false)?;
+        engine.command("/new", false)?;
+        engine.command("Studio request", false)?;
+        let studio = engine.state.chat_id;
+        engine.command("/new", false)?;
+        let (input, commands) = channel::unbounded_channel();
+        let (output, views) = mpsc::channel();
+        let scenario = async {
+            let mut releases = std::collections::BTreeMap::new();
+            for _ in 0..2 {
+                let (prompt, release) = received.recv().await.unwrap();
+                let owner = if prompt.contains("First orchard request") { orchard }
+                    else { assert!(prompt.contains("Studio request"), "{prompt}"); studio };
+                assert!(releases.insert(owner, release).is_none());
+            }
+            assert!(views.try_iter().any(|v: View| v.reply_in(orchard) == Some(first_task)
+                && v.reply_in(studio).is_some() && !v.working_in(v.state.chat_id)));
+            input.send(format!("/open {orchard}")).unwrap();
+            releases.remove(&studio).unwrap().send("Studio finished.".into()).unwrap();
+            loop {
+                if views.try_iter().any(|v| v.state.chat_id == orchard && v.reply_in(orchard) == Some(first_task)
+                    && v.state.thread_data(studio).is_some_and(|(_, h)| h.iter().any(|m| m.content == "Studio finished."))) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(received.try_recv().is_err());
+            input.send(format!("/open {studio}")).unwrap();
+            input.send(format!("/queue stop {first_task}")).unwrap();
+            loop {
+                if views.try_iter().any(|v| v.state.chat_id == studio && v.reply_in(orchard).is_none()
+                    && v.state.queue.iter().any(|t| t.origin == Some(orchard) && t.hold_reason.as_deref() == Some(CHAT_PAUSED))) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            input.send(format!("/open {orchard}")).unwrap();
+            input.send("/resume".into()).unwrap();
+            let (prompt, release) = received.recv().await.unwrap();
+            assert!(prompt.contains("Second orchard request"));
+            release.send("Orchard finished.".into()).unwrap();
+            loop {
+                if views.try_iter().any(|v| v.state.queue.is_empty() && v.state.history.last().is_some_and(|m| m.content == "Orchard finished.")
+                    && v.state.history.iter().all(|m| m.content != "Studio finished.")) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            input.send("/exit".into()).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(engine.run(commands, output, false), scenario)
+        }).await?;
+        server.abort();
+        result
+    }
+
     #[test]
     fn overlapping_projects_keep_job_results_and_live_previews_with_the_issuing_chat() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -5960,7 +6095,7 @@ mod tests {
         let pending = engine.state.requests.pop().unwrap();
         assert_eq!(pending.chat, orchard);
         let mut view = View {
-            state: engine.state.clone(), busy: true, reply: Some((studio, reply_id)),
+            state: engine.state.clone(), busy: true, replies: [(studio, (reply_id, tokio::sync::watch::channel(Default::default()).1))].into(),
             job: Some("Orchard tool".into()), job_chat: Some(orchard), ..View::default()
         };
         assert!(view.working_in(orchard) && view.working_in(studio));
@@ -5970,7 +6105,7 @@ mod tests {
         };
         assert_eq!(view.preview_for(studio, &preview), "Studio draft");
         assert_eq!(view.preview_for(orchard, &preview), "");
-        view.reply = Some((orchard, reply_id + 1));
+        view.replies.insert(orchard, (reply_id + 1, tokio::sync::watch::channel(Default::default()).1));
         assert_eq!(view.preview_for(orchard, &preview), "");
         engine.finish_job(crate::execution::JobDone::Catalog {
             pending: Box::new(pending), result: Ok("Orchard tool receipt".into()),
@@ -8330,7 +8465,7 @@ mod tests {
         assert!(e.command("/stop-task reply 9999 1", true).is_err());
         e.command(&stop.command(), true).unwrap();
         assert!(e.command(&stop.command(), true).is_err());
-        assert!(e.state.held);
+        assert_eq!(e.state.queue[0].hold_reason.as_deref(), Some(CHAT_PAUSED));
         assert_eq!(e.state.queue[0].text, "release notes");
         e.command("/resume", false).unwrap();
         assert!(!e.state.held);
@@ -8618,7 +8753,7 @@ mod tests {
         assert!(e.state.thread_data(0).is_none());
         assert_eq!(e.state.queue.len(), 1);
         assert_eq!(e.state.queue[0].origin, Some(other));
-        assert!(e.state.held);
+        assert!(!e.state.held);
         assert_eq!(e.state.chat_id, other);
     }
     #[test]
@@ -8885,8 +9020,10 @@ impl Engine {
         crate::sync::project_sync::normalize_bindings(&mut self.state);
         if background && !self.state.automation.background { return Ok(()); }
         crate::bobbins::recover(&mut self.state);
-        let mut active: Option<JoinHandle<(String, Observation, Result<String>)>> = None;
-        let mut active_task_id = None;
+        let mut inference = tokio::task::JoinSet::new();
+        let mut active = std::collections::BTreeMap::<u64, RunningReply>::new();
+        // Resolve legacy unbound tasks once, before the user navigates elsewhere.
+        for task in &mut self.state.queue { task.origin.get_or_insert(self.state.chat_id); }
         let mut notice_chat = None;
         let mut job: Option<tokio::task::JoinHandle<crate::execution::JobDone>> = None;
         let mut connecting: Option<JoinHandle<Result<Provider>>> = None;
@@ -8925,9 +9062,10 @@ impl Engine {
         // those requests on reopen and keep explicitly scheduled holds.
         if self.state.held
             && self.state.automation.wake.is_none()
-            && let Some(reason) = self.state.queue.front().and_then(|q| q.hold_reason.clone())
+            && let Some(reason) = self.state.queue.front().filter(|q| q.retry_at.is_none() && q.hold_reason.as_deref() != Some(CHAT_PAUSED)).and_then(|q| q.hold_reason.clone())
         {
             notice = stop_failed_task(&mut self.state, &reason);
+            self.state.held = false;
         }
         let mut window_for = String::new();
         let mut current_window = None;
@@ -8969,18 +9107,17 @@ impl Engine {
                 if may_work && needs_resume {
                     next_sync = std::time::Instant::now();
                     next_inbox = tokio::time::Instant::now();
-                    if let Err(err) = self.dispatch_ready(active.is_some()) {
+                    if let Err(err) = self.dispatch_ready(false) {
                         notice_chat = None;
                         notice = format!("A tool action didn't run: {err:#}");
                     }
                 }
                 needs_resume = !may_work;
-                if !may_work && let Some(handle) = active.take() {
-                    handle.abort();
-                    let _ = handle.await;
-                    active_task_id = None;
+                if !may_work {
+                    inference.abort_all();
+                    active.clear();
                 }
-                cpu.set(active.is_some() || self.jobs.running.is_some());
+                cpu.set(!active.is_empty() || self.jobs.running.is_some());
             }
             let time = automation::now();
             if window_for != self.state.model {
@@ -9040,7 +9177,6 @@ impl Engine {
                 }
                 next_inbox = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
             }
-            let previous_task = self.state.queue.front().map(|q| q.id);
             let syncing = self.state.sync.as_ref().is_some_and(|p| p.enabled);
             if may_work && syncing && std::time::Instant::now() >= next_sync {
                 #[cfg(target_os = "android")]
@@ -9059,7 +9195,7 @@ impl Engine {
                 notice = n;
             }
             if may_work && !background {
-                crate::sync::live::notice_changes(&mut self.state, active.is_some());
+                crate::sync::live::notice_changes(&mut self.state, !active.is_empty());
             }
             // Display the saved chat immediately and coalesce sync requests while browsing chats.
             let browsing_chats = !background && tokio::time::Instant::now() < sync_after_open;
@@ -9067,7 +9203,7 @@ impl Engine {
                 && self.jobs.running.is_none()
                 && !browsing_chats
                 && let Some(why) = crate::sync::live::due(&self.state)
-                && (active.is_none() || why != crate::sync::adapter::Want::Now)
+                && (active.is_empty() || why != crate::sync::adapter::Want::Now)
             {
                 #[cfg(target_os = "android")]
                 cpu.set(true);
@@ -9089,14 +9225,11 @@ impl Engine {
                 self.default_model();
                 next_sync_devices = std::time::Instant::now();
             }
-            if previous_task != self.state.queue.front().map(|q| q.id) && active.is_some() {
-                if !keep_active_first(&mut self.state, active_task_id)
-                    && let Some(handle) = active.take()
-                {
-                    handle.abort();
-                    let _ = handle.await;
-                }
-            }
+            active.retain(|chat, reply| {
+                let queued = self.state.queue.iter().any(|q| q.id == reply.task && q.origin == Some(*chat));
+                if !queued { reply.handle.abort(); }
+                queued
+            });
             if let Some(link) = &self.jobs.browser_link {
                 while let Some(edit) = link.take_edit() {
                     match edit {
@@ -9139,7 +9272,7 @@ impl Engine {
             }
             self.state.browser_session = self.jobs.browser_link.as_ref().and_then(|link| link.paired())
                 .filter(|pair| pair.allowed_by(&crate::browser_link::Policy::from_preferences(&self.state.preferences)));
-            if let Err(error) = self.resume_browser_read(active.is_some(), &browser_clients) {
+            if let Err(error) = self.resume_browser_read(false, &browser_clients) {
                 notice_chat = Some(self.state.chat_id);
                 notice = format!("Browser access: {error:#}");
             }
@@ -9151,7 +9284,7 @@ impl Engine {
                 self.close_browser_link();
             }
             self.state.automation.recover(time);
-            if may_work && !background && active.is_none() {
+            if may_work && !background && active.is_empty() {
                 if !automation::due(&mut self.state, time) && self.jobs.running.is_none()
                     && let Some(message) = crate::bobbins::due(&mut self.state, &self.models, time)
                 {
@@ -9170,26 +9303,23 @@ impl Engine {
                 }
                 break;
             }
-            let checking_cloud = usage_fetch.is_some()
-                && self.state.queue.front().is_some_and(|q| {
-                    std::iter::once(&q.model)
-                        .chain(&q.chain)
-                        .any(|m| route(m).0 == "ollama-cloud")
-                });
-            // Tool completions and revisions can reorder the queue while inference runs.
-            // Only finish a reply against the task that issued the request.
-            if active.is_some() && active_task_id != self.state.queue.front().map(|q| q.id)
-                && let Some(handle) = active.take() {
-                handle.abort();
-                let _ = handle.await;
-            }
             #[cfg(target_os = "android")]
             let may_work = may_work && crate::android_background::activity().can_work();
-            let web_region_prompt = if may_work && active.is_none() && !background { self.web_region_prompt() } else { None };
-            let front_ready = self.state.queue.front().is_some_and(|task| {
-                task.tool_result || !self.awaiting_tool(task.origin.unwrap_or(self.state.chat_id))
-            });
-            if may_work && active.is_none() && front_ready && !self.state.held && !checking_cloud && web_region_prompt.is_none() && (!background || admitted_front) {
+            let web_region_prompt = if may_work && !background && !active.contains_key(&self.state.chat_id) {
+                self.web_region_prompt()
+            } else { None };
+            while may_work && !self.state.held && active.len() < if background { 1 } else { 4 } {
+                let next = if background {
+                    self.state.queue.front().filter(|q| admitted_front && active.is_empty() &&
+                        (q.tool_result || !self.awaiting_tool(q.origin.unwrap_or(self.state.chat_id)))).map(|q| q.id)
+                } else {
+                    self.next_reply_task(&active, usage_fetch.is_some(), time)
+                };
+                let Some(id) = next else { break };
+                keep_active_first(&mut self.state, Some(id));
+                if let Some(task) = self.state.queue.front_mut() {
+                    if task.retry_at.take().is_some() { task.hold_reason = None; }
+                }
                 if let Some(task) = self.state.queue.front() {
                     let origin = task.origin.unwrap_or(self.state.chat_id);
                     match request(&self.state, task) {
@@ -9202,12 +9332,10 @@ impl Engine {
                                 Err(block) => {
                                     notice_chat = Some(origin);
                                     if let Some(at) = block.reset {
-                                        self.state.held = true;
-                                        self.state.automation.wake = Some(Wake {
-                                            at,
-                                            task: task.id,
-                                            reason: block.reason.clone(),
-                                        });
+                                        if background {
+                                            self.state.held = true;
+                                            self.state.automation.wake = Some(Wake { at, task: task.id, reason: block.reason.clone() });
+                                        }
                                         notice = format!(
                                             "Task #{} held · {} · {}",
                                             task.id,
@@ -9217,6 +9345,7 @@ impl Engine {
                                         self.state.queue.front_mut().unwrap().hold_reason =
                                             Some(notice.clone());
                                         self.state.automation.record(&notice);
+                                        self.state.queue.front_mut().unwrap().retry_at = Some(at.max(time + 1));
                                     } else {
                                         notice = stop_failed_task(&mut self.state, &block.reason);
                                     }
@@ -9271,19 +9400,16 @@ impl Engine {
                                     if let Some(s) = &self.store {
                                         s.save(&self.state)?;
                                     }
-                                    if let Some(preview) = &self.api.1 {
-                                        let task = self.state.queue.front().unwrap();
-                                        preview.send_replace(crate::ollama::ReplyPreview {
-                                            owner: Some((origin, task.id)),
-                                            text: task.continuation.text.clone(),
-                                        });
-                                    }
-                                    let api = self.api.clone();
+                                    let task = self.state.queue.front().unwrap();
+                                    let (sender, preview) = tokio::sync::watch::channel(crate::ollama::ReplyPreview {
+                                        owner: Some((origin, id)), text: task.continuation.text.clone(),
+                                    });
+                                    let mut api = self.api.clone();
+                                    api.1 = Some(sender);
                                     let threshold = self.state.automation.reported_percent;
                                     let tuning =
                                         self.state.tuning.get(&model).cloned().unwrap_or_default();
-                                    active_task_id = self.state.queue.front().map(|q| q.id);
-                                    active = Some(tokio::spawn(async move {
+                                    let handle = inference.spawn(async move {
                                         let mut obs = Observation {
                                             tuning,
                                             ..Default::default()
@@ -9313,17 +9439,19 @@ impl Engine {
                                             );
                                         }
                                         (model, obs, result)
-                                    }));
+                                    });
+                                    active.insert(origin, RunningReply { task: id, preview, handle });
                                 }
                             }
                         }
                     }
                 }
+                if background { break; }
             }
             // A rapid series of opens only changes local navigation and unread state.
             // Send the view immediately and coalesce those session writes.
             if let Some(store) = &self.store
-                && (!browsing_chats || active.is_some() || job.is_some())
+                && (!browsing_chats || !active.is_empty() || job.is_some())
             {
                 store.save(&self.state)?;
             }
@@ -9362,12 +9490,11 @@ impl Engine {
                     state: self.state.clone(),
                     sync_devices: sync_devices.clone(),
                     models: self.models.clone(),
-                    busy: active.is_some(),
-                    reply: self.state.queue.front().filter(|_| active.is_some())
-                        .map(|task| (task.origin.unwrap_or(self.state.chat_id), task.id)),
-                    can_steer: self.inference_in_chat(self.state.chat_id, active.is_some())
-                        || self.awaiting_tool(self.state.chat_id),
-                    stop: self.stop_target(active.is_some()),
+                    busy: !active.is_empty(),
+                    replies: active.iter().map(|(chat, reply)| (*chat, (reply.task, reply.preview.clone()))).collect(),
+                    can_steer: active.contains_key(&self.state.chat_id) || self.awaiting_tool(self.state.chat_id),
+                    stop: active.get(&self.state.chat_id).map(|r| StopTarget::Reply { chat: self.state.chat_id, task: r.task })
+                        .or_else(|| self.stop_target(false)),
                     notice: notice.clone(),
                     notice_chat,
                     connecting: connecting.is_some(),
@@ -9400,7 +9527,7 @@ impl Engine {
                 job = self.jobs.started.take();
             }
             #[cfg(target_os = "android")]
-            cpu.set(active.is_some() || job.is_some());
+            cpu.set(!active.is_empty() || job.is_some());
             tokio::select! {
                 biased;
                 _ = async {
@@ -9423,10 +9550,7 @@ impl Engine {
                             format!("Background work stopped unexpectedly: {e}")
                         }
                     };
-                    if active.is_some() {
-                        keep_active_first(&mut self.state, active_task_id);
-                    }
-                    if let Err(err) = self.dispatch_ready(active.is_some()) {
+                    if let Err(err) = self.dispatch_ready(false) {
                         notice = format!("A tool action didn't run: {err:#}");
                     }
                 }
@@ -9445,7 +9569,7 @@ impl Engine {
                 }
                 _=tokio::time::sleep_until(next_sync.into()),if may_work && syncing=>{}
                 _=tokio::time::sleep_until(sync_after_open),if browsing_chats=>{}
-                _=tokio::time::sleep(automation::next_tick(&self.state,time)),if may_work && active.is_none() && !background=>{}
+                _=tokio::time::sleep(automation::next_tick(&self.state,time)),if may_work && active.is_empty() && !background=>{}
                 line = input.recv() => {
                     let Some(input) = line else {break};
                     let (tag, line) = split(&input);
@@ -9467,7 +9591,7 @@ impl Engine {
                         break;
                     }
                     if submission.is_none() && split(line).0 == "/view-thread" {
-                        let _ = self.command(line, active.is_some());
+                        let _ = self.command(line, !active.is_empty());
                         continue;
                     }
                     notice_chat = None;
@@ -9527,10 +9651,26 @@ impl Engine {
                                 p.sign_out(&self.api.0).await.context("Sign-out failed. The connection is retained for retry")?;
                             }
                         }
-                        let previous_task=self.state.queue.front().map(|q|q.id);
+                        let chat = self.state.chat_id;
+                        let current = active.get(&chat).map(|r| r.task);
+                        if let Some(id) = current { keep_active_first(&mut self.state, Some(id)); }
+                        if cmd == "/queue" {
+                            let (action, arg) = split(args);
+                            if action == "stop" {
+                                let id: u64 = arg.parse()?;
+                                let owner = active.iter().find(|(_, r)| r.task == id).map(|(chat, _)| *chat)
+                                    .context("This task has already stopped")?;
+                                self.cancel_reply(owner, id)?;
+                                if let Some(reply) = active.remove(&owner) { reply.handle.abort(); }
+                                return Ok(format!("Stopped task #{id}"));
+                            }
+                            if matches!(action, "remove" | "steer") && let Ok(id) = arg.parse::<u64>() {
+                                ensure!(!active.values().any(|r| r.task == id), "This task is running. Use Stop or steer its chat.");
+                            }
+                        }
                         let steer_active = cmd.eq_ignore_ascii_case("/steer")
-                            && self.inference_in_chat(self.state.chat_id, active.is_some());
-                        let message = self.command(line,active.is_some())?;
+                            && current.is_some();
+                        let message = self.command(line,current.is_some())?;
                         if cmd.eq_ignore_ascii_case("/open") {
                             sync_after_open = tokio::time::Instant::now() + std::time::Duration::from_millis(350);
                         } else {
@@ -9545,11 +9685,12 @@ impl Engine {
                         if cmd == "/ollama-key" {
                             self.refresh_ollama().await?;
                         }
-                        if previous_task!=self.state.queue.front().map(|q|q.id) || (cmd.eq_ignore_ascii_case("/plan-steps") && message == "Plan updated" && self.state.queue.front().is_some_and(|q| q.origin.unwrap_or(self.state.chat_id) == self.state.chat_id))
-                            || matches!(cmd.to_ascii_lowercase().as_str(),"/cancel"|"/defer")
-                            || steer_active
-                            || (cmd == "/queue" && split(args).0 == "steer") {
-                            if let Some(handle)=active.take() {handle.abort(); let _ = handle.await;}
+                        let changed_plan = matches!(cmd.to_ascii_lowercase().as_str(), "/plan-steps" | "/plan" | "/goal")
+                            && self.state.queue.front().map(|q| q.id) != current;
+                        if current.is_some() && (changed_plan || (cmd == "/plan-steps" && message == "Plan updated") ||
+                            matches!(cmd, "/cancel" | "/defer") || steer_active || (cmd == "/queue" && split(args).0 == "steer")
+                            || !self.state.queue.iter().any(|q| Some(q.id) == current)) {
+                            if let Some(reply) = active.remove(&chat) { reply.handle.abort(); }
                         }
                         Ok(message)
                     }.await;
@@ -9575,9 +9716,14 @@ impl Engine {
                         Err(e)=>notice=format!("Connection failed: {e:#}")
                     }
                 }
-                result = async {active.as_mut().unwrap().await}, if active.is_some() => {
-                    active = None;
-                    notice_chat = self.state.queue.front().map(|task| task.origin.unwrap_or(self.state.chat_id));
+                Some(done) = inference.join_next_with_id(), if !inference.is_empty() => {
+                    let worker = match &done { Ok((id, _)) => *id, Err(error) => error.id() };
+                    let Some((&chat, reply)) = active.iter().find(|(_, r)| r.handle.id() == worker) else { continue };
+                    let task = reply.task;
+                    active.remove(&chat);
+                    if !keep_active_first(&mut self.state, Some(task)) { continue; }
+                    let result = done.map(|(_, reply)| reply);
+                    notice_chat = Some(chat);
                     #[cfg(any(windows, target_os = "android"))]
                     let reply = self.state.queue.front().and_then(|task| {
                         let chat = task.origin.unwrap_or(self.state.chat_id);
@@ -9644,9 +9790,7 @@ impl Engine {
                 }
             }
         }
-        if let Some(handle) = active {
-            handle.abort();
-        }
+        inference.shutdown().await;
         self.jobs.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.close_browser_link();
         if let Some(handle) = connecting {

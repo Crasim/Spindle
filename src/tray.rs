@@ -406,11 +406,13 @@ pub fn status_of(v: &crate::engine::View) -> Status {
             lines.push("Sync is paused".into());
         }
     }
-    if let Some((thread, history)) = v.state.queue.front().and_then(|task| {
-        v.state.thread_data(task.origin.unwrap_or(v.state.chat_id))
-    }) {
+    let mut listed = std::collections::BTreeSet::new();
+    for task in &v.state.queue {
+        let chat = task.origin.unwrap_or(v.state.chat_id);
+        if !listed.insert(chat) { continue; }
+        let Some((thread, history)) = v.state.thread_data(chat) else { continue };
         let label: String = thread.label(history).chars().take(40).collect();
-        let status = if v.state.held { "On hold" } else if v.busy { "Working" } else { "Queued" };
+        let status = if v.working_in(chat) { "Working" } else if v.state.held || task.hold_reason.is_some() { "On hold" } else { "Queued" };
         lines.push(format!("{status}: {label}"));
     }
     let waiting = crate::attention::waiting(v).len();

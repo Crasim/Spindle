@@ -98,6 +98,8 @@ pub struct Task {
     pub continuation: crate::generation::Continuation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     #[serde(default)]
     pub chain: Vec<String>,
     /// Only skip these once-disconnected models for this queued request.

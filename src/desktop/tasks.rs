@@ -240,7 +240,7 @@ impl Desktop {
                 Err(e) => self.notice = format!("Error: {e}"),
             };
         }
-        if !self.view.state.queue.is_empty()
+        if self.view.state.queue.iter().any(|q| q.origin.unwrap_or(self.view.state.chat_id) == self.view.state.chat_id)
             && ui.button("Defer current task until this time").clicked()
         {
             self.send(format!("/defer {}", self.tasks.when));

@@ -530,6 +530,7 @@ fn queue(
         images: vec![],
         continuation: Default::default(),
         hold_reason: None,
+        retry_at: None,
         chain: vec![],
         disconnected: vec![],
         origin: Some(chat),

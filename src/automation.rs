@@ -236,6 +236,18 @@ pub fn due(state: &mut State, t: i64) -> bool {
             return true;
         }
     }
+    // A timed task can also be resumed by the scheduled process after Spindle exits.
+    // Preserve FIFO within its chat even if another chat occupies the queue head.
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(index) = state.queue.iter().position(|q| {
+        seen.insert(q.origin.unwrap_or(state.chat_id)) && q.retry_at.is_some_and(|at| at <= t)
+            && q.hold_reason.as_deref() != Some(crate::engine::CHAT_PAUSED)
+    }) {
+        let task = state.queue.remove(index).expect("queued task");
+        state.queue.push_front(task);
+        state.held = false;
+        return true;
+    }
     if !state.queue.is_empty() || state.held {
         return false;
     }
@@ -262,6 +274,7 @@ pub fn due(state: &mut State, t: i64) -> bool {
         images: vec![],
         continuation: Default::default(),
         hold_reason: None,
+        retry_at: None,
         id: state.serial,
         text: s.prompt.clone(),
         model: s.model.clone(),
@@ -293,6 +306,7 @@ pub fn next_tick(state: &State, t: i64) -> std::time::Duration {
         .wake
         .iter()
         .map(|w| w.at)
+        .chain(state.queue.iter().filter_map(|q| q.retry_at).filter(|at| *at > t))
         .chain(
             state
                 .automation
@@ -418,14 +432,10 @@ impl crate::engine::Engine {
             ("/defer", _) => {
                 let at = parse_local(args)?;
                 ensure!(at > time, "Choose a future time");
-                let task = self.state.queue.front().context("No outstanding task")?.id;
-                self.state.held = true;
-                self.state.automation.wake = Some(Wake {
-                    task,
-                    at,
-                    reason: "Scheduled by you".into(),
-                });
-                Ok(format!("Held task #{task} until {}", local_time(at)))
+                let task = self.state.queue.iter_mut().find(|q| q.origin.unwrap_or(self.state.chat_id) == self.state.chat_id).context("No outstanding task in this chat")?;
+                task.retry_at = Some(at);
+                task.hold_reason = Some(format!("Scheduled for {}", local_time(at)));
+                Ok(format!("Held task #{} until {}", task.id, local_time(at)))
             }
             ("/fallback", "") => Ok(format!(
                 "Fallback order: {}",

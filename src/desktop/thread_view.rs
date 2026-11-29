@@ -343,7 +343,7 @@ fn export_transcript(
     id: u64,
     preview: &tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let partial = view.preview_for(id, &preview.borrow()).to_owned();
+    let partial = view.preview_for(id, &view.preview_stream(id, preview).borrow()).to_owned();
     let bytes = crate::conversation_export::archive(&view.state, id, (!partial.is_empty()).then_some((id, partial.as_str())))?;
     let name = format!("Spindle-chat-{id}-{}.json", chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f"));
     #[cfg(target_os = "android")]

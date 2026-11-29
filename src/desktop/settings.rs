@@ -491,6 +491,7 @@ pub(super) struct ConnectorSetup {
     pub(super) github_error: Option<anyhow::Error>,
     // After opening publisher setup, refresh discovery once the user returns.
     github_setup_was_unfocused: Option<bool>,
+    github_app_editor: Option<crate::connectors::GitHubRegistration>,
     permissions: crate::connectors::Permissions,
     saved_permissions: crate::connectors::Permissions,
 }
@@ -1944,7 +1945,7 @@ impl Desktop {
                         ui.label(reason);
                     } else {
                         ui.label("Continue in your regular browser. Spindle will request access to that tab.");
-                        let ready = !self.view.busy && self.view.job.is_none();
+                        let ready = self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none();
                         if ui.add_enabled(ready, egui::Button::new("Use regular browser")).clicked() {
                             self.send(format!("/browser-link fallback {id}"));
                         }
@@ -2356,6 +2357,11 @@ impl Desktop {
                             .and_then(|error| error.downcast_ref::<crate::connectors::GitHubSetup>()) == Some(&crate::connectors::GitHubSetup::DeviceFlow)) {
                         form.registration_button(ui, service);
                     }
+                    if service == Service::GitHub && form.job.is_none() && form.github_app_editor.is_none()
+                        && ui.button("Use app").on_hover_text("Use your own private or public GitHub App").clicked() {
+                        form.github_app_editor = Some(crate::connectors::local_github_app().unwrap_or_else(||
+                            crate::connectors::GitHubRegistration { client_id: String::new(), slug: "spindle-connector".into() }));
+                    }
                     if blocker.is_none() && ui.add_enabled(form.job.is_none(), egui::Button::new("Sign in")).clicked() {
                         if service == Service::GitHub { form.github_error = None; }
                         form.permissions = Default::default();
@@ -2372,6 +2378,30 @@ impl Desktop {
                     }
                 }
             });
+            if service == Service::GitHub && !connected && !pending && let Some(app) = &mut form.github_app_editor {
+                ui.label("Use your GitHub App on this device");
+                ui.weak("Copy the Client ID from the app’s General settings. Enable Device Flow and save changes on GitHub.");
+                ui.hyperlink_to("Open my GitHub Apps", "https://github.com/settings/apps");
+                ui.label("Client ID");
+                self.android_ime.field(ui, "github-app-client-id", &mut app.client_id, Default::default(), |edit| edit);
+                ui.label("App name from github.com/apps/");
+                self.android_ime.field(ui, "github-app-slug", &mut app.slug, Default::default(), |edit| edit);
+                let mut close = false;
+                ui.horizontal_wrapped(|ui| {
+                    let save = ui.button("Save").clicked();
+                    let reset = crate::connectors::local_github_app().is_some() && ui.button("Use default").clicked();
+                    if save || reset {
+                        app.client_id = app.client_id.trim().to_owned();
+                        app.slug = app.slug.trim().to_lowercase();
+                        match crate::connectors::set_local_github_app(save.then(|| app.clone())) {
+                            Ok(()) => { close = true; form.github_error = None; form.status = None; }
+                            Err(error) => form.status = Some((service, error.to_string())),
+                        }
+                    }
+                    close |= ui.button("Cancel").clicked();
+                });
+                if close { form.github_app_editor = None; }
+            }
             if let Some(job) = form.job.as_ref().filter(|job| job.service == service)
                 && let Some(code) = &job.code {
                 ui.horizontal_wrapped(|ui| {
