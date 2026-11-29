@@ -139,16 +139,80 @@ pub(super) fn rows(
     name: &str,
     file: &File<'_>,
     selected: &mut Option<String>,
-    counts: impl FnOnce(&mut egui::Ui),
+    counts: Option<[egui::RichText; 2]>,
 ) -> Option<Click> {
     use reader::FileAction::*;
     let (label, primary) = file.primary(name);
     let html = crate::html_preview::is_html(Path::new(name));
     let readable = crate::documents::readable(name);
     let editable = crate::editing::editable(Path::new(name));
+    let text_width = |text: egui::WidgetText, style| {
+        text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style).size().x
+    };
+    let gap = ui.spacing().item_spacing.x;
+    let button_width = |label: &str| {
+        text_width(label.into(), egui::TextStyle::Button) + 2. * ui.spacing().button_padding.x
+    };
+    let width = ui.available_width();
+    let action_width = button_width(label) + button_width("More") + gap;
+    let counts_width = counts.as_ref().map_or(0., |counts| {
+        counts.iter().map(|count| text_width(count.clone().into(), egui::TextStyle::Body) + gap).sum()
+    });
+    let details_width = counts_width + ui.spacing().interact_size.x;
+    let stacked = width < action_width + gap + details_width;
+    let counts_below = width < details_width;
+    let compact = width < action_width;
+    let primary_text = match (compact, primary) {
+        (true, Download) => "↓",
+        (true, _) => "↗",
+        (false, _) => label,
+    };
+    let more_text = if compact { "…" } else { "More" };
+    let split_actions = compact && width < button_width(primary_text) + button_width(more_text) + gap;
+
+    let left = egui::Layout::left_to_right(egui::Align::Center);
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    let line_height = ui.spacing().interact_size.y;
+    let line_size = egui::vec2(width, line_height);
+    let show_counts = |ui: &mut egui::Ui| {
+        for count in counts.iter().flatten() {
+            ui.label(count.clone());
+        }
+    };
+    let details = |ui: &mut egui::Ui| {
+        let reserved = if counts_below { 0. } else { counts_width };
+        let name_width = (ui.available_width() - reserved).max(0.);
+        ui.allocate_ui_with_layout(egui::vec2(name_width, line_height), left, |ui| {
+            ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+        });
+        if !counts_below {
+            show_counts(ui);
+        }
+    };
+    if stacked {
+        ui.allocate_ui_with_layout(line_size, left, details);
+        if counts_below {
+            ui.horizontal_wrapped(show_counts);
+        }
+    }
+    let action_button = |text: &str| {
+        egui::Button::new(text.to_owned()).wrap_mode(egui::TextWrapMode::Extend)
+    };
     let mut chosen = None;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.menu_button("More", |ui| {
+    let show_primary = |ui: &mut egui::Ui, chosen: &mut Option<_>| {
+        let button = ui.add(action_button(primary_text));
+        if compact {
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+        }
+        if button.on_hover_text(format!("{label} {name}")).clicked() {
+            *chosen = Some(primary);
+        }
+    };
+    if split_actions {
+        ui.allocate_ui_with_layout(line_size, right, |ui| show_primary(ui, &mut chosen));
+    }
+    ui.allocate_ui_with_layout(line_size, right, |ui| {
+        let more = egui::menu::menu_custom_button(ui, action_button(more_text), |ui| {
             if !file.edits.is_empty() && ui.button("View changes").clicked() {
                 *selected = Some(name.to_owned());
                 ui.close_menu();
@@ -167,26 +231,17 @@ pub(super) fn rows(
                     ui.close_menu();
                 }
             }
-        })
-        .response
-        .on_hover_text(format!("More actions for {name}"));
-        if ui
-            .button(label)
-            .on_hover_text(format!("{label} {name}"))
-            .clicked()
-        {
-            chosen = Some(primary);
+        }).response;
+        if compact {
+            more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "More"));
         }
-        ui.horizontal(counts);
-        let remaining = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(remaining, ui.spacing().interact_size.y),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add(egui::Label::new(name).truncate())
-                    .on_hover_text(name);
-            },
-        );
+        more.on_hover_text(format!("More actions for {name}"));
+        if !split_actions {
+            show_primary(ui, &mut chosen);
+        }
+        if !stacked {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), line_height), left, details);
+        }
     });
     chosen.map(|action| file.click(name, action))
 }

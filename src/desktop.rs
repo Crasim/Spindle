@@ -4350,6 +4350,74 @@ mod transcript_tests {
     }
 
     #[test]
+    fn file_summary_actions_fit_the_visible_pane_at_different_scales() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Rect, ViewportId};
+        let name = "generated/a-long-project-directory/a-long-name-for-the-preview.html";
+        let mut turn = crate::state::Turn::default();
+        turn.edits.push(crate::edit_summary::Edit::between(name, b"old\n", b"new\n"));
+        let mut files = reply_files::Summary::default();
+        files.add_turn(1, &turn);
+        for (right, scale, primary_label, more_label) in [
+            (440., 1., "Preview", "More"),
+            (190., 1.5, "Preview", "More"),
+            (157., 1.5, "↗", "…"),
+            (87., 2., "↗", "…"),
+        ] {
+            let ctx = egui::Context::default();
+            apply_style(&ctx, false, 18);
+            let padding = ctx.style().spacing.button_padding;
+            let draw = |events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(500., 500.))),
+                    events,
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut clicked = None;
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_min_width(640.);
+                        let mut clip = ui.clip_rect();
+                        clip.max.x = right;
+                        ui.set_clip_rect(clip);
+                        clicked = notes::file_summary(ui, &files, true).0;
+                    });
+                });
+                (output, clicked)
+            };
+            draw(vec![]);
+            let (output, _) = draw(vec![]);
+            let control = |label: &str| {
+                output.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let text_rect = text.galley.rect.translate(text.pos.to_vec2());
+                        let button = text_rect.expand2(padding);
+                        assert!(item.clip_rect.contains_rect(button),
+                            "{label} is clipped at {right}: {button:?}");
+                        Some(text_rect.center())
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("Missing {label} at {right}"))
+            };
+            let more = control(more_label);
+            let preview = control(primary_label);
+            let press = |pos, pressed| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ];
+            draw(press(preview, true));
+            let (_, clicked) = draw(press(preview, false));
+            let clicked = clicked.expect("Preview must be clickable");
+            assert_eq!(clicked.name, name);
+            assert!(clicked.action == reader::FileAction::Open);
+            draw(press(more, true));
+            draw(press(more, false));
+            assert!(visible_text(&draw(vec![]).0, "Download…").is_some(),
+                "More must open its menu at {right}");
+        }
+    }
+
+    #[test]
     fn composer_controls_open_above_the_toolbar_and_keep_the_chat_visible() {
         use egui::{Event, Pos2, PointerButton, Modifiers, Key};
         let dir = tempfile::tempdir().unwrap();

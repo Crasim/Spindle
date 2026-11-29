@@ -624,13 +624,13 @@ fn legacy_applied_note(ui: &mut egui::Ui, applied: &crate::state::Applied, can_u
     undo
 }
 
-fn edit_counts(ui: &mut egui::Ui, edits: &[&crate::edit_summary::Edit]) {
-    let mut counts = edits.iter().filter_map(|edit| edit.lines).peekable();
-    if counts.peek().is_some() {
-        let (added, removed) = counts.fold((0, 0), |(a, r), (da, dr)| (a + da, r + dr));
-        ui.label(Text::new(format!("+{added}")).color(Color::from_rgb(110, 185, 125)));
-        ui.label(Text::new(format!("−{removed}")).color(Color::from_rgb(225, 112, 112)));
-    }
+fn edit_counts(edits: &[&crate::edit_summary::Edit]) -> Option<[Text; 2]> {
+    let (added, removed) = edits.iter().filter_map(|edit| edit.lines)
+        .reduce(|(a, r), (da, dr)| (a + da, r + dr))?;
+    Some([
+        Text::new(format!("+{added}")).color(Color::from_rgb(110, 185, 125)),
+        Text::new(format!("−{removed}")).color(Color::from_rgb(225, 112, 112)),
+    ])
 }
 
 pub(super) fn file_summary(
@@ -652,8 +652,13 @@ pub(super) fn file_summary(
         data.get_temp::<usize>(id.with("undo")),
     ));
     let mut click = None;
-    egui::Frame::new().fill(raised()).corner_radius(10).inner_margin(12).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    // A wider sibling can grow the scroll area's layout past the edge of the chat pane.
+    let mut bounds = ui.available_rect_before_wrap();
+    bounds.max.x = bounds.right().min(ui.clip_rect().right()).max(bounds.left());
+    let mut card = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+    egui::Frame::new().fill(raised()).corner_radius(10).inner_margin(12).show(&mut card, |ui| {
+        let width = ui.available_width();
+        ui.set_width(width);
         ui.horizontal_wrapped(|ui| {
             if edits.is_empty() {
                 symbol(ui, Icon::Reader, accent());
@@ -663,7 +668,9 @@ pub(super) fn file_summary(
             symbol(ui, Icon::Rename, accent());
             let count = files.values().filter(|file| !file.edits.is_empty()).count();
             ui.strong(format!("Edited {count} file{}", if count == 1 { "" } else { "s" }));
-            edit_counts(ui, &edits);
+            for count in edit_counts(&edits).into_iter().flatten() {
+                ui.label(count);
+            }
             for &(index, applied) in &summary.applied {
                 if !applied.edits.is_empty() && applied.undone.is_none() && !applied.keep.as_os_str().is_empty()
                     && ui.push_id(index, |ui| ui.add_enabled_ui(can_undo, |ui| small_control(ui, Icon::Undo, "Undo edits", false)).inner
@@ -684,8 +691,10 @@ pub(super) fn file_summary(
         });
         ui.separator();
         for (name, file) in files.iter().take(if show_all { files.len() } else { 3 }) {
-            if let Some(action) = ui.push_id(name, |ui| {
-                super::reply_files::rows(ui, name, file, &mut selected, |ui| edit_counts(ui, &file.edits))
+            let mut row = ui.available_rect_before_wrap();
+            row.max.x = row.left() + width;
+            if let Some(action) = ui.scope_builder(egui::UiBuilder::new().id_salt(name).max_rect(row), |ui| {
+                super::reply_files::rows(ui, name, file, &mut selected, edit_counts(&file.edits))
             }).inner {
                 click = Some(action);
             }
@@ -732,6 +741,7 @@ pub(super) fn file_summary(
             });
         }
     });
+    ui.advance_cursor_after_rect(card.min_rect());
     ui.data_mut(|data| {
         data.insert_temp(id.with("all"), show_all);
         if let Some(name) = selected { data.insert_temp(id.with("selected"), name); }
