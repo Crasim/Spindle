@@ -79,6 +79,8 @@ pub struct Observation {
     pub rate: Option<f64>,
     pub window: Option<u64>,
     pub headers: Vec<String>,
+    /// Usage windows the provider reported with this response.
+    pub windows: Vec<crate::usage::Window>,
     pub limit: Option<Limit>,
     pub rejected: bool,
     pub input: u64,
@@ -89,6 +91,7 @@ pub struct Observation {
 impl Observation {
     pub fn http(&mut self, response: &reqwest::Response, threshold: u32) {
         self.headers = crate::usage::header_stats(response.headers());
+        self.windows = crate::usage::header_windows(response.headers(), now());
         self.rejected = response.status().as_u16() == 429;
         self.limit = provider_limit(
             response.headers(),
@@ -109,6 +112,10 @@ pub struct Wake {
 pub struct Automation {
     pub cloud_usage: crate::usage::CloudUsage,
     pub provider_stats: BTreeMap<String, (i64, Vec<String>)>,
+    /// Usage windows each provider last reported in a response, with when.
+    pub provider_windows: BTreeMap<String, (i64, Vec<crate::usage::Window>)>,
+    /// Each request Spindle sent to a provider: time, input and output tokens (8 days).
+    pub activity: BTreeMap<String, Vec<(i64, u64, u64)>>,
     pub meters: BTreeMap<String, Meter>,
     pub schedules: Vec<Schedule>,
     pub chain: Vec<String>,
@@ -125,6 +132,8 @@ impl Default for Automation {
         Self {
             cloud_usage: Default::default(),
             provider_stats: Default::default(),
+            provider_windows: Default::default(),
+            activity: Default::default(),
             meters: BTreeMap::new(),
             schedules: vec![],
             chain: vec![],
@@ -548,7 +557,7 @@ fn duration_seconds(value: &str) -> Option<i64> {
     }
     Some((total.ceil() as i64).clamp(1, 31_536_000))
 }
-fn reset_time(v: &str, t: i64) -> Option<i64> {
+pub(crate) fn reset_time(v: &str, t: i64) -> Option<i64> {
     DateTime::parse_from_rfc3339(v)
         .or_else(|_| DateTime::parse_from_rfc2822(v))
         .map(|d| d.timestamp().max(t + 1))

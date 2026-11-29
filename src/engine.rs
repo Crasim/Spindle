@@ -10147,7 +10147,9 @@ impl Engine {
                     let outcome=result.context("Inference task stopped").and_then(|(model,obs,answer)|{
                         let meter=self.state.automation.meters.entry(model.clone()).or_default();
                         if !obs.headers.is_empty(){self.state.automation.provider_stats.insert(route(&model).0.into(),(automation::now(),obs.headers.clone()));}
+                        if !obs.windows.is_empty(){self.state.automation.provider_windows.insert(route(&model).0.into(),(automation::now(),obs.windows.clone()));}
                         meter.input+=obs.input;meter.output+=obs.output;
+                        crate::meter::note_activity(&mut self.state, route(&model).0, automation::now(), obs.input, obs.output);
                         {
                             let (scope, tag) = route(&model);
                             let price = self.state.tuning.get(&model)

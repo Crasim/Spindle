@@ -172,9 +172,98 @@ pub fn header_stats(headers: &reqwest::header::HeaderMap) -> Vec<String> {
     result
 }
 
+/// A friendly name for a quota window given in minutes.
+fn window_name(minutes: Option<i64>, fallback: &str) -> String {
+    match minutes {
+        Some(300) => "5-hour".into(),
+        Some(10_080) => "Weekly".into(),
+        Some(m) if m > 0 && m % 1440 == 0 => format!("{}-day", m / 1440),
+        Some(m) if m > 0 && m % 60 == 0 => format!("{}-hour", m / 60),
+        Some(m) if m > 0 => format!("{m}-minute"),
+        _ => fallback.into(),
+    }
+}
+
+/// Usage windows a provider reports in its response headers: ChatGPT plan windows
+/// (`x-codex-*`), OpenAI API limits (`x-ratelimit-*`) and Claude API limits
+/// (`anthropic-ratelimit-*`). `used` is a percentage.
+pub fn header_windows(headers: &reqwest::header::HeaderMap, now: i64) -> Vec<Window> {
+    let val = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim);
+    let mut out = vec![];
+    for (window, fallback) in [("primary", "Plan (short)"), ("secondary", "Plan (long)")] {
+        let Some(used) = val(&format!("x-codex-{window}-used-percent"))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+        else {
+            continue;
+        };
+        let minutes = val(&format!("x-codex-{window}-window-minutes")).and_then(|v| v.parse().ok());
+        let reset = val(&format!("x-codex-{window}-reset-at"))
+            .and_then(|v| v.parse::<i64>().ok().or_else(|| crate::automation::reset_time(v, now)))
+            .or_else(|| {
+                val(&format!("x-codex-{window}-reset-after-seconds"))
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .map(|n| now + n)
+            });
+        out.push(Window { name: window_name(minutes, fallback), used: used.clamp(0., 100.), reset });
+    }
+    for (prefix, units) in [
+        ("x-ratelimit", &["requests", "tokens"][..]),
+        ("anthropic-ratelimit", &["requests", "tokens", "input-tokens", "output-tokens"][..]),
+    ] {
+        for unit in units {
+            let name = |field: &str| {
+                if prefix == "x-ratelimit" {
+                    format!("{prefix}-{field}-{unit}")
+                } else {
+                    format!("{prefix}-{unit}-{field}")
+                }
+            };
+            let number = |field: &str| val(&name(field)).and_then(|v| v.parse::<f64>().ok());
+            if let (Some(cap), Some(left)) = (number("limit").filter(|c| *c > 0.), number("remaining")) {
+                let mut label = unit.replace('-', " ");
+                label[..1].make_ascii_uppercase();
+                out.push(Window {
+                    name: label,
+                    used: (100. * (cap - left) / cap).clamp(0., 100.),
+                    reset: val(&name("reset")).and_then(|v| crate::automation::reset_time(v, now)),
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_and_api_limits_are_read_from_response_headers() {
+        let mut h = reqwest::header::HeaderMap::new();
+        for (k, v) in [
+            ("x-codex-primary-used-percent", "42.5"),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-reset-after-seconds", "600"),
+            ("x-codex-secondary-used-percent", "10"),
+            ("x-codex-secondary-window-minutes", "10080"),
+            ("anthropic-ratelimit-tokens-limit", "1000"),
+            ("anthropic-ratelimit-tokens-remaining", "250"),
+            ("anthropic-ratelimit-tokens-reset", "2030-01-01T00:00:00Z"),
+            ("x-ratelimit-limit-requests", "500"),
+            ("x-ratelimit-remaining-requests", "499"),
+            ("x-ratelimit-reset-requests", "6m0s"),
+        ] {
+            h.insert(k, v.parse().unwrap());
+        }
+        let w = header_windows(&h, 1_000);
+        let find = |n: &str| w.iter().find(|w| w.name == n).unwrap();
+        assert_eq!((find("5-hour").used, find("5-hour").reset), (42.5, Some(1_600)));
+        assert_eq!(find("Weekly").used, 10.);
+        assert_eq!(find("Tokens").used, 75.);
+        assert_eq!(find("Tokens").reset, Some(1_893_456_000));
+        assert_eq!(find("Requests").reset, Some(1_360));
+    }
     #[test]
     fn reported_windows_hold_cloud_until_the_latest_reset() {
         let mut stats = CloudUsage::default();

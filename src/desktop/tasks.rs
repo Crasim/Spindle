@@ -326,6 +326,88 @@ impl Desktop {
             "Changes apply to new tasks and schedules. Council and swarm members keep their assigned models.",
         );
     }
+    /// Usage for each hosted provider: the windows it reports in its responses, what Spindle
+    /// sent through it, and where to see the account's own figures.
+    fn provider_usage(&mut self, ui: &mut egui::Ui, auto: &crate::automation::Automation) {
+        use crate::providers::Protocol;
+        let now = crate::automation::now();
+        let providers: Vec<_> = self
+            .view
+            .state
+            .providers
+            .iter()
+            .filter(|p| {
+                matches!(p.protocol, Protocol::ChatGpt | Protocol::ClaudeConsole | Protocol::Messages | Protocol::Responses)
+                    || auto.provider_windows.contains_key(&p.id)
+                    || auto.activity.contains_key(&p.id)
+            })
+            .filter(|p| p.protocol != Protocol::Ollama)
+            .map(|p| (p.id.clone(), p.protocol))
+            .collect();
+        for (id, protocol) in providers {
+            ui.add_space(10.);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(self.provider_name(&id));
+                ui.weak(protocol.label());
+            });
+            match auto.provider_windows.get(&id) {
+                Some((at, windows)) => {
+                    ui.weak(format!("Reported by the provider with its last response · {}", local_time(*at)));
+                    for w in windows {
+                        let stale = w.reset.is_some_and(|r| r <= now);
+                        ui.label(format!(
+                            "{} · {:.0}% used{}",
+                            w.name,
+                            w.used,
+                            if stale { " (has reset since)" } else { "" }
+                        ));
+                        ui.add(
+                            egui::ProgressBar::new(if stale { 0. } else { (w.used / 100.) as f32 })
+                                .desired_width(230.),
+                        );
+                        if let Some(reset) = w.reset.filter(|_| !stale) {
+                            ui.weak(format!("Resets {}", local_time(reset)));
+                        }
+                    }
+                }
+                None => {
+                    ui.weak(match protocol {
+                        Protocol::ChatGpt => "OpenAI doesn't give apps a way to read ChatGPT plan usage yet. If a response reports it, it shows here.",
+                        _ => "Rate limits show here after the next response.",
+                    });
+                }
+            }
+            for (label, since) in [("Last 5 hours", now - 5 * 3600), ("Last 7 days", now - 7 * 86_400)] {
+                let (n, input, output) = crate::meter::activity(&self.view.state, &id, since);
+                ui.label(format!(
+                    "{label} through Spindle · {n} request{} · {input} input / {output} output tokens",
+                    if n == 1 { "" } else { "s" }
+                ));
+            }
+            if self.view.state.providers.iter().any(|p| p.id == id && p.metered()) {
+                let spend = crate::meter::spend(&self.view.state, &id, now);
+                ui.label(format!(
+                    "{} · ${:.2} of ${:.2} budget",
+                    spend.budget.period.this(),
+                    spend.spent,
+                    spend.budget.dollars
+                ));
+            }
+            match protocol {
+                Protocol::ChatGpt => {
+                    ui.hyperlink_to("ChatGPT plan usage", "https://chatgpt.com/settings/usage");
+                }
+                Protocol::ClaudeConsole | Protocol::Messages => {
+                    ui.hyperlink_to("Claude Console usage", "https://platform.claude.com/usage");
+                }
+                Protocol::Responses => {
+                    ui.hyperlink_to("OpenAI API usage", "https://platform.openai.com/usage");
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn usage_controls(&mut self, ui: &mut egui::Ui, models: &[(String, String)]) {
         let auto = self.view.state.automation.clone();
         ui.horizontal(|ui| {
@@ -369,13 +451,7 @@ impl Desktop {
         if cloud.checked == 0 && cloud.warnings.is_empty() {
             ui.weak("Fetching account totals…");
         }
-        for (scope, (at, values)) in &auto.provider_stats {
-            ui.strong(self.provider_name(scope));
-            ui.weak(format!("Last response · {}", local_time(*at)));
-            for value in values {
-                ui.label(value);
-            }
-        }
+        self.provider_usage(ui, &auto);
         ui.separator();
         ui.heading("Provider limits");
         ui.horizontal_wrapped(|ui| {
@@ -393,10 +469,6 @@ impl Desktop {
             }
             ui.label("of its reported quota");
         });
-        ui.hyperlink_to(
-            "ChatGPT account usage",
-            "https://chatgpt.com/settings/usage",
-        );
         for (p, l) in &auto.limits {
             tile(ui, |ui| {
                 ui.strong(self.provider_name(p));

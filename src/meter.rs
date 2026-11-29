@@ -146,6 +146,22 @@ pub fn record(state: &mut State, provider: &str, now: i64, dollars: f64) {
     entries.push((now, dollars));
 }
 
+/// Count a request sent to a provider.
+pub fn note_activity(state: &mut State, provider: &str, now: i64, input: u64, output: u64) {
+    let log = state.automation.activity.entry(provider.to_owned()).or_default();
+    log.retain(|(t, ..)| *t >= now - 8 * 86_400);
+    log.push((now, input, output));
+}
+
+/// Requests and tokens Spindle sent to a provider since a time.
+pub fn activity(state: &State, provider: &str, since: i64) -> (usize, u64, u64) {
+    state.automation.activity.get(provider).map_or((0, 0, 0), |log| {
+        log.iter()
+            .filter(|(t, ..)| *t >= since)
+            .fold((0, 0, 0), |(n, i, o), (_, a, b)| (n + 1, i + a, o + b))
+    })
+}
+
 /// A subscription or quota window: its name, fraction used and next reset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
@@ -160,6 +176,15 @@ pub fn windows(state: &State, model: &str) -> Vec<Window> {
     let mut out = vec![];
     if scope == "ollama-cloud" {
         out.extend(state.automation.cloud_usage.windows.iter().map(|w| Window {
+            name: w.name.clone(),
+            used: (w.used / 100.).clamp(0., 1.) as f32,
+            reset: w.reset,
+        }));
+    }
+    // Windows the provider reported with its last response, until they reset.
+    if let Some((_, reported)) = state.automation.provider_windows.get(scope) {
+        let now = crate::automation::now();
+        out.extend(reported.iter().filter(|w| w.reset.is_none_or(|r| r > now)).map(|w| Window {
             name: w.name.clone(),
             used: (w.used / 100.).clamp(0., 1.) as f32,
             reset: w.reset,
