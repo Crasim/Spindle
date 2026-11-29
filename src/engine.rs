@@ -26,6 +26,7 @@ pub struct View {
     /// Thinking levels a model reported about itself.
     pub think_levels: std::collections::HashMap<String, crate::ollama::ThinkInfo>,
     pub context: Option<u64>,
+    pub(crate) prompt_context: Option<std::sync::Arc<crate::compaction::PromptSnapshot>>,
     pub state: State,
     pub sync_devices: Vec<(String, String, bool, bool)>,
     pub models: Vec<String>,
@@ -4245,7 +4246,7 @@ fn route_resolved_call(
             let (body, range, replacement) = crate::tools::prepare_patch(&tools_root, &target, find, replace, hash)?;
             let next = format!("{}{}{}", &body[..range.start], replacement, &body[range.end..]);
             preview = crate::diff::unified(&body, &next, 3);
-            reversible_patch = risk == crate::policy::Risk::Write;
+            reversible_patch = risk == crate::policy::Risk::Write && !state.preferences.approvals.manual(risk);
         }
         Ok((risk, target))
     });
@@ -4298,10 +4299,21 @@ Error: {detail}",
         crate::tools::Call::Python { code: Some(code), .. } => Some(code.as_bytes()),
         _ => None,
     };
+    let mut rewrite_base = None;
     if remote.is_none() && target.exists() && (replacement.is_some_and(|bytes| std::fs::read(&target).ok().as_deref() != Some(bytes))
         || matches!(env.call, crate::tools::Call::Image { .. } | crate::tools::Call::Speak { .. })) {
+        let in_work_folder = risk == crate::policy::Risk::Sandboxed;
         risk = crate::policy::Risk::Destructive;
         preview = format!("Replace the existing file at {}? Spindle keeps previous versions of files up to 32 MiB.", target.display());
+        if let crate::tools::Call::Create { path, content } = &env.call
+            && in_work_folder && !crate::policy::protected(&target)
+            && !state.preferences.approvals.manual(crate::policy::Risk::Write)
+            && !content.trim().is_empty()
+            && let Some((base, diff)) = crate::file_history::review_rewrite(&target, path, content) {
+            rewrite_base = Some(base);
+            preview = diff;
+            risk = crate::policy::Risk::Sandboxed;
+        }
     }
     let trust = crate::policy::trust(state, model);
     let id = state
@@ -4313,6 +4325,7 @@ Error: {detail}",
         .unwrap_or(0)
         + 1;
     let mut pending = crate::state::Pending {
+        rewrite_base,
         remote,
         chat_read_only,
         id,
@@ -4367,6 +4380,7 @@ Error: {detail}",
                 Some(g) => format!("Allowed by permission #{g}"),
                 None if catalog_lookup => "Allowed: read-only tool discovery".into(),
                 None if reversible_patch => "Allowed: validated patch with file history".into(),
+                None if pending.rewrite_base.is_some() => "Allowed: reversible text rewrite with file history".into(),
                 None if automatic => format!("Approved automatically · {}", state.preferences.approvals.mode.label()),
                 None if risk == crate::policy::Risk::Read => {
                     "Allowed: reading project files".into()
@@ -4961,6 +4975,12 @@ impl Engine {
                 let result = run_chat_read(&mut self.state, &p);
                 repeated_read = result.as_ref().is_ok_and(|text| text.starts_with(REPEAT_NOTE));
                 result
+            } else if let (Some(expected), crate::tools::Call::Create { path, content }) = (p.rewrite_base, &p.call.call) {
+                crate::file_history::apply_rewrite(&p.root, &p.target, path, content, expected)
+                    .map(|recorded| {
+                        if p.project.as_ref().is_none_or(|project| p.root == *project) { edit = recorded; }
+                        format!("Updated {path}. The previous version is saved in file history.")
+                    })
             } else {
                 let visible: fn(&str) -> bool = if self.state.bobbins.runs.contains_key(&p.chat) { crate::bobbins::visible_file } else { |_| true };
                 let writes_live_files = p.project.as_ref().is_none_or(|project| p.root == *project);
@@ -6102,7 +6122,10 @@ mod tests {
             releases.remove(&studio).unwrap().send("Studio finished.".into()).unwrap();
             loop {
                 if views.try_iter().any(|v| v.state.chat_id == orchard && v.reply_in(orchard) == Some(first_task)
-                    && v.state.thread_data(studio).is_some_and(|(_, h)| h.iter().any(|m| m.content == "Studio finished."))) { break; }
+                    && v.state.thread_data(studio).is_some_and(|(_, h)| h.iter().any(|m| m.content == "Studio finished."))
+                    && v.prompt_context.as_ref().is_some_and(|p| p.task == first_task
+                        && p.entries.iter().any(|m| m.text.contains("First orchard request"))
+                        && p.entries.iter().all(|m| !m.text.contains("Studio request")))) { break; }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(received.try_recv().is_err());
@@ -7900,6 +7923,7 @@ mod tests {
         let project = root.join("project");
         let copy = root.join("sandbox-copy");
         let mut pending = crate::state::Pending {
+            rewrite_base: None,
             remote: None,
             chat_read_only: false,
             id: 1,
@@ -8007,6 +8031,37 @@ mod tests {
             && followup.text.contains("iana.org/")
             && followup.text.contains("Network requests")
             && followup.text.contains("GET https://example.com/ [Document] → HTTP 200"), "{}", followup.text);
+    }
+
+    #[test]
+    fn contained_text_replacements_save_a_revision_and_recheck_the_reviewed_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let mut engine = fixture(&root);
+        engine.command("Change the score.", false)?;
+        let folder = crate::artifacts::folder(&root, engine.state.chat_id)?;
+        let file = folder.join("score.txt");
+        std::fs::write(&file, "old score\n")?;
+        let rewrite = |e: &mut Engine, text: &str| {
+            let call = serde_json::json!({"name":"create","args":{"path":"score.txt","content":text}});
+            finish_turn(&mut e.state, call.to_string(), Turn::default(), Some(&root))
+        };
+        rewrite(&mut engine, "new score\n")?;
+        assert!(engine.state.requests[0].approved && engine.state.requests[0].rewrite_base.is_some());
+        engine.dispatch_ready(false)?;
+        assert_eq!(std::fs::read_to_string(&file)?, "new score\n");
+        let history = crate::file_history::History::for_path(&file)?;
+        let version = history.versions()?.remove(0);
+        assert_eq!(history.saved(&version)?, b"old score\n");
+        rewrite(&mut engine, "third score\n")?;
+        std::fs::write(&file, "user changed this\n")?;
+        engine.dispatch_ready(false)?;
+        assert_eq!(std::fs::read_to_string(&file)?, "user changed this\n");
+        assert!(!engine.state.actions.last().unwrap().ok);
+        rewrite(&mut engine, " ")?;
+        assert!(!engine.state.requests[0].approved);
+        assert_eq!(engine.state.requests[0].risk, crate::policy::Risk::Destructive);
+        Ok(())
     }
 
     #[test]
@@ -9141,6 +9196,7 @@ impl Engine {
         crate::bobbins::recover(&mut self.state);
         let mut inference = tokio::task::JoinSet::new();
         let mut active = std::collections::BTreeMap::<u64, RunningReply>::new();
+        let mut prompts = std::collections::BTreeMap::<u64, std::sync::Arc<crate::compaction::PromptSnapshot>>::new();
         // Resolve legacy unbound tasks once, before the user navigates elsewhere.
         for task in &mut self.state.queue { task.origin.get_or_insert(self.state.chat_id); }
         let mut notice_chat = None;
@@ -9520,6 +9576,16 @@ impl Engine {
                                         s.save(&self.state)?;
                                     }
                                     let task = self.state.queue.front().unwrap();
+                                    if !background {
+                                        if prompts.len() >= 4 && !prompts.contains_key(&origin)
+                                            && let Some(chat) = prompts.iter().filter(|(c, _)| !active.contains_key(c))
+                                                .min_by_key(|(_, s)| s.task).map(|(c, _)| *c) {
+                                            prompts.remove(&chat);
+                                        }
+                                        prompts.insert(origin, std::sync::Arc::new(crate::compaction::PromptSnapshot::capture(
+                                            id, task.steps + 1, &model, known_window, &msgs,
+                                        )));
+                                    }
                                     let (sender, preview) = tokio::sync::watch::channel(crate::ollama::ReplyPreview {
                                         owner: Some((origin, id)), text: task.continuation.text.clone(),
                                     });
@@ -9606,6 +9672,7 @@ impl Engine {
                     ),
                     speech: self.models_with("speech", |_, _| false, |_| false),
                     context: current_window,
+                    prompt_context: prompts.get(&self.state.chat_id).cloned(),
                     state: self.state.clone(),
                     sync_devices: sync_devices.clone(),
                     models: self.models.clone(),

@@ -221,6 +221,24 @@ pub(crate) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<bool> {
     Ok(write_recorded(path, bytes, replace, None)?.0.is_some())
 }
 
+pub(crate) fn review_rewrite(path: &Path, name: &str, text: &str) -> Option<([u8; 32], String)> {
+    if text.len() > crate::edit_summary::MAX_TEXT || std::fs::symlink_metadata(path).ok()?.len() > crate::edit_summary::MAX_TEXT as u64 {
+        return None;
+    }
+    let before = read_current(path).ok()??;
+    let edit = Edit::between(name, &before, text.as_bytes());
+    Some((crate::sync::core::sha256(&before), edit.patch?))
+}
+
+pub(crate) fn apply_rewrite(root: &Path, approved: &Path, name: &str, text: &str, expected: [u8; 32]) -> Result<Option<Edit>> {
+    let (target, inside) = crate::tools::resolve(root, name)?;
+    ensure!(inside && target == approved && !crate::policy::protected(&target), "The file destination changed before the edit.");
+    let before = read_current(&target)?.context("The file disappeared before the edit.")?;
+    ensure!(crate::sync::core::sha256(&before) == expected, "The file changed before the edit. Read the changed lines and adjust the edit.");
+    let (_, edit) = write_patch(&target, &before, text.as_bytes(), Some(name))?;
+    Ok(edit)
+}
+
 /// A patch must have an exact, restorable predecessor before it can write.
 pub(crate) fn write_patch(path: &Path, before: &[u8], bytes: &[u8], name: Option<&str>) -> Result<(Option<String>, Option<Edit>)> {
     let _guard = WRITES.lock().map_err(|_| anyhow::anyhow!("File history is unavailable"))?;

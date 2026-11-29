@@ -1,0 +1,88 @@
+use crate::compaction::{PromptEntry, PromptSnapshot};
+use eframe::egui;
+
+const ENTRIES_PER_PAGE: usize = 20;
+const TEXT_PAGE: usize = 4096;
+
+fn file_header(entry: &PromptEntry) -> Option<&str> {
+    let mut lines = entry.text.lines();
+    let first = lines.next()?;
+    if first.starts_with("Released excerpt from ") { return Some(first); }
+    if !first.starts_with("Tool result ") || !first.contains(" · Read ") { return None; }
+    lines.next().filter(|s| s.contains(" · lines ") && s.contains(" · hash "))
+}
+
+fn excerpt(text: &str, page: usize) -> &str {
+    let start = text.floor_char_boundary(page.saturating_mul(TEXT_PAGE).min(text.len()));
+    let end = text.floor_char_boundary(page.saturating_add(1).saturating_mul(TEXT_PAGE).min(text.len()));
+    &text[start..end]
+}
+
+fn pager(ui: &mut egui::Ui, id: egui::Id, pages: usize) -> usize {
+    if pages <= 1 { return 0; }
+    let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(pages - 1);
+    ui.horizontal(|ui| {
+        if ui.add_enabled(page > 0, egui::Button::new("‹")).on_hover_text("Previous page").clicked() { page -= 1; }
+        ui.label(format!("{} / {pages}", page + 1));
+        if ui.add_enabled(page + 1 < pages, egui::Button::new("›")).on_hover_text("Next page").clicked() { page += 1; }
+    });
+    ui.data_mut(|d| d.insert_temp(id, page));
+    page
+}
+
+pub(super) fn show(ui: &mut egui::Ui, snapshot: Option<&PromptSnapshot>) {
+    ui.heading("Model context");
+    let Some(request) = snapshot else {
+        ui.label("Send a message in this chat to inspect the next model request.");
+        return;
+    };
+    ui.label(format!("{} · Step {}", request.model, request.step));
+    let capacity = request.window.map(|n| format!(" · {n} token window")).unwrap_or_default();
+    ui.weak(format!("{} messages · ≈{} text tokens{capacity}", request.entries.len(), request.tokens));
+    ui.weak("Latest request, before provider formatting. Open a message to inspect its text.");
+    let filter = ui.make_persistent_id("context-file-filter");
+    let mut files = ui.data(|d| d.get_temp::<bool>(filter)).unwrap_or(false);
+    if ui.checkbox(&mut files, "File excerpts only").changed() {
+        ui.data_mut(|d| d.insert_temp(filter, files));
+    }
+    let entries: Vec<_> = request.entries.iter().enumerate().rev()
+        .filter(|(_, entry)| !files || file_header(entry).is_some()).collect();
+    if entries.is_empty() {
+        ui.label("No file excerpts in this request.");
+        return;
+    }
+    let scope = ui.make_persistent_id(("prompt", request.task, request.step));
+    let page = pager(ui, scope.with(files), entries.len().div_ceil(ENTRIES_PER_PAGE));
+    egui::ScrollArea::vertical().id_salt(scope.with("scroll")).show(ui, |ui| {
+        for &(i, entry) in entries.iter().skip(page * ENTRIES_PER_PAGE).take(ENTRIES_PER_PAGE) {
+            let title = file_header(entry).or_else(|| entry.text.lines().next()).unwrap_or("");
+            let end = title.floor_char_boundary(title.len().min(120));
+            let title = &title[..end];
+            let images = if entry.images > 0 { format!(" · {} image(s)", entry.images) } else { String::new() };
+            let label = format!("{} · {}{images} · {title}", i + 1, entry.role);
+            egui::CollapsingHeader::new(label).id_salt(scope.with(i)).show(ui, |ui| {
+                let part = pager(ui, scope.with(("body", i)), entry.text.len().div_ceil(TEXT_PAGE));
+                ui.add(egui::Label::new(excerpt(&entry.text, part)).wrap().selectable(true));
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn context_pages_preserve_unicode_and_show_only_recorded_file_results() {
+        let body = "猫".repeat(TEXT_PAGE);
+        let rebuilt: String = (0..body.len().div_ceil(TEXT_PAGE)).map(|n| excerpt(&body, n)).collect();
+        assert_eq!(rebuilt, body);
+        let message = crate::ollama::Message {
+            role: "user".into(), content: "Tool result r · Read game.js\ngame.js · lines 2-4 of 9 · hash abc\n2  score()".into(),
+            images: vec!["private-image-bytes".into()],
+        };
+        let snapshot = PromptSnapshot::capture(2, 1, "fixture", Some(8192), &[message.clone()]);
+        assert_eq!(snapshot.entries[0].text, message.content);
+        assert_eq!(snapshot.entries[0].images, 1);
+        assert_eq!(file_header(&snapshot.entries[0]), Some("game.js · lines 2-4 of 9 · hash abc"));
+    }
+}

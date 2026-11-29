@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-const MAX_TEXT: usize = 512 * 1024;
+pub(crate) const MAX_TEXT: usize = 512 * 1024;
 const MAX_PREVIEW: usize = 8_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

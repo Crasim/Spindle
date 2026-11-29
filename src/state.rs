@@ -139,6 +139,9 @@ pub struct ToolNote {
 /// run (`approved` true).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pending {
+    /// Exact predecessor for an undoable full-text rewrite in a contained workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_base: Option<[u8; 32]>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub remote: Option<crate::sync::remote::Request>,
     /// Keep the result in ordinary Chat, with browser reads as its only tool.

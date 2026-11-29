@@ -2184,6 +2184,7 @@ mod tests {
         );
         let root = dir.path().to_owned();
         state.requests.push(crate::state::Pending {
+            rewrite_base: None,
             remote:None,
             chat_read_only: false,
             id: 4,
@@ -2267,6 +2268,7 @@ mod tests {
             crate::ollama::Message::new("assistant", ""),
         ].into();
         app.view.state.requests.push(crate::state::Pending {
+            rewrite_base: None,
             remote:None,
             chat_read_only: false,
             id: 2,
@@ -2322,6 +2324,32 @@ mod tests {
         assert!(!labels.contains_key("Cowork"));
         assert!(labels["Collapse sidebar"].y < labels["Work queue    0"].y);
         assert_eq!(app.draft, "a moonlit lake");
+    }
+
+    #[test]
+    fn context_tab_filters_and_expands_the_request_while_nerd_stats_are_off() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Chat;
+        app.reader.open = true;
+        let file = "Tool result r · Read game.js\ngame.js · lines 4-4 of 8 · hash abc\n4  return 135;";
+        app.view.prompt_context = Some(std::sync::Arc::new(crate::compaction::PromptSnapshot::capture(
+            9, 3, "fixture", Some(8192), &[crate::ollama::Message::new("system", "Fixture instructions"), crate::ollama::Message::new("user", file)])));
+        run(&mut app, &ctx, vec![]);
+        let labels = run(&mut app, &ctx, vec![]);
+        let labels = click(&mut app, &ctx, labels["Context"]);
+        assert!(labels.contains_key("Model context"));
+        let labels = click(&mut app, &ctx, labels["File excerpts only"]);
+        assert!(!labels.keys().any(|s| s.contains("Fixture instructions")));
+        let key = labels.keys().find(|s| s.contains("lines 4-4")).unwrap();
+        let labels = click(&mut app, &ctx, labels[key]);
+        assert!(labels.keys().any(|s| s.contains("return 135;")));
     }
 
     #[test]

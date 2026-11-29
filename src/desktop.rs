@@ -28,6 +28,7 @@ mod reader;
 mod remote_work;
 mod settings;
 mod side_tabs;
+mod prompt_context;
 mod sync_view;
 mod tasks;
 mod thread_view;
@@ -2088,7 +2089,10 @@ impl Desktop {
                     let used=last.filter(|t|t.input>0).map(|t|t.input+t.output);
                     // Green with room, amber past 60% of the compaction point, red past 85%.
                     let tone=used.map(|u|u as f64/threshold.max(1) as f64).map(|r|if r>=0.85 {Color::from_rgb(230,92,92)} else if r>=0.6 {Color::from_rgb(232,178,64)} else {Color::from_rgb(98,190,128)});
-                    ui.label(Text::new(format!("Context {usage} / {window}")).color(tone.unwrap_or(muted()))).on_hover_text(format!("Last completed request’s token usage. Compaction: {}. Next prompt threshold: about {threshold} input tokens{}.",compaction.label(),if cap.is_none(){" using the fallback context estimate"}else{""}));
+                    if ui.link(Text::new(format!("Context {usage} / {window}")).color(tone.unwrap_or(muted()))).on_hover_text(format!("Inspect the latest model request. Last completed request’s token usage. Compaction: {}. Next prompt threshold: about {threshold} input tokens{}.",compaction.label(),if cap.is_none(){" using the fallback context estimate"}else{""})).clicked() {
+                        self.reader.open = true;
+                        self.reader.tab = side_tabs::Tab::Context;
+                    }
                     let history = self.transcript.context_estimate.get_or_insert_with(|| {
                         crate::compaction::estimate_history(&state.thread, &state.history)
                     });
@@ -3588,6 +3592,7 @@ impl eframe::App for Desktop {
             self.reader.browser.hide();
         }
         let mut attachment = None;
+        self.reader.prompt_context = self.view.prompt_context.clone();
         if self.reader.open && !detail
             && self.reader_files_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
             self.reader.chat_files = self.chat_files();

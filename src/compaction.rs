@@ -9,6 +9,33 @@ use std::collections::BTreeSet;
 
 pub const UNKNOWN_WINDOW: u64 = 4096;
 
+/// Text handed to the provider adapter. Keep images out of the inspector's memory.
+pub(crate) struct PromptSnapshot {
+    pub task: u64,
+    pub step: u32,
+    pub model: String,
+    pub window: Option<u64>,
+    pub tokens: u64,
+    pub entries: Vec<PromptEntry>,
+}
+
+pub(crate) struct PromptEntry {
+    pub role: String,
+    pub text: String,
+    pub images: usize,
+}
+
+impl PromptSnapshot {
+    pub fn capture(task: u64, step: u32, model: &str, window: Option<u64>, messages: &[Message]) -> Self {
+        Self {
+            task, step, model: model.into(), window, tokens: generation::message_tokens(messages),
+            entries: messages.iter().map(|m| PromptEntry {
+                role: m.role.clone(), text: m.content.clone(), images: m.images.len(),
+            }).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Policy {
     pub percent: u8,

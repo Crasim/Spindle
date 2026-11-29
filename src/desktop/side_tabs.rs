@@ -13,10 +13,11 @@ pub(super) enum Tab {
     Library,
     Browser,
     Plan,
+    Context,
 }
 
 impl Tab {
-    pub const ALL: [(Tab, &'static str, &'static str); 5] = [
+    pub const ALL: [(Tab, &'static str, &'static str); 6] = [
         (Tab::Viewer, "Viewer", "Documents and source"),
         (
             Tab::Files,
@@ -30,6 +31,7 @@ impl Tab {
         ),
         (Tab::Browser, "Browser", "Browse the web and preview HTML"),
         (Tab::Plan, "Plan", "View and edit this conversation’s plan"),
+        (Tab::Context, "Context", "Inspect the latest model request for this chat"),
     ];
 }
 

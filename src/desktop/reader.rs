@@ -33,6 +33,7 @@ pub(super) struct ReaderPane {
     text_preview: bool,
     selection: Option<(usize, usize)>,
     pub(super) tab: side_tabs::Tab,
+    pub(super) prompt_context: Option<std::sync::Arc<crate::compaction::PromptSnapshot>>,
     pub(super) browser: side_tabs::BrowserPane,
     library: side_tabs::Library,
     /// This chat's files and the library folder, set by the desktop before each frame.
@@ -832,6 +833,10 @@ impl ReaderPane {
                     return;
                 }
                 match self.tab {
+                    side_tabs::Tab::Context => {
+                        super::prompt_context::show(ui, self.prompt_context.as_deref());
+                        return;
+                    }
                     side_tabs::Tab::Plan => {
                         if let Some((pane, thread, goal, ime)) = plan {
                             self.picked = pane.show(ui, thread, goal, ime);
