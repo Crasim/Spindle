@@ -560,6 +560,42 @@ fn message_model_change(state: &crate::state::State, index: usize) -> Option<&cr
     state.thread.turns.get(&row)?.model_selection.as_ref()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranscriptSpeaker<'a> {
+    User,
+    Model(&'a str),
+    Spindle,
+}
+
+impl<'a> TranscriptSpeaker<'a> {
+    fn label(self) -> &'a str {
+        match self {
+            Self::User => "You",
+            Self::Spindle => "Spindle",
+            Self::Model(model) => route(model).1,
+        }
+    }
+}
+
+fn transcript_speaker(state: &crate::state::State, index: usize) -> Option<TranscriptSpeaker<'_>> {
+    let message = &state.history[index];
+    if message.role == "user" {
+        return (!state.thread.tool_results.contains(&index)).then_some(TranscriptSpeaker::User);
+    }
+    let turn = state.thread.turns.get(&index);
+    if turn.is_some_and(tool_activity::is_step) && message.content.trim().is_empty() {
+        return None;
+    }
+    Some(match turn {
+        Some(turn) if !turn.failed && !turn.model.is_empty() => TranscriptSpeaker::Model(&turn.model),
+        _ => TranscriptSpeaker::Spindle,
+    })
+}
+
+fn previous_transcript_speaker(state: &crate::state::State, before: usize) -> Option<TranscriptSpeaker<'_>> {
+    (0..before).rev().find_map(|index| transcript_speaker(state, index))
+}
+
 fn ordinary_transcript_row(state: &crate::state::State, groups: &[Option<usize>], index: usize) -> bool {
     groups[index].is_none() && !state.thread.compactions.contains_key(&index)
         && !state.thread.plan_notes.contains_key(&index) && !state.thread.tool_results.contains(&index)
@@ -701,8 +737,20 @@ impl TranscriptRows {
         self.heights.truncate(common);
         self.estimates.truncate(common);
         self.markdown.retain(|index, _| *index < common);
+        let mut speaker_changed = false;
         for (index, height) in self.heights.iter_mut().enumerate() {
-            if before.thread.turns.get(&index) != after.thread.turns.get(&index)
+            let turn_changed = before.thread.turns.get(&index) != after.thread.turns.get(&index);
+            if !speaker_changed && (turn_changed
+                || before.thread.tool_results.contains(&index) != after.thread.tool_results.contains(&index))
+                && transcript_speaker(before, index) != transcript_speaker(after, index)
+            {
+                speaker_changed = true;
+                self.block_heights.clear();
+            }
+            if speaker_changed {
+                *height = None;
+            }
+            if turn_changed
                 || before.thread.edited_messages.contains(&index) != after.thread.edited_messages.contains(&index)
                 || (after.history[index].role == "user"
                     && before.thread.turns.get(&(index + 1)).map(|turn| &turn.pastes)
@@ -2436,9 +2484,13 @@ impl Desktop {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(inset,0)).show(ui,|ui| {
                     message_row(ui,user,|ui|{
                     let failed=turn.is_some_and(|turn|turn.failed);
-                    let label=if failed {"Spindle"} else {turn.map(|t|route(&t.model).1).unwrap_or(if user {"You"}else{"Spindle"})};
                     ui.horizontal_wrapped(|ui|{
-                        ui.label(Text::new(label).strong().color(if user || failed {muted()} else {accent()}));
+                        if let Some(speaker) = transcript_speaker(state, index)
+                            && Some(speaker) != previous_transcript_speaker(state, index) {
+                            ui.label(Text::new(speaker.label()).strong().color(
+                                if matches!(speaker, TranscriptSpeaker::Model(_)) { accent() } else { muted() }
+                            ));
+                        }
                         if failed && index + 1 == state.history.len() && state.can_continue_stopped_goal()
                             && ui.small_button("Continue goal").on_hover_text("Use the selected model and the saved plan").clicked() {
                             let _ = self.tx.send("/goal continue".into());
@@ -2632,19 +2684,30 @@ impl Desktop {
                     for correction in &t.steering {
                         pending_user_message(ui, "You · Steered", correction);
                     }
+                    let state = &self.view.state;
+                    let speaker = TranscriptSpeaker::Model(t.actual.as_deref().unwrap_or(&t.model));
+                    let show_model = !t.tool_result || !t.steering.is_empty()
+                        || Some(speaker) != previous_transcript_speaker(state, state.history.len());
+                    let streaming = !partial.is_empty();
+                    let saved = !replying && !t.continuation.text.is_empty();
                     chat_text.message(self.view.state.history.len()+1);
                     message_row(ui,false,|ui|{
-                    if !partial.is_empty() {
-                            ui.label(Text::new(route(t.actual.as_deref().unwrap_or(&t.model)).1).color(accent()));
-                            ui.push_id((self.view.state.chat_id,self.view.state.history.len()+1),|ui|reader::markdown_with_files(ui,&crate::artifacts::streaming_text(&t.text,&crate::tools::streaming_view(partial.split("\n<!-- spindle-title:").next().unwrap_or(""))),false,&[],&mut chat_text,&mut |_,_|{}));
+                    if show_model && (streaming || saved) {
+                        ui.label(Text::new(speaker.label()).strong().color(accent()));
                     }
-                    if !replying && !t.continuation.text.is_empty() {
+                    if streaming {
+                        ui.push_id((self.view.state.chat_id,self.view.state.history.len()+1),|ui|reader::markdown_with_files(ui,&crate::artifacts::streaming_text(&t.text,&crate::tools::streaming_view(partial.split("\n<!-- spindle-title:").next().unwrap_or(""))),false,&[],&mut chat_text,&mut |_,_|{}));
+                    }
+                    if saved {
                         ui.weak("Saved reply so far");
                         ui.push_id(("saved-partial",t.id), |ui| reader::markdown_with_files(ui,&crate::artifacts::streaming_text(&t.text,&crate::tools::streaming_view(&t.continuation.text)),false,&[],&mut chat_text,&mut |_,_|{}));
                     }
                     ui.horizontal(|ui| {
                         if replying {
                             ui.spinner();
+                        }
+                        if show_model && !(streaming || saved) {
+                            ui.label(Text::new(speaker.label()).strong().color(accent()));
                         }
                         let started = match self.work_started {
                             Some((id, at)) if id == t.id => at,
@@ -2655,21 +2718,19 @@ impl Desktop {
                             }
                         };
                         let secs = started.elapsed().as_secs();
-                        let model = route(t.actual.as_deref().unwrap_or(&t.model)).1.to_owned();
-                        let streaming = !partial.is_empty();
                         ui.label(
                             Text::new(if self.view.state.held {
                                 t.hold_reason.clone().unwrap_or("On hold · Resume when ready".into())
                             } else if replying && t.continuation.pending() {
-                                format!("{model} is continuing its reply · {secs}s")
+                                format!("Continuing reply · {secs}s")
                             } else if replying && t.tool_result && !streaming {
-                                format!("{model} is reading the result · {secs}s")
+                                format!("Reading the result · {secs}s")
                             } else if streaming {
-                                format!("{model} is writing · {secs}s")
+                                format!("Writing · {secs}s")
                             } else if replying {
-                                format!("{model} is thinking · {secs}s")
+                                format!("Thinking · {secs}s")
                             } else {
-                                format!("Queued for {model}")
+                                "Queued".into()
                             })
                             .color(accent()),
                         );
@@ -4088,8 +4149,12 @@ mod transcript_tests {
     }
 
     fn draw_at_width(ctx: &egui::Context, app: &mut Desktop, frame: usize, events: Vec<egui::Event>, width: f32) -> egui::FullOutput {
+        draw_at_size(ctx, app, frame, events, egui::vec2(width, 760.))
+    }
+
+    fn draw_at_size(ctx: &egui::Context, app: &mut Desktop, frame: usize, events: Vec<egui::Event>, size: egui::Vec2) -> egui::FullOutput {
         ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 760.))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             time: Some(frame as f64 / 30.),
             events,
             ..Default::default()
@@ -4694,6 +4759,67 @@ mod transcript_tests {
         assert!(y("Model changed from first-model to second-model") < y("Resume work"));
         assert!(y("Resume work") < y("Model changed from second-model to fallback-model"));
         assert!(y("Model changed from second-model to fallback-model") < y("Work resumed."));
+    }
+
+    #[test]
+    fn the_transcript_labels_changes_of_speaker_through_tool_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let state = &mut app.view.state;
+        for (role, text) in [
+            ("user", "First question"),
+            ("assistant", ""),
+            ("user", "Tool result · Open source"),
+            ("assistant", "I found the source."),
+            ("user", "Tool result · Search contents"),
+            ("assistant", "Here are the results."),
+            ("user", "Follow up"),
+            ("assistant", "I can answer that."),
+            ("assistant", "I am taking over."),
+            ("assistant", "The work is done."),
+        ] {
+            state.history.push(crate::ollama::Message::new(role, text));
+        }
+        state.thread.tool_results.extend([2, 4]);
+        for index in [1, 3, 5, 7, 8, 9] {
+            let turn = state.thread.turns.entry(index).or_default();
+            turn.model = if index < 8 { "Alpha" } else { "Beta" }.into();
+            if index == 1 || index == 3 {
+                turn.tool = Some(crate::state::ToolNote { summary: "Read source".into(), status: "Done".into() });
+            }
+        }
+        let labels = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == label
+                    && item.clip_rect.contains(text.pos) => Some(text.pos.y),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let draw = |app: &mut Desktop, frame| {
+            draw_at_size(&ctx, app, frame, vec![], egui::vec2(1150., 1050.))
+        };
+        draw(&mut app, 0);
+        let output = draw(&mut app, 1);
+        let alpha = labels(&output, "Alpha");
+        let follow_up = visible_text(&output, "Follow up").unwrap().y;
+        assert_eq!(alpha.len(), 2);
+        assert!(alpha[0] < visible_text(&output, "I found the source.").unwrap().y);
+        assert!(alpha[0] < follow_up && follow_up < alpha[1]);
+        assert_eq!(labels(&output, "You").len(), 2);
+        assert_eq!(labels(&output, "Beta").len(), 1);
+        assert!(visible_text(&output, "The work is done.").is_some());
+
+        app.view.state.queue.push_back(serde_json::from_value(serde_json::json!({
+            "id": 1, "text": "Tool result · Verified", "model": "Beta", "tool_result": true,
+            "steering": [], "context": "", "mode": "Conversation",
+        })).unwrap());
+        let out = draw(&mut app, 2);
+        assert_eq!(labels(&out, "Beta").len(), 1);
+        assert!(visible_text(&out, "Queued").is_some());
+        app.view.state.queue.front_mut().unwrap().steering.push("One more thing".into());
+        let out = draw(&mut app, 3);
+        assert_eq!(labels(&out, "Beta").len(), 2);
+        assert!(visible_text(&out, "One more thing").is_some());
     }
 
     #[test]
