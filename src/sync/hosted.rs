@@ -1103,14 +1103,7 @@ impl Client {
     }
 }
 
-fn url_part(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
+use crate::sync::core::url_component as url_part;
 
 #[cfg(test)]
 mod tests {
@@ -1144,19 +1137,7 @@ mod tests {
         (format!("http://{addr}"), task)
     }
 
-    fn joined(founder: &mut Space, name: &str) -> Space {
-        let s = Space::open(
-            Identity {
-                keys: founder.keys_for(true),
-                device: Device::generate(name).unwrap(),
-                secrets: true,
-            },
-            None,
-        )
-        .unwrap();
-        founder.add_member(s.member_entry().unwrap()).unwrap();
-        s
-    }
+    use crate::sync::space::tests::joined;
 
     #[tokio::test]
     async fn large_records_use_separate_pages_and_catch_up_over_multiple_rounds() -> Result<()> {

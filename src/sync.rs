@@ -147,9 +147,7 @@ pub fn pair(root: &Path, pass: &str) -> Result<Pairing> {
     })
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use crate::sync::core::hex;
 fn revision_id(key: &[u8; 32], bytes: &[u8]) -> String {
     let domain = hmac::sign(
         &hmac::Key::new(hmac::HMAC_SHA256, key),
@@ -158,9 +156,7 @@ fn revision_id(key: &[u8; 32], bytes: &[u8]) -> String {
     hex(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, domain.as_ref()), bytes).as_ref())
 }
 
-fn valid_id(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
+use crate::sync::core::is_digest_id as valid_id;
 
 fn fingerprint(c: &Conversation, pending: &Option<String>) -> Result<String> {
     Ok(hex(digest::digest(

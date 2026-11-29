@@ -194,9 +194,7 @@ fn signature(r: &Request) -> Result<String> {
 fn fresh(r: &Request, now: i64) -> bool {
     r.created >= now - TTL && r.created <= now + 300
 }
-fn valid_id(id: &str) -> bool {
-    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
+use crate::sync::core::is_digest_id as valid_id;
 impl Request {
     fn validate(&self) -> Result<()> {
         ensure!(self.files.len() <= 16, "Select up to 16 source files");

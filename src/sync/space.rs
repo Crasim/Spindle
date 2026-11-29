@@ -492,6 +492,21 @@ impl Space {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A second device in the founder's space, with the founder's secrets (a desktop).
+    pub(crate) fn joined(founder: &mut Space, name: &str) -> Space {
+        let s = Space::open(
+            Identity {
+                keys: founder.keys_for(true),
+                device: Device::generate(name).unwrap(),
+                secrets: true,
+            },
+            None,
+        )
+        .unwrap();
+        founder.add_member(s.member_entry().unwrap()).unwrap();
+        s
+    }
+
     use super::*;
 
     pub(crate) fn join(founder: &Space, name: &str, secrets: bool) -> Space {

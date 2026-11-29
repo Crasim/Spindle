@@ -1,9 +1,8 @@
 //! Standard-library Rust builds. Only the selected sources are writable in the compiler job.
 use anyhow::{Context, Result, ensure};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+#[cfg(windows)]
+use std::fs;
+use std::path::{Path, PathBuf};
 
 fn host() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -156,7 +155,9 @@ pub fn prepare(
 
 #[cfg(test)]
 mod tests {
+    #[cfg_attr(not(windows), allow(unused_imports))]
     use super::*;
+    use std::fs;
     #[test]
     #[ignore = "runs the installed host compiler inside the OS sandbox"]
     fn rust_program_runs_in_a_separate_sandbox() {

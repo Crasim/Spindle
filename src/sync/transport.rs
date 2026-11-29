@@ -349,7 +349,7 @@ mod tests {
     use serde_json::json;
 
     fn joined(founder: &mut Space, name: &str) -> Space {
-        let mut s = Space::open(
+        let s = Space::open(
             Identity {
                 keys: founder.keys_for(true),
                 device: super::super::core::Device::generate(name).unwrap(),

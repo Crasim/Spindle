@@ -94,10 +94,7 @@ fn attachment_name(name: &str) -> Option<String> {
 fn save(root: &Path, thread: u64, text: &str, wanted: Option<String>) -> Result<String> {
     // A retry can reuse a file committed before an interruption.
     let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-    let suffix: String = hash.as_ref()[..12]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let suffix = crate::sync::core::hex(&hash.as_ref()[..12]);
     let dir = artifacts::folder(root, thread)?;
     let name = match wanted {
         // The same name with other content gets a short tag, so nothing is overwritten.

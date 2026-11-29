@@ -1691,7 +1691,7 @@ pub(crate) fn classify_resolved(root: &Path, call: &Call, sandboxed: bool, path:
 
 pub fn hash(bytes: &[u8]) -> String {
     let d = ring::digest::digest(&ring::digest::SHA256, bytes);
-    d.as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect()
+    crate::sync::core::hex(&d.as_ref()[..6])
 }
 
 const MAX_RESULT: usize = 6_000;
@@ -1856,6 +1856,7 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
 }
 
 /// Run a call that the broker has allowed. `path` is the resolved target from `classify`.
+#[cfg(test)]
 pub fn run(root: &Path, call: &Call, path: &Path, replace_file: bool) -> Result<String> {
     run_scoped(root, call, path, replace_file, |_| true, None)
 }

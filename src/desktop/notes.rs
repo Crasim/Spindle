@@ -2817,7 +2817,7 @@ mod tests {
             labels.keys()
         );
         click(&mut app, &ctx, labels["📁  Work"]);
-        let labels = run(&mut app, &ctx, vec![]);
+        run(&mut app, &ctx, vec![]);
         assert_eq!(
             app.sync_form.browse.as_deref(),
             Some(docs.join("Work").as_path())

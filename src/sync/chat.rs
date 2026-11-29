@@ -176,6 +176,7 @@ pub(super) struct Transcript {
     pub copies: BTreeSet<MergeCopy>,
 }
 
+#[cfg(test)]
 pub fn view(
     records: &[(&String, &Envelope, &Body)],
     origin: &str,

@@ -74,7 +74,6 @@ impl Outcome {
             body.push_str(self.stderr.trim_end());
             body.push('\n');
         }
-        let mut body = body;
         let display = crate::projects::display_path(work);
         for shown in [
             work.display().to_string(),

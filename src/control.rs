@@ -54,7 +54,7 @@ pub fn serve(
     let mut bytes = [0u8; 24];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
         .map_err(|_| anyhow::anyhow!("No randomness for the control token"))?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let token = crate::sync::core::hex(&bytes);
     let file = endpoint_file(root);
     std::fs::create_dir_all(file.parent().unwrap())?;
     let body =
@@ -136,7 +136,7 @@ impl Shared {
         let mut views = self.views.subscribe();
         let mut tag = [0u8; 8];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut tag).ok();
-        let tag: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let tag = crate::sync::core::hex(&tag);
         self.tx
             .send(format!("/ext {tag} {request}"))
             .map_err(|_| anyhow::anyhow!("Spindle stopped"))?;

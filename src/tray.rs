@@ -77,6 +77,8 @@ impl Drop for Tray {
     }
 }
 
+/// Black and White come from the Windows taskbar theme; Linux always uses Outlined.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ink {
     Black,

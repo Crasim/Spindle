@@ -325,7 +325,7 @@ fn row(ui: &mut egui::Ui, icon: Icon, label: &str, error: bool, show: impl FnOnc
         .on_hover_text(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.painter()
-        .hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1., line()));
+        .hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0_f32, line()));
     if open {
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(10, 5))

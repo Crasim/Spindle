@@ -3514,7 +3514,7 @@ fn implied_read(
                     && ext.chars().all(|c| c.is_ascii_alphanumeric())
             }) && !w.contains("..")
         })
-        .last();
+        .next_back();
     if let Some(path) = named { return folder.join(path).is_file().then(|| path.to_owned()); }
     if !["the rest", "next page", "remaining lines", "continue reading"].iter()
         .any(|phrase| lower.contains(phrase)) { return None; }

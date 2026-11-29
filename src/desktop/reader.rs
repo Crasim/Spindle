@@ -1,6 +1,8 @@
 use super::chat_selection::ChatText;
 use super::*;
-use crate::documents::{self, Body, Document, EXTENSIONS};
+use crate::documents::{self, Body, Document};
+#[cfg(windows)]
+use crate::documents::EXTENSIONS;
 use anyhow::Result;
 use std::sync::mpsc::{self, TryRecvError};
 
@@ -44,18 +46,7 @@ pub(super) struct ReaderPane {
     pub(super) picked: Option<side_tabs::Pick>,
 }
 
-fn column(mut n: usize) -> String {
-    let mut bytes = Vec::new();
-    loop {
-        bytes.push(b'A' + (n % 26) as u8);
-        if n < 26 {
-            break;
-        }
-        n = n / 26 - 1;
-    }
-    bytes.reverse();
-    String::from_utf8(bytes).unwrap()
-}
+use crate::editing::column;
 
 impl ReaderPane {
     pub(super) fn open_history(&mut self, path: PathBuf) -> Result<()> {
@@ -667,6 +658,8 @@ impl ReaderPane {
         }
     }
 
+    // The picker is the Windows file dialog; elsewhere files open from chat and the Library.
+    #[cfg_attr(not(windows), allow(unused_variables))]
     pub fn pick(&mut self, root: &std::path::Path) {
         #[cfg(windows)]
         if let Some(path) = rfd::FileDialog::new()
@@ -998,6 +991,7 @@ impl ReaderPane {
                     ui.weak(&doc.note);
                 }
                 let mut index = self.index;
+                #[cfg_attr(not(windows), allow(unused_mut))]
                 let mut mode_changed = false;
                 if doc.sections.len() > 1 {
                     ui.horizontal(|ui| {

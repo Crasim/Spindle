@@ -1506,7 +1506,7 @@ mod tests {
                 ..Default::default()
             };
             let mut frame = eframe::Frame::_new_kittest();
-            ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
+            let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
         };
         run(&mut app, vec![], Default::default());
         while commands.try_recv().is_ok() {}

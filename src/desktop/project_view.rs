@@ -1,6 +1,8 @@
 use super::*;
 use crate::projects::{self, Project, Snapshot, display_path};
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::Context;
 use std::{path::Path, sync::mpsc};
 
 #[derive(Default)]
@@ -116,6 +118,7 @@ impl ProjectScreen {
     pub(super) fn refresh(&mut self, root: PathBuf) {
         self.start(move || load(&root));
     }
+    #[cfg(windows)]
     fn open(&mut self, path: PathBuf) {
         self.start(move || {
             let p = projects::existing(&path)?.context(

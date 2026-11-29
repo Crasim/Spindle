@@ -2200,7 +2200,6 @@ pub async fn round(
 
 #[cfg(test)]
 mod tests {
-    use super::super::core::Device;
     use super::super::transport::Hub;
     use super::*;
 
@@ -2210,19 +2209,7 @@ mod tests {
         s
     }
 
-    fn joined(founder: &mut Space, name: &str) -> Space {
-        let s = Space::open(
-            Identity {
-                keys: founder.keys_for(true),
-                device: Device::generate(name).unwrap(),
-                secrets: true,
-            },
-            None,
-        )
-        .unwrap();
-        founder.add_member(s.member_entry().unwrap()).unwrap();
-        s
-    }
+    use crate::sync::space::tests::joined;
 
     fn say(state: &mut State, role: &str, text: &str) {
         state.history.push(Message::new(role, text));

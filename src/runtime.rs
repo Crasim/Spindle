@@ -112,11 +112,7 @@ pub fn library() -> Result<PathBuf> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::sync::core::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
 /// The system `tar`, by absolute path so nothing on PATH can stand in for it.

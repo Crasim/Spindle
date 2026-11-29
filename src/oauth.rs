@@ -1,10 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use reqwest::{Client, Url};
-use ring::{
-    digest,
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -58,13 +55,7 @@ fn file(reg: &Registration) -> Result<PathBuf> {
     );
     Ok(dir()?.join(format!("{}.bin", reg.vault)))
 }
-fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut b = [0; N];
-    SystemRandom::new()
-        .fill(&mut b)
-        .map_err(|_| anyhow::anyhow!("System random generator unavailable"))?;
-    Ok(b)
-}
+use crate::vault::random;
 fn host_id() -> Result<String> {
     let folder = dir()?;
     let path = folder.join("host-id");
@@ -72,7 +63,7 @@ fn host_id() -> Result<String> {
         let mut r = random::<16>()?;
         r[6] = (r[6] & 15) | 64;
         r[8] = (r[8] & 63) | 128;
-        let hex = r.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hex = crate::sync::core::hex(&r);
         let mut f = tempfile::NamedTempFile::new_in(folder)?;
         write!(
             f,

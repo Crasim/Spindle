@@ -30,6 +30,8 @@ struct Page {
     address: String,
 }
 
+/// Windows uses the proxy address and app URL; the other platforms the scope and page URL.
+#[allow(dead_code)]
 pub struct Server {
     pub address: String,
     pub scope: String,

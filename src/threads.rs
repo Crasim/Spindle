@@ -487,7 +487,7 @@ impl Engine {
                         &transfer,
                     ))?,
                 );
-                let receipt: String = key.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                let receipt = crate::sync::core::hex(key.as_ref());
                 deliver(&Store::directory(&dest.path)?, &receipt, &transfer)?;
                 if moving {
                     self.delete_managed(id)?;

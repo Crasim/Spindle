@@ -34,12 +34,7 @@ pub struct Editable {
     modified: Option<SystemTime>,
 }
 
-fn ext(path: &Path) -> String {
-    path.extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase()
-}
+use crate::documents::extension as ext;
 
 /// File types the side pane can edit and save.
 pub fn editable(path: &Path) -> bool {

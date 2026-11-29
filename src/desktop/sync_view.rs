@@ -695,7 +695,7 @@ impl Desktop {
                     egui::TextEdit::singleline(&mut f.server)
                         .id_salt("sync_view-field-12")
                         .hint_text("https://your-sync-server:8443")
-                        .desired_width((ui.available_width().max(230.)).min(220.)),
+                        .desired_width(ui.available_width().min(220.)),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut f.admin)
@@ -733,7 +733,7 @@ impl Desktop {
                         .id_salt("sync_view-field-15")
                         .password(true)
                         .hint_text("password (12+ characters)")
-                        .desired_width((ui.available_width().max(230.)).min(200.)),
+                        .desired_width(ui.available_width().min(200.)),
                 );
                 let ok = !f.user.trim().is_empty() && f.password.chars().count() >= 12;
                 if ui

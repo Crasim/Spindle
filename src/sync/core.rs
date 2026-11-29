@@ -35,8 +35,32 @@ pub fn unb64(text: &str) -> Result<Vec<u8>> {
         .context("Invalid base64")
 }
 
+/// A SHA-256 sized identifier in hex (any case): revision and job ids.
+pub fn is_digest_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Percent-encode a URL path segment or query value: letters, digits, - _ . stay as they are.
+pub fn url_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Lowercase hex, two digits a byte. The one encoder Spindle uses everywhere.
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 15)] as char);
+    }
+    out
 }
 
 pub fn unhex(text: &str) -> Result<Vec<u8>> {

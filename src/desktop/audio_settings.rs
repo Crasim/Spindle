@@ -262,7 +262,7 @@ impl VoiceForm {
                                 egui::TextEdit::singleline(&mut self.url)
                         .id_salt("audio_settings-field-1")
                                     .hint_text(format!("Ollama ({})", crate::ollama::endpoint()))
-                                    .desired_width((ui.available_width().max(230.)).min(280.)),
+                                    .desired_width(ui.available_width().min(280.)),
                             )
                             .on_hover_text("Any server with the OpenAI audio API (/v1/audio/speech and /v1/audio/transcriptions). Leave empty for Ollama. With another server, type its model names below.");
                             ui.end_row();
@@ -273,7 +273,7 @@ impl VoiceForm {
                         .id_salt("audio_settings-field-2")
                                         .password(true)
                                         .hint_text("Only if the server needs one")
-                                        .desired_width((ui.available_width().max(230.)).min(280.)),
+                                        .desired_width(ui.available_width().min(280.)),
                                 );
                                 ui.end_row();
                                 ui.label("Model names");
@@ -392,7 +392,7 @@ impl VoiceForm {
                     egui::TextEdit::singleline(&mut self.fish_url)
                         .id_salt("audio_settings-field-5")
                         .hint_text("http://127.0.0.1:8080")
-                        .desired_width((ui.available_width().max(230.)).min(200.)),
+                        .desired_width(ui.available_width().min(200.)),
                 );
                 if ui
                     .add_enabled(self.checking.is_none(), egui::Button::new("Test"))
@@ -427,7 +427,7 @@ impl VoiceForm {
                     .id_salt("audio_settings-field-6")
                     .password(true)
                     .hint_text("Only if started with --api-key")
-                    .desired_width((ui.available_width().max(230.)).min(280.)),
+                    .desired_width(ui.available_width().min(280.)),
             );
             ui.end_row();
         } else {
@@ -438,7 +438,7 @@ impl VoiceForm {
                         .id_salt("audio_settings-field-7")
                         .password(true)
                         .hint_text("From fish.audio › API keys")
-                        .desired_width((ui.available_width().max(230.)).min(200.)),
+                        .desired_width(ui.available_width().min(200.)),
                 );
                 ui.hyperlink_to("Get one", "https://fish.audio/app/api-keys/");
             });
@@ -619,7 +619,7 @@ impl VoiceForm {
                         egui::TextEdit::singleline(&mut self.add_path)
                             .id_salt("audio_settings-field-9")
                             .hint_text("Recording (.wav or .mp3)")
-                            .desired_width((ui.available_width().max(230.)).min(200.)),
+                            .desired_width(ui.available_width().min(200.)),
                     );
                     #[cfg(windows)]
                     if ui.button("Browse…").clicked()
@@ -634,14 +634,14 @@ impl VoiceForm {
                     egui::TextEdit::singleline(&mut self.add_id)
                         .id_salt("audio_settings-field-10")
                         .hint_text("Voice name, e.g. narrator")
-                        .desired_width((ui.available_width().max(230.)).min(200.)),
+                        .desired_width(ui.available_width().min(200.)),
                 );
                 ui.add(
                     egui::TextEdit::multiline(&mut self.add_text)
                         .id_salt("audio_settings-field-11")
                         .hint_text("What the recording says")
                         .desired_rows(3)
-                        .desired_width((ui.available_width().max(230.)).min(280.)),
+                        .desired_width(ui.available_width().min(280.)),
                 );
                 ui.horizontal_wrapped(|ui| {
                     let path = std::path::PathBuf::from(self.add_path.trim());
