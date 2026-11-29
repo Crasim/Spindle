@@ -575,7 +575,7 @@ pub fn definitions() -> serde_json::Value {
         f(
             "read",
             "Read a numbered page. Keep a useful range in working context; release its starting line, or all excerpts for the path, when finished.",
-            serde_json::json!({"path": s("File path"), "start": {"type": "integer"}, "lines": {"type": "integer"}, "offset": {"type": "integer", "description": "Byte offset from the next cursor"}, "context": {"type":"string","enum":["keep","release"]}}),
+            serde_json::json!({"path": s("File path"), "start": {"type": "integer", "description":"One-based line number from search"}, "lines": {"type": "integer"}, "offset": {"type": "integer", "description": "For a split long line only: copy start and byte offset from the returned cursor"}, "context": {"type":"string","enum":["keep","release"]}}),
             &["path"]
         ),
         f(
@@ -1752,6 +1752,11 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
         return Ok((text, Some(ReadSpan { path: name, hash, start: (1, 0), end: (1, 0), context: None })));
     }
     let mut position = (start.unwrap_or(1).max(1), offset.unwrap_or(0));
+    // Some clients use an offset-only request for a zero-based line index. A valid
+    // UTF-8 offset in the first line retains its established byte-cursor meaning.
+    let line_offset = start.is_none() && position.1 < all.len()
+        && position.1 > all[0].len();
+    if line_offset { position = (position.1 + 1, 0); }
     let mut until = (all.len() + 1, 0);
     let mut spans = Vec::new();
     if resume && start.is_none() && offset.is_none() {
@@ -1797,6 +1802,9 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
         next = (number + 1, 0);
     }
     let mut text = format!("{name} · lines {start}-{last} of {} · hash {hash}\n{page}", all.len());
+    if line_offset {
+        write!(text, "\nInterpreted offset as a zero-based line index. Use start:{start} for this line.\n")?;
+    }
     let delivered_end = next;
     for span in spans {
         if span.start > next { break; }
@@ -2278,6 +2286,12 @@ mod tests {
         let (text, whole) = read_file_page(&root, &first, &path, 500_000, &[], false)?;
         assert!(text.contains("lines 1-643 of 643") && text.contains("End of file."));
         assert!(read_chunk(&root, &read(Some(10), Some(2)), &path, 500_000)?.contains("lines 10-11 of 643"));
+        let by_offset = |start, offset| Call::Read { path: "game.js".into(), start, lines: Some(5),
+            offset: Some(offset), context: Some(PageContext::Keep) };
+        let corrected = read_chunk(&root, &by_offset(None, 140), &path, 500_000)?;
+        assert!(corrected.contains("lines 141-145 of 643") && corrected.contains("Use start:141"));
+        assert!(read_chunk(&root, &by_offset(Some(1), 140), &path, 500_000).is_err());
+        assert!(read_chunk(&root, &by_offset(None, 4), &path, 500_000)?.contains("1 +4"));
         let (_, middle) = read_file_page(&root, &read(Some(5), Some(8)), &path, 500_000, &[], false)?;
         let (gap, front) = read_file_page(&root, &first, &path, 500_000, &[middle.as_ref().unwrap()], true)?;
         assert!(gap.contains("lines 1-4 of 643") && gap.contains(r#""start":13"#));
