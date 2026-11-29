@@ -488,7 +488,9 @@ pub(super) struct ConnectorSetup {
     job: Option<ConnectorJob>,
     status: Option<(crate::connectors::Service, String)>,
     github_lookup: Option<std::sync::mpsc::Receiver<anyhow::Result<()>>>,
-    pub(super) github_error: Option<String>,
+    pub(super) github_error: Option<anyhow::Error>,
+    // After opening publisher setup, refresh discovery once the user returns.
+    github_setup_was_unfocused: Option<bool>,
     permissions: crate::connectors::Permissions,
     saved_permissions: crate::connectors::Permissions,
 }
@@ -521,12 +523,32 @@ enum ConnectorPage {
 
 impl ConnectorSetup {
     fn registration_button(&mut self, ui: &mut egui::Ui, service: crate::connectors::Service) {
-        use crate::connectors::Service;
+        use crate::connectors::{GitHubSetup, Service};
+        if service == Service::GitHub {
+            let issue = self.github_error.as_ref().and_then(|e| e.downcast_ref::<GitHubSetup>());
+            let (label, url) = match issue {
+                Some(GitHubSetup::Missing) => ("Set up", service.registration_url().to_owned()),
+                Some(GitHubSetup::Private) => ("Visibility", "https://github.com/settings/apps/spindle-connector/advanced".to_owned()),
+                Some(GitHubSetup::DeviceFlow) => {
+                    let Some(install) = service.installation_url() else { return };
+                    let Some(slug) = install.path_segments().and_then(|mut parts| parts.nth(1)) else { return };
+                    ("General", format!("https://github.com/settings/apps/{slug}"))
+                }
+                None => return,
+            };
+            if ui.button(label).on_hover_text("Open GitHub app settings in your browser").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                if issue != Some(&GitHubSetup::DeviceFlow) {
+                    self.github_setup_was_unfocused = Some(false);
+                }
+            }
+            return;
+        }
         let tip = format!("Open app registration for {} in your browser", service.label());
         if ui.button("Set up").on_hover_text(tip).clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(service.registration_url()));
             let guidance = match service {
-                Service::GitHub => "Enable Device Flow on the GitHub form, create the app, then choose Retry here.",
+                Service::GitHub => unreachable!(),
                 Service::OneDrive | Service::Outlook => "Register a mobile and desktop app. Include its public client ID in the next Spindle release.",
                 Service::Gmail | Service::GoogleDrive => "Create a Desktop app client in the connector’s Google Cloud project. Include its public client ID in the next release.",
                 Service::Dropbox => "Create a scoped Dropbox app. Include its public app key in the next Spindle release.",
@@ -538,6 +560,14 @@ impl ConnectorSetup {
 
     fn check_github(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError;
+        if let Some(left) = &mut self.github_setup_was_unfocused {
+            if !ctx.input(|input| input.focused) {
+                *left = true;
+            } else if *left {
+                self.github_setup_was_unfocused = None;
+                self.github_error = None;
+            }
+        }
         if let Some(receiver) = &self.github_lookup {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
@@ -545,7 +575,7 @@ impl ConnectorSetup {
                 Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("GitHub connection check stopped.")),
             };
             self.github_lookup = None;
-            self.github_error = result.err().map(|error| error.to_string());
+            self.github_error = result.err();
         }
         if self.github_error.is_some() || crate::connectors::Service::GitHub.sign_in_blocker().is_none() {
             return;
@@ -598,7 +628,13 @@ impl ConnectorSetup {
             match job.events.try_recv() {
                 Ok(ConnectorEvent::Code(code)) => job.code = Some(code),
                 Ok(ConnectorEvent::Finished(result)) => break result.map_or_else(
-                    |error| format!("{error:#}"),
+                    |error| {
+                        let message = format!("{error:#}");
+                        if job.service == crate::connectors::Service::GitHub {
+                            self.github_error = Some(error);
+                        }
+                        message
+                    },
                     |()| match job.action {
                         ConnectorAction::SignIn => "Connected and verified".into(),
                         ConnectorAction::Disconnect => "Disconnected on this device".into(),
@@ -2279,6 +2315,7 @@ impl Desktop {
             let blocker = service.sign_in_blocker();
             let pending = form.job.as_ref().is_some_and(|job| job.service == service);
             let checking_github = service == Service::GitHub && blocker.is_some();
+            let github_status = if checking_github { form.github_error.as_ref().map(ToString::to_string) } else { None };
             let finished = form.status.as_ref().filter(|(target, _)| *target == service);
             let status = if pending {
                 let job = form.job.as_ref().unwrap();
@@ -2292,7 +2329,7 @@ impl Desktop {
             } else if connected {
                 "Connected"
             } else if checking_github {
-                form.github_error.as_deref().unwrap_or("Checking GitHub sign-in…")
+                github_status.as_deref().unwrap_or("Checking GitHub sign-in…")
             } else {
                 blocker.map_or_else(|| service.scope(), |reason| reason.title())
             }.to_owned();
@@ -2315,10 +2352,12 @@ impl Desktop {
                     }
                 } else if !connected {
                     if blocker == Some(crate::connectors::SignInBlocker::PublisherSetup)
-                        && (!checking_github || form.github_error.is_some()) {
+                        || (service == Service::GitHub && form.github_error.as_ref()
+                            .and_then(|error| error.downcast_ref::<crate::connectors::GitHubSetup>()) == Some(&crate::connectors::GitHubSetup::DeviceFlow)) {
                         form.registration_button(ui, service);
                     }
                     if blocker.is_none() && ui.add_enabled(form.job.is_none(), egui::Button::new("Sign in")).clicked() {
+                        if service == Service::GitHub { form.github_error = None; }
                         form.permissions = Default::default();
                         form.start(ui.ctx(), service, ConnectorAction::SignIn);
                     } else if blocker.is_none() && service != Service::GitHub
@@ -2327,6 +2366,7 @@ impl Desktop {
                         form.select(Some(ConnectorPage::Service(service)));
                     } else if checking_github && form.github_error.is_some() && ui.button("Retry").clicked() {
                         form.github_error = None;
+                        form.github_setup_was_unfocused = None;
                         form.status = None;
                         form.check_github(ui.ctx());
                     }

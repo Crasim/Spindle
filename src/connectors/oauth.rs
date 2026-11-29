@@ -166,20 +166,57 @@ impl GitHubApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitHubSetup {
+    Missing,
+    Private,
+    DeviceFlow,
+}
+
+impl std::fmt::Display for GitHubSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "GitHub could not find the Spindle Connector app. Its publisher can register it with Set up.",
+            Self::Private => "Spindle Connector is registered as private. Its owner can open Visibility and choose Make public.",
+            Self::DeviceFlow => "GitHub reports that Device Flow is disabled. The app owner must enable it in General and save changes, then you can sign in.",
+        })
+    }
+}
+
+impl std::error::Error for GitHubSetup {}
+
 pub(crate) async fn discover_github_registration() -> Result<()> {
-    let response = super::http()?
-        .get(format!("https://api.github.com/apps/{GITHUB_APP_SLUG}"))
+    let client = super::http()?;
+    let id = github_registration(&client,
+        &format!("https://api.github.com/apps/{GITHUB_APP_SLUG}"),
+        &format!("https://github.com/apps/{GITHUB_APP_SLUG}")).await?;
+    let _ = DISCOVERED_GITHUB_ID.set(id);
+    Ok(())
+}
+
+async fn github_registration(client: &Client, api: &str, listing: &str) -> Result<String> {
+    let response = client.get(api)
         .header("Accept", "application/vnd.github+json")
+        .header("Cache-Control", "no-cache")
         .send()
         .await
         .context("Could not reach GitHub")?;
-    ensure!(
-        response.status() != reqwest::StatusCode::NOT_FOUND,
-        "GitHub sign-in is awaiting Spindle’s app registration."
-    );
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        // Private and nonexistent apps both return API 404. Only the official API
+        // can supply a client ID. The public page is used solely for setup guidance.
+        let page = client.get(listing).header("Accept-Language", "en").header("Cache-Control", "no-cache")
+            .send().await.context("Could not check the GitHub app's visibility")?;
+        if page.status() == reqwest::StatusCode::NOT_FOUND { return Err(GitHubSetup::Missing.into()); }
+        ensure!(page.status().is_success(), "GitHub could not confirm app visibility (HTTP {}). Try again.", page.status());
+        let bytes = limited_body(page, 1024 * 1024).await?;
+        let words = String::from_utf8_lossy(&bytes);
+        if words.split_whitespace().collect::<Vec<_>>().join(" ").contains("Spindle Connector is a private GitHub App") {
+            return Err(GitHubSetup::Private.into());
+        }
+        bail!("GitHub has a listing for Spindle Connector, but its API has not returned the registration. Choose Retry to check again.");
+    }
     let app: GitHubApp = json(response).await?;
-    let _ = DISCOVERED_GITHUB_ID.set(app.verified_client_id()?);
-    Ok(())
+    app.verified_client_id()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,21 +291,26 @@ struct DeviceChallenge {
 
 pub(crate) const DEVICE_URL: &str = GITHUB_DEVICE;
 
-async fn json<T: DeserializeOwned>(mut response: Response) -> Result<T> {
+async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
     ensure!(
         response.status().is_success(),
         "Sign-in service returned HTTP {}.",
         response.status()
     );
+    let bytes = limited_body(response, 64 * 1024).await?;
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid sign-in response."))
+}
+
+async fn limited_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
-            bytes.len() + chunk.len() <= 64 * 1024,
+            bytes.len() + chunk.len() <= limit,
             "Sign-in response was too large."
         );
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid sign-in response."))
+    Ok(bytes)
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<()> {
@@ -290,10 +332,17 @@ async fn device_sign_in(
         .header("Accept", "application/json")
         .send()
         .await?;
-    let body: serde_json::Value = json(response).await?;
+    let status = response.status();
+    let bytes = limited_body(response, 64 * 1024).await?;
+    let body = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    if body.as_ref().and_then(|v| v["error"].as_str()) == Some("device_flow_disabled") {
+        return Err(GitHubSetup::DeviceFlow.into());
+    }
+    ensure!(status.is_success(), "GitHub could not start device authorization (HTTP {status}).");
+    let body = body.context("Invalid GitHub device authorization response")?;
     if body.get("error").is_some() {
         bail!(
-            "GitHub declined to start authorization. Check that Device Flow is enabled for the Spindle Connector app."
+            "GitHub declined to start authorization. Check the connector's registered client ID."
         );
     }
     let challenge: DeviceChallenge =
@@ -339,6 +388,7 @@ async fn device_sign_in(
             Some("slow_down") => interval = interval.saturating_add(5),
             Some("access_denied") => bail!("GitHub sign-in was declined."),
             Some("expired_token") => break,
+            Some("device_flow_disabled") => return Err(GitHubSetup::DeviceFlow.into()),
             Some(_) => bail!(
                 "GitHub could not complete sign-in. Check the app's device flow registration."
             ),
@@ -561,6 +611,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn github_discovery_distinguishes_private_missing_and_unconfirmed_listings() {
+        use axum::{Router, routing::get, http::StatusCode};
+        let router = Router::new()
+            .route("/api", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/private", get(|| async { "<p>Spindle Connector is a private\n      GitHub App.</p>" }))
+            .route("/changed", get(|| async { "<p>GitHub listing</p>" }))
+            .route("/busy", get(|| async { StatusCode::TOO_MANY_REQUESTS }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (path, expected) in [("private", Some(GitHubSetup::Private)), ("absent", Some(GitHubSetup::Missing)),
+            ("changed", None), ("busy", None)] {
+            let error = github_registration(&client, &format!("{base}/api"), &format!("{base}/{path}")).await.unwrap_err();
+            assert_eq!(error.downcast_ref::<GitHubSetup>().copied(), expected);
+        }
+        server.abort();
+    }
+
     #[test]
     fn public_github_registration_is_bound_to_spindles_publisher_and_permissions() {
         let mut sample = serde_json::json!({
@@ -584,6 +654,9 @@ mod tests {
     async fn github_device_consent_opens_github_and_uses_only_the_approved_grant() {
         use axum::{Json, Router, routing::post};
         let router = Router::new()
+            .route("/disabled", post(|| async {
+                (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"device_flow_disabled"})))
+            }))
             .route(
                 "/device",
                 post(|body: String| async move {
@@ -613,6 +686,10 @@ mod tests {
         };
         let http = Client::builder().no_proxy().build().unwrap();
         let cancel = AtomicBool::new(false);
+        let disabled = format!("{origin}/disabled");
+        let error = device_sign_in(Provider { authorize: &disabled, ..endpoints }, &http, "local-test",
+            &cancel, |_| panic!("no code available"), |_| panic!("no consent page available")).await.err().unwrap();
+        assert_eq!(error.downcast_ref::<GitHubSetup>(), Some(&GitHubSetup::DeviceFlow));
         let mut displayed = String::new();
         let mut opened = String::new();
         let grant = device_sign_in(

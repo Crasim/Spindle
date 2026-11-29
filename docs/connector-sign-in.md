@@ -10,7 +10,9 @@ Users connect their own account in **Settings → Connectors**. **Sign in** open
 
 ## Publisher registration
 
-When a cloud connector needs registration, its **Set up** button opens the provider's app creation page in the system browser. On GitHub, enable Device Flow on the prefilled form and return to the card to choose **Retry**. For the other providers, include the public identifiers below in the next build.
+When a cloud connector needs registration, **Set up** opens its provider's app creation page. On GitHub, select **Any account** and enable **Device Flow**. If GitHub already lists Spindle Connector as private, **Visibility** opens the existing app's **Advanced** settings. The publisher can choose **Make public** there. Spindle rechecks when you return from setup. **Retry** also checks on demand.
+
+Choose **Sign in** to authorize your own account. If GitHub reports that Device Flow is disabled, **General** opens the app settings where the publisher can enable it and save changes. If GitHub requires a private key before installation, the publisher generates it on GitHub and stores the downloaded file privately. Under **Manage → Choose GitHub repositories**, each user can install the app for selected repositories. Other providers need the public identifiers below in the next build.
 
 Register Spindle once per provider so users can sign in with their own accounts. Set the public identifiers below as repository Actions variables for desktop builds and as environment variables for local releases. Keep private keys, client secrets and user credentials on the systems that issue or store them.
 

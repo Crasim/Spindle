@@ -10,27 +10,50 @@ from urllib.request import Request, urlopen
 
 SLUG = "spindle-connector"
 OWNER_ID = 219873036
+VISIBILITY = f"https://github.com/settings/apps/{SLUG}/advanced"
+
+
+class PrivateApp(Exception):
+    pass
 
 
 def registration():
     request = Request(
         f"https://api.github.com/apps/{SLUG}",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "Spindle-publisher"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "Spindle-publisher", "Cache-Control": "no-cache"},
     )
     try:
         with urlopen(request, timeout=15) as response:
             return json.load(response)
     except HTTPError as error:
+        if error.code != 404:
+            raise
+    page = Request(f"https://github.com/apps/{SLUG}", headers={"Accept-Language": "en", "Cache-Control": "no-cache"})
+    try:
+        with urlopen(page, timeout=15) as response:
+            body = response.read(1024 * 1024 + 1)
+            if len(body) <= 1024 * 1024 and b"Spindle Connector is a private GitHub App" in b" ".join(body.split()):
+                raise PrivateApp("Spindle Connector is already registered as private. Under Advanced, choose Make public.")
+    except HTTPError as error:
         if error.code == 404:
             return None
         raise
+    sys.exit("GitHub lists the app but its API cannot confirm the registration yet. Try again.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="check without opening the browser")
     args = parser.parse_args()
-    app = registration()
+    try:
+        app = registration()
+    except PrivateApp as error:
+        if args.check:
+            sys.exit(f"{error} {VISIBILITY}")
+        print(error)
+        if not webbrowser.open(VISIBILITY):
+            sys.exit(f"Open {VISIBILITY}")
+        return
     if app:
         if app["owner"]["id"] != OWNER_ID or app["slug"] != SLUG:
             sys.exit("GitHub returned an app owned by another publisher.")

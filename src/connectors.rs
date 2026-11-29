@@ -15,7 +15,7 @@ pub mod github;
 mod oauth;
 pub use account::Permissions;
 use oauth::Credential;
-pub(crate) use oauth::{DEVICE_URL, discover_github_registration};
+pub(crate) use oauth::{DEVICE_URL, GitHubSetup, discover_github_registration};
 
 static CREDENTIAL_LOCKS: [tokio::sync::Mutex<()>; 7] =
     [const { tokio::sync::Mutex::const_new(()) }; 7];

@@ -1984,7 +1984,7 @@ mod tests {
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
         app.integration_tab = Some(settings::IntegrationTab::Connectors);
-        app.connector_setup.github_error = Some("GitHub is offline".into());
+        app.connector_setup.github_error = Some(anyhow::anyhow!("GitHub is offline"));
         let mut obsidian_action = Pos2::ZERO;
         for width in [350., 1280.] {
             let size = egui::vec2(width, 1200.);
@@ -2038,7 +2038,7 @@ mod tests {
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
         app.integration_tab = Some(settings::IntegrationTab::Connectors);
-        app.connector_setup.github_error = Some("Fixture registration missing".into());
+        app.connector_setup.github_error = Some(crate::connectors::GitHubSetup::Missing.into());
         let size = egui::vec2(1280., 1600.);
         run_at(&mut app, &ctx, vec![], size);
         for service in Service::ALL {
@@ -2061,6 +2061,20 @@ mod tests {
                 }
             }
             assert_eq!(targets, [service.registration_url()], "{}", service.label());
+        }
+        if Service::GitHub.sign_in_blocker().is_some() {
+            app.connector_setup.github_error = Some(crate::connectors::GitHubSetup::Private.into());
+            let labels = label_positions(&draw_at(&mut app, &ctx, vec![], size));
+            let pos = labels.iter().find(|(name, _)| name == "Visibility").unwrap().1;
+            let mut targets = Vec::new();
+            for pressed in [true, false] {
+                let output = draw_at(&mut app, &ctx, vec![Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }], size);
+                for command in output.platform_output.commands {
+                    if let egui::OutputCommand::OpenUrl(url) = command { targets.push(url.url); }
+                }
+            }
+            assert_eq!(targets, ["https://github.com/settings/apps/spindle-connector/advanced"]);
         }
     }
 
