@@ -158,6 +158,14 @@ pub struct Pending {
     pub target: PathBuf,
     pub model: String,
     pub trust: crate::policy::Trust,
+    /// The trust level that applied, and what it allows for this action.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit: Option<crate::trust::Permit>,
+    /// A higher built-in level that would allow this, offered as "trust more for this chat".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raise: Option<String>,
     pub steps: u32,
     pub created: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +240,29 @@ impl PermissionEvent {
 }
 
 impl Pending {
+    /// The approvals offered for this request: what its trust level allows asking for.
+    pub fn offered(&self, preferences: &crate::policy::ApprovalPreferences) -> Vec<crate::policy::Level> {
+        use crate::{policy::Level, trust::Permit};
+        match self.permit {
+            Some(Permit::Chat) => {
+                let mut offered = vec![Level::Once, Level::Conversation];
+                for level in preferences.levels(self.risk, self.trust) {
+                    if !offered.contains(level) {
+                        offered.push(*level);
+                    }
+                }
+                offered
+            }
+            Some(_) => {
+                let mut offered = preferences.levels(self.risk, self.trust).to_vec();
+                if !offered.contains(&Level::Once) {
+                    offered.insert(0, Level::Once);
+                }
+                offered
+            }
+            None => preferences.levels(self.risk, self.trust).to_vec(),
+        }
+    }
     /// The project or private chat folder stays the same when build inputs use a sandbox copy.
     pub(crate) fn permission_target(&self) -> &Path {
         if self.risk == crate::policy::Risk::SandboxBuild {
@@ -464,6 +495,9 @@ pub struct Tuning {
     /// How far this model is trusted to act on the computer; `None` uses its size and age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<crate::policy::Trust>,
+    /// The model's trust level (`crate::trust`); `None` is Untrusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_level: Option<String>,
 }
 fn is_default_thinking(t: &Thinking) -> bool {
     *t == Thinking::Default
@@ -541,6 +575,15 @@ pub struct Preferences {
     /// Approval thresholds are local to this device and workspace.
     #[serde(default)]
     pub approvals: crate::policy::ApprovalPreferences,
+    /// The user's own trust levels, after the built-in ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_levels: Vec<crate::trust::Level>,
+    /// Per-project limits on model trust, by project folder.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_trust: BTreeMap<PathBuf, crate::trust::ProjectRule>,
+    /// Set once existing models have been given trust levels.
+    #[serde(default)]
+    pub trust_migrated: bool,
     #[serde(default)]
     pub reply_notifications: ReplyNotifications,
     #[serde(default)]
@@ -694,6 +737,9 @@ impl Default for Preferences {
             enter_steers: true,
             tool_steps: ToolStepLimits::default(),
             approvals: Default::default(),
+            trust_levels: Vec::new(),
+            project_trust: BTreeMap::new(),
+            trust_migrated: true,
             reply_notifications: ReplyNotifications::default(),
             nerd_stats: false,
             over_18: false,
@@ -768,6 +814,12 @@ pub struct PromptVersion {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
+    /// The chat trusts its model more than usual, for this chat only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_bump: Option<crate::trust::Bump>,
+    /// Capabilities the user allowed for a model for the rest of this chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_permits: Vec<(String, crate::trust::Capability)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_size_policy: Option<crate::compaction::SourceSizePolicy>,
     /// The note this local writing conversation was opened from.
@@ -1222,6 +1274,7 @@ impl Store {
                 request.risk = crate::policy::Risk::SandboxBuild;
             }
         }
+        crate::trust::migrate(&mut state);
         state.held |= !state.queue.is_empty();
         let store = Self {
             path,

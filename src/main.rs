@@ -6,6 +6,7 @@ mod android_apk;
 #[cfg(target_os = "android")]
 mod android_background;
 mod automation;
+mod trust;
 mod bobbins;
 mod browser;
 mod location;

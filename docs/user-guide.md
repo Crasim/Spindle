@@ -202,6 +202,20 @@ Capable models can use your ComfyUI server directly with the `comfyui` tool, for
 
 Approving the server for a run also covers `http_request` calls to the same server, and the other way round. From a terminal, `spindle comfyui URL '{"action":"nodes","search":"3d"}'` does the same from the current folder.
 
+## Model trust
+
+Each model has a trust level that decides what it may do on this device without asking. Set them in **Settings › Sandbox › Model trust** (or a model's settings).
+
+- **Untrusted** (every new model): chat only. Anything else it tries is blocked and listed under **What blocked models tried**, with the full command or file it attempted, so you can check a new model before relying on it.
+- **Low**: reads the project and works in the sandbox; asks before changing files, reaching servers or installing. No shell or app control.
+- **Medium**: also changes project files; asks once per chat for the web; asks for outside files, installs and shell commands (read-only commands such as `git status` or `Get-ChildItem` run without asking).
+- **High**: also reads outside files and reaches the web freely; asks once per chat for shell commands and outside changes.
+- **Full control**: everything, including shell commands and mouse/keyboard control, without asking.
+
+Make your own level with **New level from…**: rename it, click cells to change them, and add shell patterns that are always allowed (`git *`) or never allowed (`*Remove-Item*-Recurse*`). Allowed patterns only match a single command; anything chained, piped or redirected still asks.
+
+A project can cap trust (**At most**, for sensitive work or large files) or raise it (**At least**, for throwaway tests). An approval card can also **Trust as High for this chat**; if you then switch models in that chat, Spindle asks whether the new model keeps that trust or uses its own level. Sending messages and changing accounts always ask, and no model can change trust levels. On Android, shell and app control are shown but not available yet. `/trust model <model> <level>`, `/trust chat <level>|off` do the same from the composer.
+
 ## Servers outside the sandbox
 
 Code a model runs in the sandbox has no network. When a model needs a server (an API on your network such as ComfyUI or a home server, or a web API), it asks Spindle with `http_request`. The approval card shows the method, the full address, the server (scheme, host and port), the headers by name and the body. Choose **Allow once**, **Allow for this conversation** or **Allow for this project**. A standing approval covers only that exact server: another port, or another name for the same machine, asks again. Restricted models can be approved once or for the conversation.

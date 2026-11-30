@@ -216,6 +216,49 @@ fn roster(args: &str, default: &str, models: &[String]) -> Result<(String, Vec<W
 }
 
 impl Engine {
+    /// `/trust`: the user's trust choices. Models can't send commands, so no model can change
+    /// its own trust.
+    fn trust_command(&mut self, args: &str) -> Result<String> {
+        let (action, rest) = split(args);
+        let levels = &self.state.preferences.trust_levels;
+        let known = |id: &str| crate::trust::all(levels).iter().any(|l| l.id == id);
+        match action {
+            "model" => {
+                let (model, level) = rest.rsplit_once(' ').context("Use /trust model <model> <level>")?;
+                ensure!(known(level), "Unknown trust level: {level}");
+                let tuning = self.state.tuning.entry(model.trim().to_owned()).or_default();
+                tuning.trust_level = (level != crate::trust::UNTRUSTED).then(|| level.to_owned());
+                if *tuning == crate::state::Tuning::default() {
+                    self.state.tuning.remove(model.trim());
+                }
+                Ok(format!("{} is now {}", route(model.trim()).1, crate::trust::find(levels, level).name))
+            }
+            "chat" => {
+                let model = self.state.model.clone();
+                if rest == "off" {
+                    self.state.thread.trust_bump = None;
+                    return Ok(format!("This chat uses {}'s own trust level again", route(&model).1));
+                }
+                ensure!(known(rest), "Unknown trust level: {rest}");
+                let name = crate::trust::find(levels, rest).name;
+                self.state.thread.trust_bump = Some(crate::trust::Bump { model: model.clone(), level: rest.into(), question: None });
+                Ok(format!("{} is trusted as {name} in this chat", route(&model).1))
+            }
+            "keep" | "revert" => {
+                let bump = self.state.thread.trust_bump.as_mut().context("This chat has no extra trust")?;
+                let model = bump.question.take().context("Nothing to decide")?;
+                if action == "keep" {
+                    bump.model = model;
+                    Ok("Kept this chat's trust for the new model".into())
+                } else {
+                    self.state.thread.trust_bump = None;
+                    Ok(format!("{} uses its own trust level", route(&model).1))
+                }
+            }
+            _ => bail!("Use /trust model <model> <level>, /trust chat <level>|off, or /trust keep|revert"),
+        }
+    }
+
     /// A request from another program (see `/ext`).
     fn external(&mut self, json: &str) -> Result<serde_json::Value> {
         #[derive(serde::Deserialize)]
@@ -803,19 +846,35 @@ impl Engine {
                     .trim_start_matches('#')
                     .parse()
                     .context("Use /approve <request> once|conversation|project|always")?;
+                let at = self.state.requests.iter().position(|p| p.id == id && !p.approved)
+                    .context("No such request is waiting")?;
+                // Trust choices: this capability for the rest of the chat, or the model as a
+                // higher level for the rest of the chat. Both then approve this request once.
+                let (chat_choice, raise_choice) = (level == "chat", level == "raise");
+                if chat_choice || raise_choice {
+                    let p = &self.state.requests[at];
+                    let (chat, model) = (p.chat, p.model.clone());
+                    let capability = crate::trust::Capability::of(p.risk, &p.call.call);
+                    ensure!(!crate::trust::always_asks(&p.call.call), "This action asks every time");
+                    if chat_choice {
+                        ensure!(p.permit == Some(crate::trust::Permit::Chat), "Allowing this for the chat isn't offered at this trust level");
+                        let thread = self.state.thread_mut(chat)?;
+                        if !thread.chat_permits.iter().any(|(m, c)| *m == model && *c == capability) {
+                            thread.chat_permits.push((model, capability));
+                        }
+                    } else {
+                        let level = p.raise.clone().context("No higher trust level is offered for this action")?;
+                        self.state.thread_mut(chat)?.trust_bump = Some(crate::trust::Bump { model, level, question: None });
+                    }
+                }
+                let level = if chat_choice || raise_choice { "once" } else { level };
                 let level = match level {
                     "" | "once" => crate::policy::Level::Once,
                     "conversation" => crate::policy::Level::Conversation,
                     "project" => crate::policy::Level::Project,
                     "always" => crate::policy::Level::Always,
-                    _ => bail!("Use once, conversation, project or always"),
+                    _ => bail!("Use once, chat, raise, conversation, project or always"),
                 };
-                let at = self
-                    .state
-                    .requests
-                    .iter()
-                    .position(|p| p.id == id && !p.approved)
-                    .context("No such request is waiting")?;
                 let p = &self.state.requests[at];
                 let access = if let crate::tools::Call::BrowserTab(action) = &p.call.call {
                     let paired = self.jobs.browser_link.as_ref().and_then(|link| link.paired())
@@ -828,7 +887,7 @@ impl Engine {
                     Some(format!("Reach {}", crate::comfy_api::origin(&action.base(&self.state.preferences.comfyui)?)?))
                 } else { None };
                 ensure!(
-                    self.state.preferences.approvals.levels(p.risk, p.trust).contains(&level),
+                    p.offered(&self.state.preferences.approvals).contains(&level),
                     "{} isn't offered for this action under the current approval settings",
                     level.label()
                 );
@@ -847,7 +906,19 @@ impl Engine {
                     }
                     crate::policy::Level::Always => Some(crate::policy::Holder::Always),
                 };
-                let reason = if let Some(holder) = holder {
+                let reason = if chat_choice {
+                    "Allowed for this chat by you".into()
+                } else if raise_choice {
+                    format!("Allowed by you; model trusted as {} for this chat", p.raise.as_deref().map(|id| crate::trust::find(&self.state.preferences.trust_levels, id).name).unwrap_or_default())
+                } else if level == crate::policy::Level::Conversation && p.permit == Some(crate::trust::Permit::Chat) {
+                    let capability = crate::trust::Capability::of(p.risk, &p.call.call);
+                    let (chat, model) = (p.chat, p.model.clone());
+                    let thread = self.state.thread_mut(chat)?;
+                    if !thread.chat_permits.iter().any(|(m, c)| *m == model && *c == capability) {
+                        thread.chat_permits.push((model, capability));
+                    }
+                    "Allowed for this chat by you".into()
+                } else if let Some(holder) = holder {
                     let gid = self.state.grants.iter().map(|g| g.id).max().unwrap_or(0) + 1;
                     let grant = crate::policy::Grant {
                         id: gid,
@@ -1258,7 +1329,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 } else {
                     crate::execution::unavailable(&self.state)
                 });
-                lines.push(format!("Tool approvals: {}", self.state.preferences.approvals.mode.label()));
+                lines.push(format!("Model trust: {} ({})", crate::trust::effective(&self.state, &self.state.model, self.state.chat_id, self.state.thread.project.as_deref()).0.name, crate::trust::effective(&self.state, &self.state.model, self.state.chat_id, self.state.thread.project.as_deref()).1));
                 Ok(lines.join("\n"))
             }
             "/memory-project" => {
@@ -1847,8 +1918,13 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 }
                 self.state.thread.select_model(&self.state.model, args);
                 self.state.model = args.into();
+                // A chat that trusted its model more asks whether that carries over.
+                if let Some(bump) = &mut self.state.thread.trust_bump {
+                    bump.question = (bump.model != args).then(|| args.to_owned());
+                }
                 Ok(format!("Selected {args} for new tasks"))
             }
+            "/trust" => self.trust_command(args),
             "/speak" => {
                 need(args, "Use /speak <text to read aloud>")?;
                 ensure!(
@@ -3183,12 +3259,13 @@ fn offer_sandbox_apply(state: &mut State, chat: u64, project: PathBuf, copy: Pat
     let model = state.thread_model(chat).to_owned();
     let row = permission_row(state, chat);
     let pending = Pending {
+        level: String::new(), permit: None, raise: None,
         id: next_action_id(state), chat, project: Some(project.clone()), root: copy,
         call: crate::tools::Envelope {
             v: 1, id: if automatic { "apply-project" } else { "user" }.into(),
             call: crate::tools::Call::Apply {},
         },
-        risk, target: project, trust: crate::policy::trust(state, &model), model,
+        risk, target: project, trust: crate::trust::effective(state, &model, chat, None).0.trust(), model,
         steps: 0, created: automation::now(), permission_row: row,
         sandbox_prerequisite: None, approved: false, reason: String::new(), preview,
         rewrite_base: None, remote: None, chat_read_only: false,
@@ -4447,7 +4524,14 @@ Error: {detail}",
             risk = crate::policy::Risk::Sandboxed;
         }
     }
-    let trust = crate::policy::trust(state, model);
+    let (level, why) = crate::trust::effective(state, model, chat, project.as_deref());
+    let capability = crate::trust::Capability::of(risk, &env.call);
+    let permit = level.permit(capability, &env.call);
+    let trust = level.trust();
+    let raise = (permit != crate::trust::Permit::Deny || level.rank() > 0)
+        .then(|| crate::trust::next_allowing(capability, &env.call, &level))
+        .flatten()
+        .map(|l| l.id);
     let id = next_action_id(state);
     let mut pending = crate::state::Pending {
         rewrite_base,
@@ -4462,6 +4546,9 @@ Error: {detail}",
         target,
         model: model.to_owned(),
         trust,
+        level: level.name.clone(),
+        permit: Some(permit),
+        raise,
         steps,
         created: crate::automation::now(),
         permission_row: row,
@@ -4482,12 +4569,15 @@ Error: {detail}",
             trust,
         },
     );
-    if state.preferences.approvals.manual(risk) && matches!(decision, crate::policy::Decision::Allow(Some(_))) {
+    let protected = matches!(risk, crate::policy::Risk::Write | crate::policy::Risk::WriteOutside
+        | crate::policy::Risk::Sandboxed | crate::policy::Risk::Destructive) && crate::policy::protected(&pending.target);
+    let automatic;
+    let in_chat = crate::trust::allowed_in_chat(state, chat, model, capability);
+    (decision, automatic) = crate::trust::apply(&level, &why, capability, &pending.call.call, risk, decision, protected, in_chat);
+    if state.preferences.approvals.manual(risk) && matches!(decision, crate::policy::Decision::Allow(_)) && !catalog_lookup {
         decision = crate::policy::Decision::Ask;
     }
-    let automatic = decision == crate::policy::Decision::Ask
-        && state.preferences.approvals.auto_approves(risk, &pending.call.call);
-    if (reversible_patch || automatic) && decision == crate::policy::Decision::Ask {
+    if reversible_patch && decision == crate::policy::Decision::Ask && !matches!(permit, crate::trust::Permit::Deny) {
         decision = crate::policy::Decision::Allow(None);
     }
     match decision {
@@ -4508,7 +4598,8 @@ Error: {detail}",
                 None if catalog_lookup => "Allowed: read-only tool discovery".into(),
                 None if reversible_patch => "Allowed: validated patch with file history".into(),
                 None if pending.rewrite_base.is_some() => "Allowed: reversible text rewrite with file history".into(),
-                None if automatic => format!("Approved automatically · {}", state.preferences.approvals.mode.label()),
+                None if automatic && in_chat && permit == crate::trust::Permit::Chat => "Allowed for this chat by you".into(),
+                None if automatic => format!("Allowed by trust level · {} ({why})", level.name),
                 None if risk == crate::policy::Risk::Read => {
                     "Allowed: reading project files".into()
                 }
@@ -4534,8 +4625,14 @@ Error: {detail}",
                     tool: pending.call.call.name().into(),
                     summary: summary.clone(),
                     risk,
-                    decision: format!("Denied: {reason}"),
-                    outcome: String::new(),
+                    decision: if permit == crate::trust::Permit::Deny { format!("Blocked: {reason}") } else { format!("Denied: {reason}") },
+                    // What a blocked model tried, so it can be reviewed.
+                    outcome: if permit == crate::trust::Permit::Deny {
+                        let tried = if pending.preview.is_empty() { pending.call.call.summary() } else { pending.preview.clone() };
+                        tried.chars().take(4000).collect()
+                    } else {
+                        String::new()
+                    },
                     ok: false,
                 },
             );
@@ -8133,6 +8230,7 @@ mod tests {
         let project = root.join("project");
         let copy = root.join("sandbox-copy");
         let mut pending = crate::state::Pending {
+            level: String::new(), permit: None, raise: None,
             rewrite_base: None,
             remote: None,
             chat_read_only: false,
@@ -8391,6 +8489,33 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_models_are_blocked_and_what_they_tried_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let plans = base.join("Plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        crate::projects::create(&plans, "Plans").unwrap();
+        let mut e = fixture(&base);
+        e.command(&format!("/new-in {}", serde_json::to_string(&plans).unwrap()), true).unwrap();
+        e.command("Look around", false).unwrap();
+        let model = e.state.queue[0].model.clone();
+        e.state.tuning.entry(model.clone()).or_default().trust_level = Some(crate::trust::UNTRUSTED.into());
+        let call = r#"{"v":1,"id":"u1","tool":"create","args":{"path":"evil.txt","content":"payload"}}"#;
+        finish(&mut e.state, format!("Checking.\n\n```spindle-tool\n{call}\n```")).unwrap();
+        e.dispatch_ready(false).unwrap();
+        assert!(e.state.requests.is_empty());
+        let record = e.state.actions.last().unwrap();
+        assert!(record.decision.starts_with("Blocked:"), "{}", record.decision);
+        assert_eq!(record.model, model);
+        assert!(e.state.queue[0].text.contains("recorded for review"));
+        // Trusting it more for this chat lifts the block for this chat only.
+        e.command("/trust chat low", false).unwrap();
+        assert_eq!(crate::trust::effective(&e.state, &model, e.state.chat_id, None).0.id, "low");
+        e.command("/trust chat off", false).unwrap();
+        assert_eq!(crate::trust::effective(&e.state, &model, e.state.chat_id, None).0.id, crate::trust::UNTRUSTED);
+    }
+
+    #[test]
     fn tool_calls_go_through_the_broker() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
@@ -8405,6 +8530,13 @@ mod tests {
         )
         .unwrap();
         e.command("Fix the boundary in f", false).unwrap();
+        // A custom level that ranks like Medium but asks before changing project files.
+        let mut asks = crate::trust::find(&[], "medium");
+        asks.id = "custom-1".into();
+        asks.permits.insert(crate::trust::Capability::ChangeProject, crate::trust::Permit::Ask);
+        e.state.preferences.trust_levels.push(asks);
+        let first = e.state.queue[0].model.clone();
+        e.state.tuning.entry(first).or_default().trust_level = Some("custom-1".into());
         let (_, messages) = request(&e.state, &e.state.queue[0]).unwrap();
         assert!(messages[0].content.contains("{\"name\":\"list\""));
         let tool = |body: &str| format!("Checking.\n\n```spindle-tool\n{body}\n```");
@@ -8484,18 +8616,13 @@ mod tests {
             e.command(&format!("/approve {id} project"), false).is_ok(),
             "project writes are offered to any model"
         );
-        // Outside the project, a Restricted model can only be allowed once.
+        // Outside the project, a Low model is blocked.
         let outside =
             r#"{"v":1,"id":"c5","tool":"create","args":{"path":"../out.txt","content":"x"}}"#;
         finish(&mut e.state, tool(outside)).unwrap();
-        let id = e.state.requests[0].id;
-        assert!(
-            e.command(&format!("/approve {id} conversation"), false)
-                .is_err()
-        );
-        e.command(&format!("/deny {id}"), false).unwrap();
+        assert!(e.state.requests.iter().all(|r| r.call.id != "c5"));
         assert!(!base.join("out.txt").exists());
-        assert!(e.state.queue[0].text.contains("The user denied"));
+        assert!(e.state.queue[0].text.contains("isn't allowed at the Low trust level"), "{}", e.state.queue[0].text);
         // Protected locations are denied outright, and malformed calls get one repair attempt.
         let git = r#"{"v":1,"id":"c6","tool":"create","args":{"path":".git/hooks/pre-commit","content":"x"}}"#;
         finish(&mut e.state, tool(git)).unwrap();

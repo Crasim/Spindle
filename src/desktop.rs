@@ -17,6 +17,7 @@ mod images;
 mod image_tasks;
 mod message_edit;
 mod notes;
+mod trust_settings;
 mod notebook;
 mod chat_search;
 mod file_versions;
@@ -2642,9 +2643,10 @@ impl Desktop {
                 }
                 if let Some(n)=state.thread.compactions.get(&state.history.len()) { compaction_divider(ui,*n); }
                 let mut decision=None;
+                if let Some(c)=trust_settings::switch_bar(ui,state) {decision=Some(c);}
                 let approval_start = ui.cursor().min;
                 for req in state.requests.iter().filter(|r|r.chat==state.chat_id && !r.approved) {
-                    ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req,&state.preferences.approvals) {decision=Some(c);});
+                    ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req,&state.preferences.approvals,&state.preferences.trust_levels) {decision=Some(c);});
                 }
                 let applying=state.requests.iter().any(|r|r.chat==state.chat_id && matches!(r.call.call,crate::tools::Call::Apply{}));
                 // A merge review belongs to the completed batch of work.

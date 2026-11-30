@@ -1333,37 +1333,15 @@ impl Desktop {
             }
             ui.add_space(14.);
             ui.heading("Tool approvals");
-            use crate::policy::{ApprovalMode, ApprovalPreferences};
-            ui.horizontal_wrapped(|ui| {
-                for mode in ApprovalMode::ALL {
-                    changed |= ui.selectable_value(&mut prefs.approvals.mode, mode, mode.label()).changed();
-                }
-            });
-            ui.weak(match prefs.approvals.mode {
-                ApprovalMode::Ask => "Ask when an action needs permission. Validated project patches save a version and run immediately.",
-                ApprovalMode::Assist => "Automatically allow project edits and sandboxed builds.",
-                ApprovalMode::Custom => "Choose which categories Spindle can approve automatically on this device.",
-                ApprovalMode::Reckless => "Automatically allow eligible actions, including access to outside files, connected accounts, and tool installation.",
-            });
-            if prefs.approvals.mode == ApprovalMode::Custom {
-                for risk in ApprovalPreferences::CATEGORIES {
-                    let mut automatic = prefs.approvals.automatic.contains(&risk);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(risk.label());
-                        if ui.selectable_value(&mut automatic, false, "Ask").changed()
-                            || ui.selectable_value(&mut automatic, true, "Automatic").changed()
-                        {
-                            changed = true;
-                            if automatic {
-                                prefs.approvals.automatic.insert(risk);
-                            } else {
-                                prefs.approvals.automatic.remove(&risk);
-                            }
-                        }
-                    });
-                }
+            ui.label("What each model may do without asking is set by its trust level.");
+            if ui.button("Open model trust").clicked() {
+                self.preferences_tab = false;
+                self.models_tab = false;
+                self.memory_tab = false;
+                self.sandbox_tab = true;
+                self.sync_tab = false;
+                self.integration_tab = None;
             }
-            ui.weak("Permanent changes and actions that may be irreversible, including host shell commands, still ask for confirmation.");
             if changed {
                 self.send(format!(
                     "/preferences {}",
@@ -3228,34 +3206,19 @@ impl Desktop {
                         }
                     });
                 ui.add_space(8.);
-                ui.label(Text::new("Trust for actions on your computer").strong());
-                let default = crate::policy::default_trust(model, None, crate::automation::now());
-                let shown = tuning.trust.unwrap_or(default);
+                ui.label(Text::new("Trust level").strong());
+                let custom = &self.view.state.preferences.trust_levels;
+                let current = tuning.trust_level.clone().unwrap_or_else(|| crate::trust::UNTRUSTED.into());
                 crate::widgets::InlineChoice::from_id_salt("model-trust")
-                    .selected_text(if tuning.trust.is_none() {
-                        format!("Automatic · {}", default.label())
-                    } else {
-                        shown.label().to_owned()
-                    })
+                    .selected_text(crate::trust::find(custom, &current).name)
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(tuning.trust.is_none(), format!("Automatic · {}", default.label()))
-                            .on_hover_text("Models of 16B parameters or fewer start Restricted, very large ones Trusted, others Standard")
-                            .clicked()
-                        {
-                            tuning.trust = None;
-                        }
-                        for t in crate::policy::Trust::ALL {
-                            if ui
-                                .selectable_label(tuning.trust == Some(t), t.label())
-                                .on_hover_text(t.describe())
-                                .clicked()
-                            {
-                                tuning.trust = Some(t);
+                        for level in crate::trust::all(custom) {
+                            if ui.selectable_label(level.id == current, &level.name).on_hover_text(level.describe()).clicked() {
+                                tuning.trust_level = (level.id != crate::trust::UNTRUSTED).then_some(level.id);
                             }
                         }
                     });
-                ui.weak(shown.describe());
+                ui.weak(crate::trust::find(custom, &current).describe());
                 ui.add_space(8.);
                 let mut priced = tuning.price_in.is_some();
                 if ui

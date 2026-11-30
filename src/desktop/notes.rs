@@ -433,7 +433,7 @@ fn preview(call: &crate::tools::Call) -> Option<String> {
 }
 
 /// The approval card for a tool call waiting on the user. Returns the command for the choice.
-pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, preferences: &crate::policy::ApprovalPreferences) -> Option<String> {
+pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, preferences: &crate::policy::ApprovalPreferences, trust_levels: &[crate::trust::Level]) -> Option<String> {
     use crate::policy::{Level, warning};
     let mut choice = None;
     ui.add_space(10.);
@@ -464,8 +464,10 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
             };
             ui.label(
                 Text::new(format!(
-                    "{} · {} · {} model ({})",
-                    permission, scope, req.trust.label(), route(&req.model).1
+                    "{} · {} · {} ({})",
+                    permission, scope,
+                    if req.level.is_empty() { format!("{} model", req.trust.label()) } else { format!("Trust: {}", req.level) },
+                    route(&req.model).1
                 ))
                 .size(12.)
                 .color(muted()),
@@ -481,9 +483,10 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                         });
                     });
             }
-            let offered = preferences.levels(req.risk, req.trust);
+            let offered = req.offered(preferences);
+            let per_chat = req.permit == Some(crate::trust::Permit::Chat);
             ui.horizontal_wrapped(|ui| {
-                for level in offered {
+                for level in &offered {
                     if req.risk == crate::policy::Risk::Browser && req.project.is_none() && *level == Level::Project {
                         continue;
                     }
@@ -497,6 +500,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                         }
                         (_, Level::Once, true) => "Install".to_owned(),
                         (_, Level::Conversation, true) => "Allow installs in this conversation".to_owned(),
+                        (_, Level::Conversation, _) if per_chat => "Allow for this chat".to_owned(),
                         _ => level.label().to_owned(),
                     };
                     let mut button = if *level == Level::Once && installing {
@@ -517,12 +521,23 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                         choice = Some(format!("/approve {} {word}", req.id));
                     }
                 }
+                if let Some(raise) = req.raise.as_deref().filter(|_| !crate::trust::always_asks(&req.call.call)) {
+                    let name = crate::trust::find(trust_levels, raise).name;
+                    if ui.button(format!("Trust as {name} for this chat"))
+                        .on_hover_text(format!("Allow this, and treat {} as {name} for the rest of this chat. Its own level doesn't change.", route(&req.model).1))
+                        .clicked()
+                    {
+                        choice = Some(format!("/approve {} raise", req.id));
+                    }
+                }
                 let deny = if req.risk == crate::policy::Risk::Install { "Not now" } else { "Deny" };
                 if ui.button(deny).clicked() {
                     choice = Some(format!("/deny {}", req.id));
                 }
             });
-            if matches!(req.call.call, crate::tools::Call::HostShell { .. }) {
+            if matches!(req.call.call, crate::tools::Call::HostShell { .. }) && per_chat {
+                ui.weak("Allow for this chat lets this model run shell commands without asking until the chat ends.");
+            } else if matches!(req.call.call, crate::tools::Call::HostShell { .. }) {
                 ui.weak("Approval applies only to the command shown above.");
             } else if matches!(req.call.call, crate::tools::Call::DesktopControl(_)) {
                 ui.weak("Approve only this action. Press Esc to revoke desktop access and invalidate pending approvals.");
@@ -543,8 +558,8 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
             } else if !offered.contains(&Level::Project) && req.risk != crate::policy::Risk::Install {
                 ui.label(
                     Text::new(format!(
-                        "Standing permission for this isn't offered to {} models. You can change a model's trust in Settings › Models › Advanced.",
-                        req.trust.label()
+                        "The {} trust level asks for this. Change a model's trust level in Settings › Sandbox.",
+                        if req.level.is_empty() { req.trust.label() } else { &req.level }
                     ))
                     .size(12.)
                     .color(muted()),
@@ -963,6 +978,12 @@ impl Desktop {
 
     /// Settings › Sandbox: Spindle's Python, the sandbox check and whether running code is on.
     pub(super) fn sandbox_settings(&mut self, ui: &mut egui::Ui) {
+        self.sandbox_components(ui);
+        ui.add_space(12.);
+        self.trust_settings(ui);
+    }
+
+    fn sandbox_components(&mut self, ui: &mut egui::Ui) {
         if cfg!(target_os = "android") {
             ui.heading("Android builds");
             ui.label("Spindle can compile and sign small Java Android apps in an isolated service on this device.");
@@ -2250,6 +2271,7 @@ mod tests {
         );
         let root = dir.path().to_owned();
         state.requests.push(crate::state::Pending {
+            level: String::new(), permit: None, raise: None,
             rewrite_base: None,
             remote:None,
             chat_read_only: false,
@@ -2334,6 +2356,7 @@ mod tests {
             crate::ollama::Message::new("assistant", ""),
         ].into();
         app.view.state.requests.push(crate::state::Pending {
+            level: String::new(), permit: None, raise: None,
             rewrite_base: None,
             remote:None,
             chat_read_only: false,
