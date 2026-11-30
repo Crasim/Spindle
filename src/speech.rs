@@ -66,6 +66,10 @@ pub struct Settings {
     pub tts_fish: Option<Fish>,
     /// Transcribe with Fish Audio instead of the server above.
     pub stt_fish: Option<Fish>,
+    /// Speak with built-in speech: the voice.
+    pub tts_local: Option<String>,
+    /// Transcribe with built-in speech: the Whisper size.
+    pub stt_local: Option<String>,
 }
 
 impl Settings {
@@ -109,6 +113,42 @@ impl Settings {
                 v.trim().to_owned()
             }
         };
+        if prefs.tts_provider == "builtin" || prefs.stt_provider == "builtin" {
+            let clear = |p: &str| if p == "builtin" { String::new() } else { p.to_owned() };
+            let mut s = Self::from(
+                &crate::state::Preferences {
+                    tts_provider: clear(&prefs.tts_provider),
+                    stt_provider: clear(&prefs.stt_provider),
+                    ..prefs.clone()
+                },
+                speech_models,
+                audio_models,
+            );
+            crate::local_speech::set_private(prefs.private_speech);
+            if prefs.tts_provider == "builtin" {
+                let voice = if cfg!(target_os = "android") {
+                    crate::local_speech::SYSTEM_VOICE.to_owned()
+                } else {
+                    or(&prefs.builtin_voice, crate::local_speech::suggested_voice())
+                };
+                s.tts_fish = None;
+                s.tts_model = if crate::local_speech::can_speak(&voice) { format!("built-in {voice}") } else { String::new() };
+                s.tts_local = Some(voice);
+            }
+            if prefs.stt_provider == "builtin" {
+                s.stt_fish = None;
+                if cfg!(target_os = "android") {
+                    // Android's recognizer listens live; the microphone button uses it.
+                    s.stt_model = "Android speech recognition".into();
+                    s.stt_local = Some(crate::local_speech::SYSTEM_VOICE.into());
+                } else {
+                    let size = or(&prefs.builtin_whisper, crate::local_speech::suggested_whisper());
+                    s.stt_model = if crate::local_speech::can_listen(&size) { format!("built-in Whisper {size}") } else { String::new() };
+                    s.stt_local = Some(size);
+                }
+            }
+            return s;
+        }
         if prefs.tts_provider == "fish" || prefs.stt_provider == "fish" {
             let mut s = Self::from(
                 &crate::state::Preferences {
@@ -152,6 +192,8 @@ impl Settings {
             stt_model: pick(&prefs.stt_model, audio_models, "lfm"),
             tts_fish: None,
             stt_fish: None,
+            tts_local: None,
+            stt_local: None,
         }
     }
 }
@@ -246,6 +288,20 @@ fn chunks(text: &str) -> Vec<String> {
 
 /// Read text aloud: a WAV file.
 pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
+    if let Some(voice) = &s.tts_local {
+        ensure!(
+            !s.tts_model.is_empty(),
+            "Download built-in speech in Settings › Model providers › Voice first."
+        );
+        let text = text.trim();
+        ensure!(!text.is_empty(), "Nothing to read aloud");
+        let (voice, pieces) = (voice.clone(), chunks(text));
+        let parts = tokio::task::spawn_blocking(move || {
+            pieces.iter().map(|piece| crate::local_speech::speak(&voice, piece)).collect::<Result<Vec<_>>>()
+        })
+        .await??;
+        return join_wav(&parts);
+    }
     ensure!(
         !s.tts_model.is_empty(),
         "No text-to-speech model. Pull one into Ollama (for example lfm3-omni) or choose one in Settings › Model providers › Voice."
@@ -301,6 +357,19 @@ pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
 
 /// Write down what was said in a recording (WAV, MP3 and the like).
 pub async fn transcribe(s: &Settings, audio: Vec<u8>, name: &str) -> Result<String> {
+    if let Some(size) = &s.stt_local {
+        ensure!(
+            !s.stt_model.is_empty(),
+            "Download built-in speech in Settings › Model providers › Voice first."
+        );
+        ensure!(!audio.is_empty(), "The recording is empty");
+        ensure!(
+            size != crate::local_speech::SYSTEM_VOICE,
+            "Android's speech recognition only listens live, with the microphone button. Use a speech server to transcribe recordings."
+        );
+        let size = size.clone();
+        return tokio::task::spawn_blocking(move || crate::local_speech::transcribe(&size, &audio)).await?;
+    }
     ensure!(
         !s.stt_model.is_empty(),
         "No speech-to-text model. Pull one into Ollama (for example lfm3-omni) or choose one in Settings › Model providers › Voice."

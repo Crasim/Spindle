@@ -2100,6 +2100,7 @@ impl Desktop {
                                         ui.weak("Writing it down…");
                                     }
                                 } else if small(ui, Icon::Mic, "Dictate: record from your microphone") {
+                                    self.voice.system_dictation = crate::local_speech::system_dictation(&self.speech_settings());
                                     if let Err(e) = self.voice.start_recording() {
                                         self.notice = format!("{e:#}");
                                     }

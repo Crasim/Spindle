@@ -9,6 +9,7 @@ mod automation;
 mod bobbins;
 mod browser;
 mod location;
+mod local_speech;
 mod browser_link;
 #[cfg(any(windows, target_os = "linux"))]
 mod browser_channel;
@@ -107,6 +108,55 @@ mod android {
 
     pub fn choose_conversation_file() -> jni::errors::Result<()> {
         java(|env, activity| env.call_method(activity, "chooseConversationFile", "()V", &[]).map(|_| ()))
+    }
+
+    /// Read text aloud into a WAV file with Android's voices (only offline ones when private).
+    pub fn speak_to_file(text: &str, path: &std::path::Path, private: bool) -> Result<(), String> {
+        let reply = java(|env, activity| {
+            let text = env.new_string(text)?;
+            let path = env.new_string(path.to_string_lossy())?;
+            let value = env
+                .call_method(
+                    activity,
+                    "speakToFile",
+                    "(Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+                    &[(&text).into(), (&path).into(), private.into()],
+                )?
+                .l()?;
+            Ok(if value.is_null() { String::new() } else { String::from(env.get_string(&value.into())?) })
+        })
+        .map_err(|e| format!("Android's text-to-speech couldn't be reached: {e}"))?;
+        match reply.strip_prefix("error:") {
+            Some(error) => Err(error.to_owned()),
+            None => Ok(()),
+        }
+    }
+
+    /// Start Android's speech recognizer (on-device only when private).
+    pub fn start_dictation(private: bool) {
+        let _ = java(|env, activity| env.call_method(activity, "startDictation", "(Z)V", &[private.into()]).map(|_| ()));
+    }
+
+    pub fn stop_dictation() {
+        let _ = java(|env, activity| env.call_method(activity, "stopDictation", "()V", &[]).map(|_| ()));
+    }
+
+    pub fn cancel_dictation() {
+        let _ = java(|env, activity| env.call_method(activity, "cancelDictation", "()V", &[]).map(|_| ()));
+    }
+
+    /// What was said, an error, or None while still listening.
+    pub fn take_dictation() -> Option<Result<String, String>> {
+        let value = java(|env, activity| {
+            let value = env.call_method(activity, "takeDictation", "()Ljava/lang/String;", &[])?.l()?;
+            Ok(if value.is_null() { String::new() } else { String::from(env.get_string(&value.into())?) })
+        })
+        .ok()?;
+        if let Some(text) = value.strip_prefix("text:") {
+            Some(Ok(text.trim().to_owned()))
+        } else {
+            value.strip_prefix("error:").map(|e| Err(e.to_owned()))
+        }
     }
 
     pub fn microphone_permission() -> bool {

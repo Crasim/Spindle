@@ -674,6 +674,15 @@ pub struct Preferences {
     pub fish_voice_name: String,
     #[serde(default)]
     pub fish_stt_model: String,
+    /// Built-in speech (tts_provider or stt_provider "builtin"): the Whisper size to listen
+    /// with and the voice to speak with ("system" for the operating system's own).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub builtin_whisper: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub builtin_voice: String,
+    /// Android: built-in speech uses only on-device voices and recognition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_speech: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -730,6 +739,9 @@ impl Default for Preferences {
             tts_provider: String::new(),
             stt_provider: String::new(),
             fish_key: String::new(),
+            builtin_whisper: String::new(),
+            builtin_voice: String::new(),
+            private_speech: false,
             fish_url: String::new(),
             fish_tts_model: String::new(),
             fish_voice: String::new(),

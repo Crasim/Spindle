@@ -213,3 +213,11 @@ Spindle makes the request itself, to the addresses it looked up when it checked 
 ## Audio
 
 Spindle talks and listens through Ollama when you have a model that can (for example `ollama pull lfm3-omni`). Use the microphone button in the message box to dictate, or the speaker button on a reply to hear it. Attach a recording (.wav, .mp3, .m4a, …) and Spindle writes down what is said and attaches the transcript. `/speak some text` saves a WAV in the chat, and models can use `speak` and `transcribe` when you ask. Settings › Model providers › Voice picks the models and voice, turns on reading every reply aloud, or points Spindle at another server with the OpenAI audio API. You can also use Fish Audio (paid, many voices) for speaking, transcribing or both: choose it there and add your API key.
+
+**Built-in speech.** In **Settings › Model providers › Voice**, choose **Built-in** for speaking, transcribing or both, and nothing else needs setting up:
+
+- **Windows:** speaking uses the voices that come with Windows, with no download. Transcribing uses Whisper on this PC, and so can speaking with a Piper or Kokoro voice. Spindle suggests a Whisper size for the PC (Tiny, Base or Small), and **Download** fetches the speech program (sherpa-onnx) and the models once, into Spindle's data folder.
+- **Linux (x64):** the same, with a small Piper voice suggested for speaking.
+- **Android:** uses the phone's own voices and speech recognition, with nothing to download; the microphone button listens live. **Keep my voice on this phone** uses only voices and recognition that work without the internet (on-device recognition needs Android 12 or later). If the phone has none, speech stops with a message instead of using the cloud. Attached recordings still need a speech server to be written down.
+
+When nothing can speak or hear yet, the Voice page offers built-in speech with a suggested size in one button.

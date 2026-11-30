@@ -52,6 +52,10 @@ fn background<T: Send + 'static>(
 #[derive(Default)]
 pub(super) struct Voice {
     recording: Option<Recording>,
+    /// Android's recognizer is listening (private: on-device only), since when.
+    dictating: Option<std::time::Instant>,
+    /// Set before recording: Some(private) uses Android's recognizer instead of recording.
+    pub system_dictation: Option<bool>,
     transcribing: Option<mpsc::Receiver<Result<String>>>,
     /// Speech being made, and which message (chat, index) it is for.
     making: Option<(mpsc::Receiver<Result<Vec<u8>>>, (u64, usize))>,
@@ -66,7 +70,7 @@ pub(super) struct Voice {
 
 impl Voice {
     pub fn recording(&self) -> Option<std::time::Duration> {
-        self.recording.as_ref().map(|r| r.started.elapsed())
+        self.recording.as_ref().map(|r| r.started.elapsed()).or_else(|| self.dictating.map(|d| d.elapsed()))
     }
     pub fn transcribing(&self) -> bool {
         self.transcribing.is_some()
@@ -79,6 +83,12 @@ impl Voice {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         #[cfg(target_os = "android")]
         anyhow::ensure!(crate::android::microphone_permission(), "Allow microphone access, then tap the microphone again.");
+        #[cfg(target_os = "android")]
+        if let Some(private) = self.system_dictation {
+            crate::android::start_dictation(private);
+            self.dictating = Some(std::time::Instant::now());
+            return Ok(());
+        }
         let device = cpal::default_host()
             .default_input_device()
             .context("No microphone found")?;
@@ -147,6 +157,12 @@ impl Voice {
 
     /// Stop recording and send it off to be transcribed.
     pub fn stop_recording(&mut self, ctx: &egui::Context, settings: crate::speech::Settings) {
+        #[cfg(target_os = "android")]
+        if self.dictating.is_some() {
+            // Android finishes and hands back the words; poll picks them up.
+            crate::android::stop_dictation();
+            return;
+        }
         let Some(rec) = self.recording.take() else {
             return;
         };
@@ -160,6 +176,10 @@ impl Voice {
 
     pub fn cancel_recording(&mut self) {
         self.recording = None;
+        #[cfg(target_os = "android")]
+        if self.dictating.take().is_some() {
+            crate::android::cancel_dictation();
+        }
     }
 
     /// Read text aloud for a message.
@@ -233,8 +253,19 @@ impl Voice {
     /// transcripts of attached files as (chat, name, text), and any error to show.
     pub fn poll(&mut self, ctx: &egui::Context) -> Polled {
         let mut out = Polled::default();
-        if self.recording.is_some() || !self.attaching.is_empty() {
+        if self.recording.is_some() || self.dictating.is_some() || !self.attaching.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        #[cfg(target_os = "android")]
+        if self.dictating.is_some()
+            && let Some(result) = crate::android::take_dictation()
+        {
+            self.dictating = None;
+            match result {
+                Ok(text) if !text.is_empty() => out.dictated = Some(text),
+                Ok(_) => out.error = Some("Didn't catch that. Tap the microphone and try again.".into()),
+                Err(e) => out.error = Some(e),
+            }
         }
         if let Some(rx) = &self.transcribing {
             match rx.try_recv() {

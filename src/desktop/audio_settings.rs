@@ -37,6 +37,12 @@ pub(super) struct VoiceForm {
     adding: Option<mpsc::Receiver<Result<()>>>,
     writing: Option<mpsc::Receiver<Result<String>>>,
     checking: Option<mpsc::Receiver<Result<()>>>,
+    /// Built-in speech: the chosen Whisper size and voice, and a download in progress.
+    builtin_whisper: String,
+    builtin_voice: String,
+    private_speech: bool,
+    download: Option<(std::sync::Arc<crate::local_speech::Progress>, mpsc::Receiver<Result<()>>)>,
+    download_status: String,
 }
 
 /// Run a future on a background thread and hand back its result.
@@ -69,11 +75,18 @@ const FISH_TTS_MODELS: [&str; 6] = [
 const FISH_STT_MODELS: [&str; 2] = ["transcribe-1-pro", "transcribe-1"];
 
 fn provider_name(p: &str) -> &'static str {
-    if p == "fish" {
-        "Fish Audio"
-    } else {
-        "Ollama or speech server"
+    match p {
+        "fish" => "Fish Audio",
+        "builtin" => "Built-in (on this computer)",
+        _ => "Ollama or speech server",
     }
+}
+
+fn voice_label(id: &str) -> String {
+    if id == crate::local_speech::SYSTEM_VOICE {
+        return "Windows voices (no download)".into();
+    }
+    crate::local_speech::VOICES.iter().find(|(v, ..)| *v == id).map_or(id.to_owned(), |(_, label, _)| (*label).to_owned())
 }
 
 impl VoiceForm {
@@ -101,6 +114,26 @@ impl VoiceForm {
             self.fish_stt = prefs.fish_stt_model.clone();
             self.fish_voice = prefs.fish_voice.clone();
             self.fish_voice_name = prefs.fish_voice_name.clone();
+            self.builtin_whisper = if prefs.builtin_whisper.is_empty() {
+                crate::local_speech::suggested_whisper().to_owned()
+            } else {
+                prefs.builtin_whisper.clone()
+            };
+            self.private_speech = prefs.private_speech;
+            self.builtin_voice = if prefs.builtin_voice.is_empty() {
+                crate::local_speech::suggested_voice().to_owned()
+            } else {
+                prefs.builtin_voice.clone()
+            };
+        }
+        if let Some((_, rx)) = &self.download
+            && let Ok(result) = rx.try_recv()
+        {
+            self.download_status = match result {
+                Ok(()) => "Built-in speech is ready.".into(),
+                Err(e) => format!("Download failed: {e:#}"),
+            };
+            self.download = None;
         }
         if let Some(rx) = &self.checking
             && let Ok(r) = rx.try_recv()
@@ -210,11 +243,14 @@ impl VoiceForm {
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(value, String::new(), provider_name(""));
                                     ui.selectable_value(value, "fish".to_owned(), provider_name("fish"));
+                                    if crate::local_speech::available() {
+                                        ui.selectable_value(value, "builtin".to_owned(), provider_name("builtin"));
+                                    }
                                 });
                             ui.end_row();
                         }
-                        let ollama_tts = self.tts_provider != "fish";
-                        let ollama_stt = self.stt_provider != "fish";
+                        let ollama_tts = self.tts_provider.is_empty();
+                        let ollama_stt = self.stt_provider.is_empty();
                         if ollama_tts {
                             ui.label("Text to speech");
                             crate::widgets::InlineChoice::from_id_salt("tts-model")
@@ -294,13 +330,75 @@ impl VoiceForm {
                                 ui.end_row();
                             }
                         }
-                        if !ollama_tts || !ollama_stt {
-                            self.fish_rows(ui, ollama_tts, ollama_stt, effective);
+                        if self.tts_provider == "fish" || self.stt_provider == "fish" {
+                            self.fish_rows(ui, self.tts_provider != "fish", self.stt_provider != "fish", effective);
+                        }
+                        if cfg!(target_os = "android") && (self.tts_provider == "builtin" || self.stt_provider == "builtin") {
+                            ui.label("Privacy");
+                            ui.checkbox(&mut self.private_speech, "Keep my voice on this phone")
+                                .on_hover_text("Use only Android voices and speech recognition that work without the internet. If the phone has none, speech stops with a message instead of using the cloud.");
+                            ui.end_row();
+                        }
+                        if self.tts_provider == "builtin" && !cfg!(target_os = "android") {
+                            ui.label("Built-in voice");
+                            crate::widgets::InlineChoice::from_id_salt("builtin-voice")
+                                .selected_text(voice_label(&self.builtin_voice))
+                                .width(280.)
+                                .show_ui(ui, |ui| {
+                                    if cfg!(windows) {
+                                        ui.selectable_value(&mut self.builtin_voice, crate::local_speech::SYSTEM_VOICE.to_owned(), voice_label(crate::local_speech::SYSTEM_VOICE));
+                                    }
+                                    for (id, label, _) in crate::local_speech::VOICES {
+                                        let mark = if crate::local_speech::voice_installed(id) { " · downloaded" } else { "" };
+                                        ui.selectable_value(&mut self.builtin_voice, id.to_owned(), format!("{label}{mark}"));
+                                    }
+                                });
+                            ui.end_row();
+                        }
+                        if self.stt_provider == "builtin" && !cfg!(target_os = "android") {
+                            ui.label("Whisper size");
+                            let suggested = crate::local_speech::suggested_whisper();
+                            let label = |id: &str| {
+                                let (_, text) = crate::local_speech::WHISPER.iter().find(|(w, _)| *w == id).copied().unwrap_or((id, id));
+                                let mut text = text.to_owned();
+                                if id == suggested { text.push_str(" · suggested for this PC"); }
+                                if crate::local_speech::whisper_installed(id) { text.push_str(" · downloaded"); }
+                                text
+                            };
+                            crate::widgets::InlineChoice::from_id_salt("builtin-whisper")
+                                .selected_text(label(&self.builtin_whisper))
+                                .width(280.)
+                                .show_ui(ui, |ui| {
+                                    for (id, _) in crate::local_speech::WHISPER {
+                                        ui.selectable_value(&mut self.builtin_whisper, id.to_owned(), label(id));
+                                    }
+                                });
+                            ui.end_row();
                         }
                     });
+                if (self.tts_provider == "builtin" || self.stt_provider == "builtin") && crate::local_speech::supported() {
+                    self.builtin_download(ui);
+                } else if cfg!(target_os = "android") && (self.tts_provider == "builtin" || self.stt_provider == "builtin") {
+                    ui.weak("Uses Android's own voices and speech recognition, with nothing to download. The microphone button listens live.");
+                }
                 ui.checkbox(&mut self.read_aloud, "Read each reply aloud when it finishes");
                 if effective.tts_model.is_empty() && effective.stt_model.is_empty() {
                     ui.weak("Nothing can speak or hear yet. In Ollama: ollama pull lfm3-omni, or set up Fish below.");
+                    if crate::local_speech::available() && self.tts_provider != "builtin" && self.stt_provider != "builtin" {
+                        let suggestion = if cfg!(target_os = "android") {
+                            "Use Android's own speech".to_owned()
+                        } else {
+                            format!(
+                                "Use built-in speech: Whisper {}{}",
+                                crate::local_speech::suggested_whisper(),
+                                if cfg!(windows) { " and Windows voices" } else { " and a Piper voice" }
+                            )
+                        };
+                        if ui.button(suggestion).on_hover_text("Runs on this computer with no server. Choose Save, then Download.").clicked() {
+                            self.tts_provider = "builtin".into();
+                            self.stt_provider = "builtin".into();
+                        }
+                    }
                 }
                 ui.add_space(4.);
                 let changed = self.url.trim() != prefs.speech_url
@@ -315,7 +413,10 @@ impl VoiceForm {
                     || self.fish_url.trim() != prefs.fish_url
                     || self.fish_tts != prefs.fish_tts_model
                     || self.fish_stt != prefs.fish_stt_model
-                    || self.fish_voice != prefs.fish_voice;
+                    || self.fish_voice != prefs.fish_voice
+                    || self.builtin_whisper != prefs.builtin_whisper && self.stt_provider == "builtin"
+                    || self.builtin_voice != prefs.builtin_voice && self.tts_provider == "builtin"
+                    || self.private_speech != prefs.private_speech;
                 if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
                     let mut p = prefs.clone();
                     p.speech_url = if self.url.trim().is_empty() {
@@ -340,6 +441,9 @@ impl VoiceForm {
                     p.fish_stt_model = self.fish_stt.clone();
                     p.fish_voice = self.fish_voice.clone();
                     p.fish_voice_name = self.fish_voice_name.clone();
+                    p.builtin_whisper = self.builtin_whisper.clone();
+                    p.builtin_voice = self.builtin_voice.clone();
+                    p.private_speech = self.private_speech;
                     self.url = p.speech_url.clone();
                     command = Some(format!(
                         "/preferences {}",
@@ -348,6 +452,49 @@ impl VoiceForm {
                 }
             });
         command
+    }
+
+    /// What built-in speech still needs, and the one button that downloads it.
+    fn builtin_download(&mut self, ui: &mut egui::Ui) {
+        use crate::local_speech as local;
+        let whisper = if self.stt_provider == "builtin" { self.builtin_whisper.clone() } else { String::new() };
+        let voice = if self.tts_provider == "builtin" { self.builtin_voice.clone() } else { String::new() };
+        let mut missing = vec![];
+        let needs_program = !whisper.is_empty() || !voice.is_empty() && voice != local::SYSTEM_VOICE;
+        if needs_program && !local::program_installed() {
+            missing.push("the speech program (sherpa-onnx)".to_owned());
+        }
+        if !whisper.is_empty() && !local::whisper_installed(&whisper) {
+            missing.push(format!("Whisper {whisper}"));
+        }
+        if !voice.is_empty() && !local::voice_installed(&voice) {
+            missing.push(voice_label(&voice));
+        }
+        ui.add_space(4.);
+        if let Some((progress, _)) = &self.download {
+            ui.horizontal(|ui| {
+                ui.add(egui::ProgressBar::new(progress.fraction().unwrap_or(0.)).desired_width(220.).animate(true));
+                ui.label(format!("{:.0} MB", progress.done.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6));
+                if ui.button("Stop").clicked() {
+                    progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        } else if missing.is_empty() {
+            ui.weak("Built-in speech runs on this computer. Nothing you say or hear leaves it.");
+        } else {
+            ui.weak(format!("Needs a one-time download: {}. It's saved in Spindle's data folder.", missing.join(", ")));
+            if ui.button("Download").clicked() {
+                let progress = std::sync::Arc::new(local::Progress::default());
+                let (w, v, p) = (whisper.clone(), voice.clone(), progress.clone());
+                let rx = spawn(ui.ctx(), async move { local::install(&w, &v, p).await });
+                self.download = Some((progress, rx));
+                self.download_status.clear();
+            }
+        }
+        if !self.download_status.is_empty() {
+            ui.label(&self.download_status);
+        }
     }
 
     fn fish(&self) -> crate::speech::Fish {

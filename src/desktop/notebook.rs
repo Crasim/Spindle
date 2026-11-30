@@ -559,6 +559,7 @@ impl Notebook {
                         } else if self.voice.transcribing() {
                             ui.spinner();
                         } else if small(ui, Icon::Mic, "Dictate into this note") {
+                            self.voice.system_dictation = crate::local_speech::system_dictation(&speech);
                             if let Err(error) = self.voice.start_recording() { self.status = format!("{error:#}"); }
                             note.preview = false;
                         }

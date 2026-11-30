@@ -725,4 +725,174 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
             if (nativeView != null) nativeView.requestFocus();
         });
     }
+
+    // Speech with Android's own voices and recognizer. With onDeviceOnly, only voices and
+    // recognition that work without the internet are used, so nothing said leaves the phone.
+
+    private android.speech.tts.TextToSpeech tts;
+    private volatile int ttsStatus = Integer.MIN_VALUE;
+
+    /** Render text to a WAV file. Returns "" when done, or "error:<reason>". Not on the UI thread. */
+    public String speakToFile(String text, String path, boolean onDeviceOnly) {
+        try {
+            if (tts == null || ttsStatus != android.speech.tts.TextToSpeech.SUCCESS) {
+                final java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1);
+                runOnUiThread(() -> tts = new android.speech.tts.TextToSpeech(this, status -> {
+                    ttsStatus = status;
+                    ready.countDown();
+                }));
+                if (!ready.await(15, java.util.concurrent.TimeUnit.SECONDS)) {
+                    return "error:Android's text-to-speech didn't start";
+                }
+            }
+            if (ttsStatus != android.speech.tts.TextToSpeech.SUCCESS) {
+                return "error:Android's text-to-speech isn't available. Check Settings › Accessibility › Text-to-speech output.";
+            }
+            if (onDeviceOnly) {
+                android.speech.tts.Voice chosen = null;
+                android.speech.tts.Voice current = tts.getVoice();
+                if (current != null && offline(current)) {
+                    chosen = current;
+                }
+                java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
+                if (chosen == null && voices != null) {
+                    String language = java.util.Locale.getDefault().getLanguage();
+                    for (android.speech.tts.Voice voice : voices) {
+                        if (offline(voice) && voice.getLocale().getLanguage().equals(language)) {
+                            chosen = voice;
+                            break;
+                        }
+                    }
+                }
+                if (chosen == null) {
+                    return "error:No voice on this phone works without the internet. Download one in Android's text-to-speech settings, or turn off Keep my voice on this phone.";
+                }
+                tts.setVoice(chosen);
+            }
+            final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            final String[] failed = {null};
+            tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+                @Override public void onStart(String id) { }
+                @Override public void onDone(String id) { done.countDown(); }
+                @Override public void onError(String id) {
+                    failed[0] = "error:Android couldn't speak it";
+                    done.countDown();
+                }
+                @Override public void onError(String id, int code) {
+                    failed[0] = "error:Android couldn't speak it (" + code + ")";
+                    done.countDown();
+                }
+            });
+            String id = "spindle-" + System.nanoTime();
+            int queued = tts.synthesizeToFile(text, new Bundle(), new java.io.File(path), id);
+            if (queued != android.speech.tts.TextToSpeech.SUCCESS) {
+                return "error:Android couldn't start speaking";
+            }
+            if (!done.await(180, java.util.concurrent.TimeUnit.SECONDS)) {
+                return "error:Android took too long to speak it";
+            }
+            return failed[0] == null ? "" : failed[0];
+        } catch (Exception e) {
+            return "error:" + e;
+        }
+    }
+
+    private static boolean offline(android.speech.tts.Voice voice) {
+        return !voice.isNetworkConnectionRequired()
+            && !voice.getFeatures().contains(android.speech.tts.TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS);
+    }
+
+    private android.speech.SpeechRecognizer recognizer;
+    private final AtomicReference<String> dictation = new AtomicReference<>(null);
+
+    /** Start listening; the result comes back through takeDictation. */
+    public void startDictation(final boolean onDeviceOnly) {
+        dictation.set(null);
+        runOnUiThread(() -> {
+            try {
+                if (recognizer != null) {
+                    recognizer.destroy();
+                    recognizer = null;
+                }
+                if (onDeviceOnly) {
+                    if (android.os.Build.VERSION.SDK_INT < 31
+                        || !android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+                        dictation.set("error:This phone can't recognize speech on the device. Turn off Keep my voice on this phone, or use a speech server.");
+                        return;
+                    }
+                    recognizer = android.speech.SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+                } else {
+                    if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
+                        dictation.set("error:This phone has no speech recognition service.");
+                        return;
+                    }
+                    recognizer = android.speech.SpeechRecognizer.createSpeechRecognizer(this);
+                }
+                recognizer.setRecognitionListener(new android.speech.RecognitionListener() {
+                    @Override public void onReadyForSpeech(Bundle params) { }
+                    @Override public void onBeginningOfSpeech() { }
+                    @Override public void onRmsChanged(float rms) { }
+                    @Override public void onBufferReceived(byte[] buffer) { }
+                    @Override public void onEndOfSpeech() { }
+                    @Override public void onPartialResults(Bundle results) { }
+                    @Override public void onEvent(int type, Bundle params) { }
+                    @Override public void onResults(Bundle results) {
+                        java.util.ArrayList<String> found =
+                            results.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION);
+                        dictation.set("text:" + (found == null || found.isEmpty() ? "" : found.get(0)));
+                    }
+                    @Override public void onError(int code) {
+                        String reason;
+                        switch (code) {
+                            case android.speech.SpeechRecognizer.ERROR_NO_MATCH:
+                            case android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                                reason = "text:";
+                                break;
+                            case android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                                reason = "error:Allow microphone access, then tap the microphone again.";
+                                break;
+                            case android.speech.SpeechRecognizer.ERROR_NETWORK:
+                            case android.speech.SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                                reason = "error:Speech recognition needs the internet on this phone.";
+                                break;
+                            default:
+                                reason = "error:Speech recognition stopped (" + code + ")";
+                        }
+                        dictation.set(reason);
+                    }
+                });
+                android.content.Intent intent = new android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                intent.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                if (onDeviceOnly) {
+                    intent.putExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+                }
+                recognizer.startListening(intent);
+            } catch (Exception e) {
+                dictation.set("error:" + e);
+            }
+        });
+    }
+
+    public void stopDictation() {
+        runOnUiThread(() -> {
+            if (recognizer != null) {
+                recognizer.stopListening();
+            }
+        });
+    }
+
+    public void cancelDictation() {
+        runOnUiThread(() -> {
+            if (recognizer != null) {
+                recognizer.cancel();
+            }
+            dictation.set(null);
+        });
+    }
+
+    /** "text:<words>", "error:<reason>", or null while still listening. */
+    public String takeDictation() {
+        return dictation.getAndSet(null);
+    }
 }
