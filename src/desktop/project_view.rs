@@ -181,7 +181,10 @@ impl Desktop {
             Ok(Event::Preview(s)) => {
                 screen.preview = Some(s);
             }
-            Ok(Event::Exported(note)) => screen.notice = note,
+            Ok(Event::Exported(note)) => {
+                screen.notice = note.clone();
+                self.notice = note;
+            }
             Ok(Event::Unpacked(p, archive, written, kept)) => {
                 let _ = self.tx.send(format!("/project-bundle-chats {}", serde_json::json!([archive, p.path])));
                 screen.notice = match (written, kept) {
@@ -1054,7 +1057,11 @@ impl Desktop {
                 if let Some(path) = path {
                     let (project, files) = (export.project.clone(), export.files);
                     screen.start(move || {
-                        let (chats, files) = crate::project_bundle::export_to(&project, &chats, files, &path)?;
+                        // Report failures the same way, so they show wherever the export started.
+                        let (chats, files) = match crate::project_bundle::export_to(&project, &chats, files, &path) {
+                            Ok(counts) => counts,
+                            Err(e) => return Ok(Event::Exported(format!("Could not export {}: {e:#}", project.name))),
+                        };
                         Ok(Event::Exported(format!(
                             "Exported {} ({chats} chat{}{}) to {}",
                             project.name,
@@ -1068,7 +1075,6 @@ impl Desktop {
             }
             if !open {
                 screen.exporting = None;
-                self.page = Page::Projects;
             }
             return;
         }
@@ -1130,6 +1136,8 @@ pub(super) enum ProjectMenu {
     Instructions,
     Memories,
     Folder,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    Export,
     Delete,
 }
 
@@ -1162,6 +1170,11 @@ impl Desktop {
                     self.notice = format!("Could not open the folder: {e}");
                 }
             }
+            ProjectMenu::Export => match projects::existing(path) {
+                Ok(Some(project)) => self.projects.exporting = Some(ExportProject { project, files: false }),
+                Ok(None) => self.notice = "This folder is no longer a Spindle project".into(),
+                Err(e) => self.notice = format!("{e:#}"),
+            },
             ProjectMenu::Delete => match projects::existing(path) {
                 Ok(Some(p)) => self.projects.deleting = Some(DeleteProject::new(p)),
                 Ok(None) => self.notice = "This folder is no longer a Spindle project".into(),

@@ -734,6 +734,10 @@ impl Desktop {
                                     if menu_item(ui, Icon::Copy, "Copy folder path") {
                                         ui.ctx().copy_text(projects::display_path(&path));
                                     }
+                                    #[cfg(not(target_os = "android"))]
+                                    if menu_item(ui, Icon::Archive, "Export project…") {
+                                        pick(M::Export);
+                                    }
                                     ui.separator();
                                     if menu_item(ui, Icon::Trash, "Delete project…") {
                                         pick(M::Delete);
