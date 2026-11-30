@@ -212,6 +212,9 @@ pub enum Call {
     /// A request Spindle makes for the model to a server outside the sandbox, after approval.
     #[serde(rename = "http_request")]
     HttpRequest(crate::net_request::Spec),
+    /// Full ComfyUI access: look up nodes and models, or run any workflow and keep its outputs.
+    #[serde(rename = "comfyui")]
+    ComfyUi(crate::comfy_api::Action),
     /// Open the local conversation picker for the user to choose what to copy.
     #[serde(rename = "import_conversations")]
     ImportConversations { source: String },
@@ -252,6 +255,7 @@ impl Call {
             Call::Image { .. } => "image",
             Call::ImageModels {} => "image_models",
             Call::HttpRequest(_) => "http_request",
+            Call::ComfyUi(_) => "comfyui",
             Call::ImportConversations { .. } => "import_conversations",
             Call::SearchNotes { .. } => "search_notes",
             Call::ReadNote { .. } => "read_note",
@@ -276,7 +280,7 @@ impl Call {
             Call::Image { path, .. } => path.as_deref().unwrap_or("image.png"),
             Call::Speak { path, .. } => path.as_deref().unwrap_or("speech.wav"),
             Call::Transcribe { path } => path,
-            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) => ".",
+            Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}|Call::Apply {} | Call::Setup {} | Call::Install { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_) => ".",
         }
     }
 
@@ -306,7 +310,7 @@ impl Call {
                     | Call::Install { .. }
                     | Call::Browser { .. }
                     | Call::Image { .. } | Call::ImageModels {}
-                    | Call::HttpRequest(_)
+                    | Call::HttpRequest(_) | Call::ComfyUi(_)
                     | Call::Speak { .. }
                     | Call::Transcribe { .. }
             )
@@ -368,6 +372,7 @@ impl Call {
             Call::PreviewHtml { .. } => format!("Present HTML preview of {p}"),
             Call::Image { prompt, .. } => format!("Make {p}: {}", short(prompt, 60)),
             Call::ImageModels {} => "List image models and workflows".into(),
+            Call::ComfyUi(action) => action.summary(),
             Call::HttpRequest(spec) => format!(
                 "{} {}",
                 spec.method.trim().to_ascii_uppercase(),
@@ -762,6 +767,20 @@ pub fn definitions() -> serde_json::Value {
         ));
     }
     definitions.as_array_mut().unwrap().push(f(
+        "comfyui",
+        "Full access to the user's ComfyUI server for any workflow (images, video, audio, 3D meshes). action nodes: search installed nodes or describe them by names; models: list model folders or one folder's files; system: GPU and queue; run: queue a workflow in ComfyUI API format (inline or a .json file in the working folder) and save every output in the working folder. Spindle checks the workflow against the installed nodes before queuing and returns problems to fix. Runs need the user's approval for the server.",
+        serde_json::json!({"action": {"type":"string","enum":["nodes","models","system","run"]},
+            "search": s("nodes: words to find, e.g. 3d mesh"),
+            "names": {"type":"array","items":{"type":"string"},"description":"nodes: node types to describe with their inputs and outputs"},
+            "folder": s("models: folder such as checkpoints, loras, diffusion_models"),
+            "workflow": {"description":"run: API-format graph {\"id\":{\"class_type\",\"inputs\"}}, or a .json file path in the working folder"},
+            "inputs": {"type":"object","additionalProperties":{"type":"string"},"description":"run: files from the working folder to upload; refer to each in the workflow as {{input:NAME}}"},
+            "save": s("run: output folder in the working folder (default comfyui)"),
+            "timeout_minutes": {"type":"integer","minimum":1,"maximum":180},
+            "server": s("Another ComfyUI address; omit for the configured one")}),
+        &["action"],
+    ));
+    definitions.as_array_mut().unwrap().push(f(
         "http_request",
         "Ask Spindle to make an HTTP request for you to a server outside the sandbox, such as an API on the local network (ComfyUI, a home server) or a web API. The sandbox itself has no network. The user approves each server first. Redirects are reported, not followed. Use save to keep a binary reply (an image) as a file.",
         serde_json::json!({"method": {"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"]},
@@ -1119,14 +1138,21 @@ fn normalize(value: &mut serde_json::Value) {
         "browse_web" | "open_url" | "web_fetch" => "web_open",
         "tts" | "text_to_speech" | "say" | "read_aloud" | "narrate" | "speech" => "speak",
         "stt" | "speech_to_text" | "transcribe_audio" | "whisper" | "transcription" => "transcribe",
-        "generate_image" | "make_image" | "create_image" | "draw" | "comfyui" | "txt2img"
+        "generate_image" | "make_image" | "create_image" | "draw" | "txt2img"
         | "image_generation" => "image",
+        "comfy" | "comfy_ui" | "comfyui_run" | "run_workflow" | "comfyui_workflow" | "comfyui_nodes" => "comfyui",
         name if crate::net_request::alias(name) => "http_request",
         other => other,
     }
     .to_owned();
     if let Some(args) = map.get_mut("args").and_then(|a| a.as_object_mut()) {
         args.retain(|_, v| !v.is_null());
+        // "comfyui" with only a prompt is the guided image tool, as it was before full access.
+        if tool == "comfyui" && args.get("prompt").is_some_and(|p| p.is_string())
+            && !["action", "workflow", "graph", "search", "names", "nodes", "folder"].iter().any(|k| args.contains_key(*k))
+        {
+            tool = "image".into();
+        }
         if tool == "http_request" {
             for (from, to) in [("json", "body"), ("data", "body"), ("payload", "body"), ("verb", "method"),
                 ("address", "url"), ("endpoint", "url"), ("output", "save"), ("save_as", "save"), ("path", "save")] {
@@ -1281,6 +1307,22 @@ fn normalize(value: &mut serde_json::Value) {
                     );
                 }
             }
+            "comfyui" => {
+                rename(&["graph", "workflow_json", "api_workflow"], "workflow");
+                rename(&["files", "uploads", "upload"], "inputs");
+                rename(&["query", "filter", "find"], "search");
+                rename(&["node", "nodes", "class_type", "class_types", "types"], "names");
+                rename(&["output", "output_folder", "save_to", "out"], "save");
+                rename(&["url", "address", "host"], "server");
+                rename(&["timeout", "minutes"], "timeout_minutes");
+                if let Some(name) = args.get("names").and_then(|n| n.as_str()).map(str::to_owned) {
+                    args.insert("names".into(), serde_json::json!(name.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>()));
+                }
+                if !args.contains_key("action") {
+                    let action = if args.contains_key("workflow") { "run" } else if args.contains_key("folder") { "models" } else { "nodes" };
+                    args.insert("action".into(), serde_json::json!(action));
+                }
+            }
             _ => {}
         }
         // Extra fields a model adds ("reason", "description", …) are dropped instead of
@@ -1308,6 +1350,7 @@ fn normalize(value: &mut serde_json::Value) {
             "read_skill" => &["name"],
             "image" => &["prompt", "path", "source", "options"],
             "image_models" => &[],
+            "comfyui" => &["action", "server", "search", "names", "folder", "workflow", "inputs", "save", "timeout_minutes"],
             "import_conversations" => &["source"],
             "speak" => &["text", "path"],
             "transcribe" => &["path"],
@@ -2073,7 +2116,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
         | Call::Install { .. }
         | Call::Browser { .. }
         | Call::PreviewHtml { .. }
-        | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_)
+        | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_)
         | Call::Speak { .. }
         | Call::Transcribe { .. } => {
             bail!("{} isn't a file tool", call.name())

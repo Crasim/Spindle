@@ -21,6 +21,7 @@ mod cli;
 #[cfg(any(windows, target_os = "linux"))]
 mod claude_console;
 mod comfy;
+mod comfy_api;
 mod connectors;
 mod conversation_import;
 mod conversation_export;
@@ -680,6 +681,24 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("--eval") => return eval::main(&args[1..]),
+        // Use a ComfyUI server directly, as the comfyui tool does: spindle comfyui URL JSON.
+        // Files are read from and saved in the current folder.
+        Some("comfyui") if args.len() == 3 => {
+            let action: comfy_api::Action = serde_json::from_str(&args[2])
+                .context("Use: spindle comfyui URL '{\"action\":\"nodes\",\"search\":\"3d\"}'")?;
+            let base = action.base(&args[1])?;
+            let root = std::env::current_dir()?.canonicalize()?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let text = runtime.block_on(async {
+                if action.reads() {
+                    comfy_api::lookup(&action, &base).await
+                } else {
+                    comfy_api::run(&action, &base, &root, &cancel).await.map(|o| o.report())
+                }
+            })?;
+            println!("{text}");
+            return Ok(());
+        }
         Some("--discover") if args.len() <= 2 => {
             let host = args.get(1).map_or("localhost", String::as_str);
             let servers = runtime.block_on(local_servers::discover(host))?;

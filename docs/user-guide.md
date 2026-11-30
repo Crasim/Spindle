@@ -182,6 +182,18 @@ Spindle tries ComfyUI on this device at port 8188 when the address is blank. For
 
 Both commands have built-in SDXL workflows in ComfyUI. To customize one, use **Workflow › Export (API)** in ComfyUI and set the corresponding workflow path in Spindle. Templates accept `{{prompt}}`, `{{negative}}`, `{{seed}}`, `{{width}}` and `{{height}}`. An edit workflow also needs `{{image}}` as an input value, such as the **Load Image** node's image field. You can also select Stable Diffusion WebUI with its API enabled. That backend uses its currently loaded checkpoint. The selected image server receives prompts and edit source files.
 
+### Full ComfyUI access for models
+
+Capable models can use your ComfyUI server directly with the `comfyui` tool, for anything the `image` tool doesn't cover: 3D meshes, video, audio or a custom pipeline.
+
+- **Look things up (no approval on your configured server):** find installed nodes (`search`), see a node's inputs and outputs (`names`), list model files by folder, or check the server's GPUs and queue.
+- **Run a workflow (approved per server):** the model sends a workflow, either inline or as a `.json` file in its working folder. ComfyUI's editor format and its API format both work, so a workflow you saved in ComfyUI can be used as it is. Files from the working folder can be uploaded, and the workflow refers to each one as `{{input:NAME}}`.
+- **Before anything is queued,** Spindle checks the workflow against the nodes and model files installed on the server. Missing nodes, missing required inputs, links of the wrong type, and model or file names the server doesn't have all come back to the model as a list to fix.
+- **Outputs:** every file the run produces is saved in `comfyui/` in the working folder (or the folder the model names) and shows as a card on the reply. That covers images, video, audio and `.glb`/`.obj` meshes. Nodes that save a file and only return its path, such as Hunyuan3D's export node, are handled too.
+- **Waiting:** runs wait up to 20 minutes by default, and up to 3 hours when asked. If ComfyUI stops answering for 2 minutes during a run, Spindle reports that it has probably crashed instead of waiting out the time.
+
+Approving the server for a run also covers `http_request` calls to the same server, and the other way round. From a terminal, `spindle comfyui URL '{"action":"nodes","search":"3d"}'` does the same from the current folder.
+
 ## Servers outside the sandbox
 
 Code a model runs in the sandbox has no network. When a model needs a server (an API on your network such as ComfyUI or a home server, or a web API), it asks Spindle with `http_request`. The approval card shows the method, the full address, the server (scheme, host and port), the headers by name and the body. Choose **Allow once**, **Allow for this conversation** or **Allow for this project**. A standing approval covers only that exact server: another port, or another name for the same machine, asks again. Restricted models can be approved once or for the conversation.

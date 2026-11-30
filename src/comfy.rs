@@ -434,7 +434,7 @@ impl Source {
     }
 }
 
-fn client() -> Result<reqwest::Client> {
+pub(crate) fn client() -> Result<reqwest::Client> {
     crate::local_servers::client(Duration::from_secs(60))
 }
 
@@ -480,7 +480,7 @@ async fn object(http: &reqwest::Client, url: &str, node: &str) -> Result<Value> 
     Ok(value.get(node).cloned().unwrap_or_default())
 }
 
-fn choice_options<'a>(node: &'a Value, field: &str) -> Option<&'a Vec<Value>> {
+pub(crate) fn choice_options<'a>(node: &'a Value, field: &str) -> Option<&'a Vec<Value>> {
     ["required", "optional"].into_iter().find_map(|section| {
         let specs = &node["input"][section][field];
         specs[0].as_array().or_else(|| specs[1]["options"].as_array())
@@ -513,7 +513,7 @@ pub async fn catalog(url: &str) -> Result<Catalog> {
     catalog_endpoint(&http, &address(url)?).await.map(|(_, catalog)| catalog)
 }
 
-fn alternate_api(url: &str) -> Option<String> {
+pub(crate) fn alternate_api(url: &str) -> Option<String> {
     (!url.ends_with("/api")).then(|| format!("{url}/api"))
 }
 
@@ -1022,6 +1022,7 @@ pub async fn run(
         .as_str()
         .context("ComfyUI didn't return a prompt id")?
         .to_owned();
+    let mut silent_since: Option<Instant> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = http
@@ -1043,8 +1044,18 @@ pub async fn run(
         );
         tokio::time::sleep(Duration::from_millis(800)).await;
         let history: Value = match http.get(format!("{url}/history/{id}")).send().await {
-            Ok(r) => r.json().await.unwrap_or(Value::Null),
-            Err(_) => continue,
+            Ok(r) => {
+                silent_since = None;
+                r.json().await.unwrap_or(Value::Null)
+            }
+            Err(_) => {
+                let since = *silent_since.get_or_insert_with(Instant::now);
+                ensure!(
+                    since.elapsed() < Duration::from_secs(120),
+                    "ComfyUI stopped responding while making the image, so it has probably crashed. Check its console, restart it, and try again."
+                );
+                continue;
+            }
         };
         let Some(entry) = history.get(&id) else {
             continue;
@@ -1184,7 +1195,7 @@ async fn stable_diffusion(
     }
 }
 
-async fn read_response(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_response(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(

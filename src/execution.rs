@@ -653,6 +653,7 @@ impl Engine {
         let block_web = self.state.preferences.block_web;
         let web_policy = crate::public_web::Policy::for_chat(&self.state, pending.chat);
         let image_settings = matches!(pending.call.call, Call::ImageModels {}).then(|| crate::comfy::Settings::from(&self.state.preferences));
+        let comfy_base = self.state.preferences.comfyui.clone();
         #[cfg(windows)]
         if !block_web && self.jobs.web_region_ui && self.state.chat_id == pending.chat
             && web_policy.mode == crate::public_web::Mode::PublicOnly
@@ -773,6 +774,23 @@ impl Engine {
                     let target = pending.target.clone();
                     tokio::task::spawn_blocking(move || crate::notebook::run_file_tool(library, &call, &target))
                         .await.map_err(anyhow::Error::from).and_then(|result| result)
+                }
+                Call::ComfyUi(action) => {
+                    let approved_server = pending.approved && pending.risk == crate::policy::Risk::Network;
+                    match action.base(&comfy_base) {
+                        Err(error) => Err(error),
+                        Ok(base) if action.reads() && action.server.is_none() => crate::comfy_api::lookup(&action, &base).await,
+                        // The server approved is the one used.
+                        Ok(base) if approved_server && crate::comfy_api::target(&base).is_ok_and(|t| t == pending.target) => {
+                            if action.reads() {
+                                crate::comfy_api::lookup(&action, &base).await
+                            } else {
+                                crate::comfy_api::run(&action, &base, &pending.root, &cancel).await.map(|o| o.report())
+                            }
+                        }
+                        Ok(_) if approved_server => Err(anyhow::anyhow!("The ComfyUI server changed after approval. Ask again.")),
+                        Ok(_) => Err(anyhow::anyhow!("Missing tool approval")),
+                    }
                 }
                 Call::HttpRequest(spec) if pending.approved && pending.risk == crate::policy::Risk::Network => {
                     // The server approved is the one requested.
@@ -899,6 +917,12 @@ impl Engine {
                     || matches!(failure, Some(Reason::Timeout | Reason::Disconnected | Reason::Unavailable));
                 let mut offered = false;
                 let mut text = result.unwrap_or_else(|e|format!("Tool failed: {e:#}"));
+                // Files a ComfyUI run saved show as cards on the next reply.
+                if ok && let Call::ComfyUi(action) = &p.call.call && !action.reads() {
+                    let names = self.mirror_outputs(&p, &text);
+                    crate::engine::produced(&mut self.state, p.chat, names);
+                    crate::engine::refresh_changes(&mut self.state, p.chat);
+                }
                 let web_policy = crate::public_web::Policy::for_chat(&self.state, p.chat);
                 let public = web_policy.mode == crate::public_web::Mode::PublicOnly;
                 if let Call::WebOpen { url, start: 0, .. } = &p.call.call
@@ -1447,6 +1471,33 @@ pub(crate) async fn open_page(
 }
 
 /// `name.png`, or `name-2.png` and so on if that file already exists.
+impl crate::engine::Engine {
+    /// Copy the files a ComfyUI run saved into the chat's gallery, for file cards. Large files
+    /// stay only in the working folder.
+    fn mirror_outputs(&self, p: &Pending, report: &str) -> Vec<String> {
+        let root = self.state.files_root(&self.root, p.chat);
+        let Ok(gallery) = crate::artifacts::folder(&root, p.chat) else { return vec![] };
+        report
+            .lines()
+            .filter_map(|line| line.strip_prefix("Saved ")?.rsplit_once(" (").map(|(path, _)| path))
+            .filter_map(|relative| {
+                let file = p.root.join(relative);
+                let size = std::fs::metadata(&file).ok()?.len();
+                let name = file.file_name()?.to_owned();
+                if file.parent() == Some(gallery.as_path()) {
+                    return Some(name.to_string_lossy().into_owned());
+                }
+                if size > 256 << 20 {
+                    return None;
+                }
+                let mirror = unused(&gallery.join(&name));
+                std::fs::copy(&file, &mirror).ok()?;
+                Some(mirror.file_name()?.to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+}
+
 fn unused(path: &std::path::Path) -> PathBuf {
     if !path.exists() {
         return path.to_owned();

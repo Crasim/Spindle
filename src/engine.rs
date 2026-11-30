@@ -823,6 +823,8 @@ impl Engine {
                     Some(format!("{} · {} · {}", paired.rule, p.model, action.kind()))
                 } else if let crate::tools::Call::HttpRequest(spec) = &p.call.call {
                     Some(format!("Reach {}", spec.origin()?))
+                } else if let crate::tools::Call::ComfyUi(action) = &p.call.call {
+                    Some(format!("Reach {}", crate::comfy_api::origin(&action.base(&self.state.preferences.comfyui)?)?))
                 } else { None };
                 ensure!(
                     self.state.preferences.approvals.levels(p.risk, p.trust).contains(&level),
@@ -2456,6 +2458,13 @@ const WEB_SEARCH_EXAMPLE: &str =
 const IMAGE_TOOL_EXAMPLES: &str = r#"- List image models and workflows: {"name":"image_models","args":{}}.
 - Generate or edit images with {"name":"image","args":{"prompt":"description"}}. Optional: path, model, workflow, parameters, source (saved image path or "attached"), aspect_ratio or width and height, transparent, count (1–4). Use image tools for illustrations or assets the task needs. Confirm actual files from the tool result."#;
 
+const COMFY_TOOL_EXAMPLES: &str = r#"- Full ComfyUI access for anything the image tool can't do (3D meshes, video, audio, custom pipelines): {"name":"comfyui","args":{"action":"nodes","search":"3d"}} finds installed nodes; add "names":["NodeType"] to see their inputs and outputs. {"action":"models","folder":"checkpoints"} lists model files. Then {"name":"comfyui","args":{"action":"run","workflow":{"1":{"class_type":"...","inputs":{}}},"inputs":{"ref":"photo.png"}}} queues a workflow in ComfyUI API format (or a .json file in the working folder); refer to uploaded files as "{{input:ref}}". Use only installed nodes and models; Spindle checks the graph first, returns problems to fix, and saves every output in comfyui/."#;
+
+/// Whether full ComfyUI access is offered: a ComfyUI image server is set up.
+fn comfy_offered(state: &State) -> bool {
+    state.preferences.image_backend == crate::comfy::Backend::ComfyUi && !state.preferences.comfyui.trim().is_empty()
+}
+
 const WEB_ADDRESS_GUIDANCE: &str = "Use known internal URLs directly with web_open and keep private addresses out of public search queries. For public sites, find website addresses yourself. Use web_search to verify the current official domain and discover the exact page when a URL is missing. Use a live result or a link returned by a live page. Never invent an address or rely on one from memory, and do not ask the user to supply it. If a public domain fails to resolve or its homepage is missing, use web_search to find the current official site. An HTTP 403 or a verification page means the site responded; avoid probing alternate domains to get past it. Choose a country-specific website only for the user's requested region or shared default market. A website's language, country domain, or redirect does not establish where the user is. If the market matters and is unknown, ask for the market only.";
 
 fn needs_web_address(text: &str) -> bool {
@@ -2599,6 +2608,10 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             || (contains_image_request(&task.text) && crate::comfy::Settings::from(&state.preferences).ready()) {
             system.push_str("\n");
             system.push_str(IMAGE_TOOL_EXAMPLES);
+        }
+        if comfy_offered(state) {
+            system.push_str("\n");
+            system.push_str(COMFY_TOOL_EXAMPLES);
         }
         if state.preferences.block_web {
             system.push_str("\n");
@@ -2920,6 +2933,9 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     if crate::comfy::Settings::configured(&state.preferences)
         || (wants_image && crate::comfy::Settings::from(&state.preferences).ready()) {
         tools.push(IMAGE_TOOL_EXAMPLES.into());
+        if comfy_offered(state) {
+            tools.push(COMFY_TOOL_EXAMPLES.into());
+        }
     } else if wants_image {
         tools.push("- Image generation needs a server. Set one in Settings › Model providers › Image.".into());
     }
@@ -4182,6 +4198,23 @@ fn route_resolved_call(
         crate::tool_catalog::preview(source,package,version,sha256,reason).map(|text|{preview=text;(crate::policy::Risk::Native,crate::runtime::data_dir())})
     } else if matches!(env.call,crate::tools::Call::RunTool{..}){
         if sandboxed {preview=crate::tools::taught(&env.call);Ok((crate::policy::Risk::Native,tools_root.clone()))} else {Err(anyhow::anyhow!(crate::execution::unavailable(state)))}
+    } else if let crate::tools::Call::ComfyUi(action) = &env.call {
+        // Looking things up on the configured image server is free; running a workflow, or
+        // anything on another server, is approved per server.
+        action.validate().and_then(|()| {
+            let base = action.base(&state.preferences.comfyui)?;
+            if action.reads() && action.server.is_none() {
+                preview = action.summary();
+                Ok((crate::policy::Risk::Read, tools_root.clone()))
+            } else {
+                preview = if action.reads() {
+                    format!("Spindle will read the node and model lists of the ComfyUI server at {} for the model.", crate::comfy_api::origin(&base)?)
+                } else {
+                    action.preview(&base, &tools_root)?
+                };
+                Ok((crate::policy::Risk::Network, crate::comfy_api::target(&base)?))
+            }
+        })
     } else if state.preferences.block_web && (browser_tab || matches!(env.call, crate::tools::Call::WebOpen { .. } | crate::tools::Call::WebSearch { .. } | crate::tools::Call::HttpRequest(_))) {
         Err(anyhow::anyhow!("{WEB_ACCESS_BLOCKED}"))
     } else if let crate::tools::Call::HttpRequest(spec) = &env.call {
@@ -4914,7 +4947,7 @@ impl Engine {
                 }
                 continue;
             }
-            if p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::GitHubProject(_)|crate::tools::Call::AccountAction(_)|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}|crate::tools::Call::HttpRequest(_)) {
+            if p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::GitHubProject(_)|crate::tools::Call::AccountAction(_)|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}|crate::tools::Call::HttpRequest(_)|crate::tools::Call::ComfyUi(_)) {
                 self.start_catalog(p);
                 continue;
             }
@@ -8186,6 +8219,76 @@ mod tests {
         // Another server (another port, or a name for the same machine): asks again.
         ask(&mut e, format!("http://localhost:{port}/queue"))?;
         assert!(e.state.requests.iter().any(|p| !p.approved && p.risk == crate::policy::Risk::Network));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_model_looks_up_comfyui_freely_and_runs_any_workflow_after_approval() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use serde_json::json;
+        let queued = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = queued.clone();
+        let app = Router::new()
+            .route("/system_stats", get(|| async { Json(json!({"system": {"comfyui_version": "0.9"}, "devices": []})) }))
+            .route("/object_info", get(|| async { Json(json!({
+                "LoadImage": {"input": {"required": {"image": [["a.png"]]}}, "output": ["IMAGE"], "category": "image", "display_name": "Load Image"},
+                "ImageTo3D": {"input": {"required": {"image": ["IMAGE"]}}, "output": ["MESH"], "category": "3d", "display_name": "Image to 3D"},
+                "SaveGLB": {"input": {"required": {"mesh": ["MESH"]}}, "output": [], "output_node": true, "category": "3d", "display_name": "Save GLB"}
+            })) }))
+            .route("/upload/image", post(|| async { Json(json!({"name": "ref.png", "subfolder": "spindle", "type": "input"})) }))
+            .route("/prompt", post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move { seen.lock().unwrap().push(body); Json(json!({"prompt_id": "p1"})) }
+            }))
+            .route("/history/{id}", get(|| async { Json(json!({"p1": {"status": {"completed": true, "status_str": "success"},
+                "outputs": {"3": {"3d": [{"filename": "mesh.glb", "subfolder": "mesh", "type": "output"}]}}}})) }))
+            .route("/view", get(|| async { "glTF-binary" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        e.state.preferences.comfyui = format!("http://127.0.0.1:{port}");
+        e.command("Make a 3D model of the attached sketch with ComfyUI", false)?;
+        let call = |e: &mut Engine, args: serde_json::Value| -> Result<()> {
+            finish_turn(&mut e.state, json!({"name": "comfyui", "args": args}).to_string(), Turn::default(), Some(root.path()))?;
+            e.dispatch_ready(false)
+        };
+        let result = |e: &mut Engine| -> String {
+            e.state.queue.iter().rev().find(|q| q.tool_result).map(|q| q.text.clone()).unwrap_or_default()
+        };
+        // Looking up nodes on the configured server needs no approval.
+        call(&mut e, json!({"search": "3d"}))?;
+        let done = e.jobs.started.take().context("a lookup runs at once")?.await?;
+        e.finish_job(done);
+        assert!(result(&mut e).contains("ImageTo3D") && result(&mut e).contains("SaveGLB"), "{}", result(&mut e));
+        // A run asks first, then is checked against the installed nodes before queuing.
+        let work = e.state.files_root(&e.root, e.state.chat_id);
+        std::fs::create_dir_all(&work)?;
+        call(&mut e, json!({"action": "run", "workflow": {"1": {"class_type": "LoadImage", "inputs": {"image": "{{input:ref}}"}},
+            "2": {"class_type": "ImageTo3D", "inputs": {"image": ["1", 0]}}, "3": {"class_type": "SaveGLB", "inputs": {"mesh": ["1", 0]}}},
+            "inputs": {"ref": "sketch.png"}}))?;
+        let waiting = e.state.requests.iter().find(|p| !p.approved).context("a run asks first")?.clone();
+        assert_eq!(waiting.risk, crate::policy::Risk::Network);
+        assert!(waiting.preview.contains("ImageTo3D") && waiting.preview.contains("sketch.png"), "{}", waiting.preview);
+        e.command(&format!("/approve {} conversation", waiting.id), false)?;
+        let done = e.jobs.started.take().context("runs once approved")?.await?;
+        e.finish_job(done);
+        let text = result(&mut e);
+        assert!(text.contains("wants MESH but node 1 output 0 gives IMAGE"), "{text}");
+        assert!(queued.lock().unwrap().is_empty(), "a workflow that doesn't fit isn't queued");
+        // Fixed, with the input in the working folder: queued, and the mesh comes back.
+        std::fs::write(waiting.root.join("sketch.png"), b"png")?;
+        call(&mut e, json!({"action": "run", "workflow": {"1": {"class_type": "LoadImage", "inputs": {"image": "{{input:ref}}"}},
+            "2": {"class_type": "ImageTo3D", "inputs": {"image": ["1", 0]}}, "3": {"class_type": "SaveGLB", "inputs": {"mesh": ["2", 0]}}},
+            "inputs": {"ref": "sketch.png"}}))?;
+        assert!(e.state.requests.iter().all(|p| p.approved), "the conversation grant covers the server");
+        let done = e.jobs.started.take().context("runs")?.await?;
+        e.finish_job(done);
+        let text = result(&mut e);
+        assert!(text.contains("Saved comfyui/mesh.glb"), "{text}");
+        assert_eq!(std::fs::read(waiting.root.join("comfyui/mesh.glb"))?, b"glTF-binary");
+        assert_eq!(queued.lock().unwrap()[0]["prompt"]["1"]["inputs"]["image"], "spindle/ref.png");
         Ok(())
     }
 
