@@ -72,7 +72,6 @@ impl Desktop {
         let state = &self.view.state;
         let mut prefs = state.preferences.clone();
         let mut changed = false;
-        let mut commands: Vec<String> = Vec::new();
         let levels = trust::all(&prefs.trust_levels);
         let edit_id = egui::Id::new("trust-edit-level");
         let mut editing: Option<String> = ui.data(|d| d.get_temp(edit_id));
@@ -82,18 +81,19 @@ impl Desktop {
                 symbol(ui, Icon::Shield, accent());
                 ui.label(Text::new("Model trust").size(19.).strong());
             });
-            ui.label("Each model has a trust level that decides what it may do on this device without asking. New models start Untrusted: they can chat, and anything else they try is blocked and listed below so you can check it.");
+            ui.label("A trust level decides what a model may do on this device without asking. Click any cell to change it, or click a level's name to edit its shell rules. Choose each model's level in Settings › Models. New models start Untrusted: they can chat, and anything else they try is blocked and listed below so you can check it.");
             ui.weak("Sending messages or changing accounts always asks. Models can never change trust levels or Spindle's permissions.");
             ui.add_space(10.);
-            // The levels side by side. Built-in levels are fixed; click a cell of your own level
-            // to change it.
+            // The levels side by side; click a cell to change it. An edited built-in level is
+            // stored as an override with the same id.
             egui::ScrollArea::horizontal().id_salt("trust-grid").show(ui, |ui| {
                 egui::Grid::new("trust-levels").striped(true).spacing([14., 6.]).show(ui, |ui| {
                     ui.label(Text::new("Capability").strong());
                     for level in &levels {
-                        let label = ui.add(egui::Label::new(Text::new(&level.name).strong()).sense(egui::Sense::click()))
-                            .on_hover_text(level.describe());
-                        if !level.builtin() && label.clicked() {
+                        let title = if trust::edited(&prefs.trust_levels, &level.id) { format!("{} *", level.name) } else { level.name.clone() };
+                        let label = ui.add(egui::Label::new(Text::new(title).strong()).sense(egui::Sense::click()))
+                            .on_hover_text(format!("{}\nClick to edit.", level.describe()));
+                        if label.clicked() {
                             editing = Some(level.id.clone());
                         }
                     }
@@ -113,20 +113,21 @@ impl Desktop {
                             });
                             if unavailable.is_some() {
                                 ui.add_enabled(false, egui::Label::new(text));
-                            } else if level.builtin() {
-                                ui.label(text).on_hover_text(permit.label());
-                            } else if ui.add(egui::Button::new(text).small()).on_hover_text(format!("{} · click to change", permit.label())).clicked()
-                                && let Some(custom) = prefs.trust_levels.iter_mut().find(|l| l.id == level.id)
-                            {
-                                custom.permits.insert(capability, next(permit));
-                                changed = true;
+                            } else if ui.add(egui::Button::new(text).small()).on_hover_text(format!("{} · click to change", permit.label())).clicked() {
+                                if !prefs.trust_levels.iter().any(|l| l.id == level.id) {
+                                    prefs.trust_levels.push(level.clone());
+                                }
+                                if let Some(stored) = prefs.trust_levels.iter_mut().find(|l| l.id == level.id) {
+                                    stored.permits.insert(capability, next(permit));
+                                    changed = true;
+                                }
                             }
                         }
                         ui.end_row();
                     }
                 });
             });
-            ui.weak("✓ Allowed · Chat: ask once per chat · Ask: ask first · — Not allowed");
+            ui.weak("✓ Allowed · Chat: ask once per chat · Ask: ask first · — Not allowed · * changed from the default");
             ui.add_space(8.);
             ui.horizontal_wrapped(|ui| {
                 crate::widgets::InlineChoice::from_id_salt("trust-new-level")
@@ -144,46 +145,46 @@ impl Desktop {
                             }
                         }
                     });
-                let custom: Vec<_> = prefs.trust_levels.iter().map(|l| (l.id.clone(), l.name.clone())).collect();
-                if !custom.is_empty() {
-                    let shown = editing.as_ref().and_then(|id| custom.iter().find(|(i, _)| i == id)).map_or("Edit a level…".to_owned(), |(_, n)| format!("Editing {n}"));
-                    crate::widgets::InlineChoice::from_id_salt("trust-edit-pick")
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            for (id, name) in &custom {
-                                if ui.selectable_label(editing.as_ref() == Some(id), name).clicked() {
-                                    editing = Some(id.clone());
-                                }
+                let shown = editing.as_ref().and_then(|id| levels.iter().find(|l| l.id == *id)).map_or("Edit a level…".to_owned(), |l| format!("Editing {}", l.name));
+                crate::widgets::InlineChoice::from_id_salt("trust-edit-pick")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for level in &levels {
+                            if ui.selectable_label(editing.as_ref() == Some(&level.id), &level.name).clicked() {
+                                editing = Some(level.id.clone());
                             }
-                        });
-                }
+                        }
+                    });
             });
             if let Some(id) = editing.clone()
-                && let Some(at) = prefs.trust_levels.iter().position(|l| l.id == id)
+                && let Some(mut level) = levels.iter().find(|l| l.id == id).cloned()
             {
+                let before = level.clone();
+                let builtin = level.builtin();
                 ui.add_space(6.);
-                let level = &mut prefs.trust_levels[at];
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    let mut name = level.name.clone();
-                    if ui.add(egui::TextEdit::singleline(&mut name).desired_width(220.).char_limit(40)).changed() && !name.trim().is_empty() {
-                        level.name = name;
-                        changed = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Ranks like");
-                    crate::widgets::InlineChoice::from_id_salt("trust-based-on")
-                        .selected_text(trust::find(&[], &level.based_on).name)
-                        .show_ui(ui, |ui| {
-                            for b in trust::builtins() {
-                                if ui.selectable_label(level.based_on == b.id, &b.name).clicked() {
-                                    level.based_on = b.id;
-                                    changed = true;
+                if builtin {
+                    ui.label(Text::new(format!("Editing {}", level.name)).strong());
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        let mut name = level.name.clone();
+                        if ui.add(egui::TextEdit::singleline(&mut name).desired_width(220.).char_limit(40)).changed() && !name.trim().is_empty() {
+                            level.name = name;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Ranks like");
+                        crate::widgets::InlineChoice::from_id_salt("trust-based-on")
+                            .selected_text(trust::find(&[], &level.based_on).name)
+                            .show_ui(ui, |ui| {
+                                for b in trust::builtins() {
+                                    if ui.selectable_label(level.based_on == b.id, &b.name).clicked() {
+                                        level.based_on = b.id;
+                                    }
                                 }
-                            }
-                        });
-                }).response.on_hover_text("Where this level sits between Untrusted and Full control: projects compare levels by this, and it sets how broad standing approvals may be.");
+                            });
+                    }).response.on_hover_text("Where this level sits between Untrusted and Full control: projects compare levels by this, and it sets how broad standing approvals may be.");
+                }
                 ui.label(Text::new("Shell commands allowed without asking").strong());
                 ui.weak("One pattern per line, * matches anything, e.g. git status* or Get-ChildItem*. Only single commands match: anything chained, piped or redirected still asks.");
                 let allow_id = egui::Id::new(("trust-allow", &id));
@@ -191,7 +192,6 @@ impl Desktop {
                 let response = ui.add(egui::TextEdit::multiline(&mut allow).desired_rows(3).desired_width(f32::INFINITY));
                 if response.lost_focus() {
                     level.shell_allow = patterns(&allow);
-                    changed = true;
                     ui.data_mut(|d| d.remove::<String>(allow_id));
                 } else if response.changed() {
                     ui.data_mut(|d| d.insert_temp(allow_id, allow));
@@ -202,57 +202,37 @@ impl Desktop {
                 let response = ui.add(egui::TextEdit::multiline(&mut deny).desired_rows(3).desired_width(f32::INFINITY).hint_text("*Remove-Item*-Recurse*"));
                 if response.lost_focus() {
                     level.shell_deny = patterns(&deny);
-                    changed = true;
                     ui.data_mut(|d| d.remove::<String>(deny_id));
                 } else if response.changed() {
                     ui.data_mut(|d| d.insert_temp(deny_id, deny));
                 }
-                if ui.button("Delete this level").on_hover_text("Models using it become Untrusted").clicked() {
-                    prefs.trust_levels.remove(at);
+                if level != before {
+                    match prefs.trust_levels.iter_mut().find(|l| l.id == id) {
+                        Some(stored) => *stored = level,
+                        None => prefs.trust_levels.push(level),
+                    }
+                    changed = true;
+                }
+                if builtin {
+                    if trust::edited(&prefs.trust_levels, &id)
+                        && ui.button("Reset to default").on_hover_text("Undo your changes to this level").clicked()
+                    {
+                        prefs.trust_levels.retain(|l| l.id != id);
+                        ui.data_mut(|d| {
+                            d.remove::<String>(allow_id);
+                            d.remove::<String>(deny_id);
+                        });
+                        changed = true;
+                    }
+                } else if ui.button("Delete this level").on_hover_text("Models using it become Untrusted").clicked() {
+                    prefs.trust_levels.retain(|l| l.id != id);
                     editing = None;
                     changed = true;
                 }
             }
         });
-        ui.add_space(12.);
-        // Each model's level.
         let state = &self.view.state;
         let levels = trust::all(&prefs.trust_levels);
-        egui::Frame::new().fill(panel()).inner_margin(16).corner_radius(10).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(Text::new("Models").size(16.).strong());
-            ui.weak("A suggestion from the model's size is shown, but never applied for you.");
-            let mut models = self.view.models.clone();
-            models.extend(state.tuning.iter().filter(|(_, t)| t.trust_level.is_some()).map(|(m, _)| m.clone()));
-            models.sort();
-            models.dedup();
-            for model in &models {
-                let current = trust::model_level(state, model);
-                let blocked = state.actions.iter().filter(|a| a.model == *model && a.decision.starts_with("Blocked")).count();
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(route(model).1).truncate()).on_hover_text(model);
-                    crate::widgets::InlineChoice::from_id_salt(("trust-model", model))
-                        .selected_text(trust::find(&prefs.trust_levels, &current).name)
-                        .show_ui(ui, |ui| {
-                            for level in &levels {
-                                if ui.selectable_label(level.id == current, &level.name).on_hover_text(level.describe()).clicked() {
-                                    commands.push(format!("/trust model {model} {}", level.id));
-                                }
-                            }
-                        });
-                    let suggested = match crate::policy::default_trust(model, None, crate::automation::now()) {
-                        crate::policy::Trust::Restricted => "Low",
-                        crate::policy::Trust::Standard => "Medium",
-                        crate::policy::Trust::Trusted => "High",
-                    };
-                    ui.weak(format!("Suggested: {suggested}"));
-                    if blocked > 0 {
-                        ui.label(Text::new(format!("{blocked} blocked")).color(accent()))
-                            .on_hover_text("Listed under What blocked models tried");
-                    }
-                });
-            }
-        });
         ui.add_space(12.);
         // Project limits, kept on this device.
         egui::Frame::new().fill(panel()).inner_margin(16).corner_radius(10).show(ui, |ui| {
@@ -304,6 +284,7 @@ impl Desktop {
         egui::Frame::new().fill(panel()).inner_margin(16).corner_radius(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(Text::new("What blocked models tried").size(16.).strong());
+            ui.weak("Settings › Models shows how many attempts each model has here.");
             let blocked: Vec<_> = state.actions.iter().rev().filter(|a| a.decision.starts_with("Blocked")).take(50).collect();
             if blocked.is_empty() {
                 ui.weak("Nothing yet. When a model tries something its level doesn't allow, it's recorded here.");
@@ -329,9 +310,6 @@ impl Desktop {
             Some(id) => d.insert_temp(edit_id, id),
             None => d.remove::<String>(edit_id),
         });
-        for command in commands {
-            self.send(command);
-        }
         if changed {
             self.send(format!("/preferences {}", serde_json::to_string(&prefs).unwrap()));
         }

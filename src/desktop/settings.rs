@@ -3051,6 +3051,7 @@ impl Desktop {
                     .cloned()
                     .collect();
                 let mut change: Option<(bool, Vec<String>)> = None;
+                let mut trust_open: Option<(String, String)> = None;
                 ui.horizontal(|ui| {
                     ui.weak(format!("{} listed", shown.len()));
                     if ui.small_button("Show all listed").clicked() {
@@ -3089,7 +3090,9 @@ impl Desktop {
                                 if *m == self.view.state.model {
                                     ui.weak("· Selected");
                                 }
-                                if self.view.state.tuning.contains_key(m) {
+                                if self.view.state.tuning.get(m).is_some_and(|t| {
+                                    crate::state::Tuning { trust_level: None, ..t.clone() } != crate::state::Tuning::default()
+                                }) {
                                     ui.label(Text::new("· Custom settings").color(accent()).size(12.));
                                 }
                                 ui.with_layout(
@@ -3110,11 +3113,41 @@ impl Desktop {
                                                     .unwrap_or_default(),
                                             ));
                                         }
+                                        // The model's trust level, right in the list.
+                                        let state = &self.view.state;
+                                        let custom = &state.preferences.trust_levels;
+                                        let current = crate::trust::model_level(state, m);
+                                        crate::widgets::InlineChoice::from_id_salt(("model-row-trust", m))
+                                            .selected_text(format!("Trust: {}", crate::trust::find(custom, &current).name))
+                                            .show_ui(ui, |ui| {
+                                                for level in crate::trust::all(custom) {
+                                                    if ui.selectable_label(level.id == current, &level.name).on_hover_text(level.describe()).clicked() {
+                                                        trust_open = Some((m.clone(), level.id));
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(format!(
+                                                "What this model may do without asking. Suggested for its size: {}. Edit levels in Settings › Sandbox.",
+                                                match crate::policy::default_trust(m, None, crate::automation::now()) {
+                                                    crate::policy::Trust::Restricted => "Low",
+                                                    crate::policy::Trust::Standard => "Medium",
+                                                    crate::policy::Trust::Trusted => "High",
+                                                }
+                                            ));
+                                        let blocked = state.actions.iter().filter(|a| a.model == *m && a.decision.starts_with("Blocked")).count();
+                                        if blocked > 0 {
+                                            ui.label(Text::new(format!("{blocked} blocked")).color(accent()).size(12.))
+                                                .on_hover_text("Attempts its trust level blocked. See Settings › Sandbox › What blocked models tried.");
+                                        }
                                     },
                                 );
                             });
                         }
                     });
+                if let Some((model, level)) = trust_open {
+                    let _ = self.tx.send(format!("/trust model {model} {level}"));
+                }
                 if let Some(change) = change {
                     let _ = self.tx.send(format!(
                         "/models-visible {}",

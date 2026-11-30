@@ -4529,7 +4529,7 @@ Error: {detail}",
     let permit = level.permit(capability, &env.call);
     let trust = level.trust();
     let raise = (permit != crate::trust::Permit::Deny || level.rank() > 0)
-        .then(|| crate::trust::next_allowing(capability, &env.call, &level))
+        .then(|| crate::trust::next_allowing(&state.preferences.trust_levels, capability, &env.call, &level))
         .flatten()
         .map(|l| l.id);
     let id = next_action_id(state);

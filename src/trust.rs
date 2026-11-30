@@ -271,10 +271,23 @@ fn matches(pattern: &str, command: &str) -> bool {
 }
 
 /// Every level: the built-in ones, then the user's own.
+/// A built-in level the user edited is kept in `custom` under the same id, and replaces the
+/// default; its name and place in the order stay fixed.
 pub fn all(custom: &[Level]) -> Vec<Level> {
-    let mut levels = builtins();
+    let mut levels: Vec<Level> = builtins()
+        .into_iter()
+        .map(|default| match custom.iter().find(|l| l.id == default.id) {
+            Some(edited) => Level { name: default.name.clone(), based_on: default.id.clone(), ..edited.clone() },
+            None => default,
+        })
+        .collect();
     levels.extend(custom.iter().filter(|l| !l.builtin()).cloned());
     levels
+}
+
+/// Whether a built-in level was changed from its default.
+pub fn edited(custom: &[Level], id: &str) -> bool {
+    BUILTIN.contains(&id) && custom.iter().any(|l| l.id == id)
 }
 
 pub fn find(custom: &[Level], id: &str) -> Level {
@@ -415,10 +428,10 @@ pub fn effective(state: &crate::state::State, model: &str, chat: u64, project: O
 }
 
 /// The lowest built-in level that would allow this without asking, for "trust more for this chat".
-pub fn next_allowing(capability: Capability, call: &crate::tools::Call, current: &Level) -> Option<Level> {
-    builtins()
+pub fn next_allowing(custom: &[Level], capability: Capability, call: &crate::tools::Call, current: &Level) -> Option<Level> {
+    all(custom)
         .into_iter()
-        .filter(|l| l.rank() > current.rank())
+        .filter(|l| l.builtin() && l.rank() > current.rank())
         .find(|l| l.permit(capability, call) == Permit::Allow)
 }
 
@@ -506,6 +519,20 @@ mod tests {
     }
 
     #[test]
+    fn built_in_levels_can_be_edited_and_reset() {
+        let mut medium = find(&[], "medium");
+        medium.name = "Renamed".into();
+        medium.permits.insert(Capability::Shell, Permit::Allow);
+        let custom = vec![medium];
+        let edited_medium = find(&custom, "medium");
+        assert_eq!(edited_medium.name, "Medium", "built-in names stay");
+        assert_eq!(edited_medium.get(Capability::Shell), if cfg!(target_os = "android") { Permit::Deny } else { Permit::Allow });
+        assert_eq!(all(&custom).len(), 5);
+        assert!(edited(&custom, "medium") && !edited(&custom, "high"));
+        assert_eq!(find(&[], "medium").get(Capability::Shell), if cfg!(target_os = "android") { Permit::Deny } else { Permit::Ask });
+    }
+
+    #[test]
     fn shell_rules_only_pass_single_commands() {
         let medium = find(&[], "medium");
         assert_eq!(medium.permit(Capability::Shell, &shell("git status")), Permit::Allow);
@@ -538,7 +565,7 @@ mod tests {
         assert_eq!((level.id.as_str(), why.as_str()), ("medium", "capped by this project"));
         state.preferences.project_trust.insert(project.clone(), ProjectRule { at_most: None, at_least: Some("full".into()) });
         assert_eq!(effective(&state, "other/model", state.chat_id, Some(&project)).0.id, "full");
-        assert_eq!(next_allowing(Capability::Shell, &shell("npm install"), &find(&[], "low")).unwrap().id, "full");
+        assert_eq!(next_allowing(&[], Capability::Shell, &shell("npm install"), &find(&[], "low")).unwrap().id, "full");
         assert_eq!(migrated(Trust::Standard, crate::policy::ApprovalMode::Ask), "low");
         let mut old = crate::state::State::default();
         old.preferences.trust_migrated = false;

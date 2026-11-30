@@ -204,7 +204,7 @@ Approving the server for a run also covers `http_request` calls to the same serv
 
 ## Model trust
 
-Each model has a trust level that decides what it may do on this device without asking. Set them in **Settings › Sandbox › Model trust** (or a model's settings).
+Each model has a trust level that decides what it may do on this device without asking. Choose a model's level from the **Trust** menu on its row in **Settings › Models**; the row also shows how many of its attempts were blocked. Edit what each level allows in **Settings › Sandbox › Model trust**.
 
 - **Untrusted** (every new model): chat only. Anything else it tries is blocked and listed under **What blocked models tried**, with the full command or file it attempted, so you can check a new model before relying on it.
 - **Low**: reads the project and works in the sandbox; asks before changing files, reaching servers or installing. No shell or app control.
@@ -212,7 +212,7 @@ Each model has a trust level that decides what it may do on this device without 
 - **High**: also reads outside files and reaches the web freely; asks once per chat for shell commands and outside changes.
 - **Full control**: everything, including shell commands and mouse/keyboard control, without asking.
 
-Make your own level with **New level from…**: rename it, click cells to change them, and add shell patterns that are always allowed (`git *`) or never allowed (`*Remove-Item*-Recurse*`). Allowed patterns only match a single command; anything chained, piped or redirected still asks.
+Every level is editable: click a cell to change it, or click a level's name to edit its shell rules. A changed built-in level is marked with * and has **Reset to default**. Make your own level with **New level from…**: rename it, click cells to change them, and add shell patterns that are always allowed (`git *`) or never allowed (`*Remove-Item*-Recurse*`). Allowed patterns only match a single command; anything chained, piped or redirected still asks.
 
 A project can cap trust (**At most**, for sensitive work or large files) or raise it (**At least**, for throwaway tests). An approval card can also **Trust as High for this chat**; if you then switch models in that chat, Spindle asks whether the new model keeps that trust or uses its own level. Sending messages and changing accounts always ask, and no model can change trust levels. On Android, shell and app control are shown but not available yet. `/trust model <model> <level>`, `/trust chat <level>|off` do the same from the composer.
 
