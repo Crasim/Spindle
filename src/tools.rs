@@ -198,6 +198,7 @@ pub enum Call {
     Transcribe { path: String },
     /// Make an image with ComfyUI and save it as a PNG in the working folder.
     Image {
+        #[serde(default)]
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
@@ -370,6 +371,11 @@ impl Call {
             }
             Call::Browser { .. } => format!("Check {p} in a browser"),
             Call::PreviewHtml { .. } => format!("Present HTML preview of {p}"),
+            Call::Image { options, source, .. } if options.task.is_some_and(|t| !t.prompt()) => format!(
+                "{} {}",
+                options.task.unwrap().label(),
+                source.as_deref().unwrap_or("the image")
+            ),
             Call::Image { prompt, .. } => format!("Make {p}: {}", short(prompt, 60)),
             Call::ImageModels {} => "List image models and workflows".into(),
             Call::ComfyUi(action) => action.summary(),
@@ -684,17 +690,21 @@ pub fn definitions() -> serde_json::Value {
         ),
         f(
             "image",
-            "Generate or edit images using the user's image server. Use image_models for available models and workflows.",
+            "Make or change images with the user's image server. task new makes one from the prompt; edit changes source guided by the prompt; remove_background cuts out the subject; inpaint changes the masked area of source (mask: white where it changes); outpaint extends source by extend pixels per side; upscale enlarges source by scale. Use image_models to see models, workflows and which tasks are available.",
             serde_json::json!({
-                "prompt": s("What each image shows"), "path": s("PNG output filename"),
-                "source": s("Optional existing workspace image path for editing"),
+                "task": {"type":"string","enum":["new","edit","remove_background","inpaint","outpaint","upscale"]},
+                "prompt": s("What the image shows, or the change to make (not needed for remove_background or upscale)"), "path": s("PNG output filename"),
+                "source": s("Existing workspace image path, or attached, for every task except new"),
+                "mask": s("inpaint: workspace image, white where it should change; omit if source has a transparent area"),
+                "extend": {"type":"object","properties":{"left":{"type":"integer"},"top":{"type":"integer"},"right":{"type":"integer"},"bottom":{"type":"integer"}},"description":"outpaint: pixels to add per side"},
+                "scale": {"type":"number","minimum":1,"maximum":8,"description":"upscale: how many times larger, default 2"},
                 "model": s("Exact model from image_models"), "workflow": s("Registered name or builtin"),
                 "parameters":{"type":"object","description":"Named workflow options from image_models"},
                 "aspect_ratio":{"type":"string","enum":crate::comfy::ASPECT_RATIOS},
                 "width":{"type":"integer"},"height":{"type":"integer"},"count":{"type":"integer","minimum":1,"maximum":4},
                 "transparent":{"type":"boolean"}
             }),
-            &["prompt"]
+            &[]
         ),
         f("image_models","List available image models and registered generation and edit workflows.",serde_json::json!({}), &[]),
         f("import_conversations","Open a local conversation picker. The user selects which conversations to copy into Spindle.",
@@ -1240,10 +1250,28 @@ fn normalize(value: &mut serde_json::Value) {
                 rename(&["description", "text", "caption", "query"], "prompt");
                 rename(&["ratio", "aspect"], "aspect_ratio");
                 rename(&["checkpoint"], "model");
-                if !args.contains_key("path")
-                    && let Some(p) = args.get("prompt").and_then(|p| p.as_str())
+                rename(&["image", "input", "input_image", "reference", "from"], "source");
+                rename(&["mode", "operation", "kind"], "task");
+                rename(&["mask_image", "mask_path"], "mask");
+                rename(&["expand", "outpaint", "pad", "padding"], "extend");
+                rename(&["factor", "upscale", "upscale_by"], "scale");
+                if let Some(task) = args.get("task").and_then(|t| t.as_str()).and_then(crate::comfy::Task::parse) {
+                    args.insert("task".into(), serde_json::json!(task));
+                }
+                // "extend": "right=256" or a number becomes the sides object.
+                if let Some(text) = args.get("extend").and_then(|e| e.as_str().map(str::to_owned).or_else(|| e.as_u64().map(|n| n.to_string())))
+                    && let Ok(extend) = crate::comfy::Extend::parse(&text)
                 {
-                    args.insert("path".into(), serde_json::json!(crate::comfy::file_name(p)));
+                    args.insert("extend".into(), serde_json::json!(extend));
+                }
+                if !args.contains_key("path") {
+                    let task = args.get("task").and_then(|t| serde_json::from_value::<crate::comfy::Task>(t.clone()).ok());
+                    let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("");
+                    let name = match (task, args.get("source").and_then(|s| s.as_str())) {
+                        (Some(task), Some(source)) if prompt.trim().is_empty() || !task.prompt() => crate::comfy::task_file_name(source, task),
+                        _ => crate::comfy::file_name(prompt),
+                    };
+                    args.insert("path".into(), serde_json::json!(name));
                 }
                 if let Some(p) = args.get("path").and_then(|p| p.as_str()) {
                     let p = p.trim().to_owned();
@@ -1254,7 +1282,7 @@ fn normalize(value: &mut serde_json::Value) {
                 }
                 let mut options = args.remove("options").unwrap_or_else(|| serde_json::json!({}));
                 if let Some(options) = options.as_object_mut() {
-                    for key in ["aspect_ratio", "width", "height", "count", "transparent", "model", "workflow", "parameters"] {
+                    for key in ["aspect_ratio", "width", "height", "count", "transparent", "model", "workflow", "parameters", "task", "mask", "extend", "scale"] {
                         if let Some(value) = args.remove(key) {
                             options.insert(key.into(), value);
                         }

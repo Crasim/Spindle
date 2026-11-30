@@ -231,6 +231,22 @@ pub(super) fn rows(
                     ui.close_menu();
                 }
             }
+            if super::image_artifact(name) {
+                use crate::comfy::Task;
+                ui.separator();
+                for (label, task) in [
+                    ("Remove background", Task::RemoveBackground),
+                    ("Upscale 2×", Task::Upscale),
+                    ("Edit with a description…", Task::Edit),
+                    ("Extend (outpaint)…", Task::Outpaint),
+                    ("Inpaint a painted area…", Task::Inpaint),
+                ] {
+                    if ui.button(label).clicked() {
+                        chosen = Some(ImageTask(task));
+                        ui.close_menu();
+                    }
+                }
+            }
         }).response;
         if compact {
             more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "More"));

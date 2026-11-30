@@ -1274,6 +1274,7 @@ impl Editor {
                             &settings,
                             &request,
                             None,
+                            None,
                             stop.clone(),
                         ))?;
                         anyhow::ensure!(!stop.load(Ordering::Relaxed), "Generation stopped.");

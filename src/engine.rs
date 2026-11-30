@@ -709,15 +709,16 @@ impl Engine {
                 let (command, args) = split(p.prompt.trim());
                 if command.eq_ignore_ascii_case("/image") {
                     let (action, prompt) = split(args);
+                    let task = crate::comfy::Task::parse(action).filter(|t| t.source());
                     ensure!(
-                        action.eq_ignore_ascii_case("edit") && p.images.len() == 1,
-                        "Attach one source image and use /image edit <description>"
+                        task.is_some() && p.images.len() == 1,
+                        "Attach one source image and use /image edit, remove-background, inpaint, outpaint or upscale"
                     );
                     use base64::Engine as _;
                     let source = crate::comfy::Source::new(
                         base64::engine::general_purpose::STANDARD.decode(&p.images[0])?,
                     )?;
-                    return self.start_image_edit(prompt, Some(source));
+                    return self.start_image_task(task.unwrap(), prompt, Some(source));
                 }
                 let model = self.state.model.clone();
                 let vision =
@@ -1873,6 +1874,9 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     }
                     "edit" => self.start_image_edit(rest, None),
                     "generate" => self.start_user_image(rest),
+                    task if crate::comfy::Task::parse(task).is_some_and(|t| t.source()) => {
+                        self.start_image_task(crate::comfy::Task::parse(task).unwrap(), rest, None)
+                    }
                     _ => self.start_user_image(args),
                 }
             }
@@ -2456,7 +2460,8 @@ const WEB_RESEARCH_GUIDANCE: &str = "Use web_search for current prices, reviews,
 const WEB_SEARCH_EXAMPLE: &str =
     r#"- Search public pages: {"name":"web_search","args":{"query":"public search terms"}}"#;
 const IMAGE_TOOL_EXAMPLES: &str = r#"- List image models and workflows: {"name":"image_models","args":{}}.
-- Generate or edit images with {"name":"image","args":{"prompt":"description"}}. Optional: path, model, workflow, parameters, source (saved image path or "attached"), aspect_ratio or width and height, transparent, count (1–4). Use image tools for illustrations or assets the task needs. Confirm actual files from the tool result."#;
+- Generate or edit images with {"name":"image","args":{"prompt":"description"}}. Optional: path, model, workflow, parameters, source (saved image path or "attached"), aspect_ratio or width and height, transparent, count (1–4).
+- Other image tasks take a source: {"name":"image","args":{"task":"remove_background","source":"fox.png"}}; "upscale" with optional scale; "inpaint" with prompt and mask (white where it changes); "outpaint" with prompt and extend {"right":256}. Use image tools for illustrations or assets the task needs. Confirm actual files from the tool result."#;
 
 const COMFY_TOOL_EXAMPLES: &str = r#"- Full ComfyUI access for anything the image tool can't do (3D meshes, video, audio, custom pipelines): {"name":"comfyui","args":{"action":"nodes","search":"3d"}} finds installed nodes; add "names":["NodeType"] to see their inputs and outputs. {"action":"models","folder":"checkpoints"} lists model files. Then {"name":"comfyui","args":{"action":"run","workflow":{"1":{"class_type":"...","inputs":{}}},"inputs":{"ref":"photo.png"}}} queues a workflow in ComfyUI API format (or a .json file in the working folder); refer to uploaded files as "{{input:ref}}". Use only installed nodes and models; Spindle checks the graph first, returns problems to fix, and saves every output in comfyui/."#;
 

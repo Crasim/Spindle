@@ -1152,6 +1152,8 @@ pub(super) enum CodeAction {
 /// What the user chose in the reply's file summary.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum FileAction {
+    /// An image task on the file: remove its background, upscale, edit, extend or inpaint.
+    ImageTask(crate::comfy::Task),
     Open,
     Source,
     Edit,

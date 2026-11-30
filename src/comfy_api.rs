@@ -212,6 +212,11 @@ pub fn origin(base: &str) -> Result<String> {
     crate::net_request::origin(&reqwest::Url::parse(base)?)
 }
 
+/// Every node type installed on the server, with its inputs and outputs.
+pub async fn object_info(http: &reqwest::Client, url: &str) -> Result<Value> {
+    get_json(http, &format!("{url}/object_info"), MAX_INFO).await
+}
+
 async fn get_json(http: &reqwest::Client, url: &str, limit: usize) -> Result<Value> {
     let mut response = http
         .get(url)
@@ -413,7 +418,7 @@ fn describe(name: &str, node: &Value) -> String {
 }
 
 /// A workflow as ComfyUI's editor saves it (nodes and links), rather than the API format.
-fn is_ui(graph: &Value) -> bool {
+pub fn is_ui(graph: &Value) -> bool {
     graph["nodes"].is_array() && graph.get("links").is_some()
 }
 

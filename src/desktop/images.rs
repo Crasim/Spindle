@@ -214,7 +214,7 @@ impl ImagesForm {
                     }
                 }
             });
-        ui.weak("Set node inputs to {{model}}, {{prompt}}, {{width}}, {{height}}, {{seed}}, {{count}}, {{transparent}}, or a named option such as {{steps}}. Edit workflows use {{image}} for the source.");
+        ui.weak("Use a workflow saved from ComfyUI as it is, or one exported in API format. Type {{prompt}} where the description goes. Spindle puts the source image in the first Load Image (or wherever you write {{image}}), and the mask in its transparency. Other slots: {{model}}, {{width}}, {{height}}, {{seed}}, {{count}}, {{transparent}}, {{pad_left}}/{{pad_top}}/{{pad_right}}/{{pad_bottom}} for outpaint, {{scale}} for upscale, or a named option such as {{steps}}.");
         let mut remove = None;
         for (index, form) in self.profiles.iter_mut().enumerate() {
             let heading = if form.value.name.is_empty() {
@@ -228,7 +228,7 @@ impl ImagesForm {
                 .show(ui, |ui| {
                     ui.label("Name");
                     ui.text_edit_singleline(&mut form.value.name);
-                    ui.label("API workflow JSON");
+                    ui.label("Workflow JSON (saved or API format)");
                     ui.text_edit_singleline(&mut form.value.path);
                     #[cfg(windows)]
                     if ui.small_button("Choose JSON file…").clicked() {
@@ -239,7 +239,19 @@ impl ImagesForm {
                             form.value.path = path.to_string_lossy().into_owned();
                         }
                     }
-                    ui.checkbox(&mut form.value.edit, "Image edit workflow");
+                    let mut task = form.value.task();
+                    ui.label("Task");
+                    egui::ComboBox::from_id_salt(("image-workflow-task", index))
+                        .selected_text(task.label())
+                        .show_ui(ui, |ui| {
+                            for choice in crate::comfy::Task::ALL {
+                                ui.selectable_value(&mut task, choice, choice.label());
+                            }
+                        });
+                    if task != form.value.task() {
+                        form.value.task = Some(task);
+                        form.value.edit = task == crate::comfy::Task::Edit;
+                    }
                     ui.label("Custom option defaults (JSON)");
                     ui.add(
                         egui::TextEdit::multiline(&mut form.options)

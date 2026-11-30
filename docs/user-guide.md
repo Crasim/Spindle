@@ -180,6 +180,14 @@ Spindle tries ComfyUI on this device at port 8188 when the address is blank. For
 - `/image a red fox in the snow` generates a PNG. Models can also generate pictures with the `image` tool.
 - Attach a PNG or JPEG and send `/image edit make the sky violet`, or use `/image edit "red fox.png" -- make the sky violet` with a workspace file or an image created in this chat. The edit saves a separate file.
 
+**Image tasks.** Besides making and editing images, Spindle can remove a background, upscale, extend the canvas (outpaint) and change a painted area (inpaint):
+
+- From a reply's file card: **More › Remove background**, **Upscale 2×**, **Edit with a description…**, **Extend (outpaint)…** or **Inpaint a painted area…**. Inpaint opens a painter: brush over the area to change (with Erase, Undo and Clear), describe what goes there, and choose **Make it**. Everything outside the painted area stays exactly as it was.
+- As commands: `/image remove-background fox.png`, `/image upscale fox.png --scale 4`, `/image outpaint fox.png --extend right=256,top=128 -- a wider beach`, `/image inpaint fox.png --mask fox-mask.png -- a red scarf`. With an image attached, leave out the file name. A mask is white where the image should change; a PNG with a see-through area works without one.
+- Models use the `image` tool with a `task` (new, edit, remove_background, inpaint, outpaint, upscale), and `image_models` tells them which tasks this server can do.
+
+Each task runs on a workflow you've tagged for it in **Settings › Model providers › Image** (Add workflow › Task), or on Spindle's built-in graph when the server has what it needs: a background-removal model for removing backgrounds, an upscale model (or a plain Lanczos resize), and an SDXL-style checkpoint for inpainting and outpainting, preferring one made for inpainting. Workflows can be used as ComfyUI saves them, without exporting to API format: type `{{prompt}}` into the prompt text, and Spindle puts the source image in the first Load Image node, with the mask in its transparency (Load Image's MASK output). Outpaint workflows can use `{{pad_left}}`, `{{pad_top}}`, `{{pad_right}}` and `{{pad_bottom}}`, and upscale workflows `{{scale}}`.
+
 Both commands have built-in SDXL workflows in ComfyUI. To customize one, use **Workflow › Export (API)** in ComfyUI and set the corresponding workflow path in Spindle. Templates accept `{{prompt}}`, `{{negative}}`, `{{seed}}`, `{{width}}` and `{{height}}`. An edit workflow also needs `{{image}}` as an input value, such as the **Load Image** node's image field. You can also select Stable Diffusion WebUI with its API enabled. That backend uses its currently loaded checkpoint. The selected image server receives prompts and edit source files.
 
 ### Full ComfyUI access for models

@@ -25,6 +25,68 @@ pub enum Backend {
     StableDiffusion,
 }
 
+/// What an image request does. Every task runs on a workflow tagged for it, or on Spindle's
+/// built-in graph when the server has what that needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Task {
+    #[default]
+    New,
+    Edit,
+    RemoveBackground,
+    Inpaint,
+    Outpaint,
+    Upscale,
+}
+
+impl Task {
+    pub const ALL: [Task; 6] = [Task::New, Task::Edit, Task::RemoveBackground, Task::Inpaint, Task::Outpaint, Task::Upscale];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Task::New => "New image",
+            Task::Edit => "Edit with a reference",
+            Task::RemoveBackground => "Remove background",
+            Task::Inpaint => "Inpaint (change a masked area)",
+            Task::Outpaint => "Outpaint (extend the canvas)",
+            Task::Upscale => "Upscale",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Task::New => "new",
+            Task::Edit => "edit",
+            Task::RemoveBackground => "remove_background",
+            Task::Inpaint => "inpaint",
+            Task::Outpaint => "outpaint",
+            Task::Upscale => "upscale",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "new" | "generate" | "create" | "txt2img" => Task::New,
+            "edit" | "img2img" | "reference" => Task::Edit,
+            "remove_background" | "remove_bg" | "background_removal" | "rembg" | "cutout" | "no_background" => Task::RemoveBackground,
+            "inpaint" | "inpainting" | "fill" => Task::Inpaint,
+            "outpaint" | "outpainting" | "extend" | "expand" | "uncrop" => Task::Outpaint,
+            "upscale" | "enlarge" | "upres" | "super_resolution" => Task::Upscale,
+            _ => return None,
+        })
+    }
+
+    /// Works on an existing image.
+    pub fn source(self) -> bool {
+        self != Task::New
+    }
+
+    /// Needs a description of what to make.
+    pub fn prompt(self) -> bool {
+        matches!(self, Task::New | Task::Edit | Task::Inpaint | Task::Outpaint)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     pub url: String,
@@ -145,10 +207,19 @@ impl Settings {
                 format!(
                     "Workflow {} ({}) · options: {}",
                     p.name,
-                    if p.edit { "edit" } else { "generate" },
+                    p.task().key(),
                     json!(p.parameters)
                 )
             }));
+            for task in Task::ALL {
+                let tagged: Vec<_> = self.profiles.iter().filter(|p| p.task() == task).map(|p| p.name.as_str()).collect();
+                let how = if !tagged.is_empty() {
+                    format!("workflow {}", tagged.join(", "))
+                } else {
+                    models.builtin_task(task).unwrap_or_else(|| "not available: register a workflow for it".into())
+                };
+                lines.push(format!("Task {}: {how}", task.key()));
+            }
         }
         Ok(lines.join("\n"))
     }
@@ -163,11 +234,18 @@ pub struct Workflow {
     pub path: String,
     #[serde(default)]
     pub edit: bool,
+    /// The task this workflow does; older profiles only said whether they edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<Task>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, Value>,
 }
 
 impl Workflow {
+    pub fn task(&self) -> Task {
+        self.task.unwrap_or(if self.edit { Task::Edit } else { Task::New })
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=48).contains(&self.name.len())
@@ -194,7 +272,13 @@ impl Workflow {
                         "count",
                         "transparent",
                         "model",
-                        "image"
+                        "image",
+                        "mask",
+                        "scale",
+                        "pad_left",
+                        "pad_top",
+                        "pad_right",
+                        "pad_bottom"
                     ]
                     .contains(&name.as_str()),
                 "Invalid workflow option name {name}"
@@ -230,6 +314,51 @@ pub struct Options {
     pub workflow: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<Task>,
+    /// Inpaint: an image whose white (or painted) area is what changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<String>,
+    /// Outpaint: pixels to add on each side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extend: Option<Extend>,
+    /// Upscale: how many times larger (default 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Extend {
+    #[serde(default)]
+    pub left: u32,
+    #[serde(default)]
+    pub top: u32,
+    #[serde(default)]
+    pub right: u32,
+    #[serde(default)]
+    pub bottom: u32,
+}
+
+impl Extend {
+    /// "right=256,top=128", or one number for every side.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut e = Extend::default();
+        if let Ok(all) = text.trim().parse::<u32>() {
+            return Ok(Extend { left: all, top: all, right: all, bottom: all });
+        }
+        for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (side, n) = part.split_once('=').context("Use --extend right=256,top=128")?;
+            let n: u32 = n.trim().parse().context("Give the pixels to add as a number")?;
+            match side.trim().to_ascii_lowercase().as_str() {
+                "left" => e.left = n,
+                "top" | "up" => e.top = n,
+                "right" => e.right = n,
+                "bottom" | "down" => e.bottom = n,
+                other => bail!("Unknown side {other}; use left, top, right or bottom"),
+            }
+        }
+        Ok(e)
+    }
 }
 
 impl Options {
@@ -276,7 +405,8 @@ impl Options {
             match flag {
                 "--transparent" => options.transparent = Some(true),
                 "--opaque" => options.transparent = Some(false),
-                "--aspect" | "--size" | "--count" | "--model" | "--workflow" | "--option" => {
+                "--aspect" | "--size" | "--count" | "--model" | "--workflow" | "--option" | "--task" | "--mask"
+                | "--extend" | "--scale" => {
                     let (value, rest) = if let Some(quoted) = text.strip_prefix('"') {
                         quoted
                             .split_once('"')
@@ -293,6 +423,10 @@ impl Options {
                         }
                         "--model" => options.model = Some(value.into()),
                         "--workflow" => options.workflow = Some(value.into()),
+                        "--task" => options.task = Some(Task::parse(value).with_context(|| format!("Unknown image task {value}"))?),
+                        "--mask" => options.mask = Some(value.into()),
+                        "--extend" => options.extend = Some(Extend::parse(value)?),
+                        "--scale" => options.scale = Some(value.trim_end_matches(['x', '×']).parse().context("Enter a scale such as 2")?),
                         "--option" => {
                             let (key, value) =
                                 value.split_once('=').context("Use --option NAME=VALUE")?;
@@ -331,6 +465,10 @@ pub struct Request {
     pub workflow: Option<String>,
     pub parameters: BTreeMap<String, Value>,
     use_source_dimensions: bool,
+    pub task: Task,
+    /// Outpaint padding: left, top, right, bottom.
+    pub pad: [u32; 4],
+    pub scale: f32,
 }
 
 impl Request {
@@ -347,6 +485,9 @@ impl Request {
             workflow: None,
             parameters: BTreeMap::new(),
             use_source_dimensions: true,
+            task: Task::New,
+            pad: [0; 4],
+            scale: 2.0,
         }
     }
 
@@ -384,6 +525,21 @@ impl Request {
             "Use up to 20 text, number, or boolean options"
         );
         request.parameters.clone_from(&options.parameters);
+        request.task = options.task.unwrap_or_default();
+        if let Some(e) = &options.extend {
+            request.pad = [e.left, e.top, e.right, e.bottom].map(|n| n.next_multiple_of(8));
+            ensure!(request.pad.iter().all(|n| *n <= 2048), "Extend each side by up to 2,048 pixels");
+        }
+        if request.task == Task::Outpaint {
+            ensure!(request.pad.iter().any(|n| *n > 0), "Say how far to extend, such as right=256");
+        }
+        if let Some(scale) = options.scale {
+            ensure!((1.0..=8.0).contains(&scale), "Upscale between 1 and 8 times");
+            request.scale = scale;
+        }
+        if request.task == Task::RemoveBackground {
+            request.transparent = true;
+        }
         Ok(request)
     }
 }
@@ -434,6 +590,44 @@ impl Source {
     }
 }
 
+impl Source {
+    /// Already has see-through pixels, such as an area erased in a paint program.
+    pub fn has_transparency(&self) -> bool {
+        image::load_from_memory_with_format(&self.bytes, self.format)
+            .is_ok_and(|i| i.color().has_alpha() && i.to_rgba8().pixels().any(|p| p[3] < 255))
+    }
+
+    /// The image with the mask in its transparency: where the mask is white, the image becomes
+    /// see-through. ComfyUI's Load Image reads that as the area to change, and the pixels stay
+    /// as they were.
+    pub fn masked(&self, mask: &Source) -> Result<Source> {
+        let base = image::load_from_memory_with_format(&self.bytes, self.format)?.to_rgba8();
+        let mask = image::load_from_memory_with_format(&mask.bytes, mask.format)?;
+        let mask = if mask.width() != base.width() || mask.height() != base.height() {
+            mask.resize_exact(base.width(), base.height(), image::imageops::FilterType::Triangle)
+        } else {
+            mask
+        };
+        // A painted mask may be white strokes, or strokes on a see-through layer.
+        let rgba = mask.to_rgba8();
+        let layered = rgba.pixels().any(|p| p[3] < 255);
+        let mut out = base;
+        let mut changed = 0usize;
+        for (pixel, m) in out.pixels_mut().zip(rgba.pixels()) {
+            let luma = (u32::from(m[0]) * 299 + u32::from(m[1]) * 587 + u32::from(m[2]) * 114) / 1000;
+            let amount = if layered { u32::from(m[3]) * luma / 255 } else { luma };
+            if amount > 127 {
+                changed += 1;
+            }
+            pixel[3] = (255 - amount.min(255)) as u8;
+        }
+        ensure!(changed > 0, "The mask is empty: paint the area to change in white");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(out).write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(Source { bytes: png.into_inner(), format: image::ImageFormat::Png, dimensions: self.dimensions })
+    }
+}
+
 pub(crate) fn client() -> Result<reqwest::Client> {
     crate::local_servers::client(Duration::from_secs(60))
 }
@@ -463,6 +657,7 @@ pub struct Catalog {
     vaes: Vec<String>,
     background: Vec<String>,
     reference: bool,
+    pub upscalers: Vec<String>,
     pub missing: Vec<&'static str>,
 }
 
@@ -534,6 +729,10 @@ async fn catalog_endpoint(http: &reqwest::Client, url: &str) -> Result<(String, 
 }
 
 async fn catalog_at(http: &reqwest::Client, url: &str) -> Result<Catalog> {
+    let (upscale_node, upscale_files) = tokio::join!(
+        object(http, url, "UpscaleModelLoader"),
+        model_files(http, url, "upscale_models"),
+    );
     let (checkpoints, diffusion, clip, vae, background, reference, checkpoint_files, diffusion_files, encoder_files, vae_files) = tokio::join!(
         object(http, url, "CheckpointLoaderSimple"),
         object(http, url, "UNETLoader"),
@@ -569,6 +768,7 @@ async fn catalog_at(http: &reqwest::Client, url: &str) -> Result<Catalog> {
         vaes: model_choices(&vae.unwrap_or_default(), "vae_name", vae_files),
         background: choices(&background.unwrap_or_default(), "bg_removal_name"),
         reference: reference.is_ok_and(|node| !node.is_null()),
+        upscalers: model_choices(&upscale_node.unwrap_or_default(), "model_name", upscale_files),
         missing,
     })
 }
@@ -592,6 +792,31 @@ impl Catalog {
 
     pub fn alpha(&self) -> bool {
         !self.background.is_empty()
+    }
+
+    /// A checkpoint made for inpainting, when one is installed.
+    pub fn inpaint_checkpoint(&self) -> Option<&String> {
+        self.checkpoints.iter().find(|n| {
+            let l = n.to_lowercase();
+            l.contains("inpaint") && !["audio", "sd3", "flux"].iter().any(|w| l.contains(w))
+        })
+    }
+
+    /// How the built-in graphs can do each task on this server.
+    pub fn builtin_task(&self, task: Task) -> Option<String> {
+        match task {
+            Task::New | Task::Edit => (self.model_count() > 0).then(|| "built-in".into()),
+            Task::RemoveBackground => self.background.first().map(|m| format!("built-in with {m}")),
+            Task::Inpaint | Task::Outpaint => self
+                .inpaint_checkpoint()
+                .cloned()
+                .or_else(|| pick(&self.checkpoints))
+                .map(|m| format!("built-in with {m}")),
+            Task::Upscale => Some(match self.upscalers.first() {
+                Some(m) => format!("built-in with {m}"),
+                None => "built-in (Lanczos resize; add an upscale model for detail)".into(),
+            }),
+        }
     }
 
     pub fn builtin_diffusion(name: &str) -> bool {
@@ -833,12 +1058,31 @@ fn fill(workflow: &Value, r: &Request, source: Option<&str>) -> Value {
     }
 }
 
+/// The task's own slots: {{mask}} (the source, whose transparency is the mask), the outpaint
+/// padding and the upscale factor.
+fn fill_task(workflow: &Value, r: &Request, source: Option<&str>) -> Value {
+    match workflow {
+        Value::String(s) => match s.trim() {
+            "{{mask}}" => source.map_or_else(|| workflow.clone(), |name| json!(name)),
+            "{{pad_left}}" => json!(r.pad[0]),
+            "{{pad_top}}" => json!(r.pad[1]),
+            "{{pad_right}}" => json!(r.pad[2]),
+            "{{pad_bottom}}" => json!(r.pad[3]),
+            "{{scale}}" => json!(r.scale),
+            _ => workflow.clone(),
+        },
+        Value::Array(a) => Value::Array(a.iter().map(|v| fill_task(v, r, source)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), fill_task(v, r, source))).collect()),
+        other => other.clone(),
+    }
+}
+
 fn workflow<'a>(
     settings: &'a Settings,
     r: &Request,
-    edit: bool,
+    task: Task,
 ) -> Result<Option<(&'a str, Option<&'a Workflow>)>> {
-    let wanted = r.workflow.as_deref().unwrap_or(&settings.default_profile);
+    let wanted = r.workflow.as_deref().unwrap_or("");
     if wanted.eq_ignore_ascii_case("builtin") {
         ensure!(
             r.parameters.is_empty(),
@@ -852,43 +1096,170 @@ fn workflow<'a>(
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(wanted))
             .with_context(|| format!("No registered image workflow named {wanted}"))?;
-        if profile.edit == edit {
-            profile.validate()?;
-            return Ok(Some((&profile.path, Some(profile))));
-        }
         ensure!(
-            r.workflow.is_none(),
-            "Choose a workflow for {}",
-            if edit {
-                "image editing"
-            } else {
-                "image generation"
-            }
+            profile.task() == task,
+            "The workflow {} is for {}, not {}",
+            profile.name,
+            profile.task().key(),
+            task.key()
         );
+        profile.validate()?;
+        return Ok(Some((&profile.path, Some(profile))));
+    }
+    // The default workflow when it does this task, then any workflow tagged for it.
+    let tagged = settings
+        .profiles
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&settings.default_profile) && p.task() == task)
+        .or_else(|| settings.profiles.iter().find(|p| p.task() == task));
+    if let Some(profile) = tagged {
+        profile.validate()?;
+        return Ok(Some((&profile.path, Some(profile))));
     }
     ensure!(
         r.parameters.is_empty(),
         "Choose a registered workflow to set custom node options"
     );
-    let path = if edit {
-        &settings.edit_workflow
-    } else {
-        &settings.workflow
+    let path = match task {
+        Task::New => &settings.workflow,
+        Task::Edit => &settings.edit_workflow,
+        _ => return Ok(None),
     };
     Ok((!path.is_empty()).then_some((path.as_str(), None)))
+}
+
+/// In a saved editor workflow, the first Load Image takes the source image (and a Load Image
+/// Mask the mask) unless the workflow already marks them with {{image}} and {{mask}}.
+fn auto_slots(graph: &mut Value, task: Task) {
+    let text = graph.to_string();
+    let Some(nodes) = graph.as_object_mut() else { return };
+    let mut ids: Vec<(u64, String)> = nodes.keys().map(|k| (k.parse().unwrap_or(u64::MAX), k.clone())).collect();
+    ids.sort();
+    if task.source() && !text.contains("{{image}}")
+        && let Some((_, id)) = ids.iter().find(|(_, id)| nodes[id]["class_type"] == "LoadImage")
+    {
+        nodes.get_mut(id).unwrap()["inputs"]["image"] = json!("{{image}}");
+    }
+    if task == Task::Inpaint && !text.contains("{{mask}}") {
+        for (_, id) in &ids {
+            if nodes[id]["class_type"] == "LoadImageMask" {
+                let inputs = &mut nodes.get_mut(id).unwrap()["inputs"];
+                inputs["image"] = json!("{{mask}}");
+                inputs["channel"] = json!("alpha");
+            }
+        }
+    }
+}
+
+fn checkpoint_loader(checkpoint: &str) -> Value {
+    json!({"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": checkpoint}})
+}
+
+fn remove_background_graph(models: &Catalog, image: &str) -> Result<(Value, String)> {
+    let model = models.background.iter().find(|s| s.to_ascii_lowercase().contains("birefnet"))
+        .or_else(|| models.background.first())
+        .context("ComfyUI needs a background-removal model (such as BiRefNet), or register a workflow tagged remove_background")?;
+    Ok((json!({
+        "1": {"class_type": "LoadImage", "inputs": {"image": image}},
+        "90": {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": model}},
+        "91": {"class_type": "RemoveBackground", "inputs": {"image": ["1", 0], "bg_removal_model": ["90", 0]}},
+        "92": {"class_type": "InvertMask", "inputs": {"mask": ["91", 0]}},
+        "93": {"class_type": "JoinImageWithAlpha", "inputs": {"image": ["1", 0], "alpha": ["92", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "spindle", "images": ["93", 0]}}
+    }), model.clone()))
+}
+
+fn upscale_graph(models: &Catalog, image: &str, (w, h): (u32, u32), scale: f32) -> Result<(Value, String)> {
+    let (tw, th) = ((w as f32 * scale).round() as u32, (h as f32 * scale).round() as u32);
+    ensure!(tw <= 16_384 && th <= 16_384, "That would be over 16,384 pixels per side");
+    let mut graph = json!({
+        "1": {"class_type": "LoadImage", "inputs": {"image": image}},
+        "3": {"class_type": "ImageScale", "inputs": {"image": ["1", 0], "upscale_method": "lanczos", "width": tw, "height": th, "crop": "disabled"}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "spindle", "images": ["3", 0]}}
+    });
+    let label = match models.upscalers.iter().find(|m| m.to_lowercase().contains("4x")).or(models.upscalers.first()) {
+        Some(model) => {
+            graph["2"] = json!({"class_type": "UpscaleModelLoader", "inputs": {"model_name": model}});
+            graph["4"] = json!({"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["2", 0], "image": ["1", 0]}});
+            graph["3"]["inputs"]["image"] = json!(["4", 0]);
+            model.clone()
+        }
+        None => "Lanczos".into(),
+    };
+    Ok((graph, label))
+}
+
+/// Inpaint and outpaint with an SDXL-style checkpoint: an inpainting one when installed.
+fn paint_graph(models: &Catalog, r: &Request, image: &str, task: Task) -> Result<(Value, String)> {
+    let checkpoint = match &r.model {
+        Some(name) => models.model(name)?,
+        None => models
+            .inpaint_checkpoint()
+            .cloned()
+            .or_else(|| pick(&models.checkpoints))
+            .context("ComfyUI lists no checkpoint for inpainting. Register a workflow tagged inpaint or outpaint")?,
+    };
+    ensure!(
+        !models.diffusion.contains(&checkpoint),
+        "Register a workflow tagged {} for {checkpoint}",
+        task.key()
+    );
+    let mut graph = json!({
+        "4": checkpoint_loader(&checkpoint),
+        "1": {"class_type": "LoadImage", "inputs": {"image": image}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": r.prompt, "clip": ["4", 1]}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": r.negative, "clip": ["4", 1]}},
+        "5": {"class_type": "VAEEncodeForInpaint", "inputs": {"pixels": ["1", 0], "vae": ["4", 2], "mask": ["1", 1], "grow_mask_by": 8}},
+        "3": {"class_type": "KSampler", "inputs": {
+            "seed": r.seed, "steps": 30, "cfg": 6.5, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1.0,
+            "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]
+        }},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "spindle", "images": ["8", 0]}}
+    });
+    if task == Task::Outpaint {
+        let [left, top, right, bottom] = r.pad;
+        graph["11"] = json!({"class_type": "ImagePadForOutpaint", "inputs": {
+            "image": ["1", 0], "left": left, "top": top, "right": right, "bottom": bottom, "feathering": 40
+        }});
+        graph["5"]["inputs"]["pixels"] = json!(["11", 0]);
+        graph["5"]["inputs"]["mask"] = json!(["11", 1]);
+    } else {
+        // Keep everything outside the mask exactly as it was.
+        graph["10"] = json!({"class_type": "ImageCompositeMasked", "inputs": {
+            "destination": ["1", 0], "source": ["8", 0], "x": 0, "y": 0, "resize_source": false, "mask": ["1", 1]
+        }});
+        graph["9"]["inputs"]["images"] = json!(["10", 0]);
+    }
+    Ok((graph, checkpoint))
 }
 
 pub async fn run(
     settings: &Settings,
     r: &Request,
     source: Option<Source>,
+    mask: Option<Source>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Image> {
     ensure!(
         settings.ready(),
         "Set the image server in Settings › Model providers › Image"
     );
-    ensure!(!r.prompt.is_empty(), "Describe the image to make");
+    let task = if r.task == Task::New && source.is_some() { Task::Edit } else { r.task };
+    ensure!(!task.prompt() || !r.prompt.is_empty(), "Describe the image to make");
+    ensure!(!task.source() || source.is_some(), "{} needs an image to work on", task.label());
+    let source = match (task, source, mask) {
+        (Task::Inpaint, Some(source), Some(mask)) => Some(source.masked(&mask)?),
+        (Task::Inpaint, Some(source), None) => {
+            ensure!(
+                source.has_transparency(),
+                "Paint the area to change, or give a mask image (white where it should change)"
+            );
+            Some(source)
+        }
+        (_, source, _) => source,
+    };
+    let source_dimensions = source.as_ref().map(|s| s.dimensions);
     let mut request = r.clone();
     if r.use_source_dimensions
         && let Some(source) = &source
@@ -900,21 +1271,38 @@ pub async fn run(
     }
     let r = &request;
     if settings.backend == Backend::StableDiffusion {
+        ensure!(
+            matches!(task, Task::New | Task::Edit),
+            "Stable Diffusion WebUI makes and edits images here. Choose ComfyUI for {}",
+            task.label().to_lowercase()
+        );
         return stable_diffusion(&settings.url, r, source, cancel).await;
     }
     let address = address(&settings.url)?;
     let http = client()?;
-    let selected = workflow(settings, r, source.is_some())?;
+    let selected = workflow(settings, r, task)?;
     let (url, graph, checkpoint) = if let Some((workflow_path, profile)) = selected {
         let text = std::fs::read_to_string(workflow_path)
             .with_context(|| format!("Couldn't read the workflow {workflow_path}"))?;
-        let workflow: Value = serde_json::from_str(&text)
-            .context("The workflow isn't valid JSON. In ComfyUI use Workflow › Export (API).")?;
+        let mut workflow: Value = serde_json::from_str(&text)
+            .context("The workflow isn't valid JSON. Save it from ComfyUI again.")?;
+        let editor = crate::comfy_api::is_ui(&workflow);
+        if editor {
+            // A workflow saved from ComfyUI's editor: convert it with the server's node list.
+            let info = crate::comfy_api::object_info(&http, &prompt_endpoint(&http, &address).await?).await?;
+            workflow = crate::comfy_api::ui_to_api(&workflow, &info)?;
+            auto_slots(&mut workflow, task);
+            ensure!(
+                !task.prompt() || workflow.to_string().contains("{{prompt}}"),
+                "Type {{{{prompt}}}} into the prompt text of {workflow_path} in ComfyUI and save it, so Spindle knows where the description goes"
+            );
+        }
+        let text = workflow.to_string();
         ensure!(
             workflow
                 .as_object()
                 .is_some_and(|o| !o.is_empty() && o.values().all(|n| n.get("class_type").is_some())),
-            "The workflow isn't in API format. In ComfyUI use Workflow › Export (API)."
+            "The workflow isn't a ComfyUI workflow. Save it from ComfyUI, or use Workflow › Export (API)."
         );
         if source.is_some() {
             ensure!(
@@ -927,9 +1315,10 @@ pub async fn run(
                             .values()
                             .any(|v| v.as_str().is_some_and(|s| s.trim() == "{{image}}")))
                     ),
-                "The edit workflow needs {{{{image}}}} in an input, usually LoadImage's image field"
+                "The workflow needs {{{{image}}}} in an input, usually Load Image's image field"
             );
         }
+        let _ = editor;
         let mut request = r.clone();
         if let Some(profile) = profile {
             let mut options = profile.parameters.clone();
@@ -959,6 +1348,7 @@ pub async fn run(
             prompt_endpoint(&http, &address).await?
         };
         let uploaded = upload(&http, &url, r.seed, source).await?;
+        let workflow = fill_task(&workflow, r, uploaded.as_deref());
         let name = std::path::Path::new(workflow_path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -970,17 +1360,27 @@ pub async fn run(
         )
     } else {
         let (url, models) = catalog_endpoint(&http, &address).await?;
-        let checkpoint = models.model(r.model.as_deref().unwrap_or(&settings.checkpoint))?;
-        let uploaded = upload(&http, &url, r.seed, source).await?;
-        let mut graph = if models.diffusion.contains(&checkpoint) {
-            flux_graph(&checkpoint, &models, r, uploaded.as_deref())?
+        if matches!(task, Task::New | Task::Edit) {
+            let checkpoint = models.model(r.model.as_deref().unwrap_or(&settings.checkpoint))?;
+            let uploaded = upload(&http, &url, r.seed, source).await?;
+            let mut graph = if models.diffusion.contains(&checkpoint) {
+                flux_graph(&checkpoint, &models, r, uploaded.as_deref())?
+            } else {
+                builtin(&checkpoint, r, uploaded.as_deref())
+            };
+            if r.transparent {
+                transparent_output(&mut graph, &models)?;
+            }
+            (url, graph, checkpoint)
         } else {
-            builtin(&checkpoint, r, uploaded.as_deref())
-        };
-        if r.transparent {
-            transparent_output(&mut graph, &models)?;
+            let uploaded = upload(&http, &url, r.seed, source).await?.context("Missing the source image")?;
+            let (graph, label) = match task {
+                Task::RemoveBackground => remove_background_graph(&models, &uploaded)?,
+                Task::Upscale => upscale_graph(&models, &uploaded, source_dimensions.unwrap_or((1024, 1024)), r.scale)?,
+                _ => paint_graph(&models, r, &uploaded, task)?,
+            };
+            (url, graph, label)
         }
-        (url, graph, checkpoint)
     };
     ensure!(!cancel.load(Ordering::Relaxed), "Stopped");
     let started = Instant::now();
@@ -1095,9 +1495,9 @@ pub async fn run(
                 .await?
                 .error_for_status()?;
             images.push(png_image(
-                read_response(&mut response, 32 * 1024 * 1024).await?,
+                read_response(&mut response, 128 * 1024 * 1024).await?,
                 r,
-                selected.is_none(),
+                selected.is_none() && matches!(task, Task::New | Task::Edit),
             )?);
         }
         return Ok(Image {
@@ -1302,6 +1702,20 @@ fn output_images(outputs: &Value) -> Vec<(String, String, String)> {
 }
 
 /// A file name for an image from its prompt: "a red fox at dawn" → "red-fox-at-dawn.png".
+/// A file name for a task's result from its source: "fox.png" → "fox-no-background.png".
+pub fn task_file_name(source: &str, task: Task) -> String {
+    let stem = std::path::Path::new(source).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+    let suffix = match task {
+        Task::RemoveBackground => "no-background",
+        Task::Upscale => "upscaled",
+        Task::Inpaint => "inpainted",
+        Task::Outpaint => "extended",
+        Task::Edit => "edited",
+        Task::New => "new",
+    };
+    format!("{stem}-{suffix}.png")
+}
+
 pub fn file_name(prompt: &str) -> String {
     let words: Vec<String> = prompt
         .split(|c: char| !c.is_alphanumeric())
@@ -1522,6 +1936,7 @@ mod tests {
                     ..Request::new("Spindle test")
                 },
                 source,
+                None,
                 Arc::new(AtomicBool::new(false)),
             )
             .await
@@ -1529,5 +1944,111 @@ mod tests {
             assert_eq!(result.images, [bytes.clone()]);
         }
         server.abort();
+    }
+
+    fn png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(pixel(x, y)));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn tasks_come_from_commands_and_tool_words() {
+        let (options, prompt) = Options::command("--task outpaint --extend right=250,top=8 a wider beach").unwrap();
+        assert_eq!(options.task, Some(Task::Outpaint));
+        let request = Request::configured(prompt, &options, &Settings::default()).unwrap();
+        assert_eq!(request.pad, [0, 8, 256, 0], "rounded up to multiples of 8");
+        let (options, _) = Options::command("--task upscale --scale 4x").unwrap();
+        assert_eq!(Request::configured("", &options, &Settings::default()).unwrap().scale, 4.0);
+        let (options, _) = Options::command("--task rembg").unwrap();
+        assert!(Request::configured("", &options, &Settings::default()).unwrap().transparent);
+        assert!(Request::configured("x", &Options { task: Some(Task::Outpaint), ..Default::default() }, &Settings::default()).is_err());
+        assert_eq!(Task::parse("Remove-Background"), Some(Task::RemoveBackground));
+        assert_eq!(task_file_name("art/fox.png", Task::Upscale), "fox-upscaled.png");
+        let (_, call) = crate::tools::extract(r#"{"name":"image","args":{"task":"remove bg","source":"fox.png"}}"#);
+        let crate::tools::Call::Image { options, path, .. } = call.unwrap().unwrap().call else { panic!("image") };
+        assert_eq!((options.task, path.as_deref()), (Some(Task::RemoveBackground), Some("fox-no-background.png")));
+        let (_, call) = crate::tools::extract(r#"{"name":"image","args":{"task":"outpaint","source":"a.png","prompt":"more sky","extend":"top=128"}}"#);
+        let crate::tools::Call::Image { options, .. } = call.unwrap().unwrap().call else { panic!("image") };
+        assert_eq!(options.extend.unwrap().top, 128);
+    }
+
+    #[test]
+    fn a_mask_becomes_the_images_transparency() {
+        let source = Source::new(png(4, 4, |_, _| [200, 10, 10, 255])).unwrap();
+        assert!(!source.has_transparency());
+        // White on the left half, and a smaller mask is stretched to fit.
+        let mask = Source::new(png(2, 2, |x, _| if x == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] })).unwrap();
+        let masked = source.masked(&mask).unwrap();
+        let image = image::load_from_memory(&masked.bytes).unwrap().to_rgba8();
+        assert_eq!(image.get_pixel(0, 0).0, [200, 10, 10, 0], "the colour stays; only the alpha marks the change");
+        assert_eq!(image.get_pixel(3, 3)[3], 255);
+        assert!(masked.has_transparency());
+        let empty = Source::new(png(2, 2, |_, _| [0, 0, 0, 255])).unwrap();
+        assert!(source.masked(&empty).is_err());
+    }
+
+    #[test]
+    fn built_in_task_graphs_use_what_the_server_has() {
+        let mut models = Catalog {
+            checkpoints: vec!["sd_xl_base.safetensors".into(), "juggernautXL_inpaint.safetensors".into()],
+            background: vec!["BiRefNet.safetensors".into()],
+            ..Default::default()
+        };
+        let mut r = Request::new("a lighthouse");
+        r.task = Task::Inpaint;
+        let (graph, used) = paint_graph(&models, &r, "src.png", Task::Inpaint).unwrap();
+        assert_eq!(used, "juggernautXL_inpaint.safetensors");
+        assert_eq!(graph["5"]["inputs"]["mask"], json!(["1", 1]), "the mask is the source's transparency");
+        assert_eq!(graph["9"]["inputs"]["images"], json!(["10", 0]), "pasted back over the original");
+        r.task = Task::Outpaint;
+        r.pad = [0, 0, 256, 0];
+        let (graph, _) = paint_graph(&models, &r, "src.png", Task::Outpaint).unwrap();
+        assert_eq!(graph["11"]["inputs"]["right"], 256);
+        assert_eq!(graph["5"]["inputs"]["mask"], json!(["11", 1]));
+        let (graph, used) = remove_background_graph(&models, "src.png").unwrap();
+        assert_eq!(used, "BiRefNet.safetensors");
+        assert_eq!(graph["9"]["inputs"]["images"], json!(["93", 0]));
+        let (graph, used) = upscale_graph(&models, "src.png", (512, 300), 2.0).unwrap();
+        assert_eq!((used.as_str(), graph["3"]["inputs"]["width"].clone(), graph["3"]["inputs"]["height"].clone()), ("Lanczos", json!(1024), json!(600)));
+        models.upscalers = vec!["4x-UltraSharp.pth".into()];
+        let (graph, used) = upscale_graph(&models, "src.png", (512, 300), 2.0).unwrap();
+        assert_eq!(used, "4x-UltraSharp.pth");
+        assert_eq!(graph["3"]["inputs"]["image"], json!(["4", 0]), "the model's output is resized to the exact scale");
+        models.background.clear();
+        assert!(remove_background_graph(&models, "src.png").is_err());
+        assert!(models.builtin_task(Task::RemoveBackground).is_none());
+    }
+
+    #[test]
+    fn a_task_uses_the_workflow_tagged_for_it() {
+        let flow = |name: &str, task| Workflow { name: name.into(), path: format!("{name}.json"), task: Some(task), ..Default::default() };
+        let settings = Settings {
+            profiles: vec![flow("Flux", Task::New), flow("Fill", Task::Inpaint), flow("Wide", Task::Outpaint)],
+            default_profile: "Flux".into(),
+            ..Default::default()
+        };
+        let r = Request::new("x");
+        assert_eq!(workflow(&settings, &r, Task::New).unwrap().unwrap().0, "Flux.json");
+        assert_eq!(workflow(&settings, &r, Task::Inpaint).unwrap().unwrap().0, "Fill.json");
+        assert!(workflow(&settings, &r, Task::Upscale).unwrap().is_none(), "built-in");
+        let named = Request { workflow: Some("Wide".into()), ..Request::new("x") };
+        assert!(workflow(&settings, &named, Task::Inpaint).is_err(), "a workflow for another task");
+        let old = Workflow { name: "Old".into(), path: "o.json".into(), edit: true, ..Default::default() };
+        assert_eq!(old.task(), Task::Edit);
+
+        let mut graph = json!({
+            "12": {"class_type": "LoadImage", "inputs": {"image": "mask.png"}},
+            "3": {"class_type": "LoadImage", "inputs": {"image": "photo.png"}},
+            "7": {"class_type": "LoadImageMask", "inputs": {"image": "m.png", "channel": "red"}}
+        });
+        auto_slots(&mut graph, Task::Inpaint);
+        assert_eq!(graph["3"]["inputs"]["image"], "{{image}}", "the first Load Image by node number");
+        assert_eq!(graph["12"]["inputs"]["image"], "mask.png");
+        assert_eq!(graph["7"]["inputs"], json!({"image": "{{mask}}", "channel": "alpha"}));
+        let filled = fill_task(&json!({"a": "{{pad_right}}", "b": "{{scale}}", "c": "{{mask}}"}),
+            &Request { pad: [0, 0, 64, 0], scale: 3.0, ..Request::new("x") }, Some("up.png"));
+        assert_eq!(filled, json!({"a": 64, "b": 3.0, "c": "up.png"}));
     }
 }

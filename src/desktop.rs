@@ -14,6 +14,7 @@ mod chat_selection;
 mod audio_settings;
 mod html_preview;
 mod images;
+mod image_tasks;
 mod message_edit;
 mod notes;
 mod notebook;
@@ -334,6 +335,8 @@ pub struct Desktop {
     shutdown: Arc<DesktopShutdown>,
     voice_form: audio_settings::VoiceForm,
     projects: project_view::ProjectScreen,
+    /// An image task opened from a file card (edit, extend or inpaint).
+    image_task: Option<image_tasks::Dialog>,
     rx: Receiver<View>,
     preview: tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
     tx: UnboundedSender<String>,
@@ -1276,6 +1279,7 @@ impl Desktop {
             shutdown: Default::default(),
             voice_form: Default::default(),
             projects: Default::default(),
+            image_task: None,
             rx,
             preview,
             tx,
@@ -3152,6 +3156,7 @@ impl Desktop {
             || self.tuning_editor.is_some()
             || self.threads.has_editor()
             || self.projects.has_dialog()
+            || self.image_task.is_some()
             || self.sync_form.browse.is_some()
             || self.needs_projects_folder()
     }
@@ -3221,6 +3226,8 @@ impl Desktop {
             self.folder_browser_panel(ui);
         } else if self.projects.has_dialog() {
             self.project_dialogs(ui);
+        } else if self.image_task.is_some() {
+            self.image_task_panel(ui);
         } else if self.threads.has_editor() {
             self.thread_windows(ui);
         } else if let Some(scope) = self.execution_panel.clone() {
@@ -3967,6 +3974,14 @@ impl Desktop {
                     self.notice = "Save a copy of this chat snapshot to copy a workspace path.".into();
                 }
             }
+            ImageTask(task) => match (image_tasks::quick_command(task, &name), disk) {
+                (Some(command), _) => {
+                    self.send(command);
+                    self.notice = format!("{}…", task.label());
+                }
+                (None, Some(path)) => self.image_task = Some(image_tasks::Dialog::new(ctx, task, name, path)),
+                (None, None) => self.notice = format!("{name} isn't saved in this chat or workspace"),
+            },
             SaveCopy => {
                 let state = &self.view.state;
                 let files_root = state.files_root(&self.root, state.chat_id);

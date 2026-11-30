@@ -403,7 +403,7 @@ impl Engine {
             "Set an image server in Settings › Model providers › Image."
         );
         let request = crate::comfy::Request::configured(prompt, options, &settings)?;
-        let source = source.as_deref().map(|path| -> Result<_> {
+        let load = |path: &str| -> Result<crate::comfy::Source> {
             if path == "attached" {
                 use base64::Engine as _;
                 let (thread, history) = self.state.thread_data(p.chat).context("Conversation unavailable")?;
@@ -418,14 +418,16 @@ impl Engine {
             let mut bytes = Vec::new();
             std::fs::File::open(file)?.take(crate::comfy::MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
             crate::comfy::Source::new(bytes)
-        }).transpose()?;
+        };
+        let source = source.as_deref().map(load).transpose()?;
+        let mask = options.mask.as_deref().map(load).transpose().context("Couldn't read the mask image")?;
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         self.jobs.track_tool(&p);
         let pending = Box::new(p);
         self.jobs.started = Some(tokio::spawn(async move {
             JobDone::Image {
-                result: crate::comfy::run(&settings, &request, source, cancel).await,
+                result: crate::comfy::run(&settings, &request, source, mask, cancel).await,
                 pending,
             }
         }));
@@ -515,7 +517,7 @@ impl Engine {
 
     /// /image: make an image for the user and add it to the chat.
     pub(crate) fn start_user_image(&mut self, prompt: &str) -> Result<String> {
-        self.start_image_job(prompt, format!("/image {prompt}"), None)
+        self.start_image_job(prompt, format!("/image {prompt}"), None, None)
     }
 
     pub(crate) fn start_image_edit(
@@ -523,14 +525,13 @@ impl Engine {
         args: &str,
         attachment: Option<crate::comfy::Source>,
     ) -> Result<String> {
-        if let Some(source) = attachment {
-            return self.start_image_job(args, format!("/image edit {args}"), Some(source));
-        }
-        let (name, prompt) = args.split_once(" -- ").context(
-            "Attach one PNG or JPEG and use /image edit <description>, or use /image edit <file> -- <description>",
-        )?;
-        let name = name.trim();
-        ensure!(!name.is_empty(), "Choose a PNG or JPEG to edit");
+        self.start_image_task(crate::comfy::Task::Edit, args, attachment)
+    }
+
+    /// An image in this workspace or chat, by name.
+    fn chat_image(&self, name: &str) -> Result<crate::comfy::Source> {
+        let name = name.trim().trim_matches('"');
+        ensure!(!name.is_empty(), "Choose a PNG or JPEG");
         let chat = self.state.chat_id;
         let root = self.state.files_root(&self.root, chat);
         let path = crate::state::project_path(&root, name)
@@ -543,8 +544,50 @@ impl Engine {
         ensure!(file.metadata()?.is_file(), "Select a regular image file");
         let mut bytes = Vec::new();
         file.take(crate::comfy::MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-        let source = crate::comfy::Source::new(bytes)?;
-        self.start_image_job(prompt, format!("/image edit {name} -- {prompt}"), Some(source))
+        crate::comfy::Source::new(bytes)
+    }
+
+    /// `/image edit|remove-background|inpaint|outpaint|upscale <file> [options] [-- description]`,
+    /// or the same without the file when an image is attached.
+    pub(crate) fn start_image_task(
+        &mut self,
+        task: crate::comfy::Task,
+        args: &str,
+        attachment: Option<crate::comfy::Source>,
+    ) -> Result<String> {
+        let verb = task.key().replace('_', "-");
+        let (name, rest) = if attachment.is_some() {
+            (String::new(), args.trim().to_owned())
+        } else {
+            let args = args.trim();
+            if let Some(quoted) = args.strip_prefix('"') {
+                let (name, rest) = quoted.split_once('"').context("Close the quoted file name")?;
+                (name.to_owned(), rest.trim().to_owned())
+            } else if let Some((left, prompt)) = args.split_once(" -- ") {
+                // "red fox.png --scale 2 -- make it violet": the name runs to the first option.
+                let (name, flags) = match left.find(" --") {
+                    Some(at) => (&left[..at], &left[at..]),
+                    None => (left, ""),
+                };
+                (name.trim().to_owned(), format!("{} -- {prompt}", flags.trim()).trim().to_owned())
+            } else {
+                let (name, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+                (name.to_owned(), rest.trim().to_owned())
+            }
+        };
+        ensure!(
+            attachment.is_some() || !name.is_empty(),
+            "Attach a PNG or JPEG, or use /image {verb} <file>{}",
+            if task.prompt() { " -- <description>" } else { "" }
+        );
+        let source = match attachment {
+            Some(source) => source,
+            None => self.chat_image(&name)?,
+        };
+        let shown = if name.is_empty() { String::new() } else { format!("{name} ") };
+        let rest = rest.strip_prefix("-- ").map(str::to_owned).unwrap_or(rest);
+        let hint = (!name.is_empty()).then(|| crate::comfy::task_file_name(&name, task));
+        self.start_image_job(&format!("--task {} {rest}", task.key()), format!("/image {verb} {shown}{rest}"), Some(source), hint)
     }
 
     fn start_image_job(
@@ -552,9 +595,12 @@ impl Engine {
         prompt: &str,
         command: String,
         source: Option<crate::comfy::Source>,
+        name_hint: Option<String>,
     ) -> Result<String> {
         let (options, prompt) = crate::comfy::Options::command(prompt.trim())?;
-        ensure!(!prompt.is_empty(), "Describe the image to generate or the change to make");
+        let task = options.task.unwrap_or(if source.is_some() { crate::comfy::Task::Edit } else { crate::comfy::Task::New });
+        ensure!(!task.prompt() || !prompt.is_empty(), "Describe the image to generate or the change to make");
+        let mask = options.mask.as_deref().map(|m| self.chat_image(m)).transpose().context("Couldn't read the mask image")?;
         ensure!(prompt.len() <= 2000, "Describe the image in fewer words");
         ensure!(
             self.jobs.running.is_none(),
@@ -568,18 +614,26 @@ impl Engine {
         );
         let chat = self.state.chat_id;
         let folder = crate::artifacts::folder(&self.state.files_root(&self.root, chat), chat)?;
-        let name = crate::comfy::file_name(prompt);
+        let name = match name_hint {
+            Some(hint) if !task.prompt() || prompt.is_empty() => hint,
+            _ if prompt.is_empty() => crate::comfy::task_file_name("image", task),
+            _ => crate::comfy::file_name(prompt),
+        };
         let path = unused(&folder.join(&name));
         let request = crate::comfy::Request::configured(prompt, &options, &settings)?;
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         let editing = source.is_some();
         self.jobs.catalog_chat = Some(chat);
-        self.jobs.running = Some(if editing { "Editing an image".into() } else { "Generating an image".into() });
+        self.jobs.running = Some(match task {
+            crate::comfy::Task::New => "Generating an image".into(),
+            crate::comfy::Task::Edit => "Editing an image".into(),
+            other => format!("{}…", other.label()),
+        });
         self.jobs.started = Some(tokio::spawn(async move {
             JobDone::UserImage {
                 backend: settings.label(),
-                result: crate::comfy::run(&settings, &request, source, cancel).await,
+                result: crate::comfy::run(&settings, &request, source, mask, cancel).await,
                 chat,
                 command,
                 path,
