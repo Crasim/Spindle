@@ -950,31 +950,25 @@ impl Desktop {
         self.integration_tab = Some(IntegrationTab::Imports);
     }
 
-    pub(super) fn settings(&mut self, ui: &mut egui::Ui) {
-        let visible_width = (ui.clip_rect().right() - ui.cursor().left()).max(0.);
-        let width = ui.available_width().min(visible_width).min(780.);
-        ui.set_max_width(width);
-        ui.add_space(8.);
+    /// The settings title and tabs, kept above the scrolling settings page.
+    pub(super) fn settings_tabs(&mut self, ui: &mut egui::Ui) {
         if self.provider_setup != ProviderSetup::Connections {
-            self.add_provider_panel(ui);
             return;
         }
-        ui.label(Text::new("Settings").size(31.).color(ink()));
-        // Wraps onto a second row on a narrow screen.
+        let visible_width = (ui.clip_rect().right() - ui.cursor().left()).max(0.);
+        ui.set_max_width(ui.available_width().min(visible_width).min(780.));
+        ui.add_space(8.);
+        // Narrow windows show the tabs as icons only.
+        let compact = ui.available_width() < 640.;
+        ui.label(Text::new("Settings").size(if compact { 24. } else { 31. }).color(ink()));
         ui.horizontal_wrapped(|ui| {
-            if control(
-                ui,
-                Icon::Plug,
-                "Model providers",
-                egui::vec2(162., 35.),
-                !self.preferences_tab
-                    && !self.models_tab
-                    && !self.memory_tab
-                    && !self.sandbox_tab
-                    && !self.sync_tab
-                    && self.integration_tab.is_none(),
-            )
-            .clicked()
+            let providers = !self.preferences_tab
+                && !self.models_tab
+                && !self.memory_tab
+                && !self.sandbox_tab
+                && !self.sync_tab
+                && self.integration_tab.is_none();
+            if crate::widgets::tab(ui, Icon::Server, "Model providers", 162., providers, compact).clicked()
             {
                 self.preferences_tab = false;
                 self.models_tab = false;
@@ -983,14 +977,7 @@ impl Desktop {
                 self.sync_tab = false;
                 self.integration_tab = None;
             }
-            if control(
-                ui,
-                Icon::Chat,
-                "Models",
-                egui::vec2(110., 35.),
-                self.models_tab,
-            )
-            .clicked()
+            if crate::widgets::tab(ui, Icon::Chat, "Models", 110., self.models_tab, compact).clicked()
             {
                 self.preferences_tab = false;
                 self.models_tab = true;
@@ -999,14 +986,7 @@ impl Desktop {
                 self.sync_tab = false;
                 self.integration_tab = None;
             }
-            if control(
-                ui,
-                Icon::Memory,
-                "Memory",
-                egui::vec2(112., 35.),
-                self.memory_tab,
-            )
-            .clicked()
+            if crate::widgets::tab(ui, Icon::Memory, "Memory", 112., self.memory_tab, compact).clicked()
             {
                 self.preferences_tab = false;
                 self.models_tab = false;
@@ -1015,14 +995,7 @@ impl Desktop {
                 self.sync_tab = false;
                 self.integration_tab = None;
             }
-            if control(
-                ui,
-                Icon::Shield,
-                "Sandbox",
-                egui::vec2(118., 35.),
-                self.sandbox_tab,
-            )
-            .clicked()
+            if crate::widgets::tab(ui, Icon::Shield, "Sandbox", 118., self.sandbox_tab, compact).clicked()
             {
                 self.preferences_tab = false;
                 self.models_tab = false;
@@ -1031,7 +1004,7 @@ impl Desktop {
                 self.sync_tab = false;
                 self.integration_tab = None;
             }
-            if control(ui, Icon::Cycle, "Sync", egui::vec2(96., 35.), self.sync_tab).clicked() {
+            if crate::widgets::tab(ui, Icon::Cycle, "Sync", 96., self.sync_tab, compact).clicked() {
                 self.preferences_tab = false;
                 self.models_tab = false;
                 self.memory_tab = false;
@@ -1039,14 +1012,7 @@ impl Desktop {
                 self.sync_tab = true;
                 self.integration_tab = None;
             }
-            if control(
-                ui,
-                Icon::Settings,
-                "Preferences",
-                egui::vec2(136., 35.),
-                self.preferences_tab,
-            )
-            .clicked()
+            if crate::widgets::tab(ui, Icon::Settings, "Preferences", 136., self.preferences_tab, compact).clicked()
             {
                 self.preferences_tab = true;
                 self.models_tab = false;
@@ -1057,12 +1023,12 @@ impl Desktop {
             }
             for (tab, icon, label, width) in [
                 (IntegrationTab::Plugins, Icon::Plug, "Plugins", 108.),
-                (IntegrationTab::ComputerUse, Icon::Shield, "Computer use", 155.),
-                (IntegrationTab::Connectors, Icon::Plug, "Connectors", 128.),
+                (IntegrationTab::ComputerUse, Icon::Screen, "Computer use", 155.),
+                (IntegrationTab::Connectors, Icon::Hub, "Connectors", 128.),
                 (IntegrationTab::Troubleshooting, Icon::Tool, "Troubleshooting", 165.),
                 (IntegrationTab::Imports, Icon::Import, "Imports", 108.),
             ] {
-                if control(ui, icon, label, egui::vec2(width, 35.), self.integration_tab == Some(tab)).clicked() {
+                if crate::widgets::tab(ui, icon, label, width, self.integration_tab == Some(tab), compact).clicked() {
                     self.preferences_tab = false;
                     self.models_tab = false;
                     self.memory_tab = false;
@@ -1076,6 +1042,19 @@ impl Desktop {
                 }
             }
         });
+        ui.add_space(8.);
+    }
+
+    pub(super) fn settings(&mut self, ui: &mut egui::Ui) {
+        let visible_width = (ui.clip_rect().right() - ui.cursor().left()).max(0.);
+        let width = ui.available_width().min(visible_width).min(780.);
+        ui.set_max_width(width);
+        if self.provider_setup != ProviderSetup::Connections {
+            ui.add_space(8.);
+            self.add_provider_panel(ui);
+            return;
+        }
+        ui.add_space(4.);
         ui.add_space(12.);
         if let Some(tab) = self.integration_tab {
             self.integration_settings(ui, tab);

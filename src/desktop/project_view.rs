@@ -571,6 +571,7 @@ impl Desktop {
         };
         let mut action = None;
         let mut revoke = None;
+        let mut trust_rule: Option<crate::trust::ProjectRule> = None;
         let mut side = |ui: &mut egui::Ui, screen: &mut ProjectScreen| {
             ui.set_width(if wide { 260. } else { main_width });
             ui.add_space(10.);
@@ -585,6 +586,41 @@ impl Desktop {
             let has = !project.instructions.is_empty();
             if row(ui, Icon::Chip, "Where work runs", "Configure") {
                 action = Some("execution");
+            }
+            // Model trust in this project. Kept on this device, not in the project folder, so a
+            // model that can change project files can't raise its own trust.
+            {
+                let custom = &self.view.state.preferences.trust_levels;
+                let mut rule = self.view.state.preferences.project_trust.get(&project.path).cloned().unwrap_or_default();
+                let before = rule.clone();
+                ui.horizontal(|ui| {
+                    symbol(ui, Icon::Shield, muted());
+                    ui.label("Model trust");
+                })
+                .response
+                .on_hover_text("Cap trust in a sensitive project, or raise it for a throwaway one. Applies to every model working here.");
+                let levels = crate::trust::all(custom);
+                for (label, slot) in [("At most", &mut rule.at_most), ("At least", &mut rule.at_least)] {
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.);
+                        ui.weak(label);
+                        crate::widgets::InlineChoice::from_id_salt(("project-trust", label, &project.path))
+                            .selected_text(slot.as_deref().map_or("No limit".to_owned(), |id| crate::trust::find(custom, id).name))
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(slot.is_none(), "No limit").clicked() {
+                                    *slot = None;
+                                }
+                                for level in &levels {
+                                    if ui.selectable_label(slot.as_deref() == Some(&level.id), &level.name).on_hover_text(level.describe()).clicked() {
+                                        *slot = Some(level.id.clone());
+                                    }
+                                }
+                            });
+                    });
+                }
+                if rule != before {
+                    trust_rule = Some(rule);
+                }
             }
             if row(
                 ui,
@@ -681,6 +717,12 @@ impl Desktop {
         if let Some(prompt) = bobbin_prompt {
             self.bobbins.for_project(project.path.clone(), prompt);
             self.page = Page::Bobbins;
+        }
+        if let Some(rule) = trust_rule {
+            self.send(format!(
+                "/trust project {}",
+                serde_json::json!({ "path": project.path, "at_most": rule.at_most, "at_least": rule.at_least })
+            ));
         }
         if let Some(cmd) = revoke {
             self.send(cmd);

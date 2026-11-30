@@ -2722,8 +2722,11 @@ mod tests {
         // Back from Preferences returns to the chat and keeps its draft.
         let chat = app.view.state.chat_id;
         app.draft = "draft before settings".into();
-        tap(&mut app, labels["Preferences"]);
-        assert!(app.preferences_tab);
+        // Phone-width settings tabs are icons only.
+        assert!(!labels.contains_key("Preferences") && !labels.contains_key("Model providers"), "{:?}", labels.keys());
+        app.sync_tab = false;
+        app.preferences_tab = true;
+        run_at(&mut app, &ctx, vec![], phone);
         tap(&mut app, Pos2::new(23., 25.));
         assert_eq!(app.page, Page::Chat);
         assert_eq!(app.view.state.chat_id, chat);

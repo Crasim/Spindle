@@ -244,6 +244,27 @@ impl Engine {
                 self.state.thread.trust_bump = Some(crate::trust::Bump { model: model.clone(), level: rest.into(), question: None });
                 Ok(format!("{} is trusted as {name} in this chat", route(&model).1))
             }
+            "project" => {
+                #[derive(serde::Deserialize)]
+                struct Rule {
+                    path: PathBuf,
+                    at_most: Option<String>,
+                    at_least: Option<String>,
+                }
+                let rule: Rule = serde_json::from_str(rest).context("Use /trust project {\"path\":…,\"at_most\":…,\"at_least\":…}")?;
+                for id in rule.at_most.iter().chain(&rule.at_least) {
+                    ensure!(known(id), "Unknown trust level: {id}");
+                }
+                let name = crate::projects::display_path(&rule.path);
+                let value = crate::trust::ProjectRule { at_most: rule.at_most, at_least: rule.at_least };
+                if value == Default::default() {
+                    self.state.preferences.project_trust.remove(&rule.path);
+                    Ok(format!("No trust limits in {name}"))
+                } else {
+                    self.state.preferences.project_trust.insert(rule.path, value);
+                    Ok(format!("Updated model trust in {name}"))
+                }
+            }
             "keep" | "revert" => {
                 let bump = self.state.thread.trust_bump.as_mut().context("This chat has no extra trust")?;
                 let model = bump.question.take().context("Nothing to decide")?;
@@ -255,7 +276,7 @@ impl Engine {
                     Ok(format!("{} uses its own trust level", route(&model).1))
                 }
             }
-            _ => bail!("Use /trust model <model> <level>, /trust chat <level>|off, or /trust keep|revert"),
+            _ => bail!("Use /trust model <model> <level>, /trust chat <level>|off, /trust project {{…}}, or /trust keep|revert"),
         }
     }
 
@@ -8513,6 +8534,14 @@ mod tests {
         assert_eq!(crate::trust::effective(&e.state, &model, e.state.chat_id, None).0.id, "low");
         e.command("/trust chat off", false).unwrap();
         assert_eq!(crate::trust::effective(&e.state, &model, e.state.chat_id, None).0.id, crate::trust::UNTRUSTED);
+        // A project can raise every model working in it, and clear the rule again.
+        let rule = serde_json::json!({ "path": plans, "at_most": null, "at_least": "low" });
+        e.command(&format!("/trust project {rule}"), false).unwrap();
+        assert_eq!(crate::trust::effective(&e.state, &model, e.state.chat_id, Some(&plans)).0.id, "low");
+        let clear = serde_json::json!({ "path": plans, "at_most": null, "at_least": null });
+        e.command(&format!("/trust project {clear}"), false).unwrap();
+        assert!(e.state.preferences.project_trust.is_empty());
+        assert!(e.command(r#"/trust project {"path":"/x","at_most":"nope"}"#, false).is_err());
     }
 
     #[test]

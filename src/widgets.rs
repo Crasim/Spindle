@@ -303,6 +303,12 @@ pub enum Icon {
     Forward,
     /// An open circle with an arrowhead: reload.
     Reload,
+    /// Two stacked server units: model providers.
+    Server,
+    /// A hub with linked nodes: connectors to other apps.
+    Hub,
+    /// A screen with a pointer: controlling this computer.
+    Screen,
 }
 
 pub fn draw(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
@@ -560,6 +566,27 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
             (6., 21.),
             (3., 19.),
         ]),
+        Icon::Server => {
+            box_at(4., 4., 20., 11.);
+            box_at(4., 13., 20., 20.);
+            for y in [7.5, 16.5] {
+                painter.circle_filled(pt(8., y), rect.width() / 18., color);
+                path(&[(12., y), (16., y)]);
+            }
+        }
+        Icon::Hub => {
+            circle(12., 12., 3.);
+            for (x, y, ex, ey) in [(5., 5., 9.9, 9.9), (19., 5., 14.1, 9.9), (12., 21., 12., 15.)] {
+                circle(x, y, 2.2);
+                path(&[(x + (ex - x) * 0.35, y + (ey - y) * 0.35), (ex, ey)]);
+            }
+        }
+        Icon::Screen => {
+            box_at(3., 4., 21., 16.);
+            path(&[(12., 16.), (12., 20.)]);
+            path(&[(8., 20.), (16., 20.)]);
+            path(&[(10., 7.), (10., 13.5), (11.8, 11.8), (14.5, 11.5), (10., 7.)]);
+        }
         Icon::Chip => {
             box_at(5., 5., 19., 19.);
             box_at(9., 9., 15., 15.);
@@ -699,6 +726,17 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
             path(&[(18., 9.5), (18., 11.), (13., 14.), (6., 15.)]);
         }
     }
+}
+
+/// A tab: icon and label, or only the icon when `compact` (the label then shows on hover and
+/// stays the button's accessible name).
+pub fn tab(ui: &mut Ui, icon: Icon, label: &str, width: f32, selected: bool, compact: bool) -> Response {
+    if !compact {
+        return control(ui, icon, label, vec2(width, 35.), selected);
+    }
+    let response = control(ui, icon, "", vec2(42., 35.), selected);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.on_hover_text(label)
 }
 
 pub fn control(ui: &mut Ui, icon: Icon, label: &str, size: Vec2, selected: bool) -> Response {

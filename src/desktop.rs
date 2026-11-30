@@ -3788,6 +3788,7 @@ impl eframe::App for Desktop {
                             .show(ui, |ui| self.automations_page(ui));
                     }
                     Page::Settings => {
+                        self.settings_tabs(ui);
                         egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
                     }
                     Page::Projects => {

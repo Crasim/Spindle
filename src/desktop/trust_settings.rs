@@ -1,4 +1,4 @@
-//! Settings › Sandbox › Model trust: the trust levels, each model's level, project limits and
+//! Settings › Sandbox › Model trust: the trust levels and
 //! what blocked models tried. Also the chat bar that asks whether a chat's extra trust carries
 //! over to a newly chosen model.
 
@@ -81,7 +81,7 @@ impl Desktop {
                 symbol(ui, Icon::Shield, accent());
                 ui.label(Text::new("Model trust").size(19.).strong());
             });
-            ui.label("A trust level decides what a model may do on this device without asking. Click any cell to change it, or click a level's name to edit its shell rules. Choose each model's level in Settings › Models. New models start Untrusted: they can chat, and anything else they try is blocked and listed below so you can check it.");
+            ui.label("A trust level decides what a model may do on this device without asking. Click any cell to change it, or click a level's name to edit its shell rules. Choose each model's level in Settings › Models, and limit trust per project on the project's page. New models start Untrusted: they can chat, and anything else they try is blocked and listed below so you can check it.");
             ui.weak("Sending messages or changing accounts always asks. Models can never change trust levels or Spindle's permissions.");
             ui.add_space(10.);
             // The levels side by side; click a cell to change it. An edited built-in level is
@@ -232,53 +232,6 @@ impl Desktop {
             }
         });
         let state = &self.view.state;
-        let levels = trust::all(&prefs.trust_levels);
-        ui.add_space(12.);
-        // Project limits, kept on this device.
-        egui::Frame::new().fill(panel()).inner_margin(16).corner_radius(10).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(Text::new("Projects").size(16.).strong());
-            ui.weak("Cap trust in a sensitive project, or raise it for a throwaway one. Applies to every model working in that project.");
-            let mut projects: Vec<std::path::PathBuf> = state.chats.values().filter_map(|c| c.thread.project.clone())
-                .chain(state.thread.project.clone())
-                .chain(prefs.project_trust.keys().cloned())
-                .collect();
-            projects.sort();
-            projects.dedup();
-            if projects.is_empty() {
-                ui.weak("No projects yet.");
-            }
-            for project in projects {
-                let mut rule = prefs.project_trust.get(&project).cloned().unwrap_or_default();
-                let before = rule.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(crate::projects::display_path(&project)).truncate());
-                    for (label, slot) in [("At most", &mut rule.at_most), ("At least", &mut rule.at_least)] {
-                        ui.weak(label);
-                        crate::widgets::InlineChoice::from_id_salt((label, &project))
-                            .selected_text(slot.as_deref().map_or("No limit".to_owned(), |id| trust::find(&prefs.trust_levels, id).name))
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(slot.is_none(), "No limit").clicked() {
-                                    *slot = None;
-                                }
-                                for level in &levels {
-                                    if ui.selectable_label(slot.as_deref() == Some(&level.id), &level.name).clicked() {
-                                        *slot = Some(level.id.clone());
-                                    }
-                                }
-                            });
-                    }
-                });
-                if rule != before {
-                    if rule == Default::default() {
-                        prefs.project_trust.remove(&project);
-                    } else {
-                        prefs.project_trust.insert(project, rule);
-                    }
-                    changed = true;
-                }
-            }
-        });
         ui.add_space(12.);
         // What blocked models tried.
         egui::Frame::new().fill(panel()).inner_margin(16).corner_radius(10).show(ui, |ui| {
