@@ -427,6 +427,16 @@ pub async fn import_server_workflow(url: &str, path: &str) -> Result<Value> {
     }
 }
 
+/// The ComfyUI saved-workflow path a profile was set up from: recorded since beta.100, or
+/// its name for profiles set up before then.
+fn server_source(profile: &Workflow, path: &str) -> Option<String> {
+    if let Some(source) = &profile.source {
+        return Some(source.clone());
+    }
+    let dir = crate::state::data_dir().ok()?.join("image-workflows");
+    std::path::Path::new(path).starts_with(&dir).then(|| format!("{}.json", profile.name))
+}
+
 /// Where imported workflows are kept.
 pub fn imported_path(name: &str) -> Result<std::path::PathBuf> {
     let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
@@ -1522,6 +1532,17 @@ pub async fn run(
             .with_context(|| format!("Couldn't read the workflow {workflow_path}"))?;
         let mut workflow: Value = serde_json::from_str(&text)
             .context("The workflow isn't valid JSON. Save it from ComfyUI again.")?;
+        // A workflow set up from ComfyUI's list runs from ComfyUI's current copy, converted now,
+        // so changes there (and fixes in Spindle's conversion) apply. The saved copy is the
+        // fallback when ComfyUI can't send it.
+        if let Some(source) = profile.and_then(|p| server_source(p, workflow_path))
+            && let Ok(fresh) = import_server_workflow(&settings.url, &source).await
+        {
+            if fresh != workflow && let Ok(bytes) = serde_json::to_vec_pretty(&fresh) {
+                let _ = std::fs::write(workflow_path, bytes);
+            }
+            workflow = fresh;
+        }
         let editor = crate::comfy_api::is_ui(&workflow);
         if editor {
             // A workflow saved from ComfyUI's editor: convert it with the server's node list.
@@ -1696,13 +1717,22 @@ async fn submit(
         let details = queued["node_errors"]
             .as_object()
             .map(|n| {
-                n.values()
-                    .flat_map(|e| e["errors"].as_array().cloned().unwrap_or_default())
-                    .filter_map(|e| {
-                        e["details"]
-                            .as_str()
-                            .or(e["message"].as_str())
-                            .map(str::to_owned)
+                // Each problem with its node, message and details, such as
+                // "#11 TextGenerate: Value bigger than max (sampling_mode.top_p: 1.5, max 1.0)".
+                n.iter()
+                    .flat_map(|(id, e)| {
+                        let class = e["class_type"].as_str().unwrap_or("").to_owned();
+                        let id = id.clone();
+                        e["errors"].as_array().cloned().unwrap_or_default().into_iter().map(move |e| {
+                            let message = e["message"].as_str().unwrap_or("");
+                            let details = e["details"].as_str().unwrap_or("");
+                            let what = match (message.is_empty(), details.is_empty()) {
+                                (false, false) => format!("{message}: {details}"),
+                                (true, _) => details.to_owned(),
+                                (_, true) => message.to_owned(),
+                            };
+                            format!("#{id} {class}: {what}")
+                        })
                     })
                     .collect::<Vec<_>>()
                     .join("; ")
