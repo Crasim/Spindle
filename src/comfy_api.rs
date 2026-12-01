@@ -555,6 +555,12 @@ pub fn ui_to_api(ui: &Value, info: &Value) -> Result<Value> {
                 }
             }
         }
+        // Where the saved node lists each input. The node list's JSON loses the order of a dynamic
+        // option's own inputs, so the saved node's order is the one to follow for those.
+        let listed: Vec<String> = node["inputs"].as_array().into_iter().flatten()
+            .filter_map(|i| i["name"].as_str().map(str::to_owned))
+            .collect();
+        let rank = |name: &str| listed.iter().position(|n| n == name).unwrap_or(usize::MAX);
         let order: Vec<String> = ["required", "optional"]
             .into_iter()
             .flat_map(|section| {
@@ -599,14 +605,17 @@ pub fn ui_to_api(ui: &Value, info: &Value) -> Result<Value> {
                             && let Some(option) = input_spec[1]["options"].as_array().into_iter().flatten()
                                 .find(|o| o["key"].as_str() == value.as_str())
                         {
-                            for section in ["required", "optional"] {
-                                let subs: Vec<_> = option["inputs"][section].as_object().into_iter().flatten()
+                            let mut subs: Vec<(String, Value)> = ["required", "optional"].into_iter()
+                                .flat_map(|section| option["inputs"][section].as_object().into_iter().flatten()
                                     .filter(|(_, sub)| widget(sub))
                                     .map(|(sub, spec)| (format!("{name}.{sub}"), spec.clone()))
-                                    .collect();
-                                for sub in subs.into_iter().rev() {
-                                    queue.push_front(sub);
-                                }
+                                    .collect::<Vec<_>>())
+                                .collect();
+                            // Required before optional, each in the saved node's order.
+                            let required = |n: &str| option["inputs"]["required"].get(n.rsplit_once('.').map_or(n, |p| p.1)).is_some();
+                            subs.sort_by_key(|(n, _)| (!required(n), rank(n)));
+                            for sub in subs.into_iter().rev() {
+                                queue.push_front(sub);
                             }
                         }
                     }
@@ -717,6 +726,15 @@ fn ensure_relative(path: &str) -> Option<()> {
 }
 
 /// Problems with a workflow against the server's installed nodes, for the model to fix.
+/// The spec of a dynamic option's own input, such as `sampling_mode.top_p`, for the option chosen.
+fn dynamic_input<'a>(spec: &'a Value, given: Option<&serde_json::Map<String, Value>>, name: &str) -> Option<&'a Value> {
+    let (parent, sub) = name.split_once('.')?;
+    let chosen = given?.get(parent)?.as_str()?;
+    let parent_spec = spec["input"]["required"].get(parent).or_else(|| spec["input"]["optional"].get(parent))?;
+    let option = parent_spec[1]["options"].as_array()?.iter().find(|o| o["key"].as_str() == Some(chosen))?;
+    option["inputs"]["required"].get(sub).or_else(|| option["inputs"]["optional"].get(sub))
+}
+
 pub fn check(graph: &Value, info: &Value, inputs: &BTreeMap<String, String>) -> Vec<String> {
     let mut problems = vec![];
     let Some(nodes) = graph.as_object() else {
@@ -748,7 +766,8 @@ pub fn check(graph: &Value, info: &Value, inputs: &BTreeMap<String, String>) -> 
             }
         }
         for (name, value) in given.into_iter().flatten() {
-            let wanted = spec["input"]["required"].get(name).or_else(|| spec["input"]["optional"].get(name));
+            let wanted = spec["input"]["required"].get(name).or_else(|| spec["input"]["optional"].get(name))
+                .or_else(|| dynamic_input(spec, given, name));
             if let Some(link) = value.as_array().filter(|a| a.len() == 2 && a[1].is_u64() && (a[0].is_string() || a[0].is_u64())) {
                 let from = link[0].as_str().map_or(link[0].to_string(), str::to_owned);
                 let slot = link[1].as_u64().unwrap_or(0) as usize;
@@ -769,6 +788,16 @@ pub fn check(graph: &Value, info: &Value, inputs: &BTreeMap<String, String>) -> 
                     }
                 }
                 continue;
+            }
+            if let (Some(number), Some(limits)) = (value.as_f64(), wanted.map(|w| &w[1])) {
+                let (min, max) = (limits["min"].as_f64(), limits["max"].as_f64());
+                if min.is_some_and(|m| number < m) || max.is_some_and(|m| number > m) {
+                    problems.push(format!(
+                        "Node {id} ({class}) input {name}: {number} is outside {} to {}",
+                        min.map_or("any".into(), |m| m.to_string()),
+                        max.map_or("any".into(), |m| m.to_string())
+                    ));
+                }
             }
             if let Some(text) = value.as_str() {
                 if let Some(input) = text.strip_prefix("{{input:").and_then(|t| t.strip_suffix("}}")) {
@@ -1188,5 +1217,47 @@ mod tests {
         assert!(action.graph(root.path()).is_err());
         action.save = Some("../up".into());
         assert!(action.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod dynamic_option_order {
+    use serde_json::json;
+
+    /// The node list's JSON sorts a dynamic option's inputs by name; the saved node keeps the
+    /// order the values were written in (TextGenerate in Jimmy's Flux 3 Klein workflow).
+    #[test]
+    fn a_dynamic_options_values_follow_the_saved_nodes_order() {
+        let info = json!({"TextGenerate": {"input": {"required": {
+            "prompt": ["STRING", {}],
+            "sampling_mode": ["COMFY_DYNAMICCOMBO_V3", {"options": [
+                {"key": "on", "inputs": {"required": {
+                    "temperature": ["FLOAT", {"min": 0.01, "max": 2.0}],
+                    "top_k": ["INT", {"min": 0, "max": 1000}],
+                    "top_p": ["FLOAT", {"min": 0.0, "max": 1.0}],
+                    "min_p": ["FLOAT", {"min": 0.0, "max": 1.0}],
+                    "repetition_penalty": ["FLOAT", {"min": 0.0, "max": 5.0}],
+                    "seed": ["INT", {"min": 0}]
+                }, "optional": {"presence_penalty": ["FLOAT", {"min": 0.0, "max": 5.0}]}}},
+                {"key": "off", "inputs": {"required": {}}}
+            ]}]
+        }}, "input_order": {"required": ["prompt", "sampling_mode"]}, "output": ["STRING"], "output_node": true}});
+        let inputs: Vec<_> = ["prompt", "sampling_mode", "sampling_mode.temperature", "sampling_mode.top_k", "sampling_mode.top_p",
+            "sampling_mode.min_p", "sampling_mode.repetition_penalty", "sampling_mode.seed", "sampling_mode.presence_penalty"]
+            .iter().map(|n| json!({"name": n, "widget": {"name": n}, "link": null})).collect();
+        let ui = json!({"nodes": [{"id": 11, "type": "TextGenerate", "inputs": inputs,
+            "widgets_values": ["a turkey", "on", 1, 1, 0.95, 0, 1.05, 0, 1.5]}], "links": []});
+        let api = super::ui_to_api(&ui, &info).unwrap();
+        let got = &api["11"]["inputs"];
+        assert_eq!(got["sampling_mode.temperature"], 1);
+        assert_eq!(got["sampling_mode.top_p"], 0.95);
+        assert_eq!(got["sampling_mode.repetition_penalty"], 1.05);
+        assert_eq!(got["sampling_mode.presence_penalty"], 1.5);
+        assert!(super::check(&api, &info, &Default::default()).is_empty());
+        // The check catches a value outside an option input's range.
+        let mut bad = api.clone();
+        bad["11"]["inputs"]["sampling_mode.top_p"] = json!(1.5);
+        let problems = super::check(&bad, &info, &Default::default());
+        assert!(problems.iter().any(|p| p.contains("sampling_mode.top_p") && p.contains("outside")), "{problems:?}");
     }
 }

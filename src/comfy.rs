@@ -246,6 +246,9 @@ pub struct Workflow {
     /// `prompt`) → node and input. Used instead of typing {{prompt}} into the workflow.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, Slot>,
+    /// Where in ComfyUI's saved workflows this came from, for reloading it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// A node's input that takes one of Spindle's values.

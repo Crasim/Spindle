@@ -29,10 +29,13 @@ pub(super) struct ImagesForm {
     fetching: Option<mpsc::Receiver<Result<(String, serde_json::Value)>>>,
     import: Option<Import>,
     save_now: bool,
+    /// The workflow being fetched again from ComfyUI, by its place in the list.
+    reloading: Option<usize>,
 }
 
 /// A workflow fetched from ComfyUI, waiting for the user to say where values go.
 struct Import {
+    source: String,
     name: String,
     task: Task,
     graph: serde_json::Value,
@@ -437,6 +440,7 @@ impl ImagesForm {
                 .unwrap_or(serde_json::Value::Null)
         });
         let editing_id = egui::Id::new(("workflow-fields-open", index));
+        let mut reload = None;
         let mut editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
         egui::Frame::new().fill(raised()).corner_radius(8).inner_margin(12).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -490,9 +494,23 @@ impl ImagesForm {
             } else {
                 ui.weak(format!("Couldn't read {}", form.value.path));
             }
-            if api && ui.button(if editing { "Done" } else { "Edit fields" }).clicked() {
-                editing = !editing;
-            }
+            ui.horizontal_wrapped(|ui| {
+                if api && ui.button(if editing { "Done" } else { "Edit fields" }).clicked() {
+                    editing = !editing;
+                }
+                // Workflows set up from ComfyUI's list can be fetched again after changes there.
+                let source = form.value.source.clone().or_else(|| {
+                    let file = format!("{}.json", form.value.name);
+                    self.server_workflows.iter().find(|p| p.eq_ignore_ascii_case(&file)).cloned()
+                });
+                if let Some(source) = source
+                    && ui.add_enabled(self.fetching.is_none(), egui::Button::new("Reload from ComfyUI"))
+                        .on_hover_text("Fetch this workflow again, keeping where its values go")
+                        .clicked()
+                {
+                    reload = Some(source);
+                }
+            });
             if editing && api {
                 ui.add_space(6.);
                 let task = form.value.task();
@@ -501,6 +519,14 @@ impl ImagesForm {
             }
         });
         ui.data_mut(|d| d.insert_temp(editing_id, editing));
+        if let Some(path) = reload {
+            let url = if self.url.trim().is_empty() { crate::comfy::LOCAL_COMFYUI.to_owned() } else { self.url.clone() };
+            self.reloading = Some(index);
+            self.fetching = Some(background(move || {
+                let graph = block_on(crate::comfy::import_server_workflow(&url, &path))?;
+                Ok((path, graph))
+            }));
+        }
     }
 
     fn import_panel(&mut self, ui: &mut egui::Ui) {
@@ -523,9 +549,26 @@ impl ImagesForm {
                 Ok(Ok((path, graph))) => {
                     let name = std::path::Path::new(&path).file_stem().map_or_else(|| path.clone(), |s| s.to_string_lossy().into_owned());
                     let task = if graph.to_string().contains("\"LoadImage\"") { Task::Edit } else { Task::New };
-                    let slots = crate::comfy::suggest_slots(&graph, task);
-                    self.import = Some(Import { name: name.chars().take(48).collect(), task, graph, slots });
                     self.fetching = None;
+                    if let Some(index) = self.reloading.take()
+                        && let Some(form) = self.profiles.get_mut(index)
+                    {
+                        // Same workflow, fresh from ComfyUI: keep where its values go.
+                        match serde_json::to_vec_pretty(&graph).map_err(anyhow::Error::from)
+                            .and_then(|bytes| Ok(std::fs::write(&form.value.path, bytes)?))
+                        {
+                            Ok(()) => {
+                                form.graph = None;
+                                form.value.source = Some(path);
+                                self.status = format!("Reloaded {} from ComfyUI", form.value.name);
+                                self.save_now = true;
+                            }
+                            Err(e) => self.status = format!("Couldn't save the workflow: {e:#}"),
+                        }
+                        return;
+                    }
+                    let slots = crate::comfy::suggest_slots(&graph, task);
+                    self.import = Some(Import { source: path, name: name.chars().take(48).collect(), task, graph, slots });
                 }
                 Ok(Err(e)) => {
                     self.status = format!("{e:#}");
@@ -583,6 +626,7 @@ impl ImagesForm {
                             task: Some(import.task),
                             edit: import.task == Task::Edit,
                             slots: import.slots,
+                            source: Some(import.source),
                             ..Default::default()
                         }));
                         self.default_profile.clone_from(&name);
