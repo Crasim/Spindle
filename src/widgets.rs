@@ -68,10 +68,15 @@ impl InlineChoice {
                         open = false;
                         return None;
                     }
+                    // Choices use the list's full width, so long names fit.
                     let choices = egui::ScrollArea::vertical()
                         .id_salt(id)
                         .max_height(220.)
-                        .show(ui, contents);
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), contents).inner
+                        });
                     if ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary))
                         && ui.rect_contains_pointer(choices.inner_rect)
                     {

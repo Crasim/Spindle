@@ -663,14 +663,18 @@ fn artifact_gallery(
     let size = image.size_vec2();
     let size = size * (preview_width / size.x).min(400. / size.y);
     let preview = |ui: &mut egui::Ui| {
-        ui.add(egui::Image::new((image.id(), size)).alt_text(name));
+        ui.add(egui::Image::new((image.id(), size)).corner_radius(10).alt_text(name));
     };
     let mut strip = |ui: &mut egui::Ui| {
         for (index, (name, image)) in images.iter().enumerate() {
             let size = image.size_vec2();
             let fit = size * (48. / size.x).min(40. / size.y);
-            let button = egui::Button::image(egui::Image::new((image.id(), fit)).alt_text(*name))
-                .min_size(egui::vec2(thumb_width, 46.)).selected(index == selected);
+            let chosen = index == selected;
+            let button = egui::Button::image(egui::Image::new((image.id(), fit)).corner_radius(4).alt_text(*name))
+                .min_size(egui::vec2(thumb_width, 46.))
+                .corner_radius(6)
+                .stroke(if chosen { egui::Stroke::new(2_f32, ink()) } else { egui::Stroke::NONE })
+                .selected(chosen);
             if ui.add(button).on_hover_text(*name).clicked() {
                 selected = index;
                 ui.ctx().request_repaint();
@@ -680,7 +684,10 @@ fn artifact_gallery(
     if wide {
         ui.horizontal_top(|ui| {
             preview(ui);
-            egui::ScrollArea::vertical().id_salt(id).max_height(size.y.max(96.)).show(ui, |ui| strip(ui));
+            // Thumbnails stack in a column beside the preview.
+            egui::ScrollArea::vertical().id_salt(id).max_height(size.y.max(96.)).show(ui, |ui| {
+                ui.vertical(|ui| strip(ui));
+            });
         });
     } else {
         preview(ui);
@@ -4506,6 +4513,36 @@ mod transcript_tests {
             }], width);
         }
         assert!(app.reader.open && app.reader.browser.showing_html());
+    }
+
+    #[test]
+    fn gallery_thumbnails_stack_in_a_column_beside_the_preview() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx, false, 18);
+        let textures: Vec<_> = (0..4).map(|i| ctx.load_texture(format!("t{i}"), egui::ColorImage::new([200, 200], egui::Color32::GRAY), Default::default())).collect();
+        let names = ["a.png", "b.png", "c.png", "d.png"];
+        let images: Vec<(&str, &egui::TextureHandle)> = names.iter().copied().zip(textures.iter()).collect();
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 900.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                artifact_gallery(ui, egui::Id::new("g"), &images);
+            });
+        });
+        // Every drawn image: the preview, then the four thumbnails.
+        let mut rects: Vec<egui::Rect> = output.shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Rect(rect) if rect.fill_texture_id() != egui::TextureId::default() => Some(rect.rect),
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh.calc_bounds()),
+            _ => None,
+        }).collect();
+        rects.sort_by(|a, b| a.width().total_cmp(&b.width()));
+        let thumbs = &rects[..4];
+        let x = thumbs[0].center().x;
+        assert!(thumbs.iter().all(|r| (r.center().x - x).abs() < 1.), "{thumbs:?}");
+        let mut ys: Vec<f32> = thumbs.iter().map(|r| r.center().y).collect();
+        ys.sort_by(f32::total_cmp);
+        assert!(ys.windows(2).all(|w| w[1] - w[0] > 30.), "{ys:?}");
     }
 
     #[test]

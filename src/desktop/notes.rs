@@ -771,6 +771,75 @@ pub(super) fn file_summary(
     (click, undo)
 }
 
+/// Whether a running job is making an image.
+fn image_job(job: &str) -> bool {
+    job.starts_with("Generating an image")
+        || job.starts_with("Editing an image")
+        || crate::comfy::Task::ALL.iter().any(|t| job.starts_with(t.label()))
+}
+
+/// A dot grid that settles from noise into a smooth form and back, like a diffusion model
+/// denoising an image, shown while an image is being made.
+fn diffusion_card(ui: &mut egui::Ui, job: &str) {
+    let time = ui.input(|i| i.time);
+    // When this run started: a new job, or one shown again after a pause, starts over.
+    let key = egui::Id::new("diffusion-start");
+    let started = ui.data_mut(|d| {
+        let (label, start, last) = d.get_temp::<(String, f64, f64)>(key).unwrap_or_default();
+        let start = if label == job && time - last < 2.0 { start } else { time };
+        d.insert_temp(key, (job.to_owned(), start, time));
+        start
+    });
+    let elapsed = time - started;
+    let size = egui::vec2(ui.available_width().min(360.), 240.);
+    egui::Frame::new().fill(raised()).corner_radius(12).inner_margin(16).show(ui, |ui| {
+        ui.set_width(size.x);
+        // A cycle of about seven seconds: noise, then steps that settle it.
+        let cycle = 7.0;
+        let phase = (elapsed % cycle) / cycle;
+        let stage = match phase {
+            p if p < 0.2 => "Adding noise",
+            p if p < 0.55 => "Denoising",
+            p if p < 0.85 => "Sharpening details",
+            _ => "One last tweak",
+        };
+        ui.label(Text::new(format!("{stage}…")).color(muted()).size(14.));
+        ui.add_space(8.);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size.x, 160.), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let (cols, rows) = (28_usize, 14_usize);
+        let step = egui::vec2(rect.width() / cols as f32, rect.height() / rows as f32);
+        let max_r = step.x.min(step.y) * 0.42;
+        // How settled the dots are: 0 is pure noise, 1 is the clean form.
+        let settled = ((phase - 0.15) / 0.75).clamp(0.0, 1.0) as f32;
+        let settled = settled * settled * (3.0 - 2.0 * settled);
+        let tick = (elapsed * 10.0) as u64;
+        for row in 0..rows {
+            for col in 0..cols {
+                let (x, y) = (col as f32 / (cols - 1) as f32, row as f32 / (rows - 1) as f32);
+                // The clean form: a soft glow that drifts slowly across the grid.
+                let drift = (elapsed as f32 * 0.25).sin() * 0.25;
+                let (dx, dy) = (x - (0.35 + drift), y - 0.45);
+                let form = (1.0 - (dx * dx * 1.6 + dy * dy * 2.4).sqrt() * 1.35).clamp(0.0, 1.0);
+                let seed = (col as u64).wrapping_mul(73_856_093) ^ (row as u64).wrapping_mul(19_349_663) ^ tick.wrapping_mul(83_492_791);
+                let noise = ((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) & 0xFFFF) as f32 / 65_535.0;
+                let level = noise + (form - noise) * settled;
+                let center = rect.min + egui::vec2((col as f32 + 0.5) * step.x, (row as f32 + 0.5) * step.y);
+                let radius = max_r * (0.18 + 0.82 * level);
+                painter.circle_filled(center, radius, ink().gamma_multiply(0.35 + 0.65 * level));
+            }
+        }
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            ui.label(Text::new(format!("{job}…")).color(muted()).size(12.));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(Text::new(format!("{}s", elapsed as u64)).color(muted()).size(12.));
+            });
+        });
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+}
+
 pub(super) fn sandbox_bar(
     ui: &mut egui::Ui,
     changes: &[String],
@@ -780,7 +849,15 @@ pub(super) fn sandbox_bar(
     discarding: &mut bool,
 ) -> Option<String> {
     let mut command = None;
-    if let Some(job) = job {
+    if let Some(job) = job.filter(|job| image_job(job)) {
+        ui.add_space(8.);
+        diffusion_card(ui, job);
+        ui.horizontal(|ui| {
+            if ui.small_button("Stop").clicked() {
+                command = Some(format!("/stop-run {chat}"));
+            }
+        });
+    } else if let Some(job) = job {
         ui.add_space(8.);
         ui.horizontal(|ui| {
             ui.spinner();
