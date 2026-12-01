@@ -670,6 +670,9 @@ pub struct Preferences {
     pub image_aspect_ratio: String,
     #[serde(default)]
     pub image_transparent: bool,
+    /// Images made per prompt unless the request says; 0 means one.
+    #[serde(default)]
+    pub image_count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comfy_profiles: Vec<crate::comfy::Workflow>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -768,6 +771,7 @@ impl Default for Preferences {
             comfy_checkpoint: String::new(),
             image_aspect_ratio: String::new(),
             image_transparent: false,
+            image_count: 0,
             comfy_profiles: vec![],
             comfy_profile: String::new(),
             comfy_workflow: String::new(),

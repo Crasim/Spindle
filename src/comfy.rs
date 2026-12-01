@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// How long one image may take before Spindle gives up.
 const LIMIT: Duration = Duration::from_secs(600);
-const LOCAL_COMFYUI: &str = "http://127.0.0.1:8188";
+pub(crate) const LOCAL_COMFYUI: &str = "http://127.0.0.1:8188";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Backend {
@@ -98,6 +98,8 @@ pub struct Settings {
     pub backend: Backend,
     pub aspect_ratio: String,
     pub transparent: bool,
+    /// Images per prompt when a request doesn't say.
+    pub count: u32,
     pub profiles: Vec<Workflow>,
     pub default_profile: String,
 }
@@ -124,6 +126,7 @@ impl Settings {
             backend: prefs.image_backend,
             aspect_ratio: prefs.image_aspect_ratio.clone(),
             transparent: prefs.image_transparent,
+            count: prefs.image_count.clamp(1, MAX_IMAGES as u32),
             profiles: prefs.comfy_profiles.clone(),
             default_profile: prefs.comfy_profile.clone(),
         }
@@ -239,6 +242,194 @@ pub struct Workflow {
     pub task: Option<Task>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, Value>,
+    /// Where Spindle puts each value, chosen when the workflow was imported: slot name (such as
+    /// `prompt`) → node and input. Used instead of typing {{prompt}} into the workflow.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<String, Slot>,
+}
+
+/// A node's input that takes one of Spindle's values.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Slot {
+    pub node: String,
+    pub input: String,
+}
+
+/// The values an imported workflow can take, with labels, for a task.
+pub fn slot_names(task: Task) -> Vec<(&'static str, &'static str)> {
+    let mut names = Vec::new();
+    if task.prompt() {
+        names.extend([("prompt", "Prompt"), ("negative", "Negative prompt")]);
+    }
+    if task.source() {
+        names.push(("image", "Source image"));
+    }
+    if task == Task::Inpaint {
+        names.push(("mask", "Mask"));
+    }
+    if matches!(task, Task::New) {
+        names.extend([("width", "Width"), ("height", "Height")]);
+    }
+    if task != Task::RemoveBackground && task != Task::Upscale {
+        names.push(("seed", "Seed"));
+    }
+    names
+}
+
+/// Put each slot's placeholder into the workflow, so the usual filling applies.
+fn apply_slots(graph: &mut Value, slots: &BTreeMap<String, Slot>) -> Result<()> {
+    for (name, slot) in slots {
+        let input = graph
+            .get_mut(&slot.node)
+            .and_then(|n| n.get_mut("inputs"))
+            .and_then(|i| i.get_mut(&slot.input))
+            .with_context(|| format!("The workflow no longer has node {} input {} for the {name}. Import it again.", slot.node, slot.input))?;
+        *input = json!(format!("{{{{{name}}}}}"));
+    }
+    Ok(())
+}
+
+/// The inputs of a workflow that can take a value: (node id, node title, input, current value).
+pub fn widget_inputs(graph: &Value) -> Vec<(String, String, String, Value)> {
+    let mut ids: Vec<&String> = graph.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+    ids.sort_by_key(|id| (id.parse::<u64>().unwrap_or(u64::MAX), (*id).clone()));
+    let mut found = Vec::new();
+    for id in ids {
+        let node = &graph[id];
+        let title = node["_meta"]["title"].as_str().filter(|t| !t.is_empty())
+            .or(node["class_type"].as_str()).unwrap_or("Node").to_owned();
+        for (input, value) in node["inputs"].as_object().into_iter().flatten() {
+            if !value.is_array() && !value.is_object() {
+                found.push((id.clone(), title.clone(), input.clone(), value.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// Good first guesses for where each value goes: the text that feeds a sampler's positive and
+/// negative inputs, the empty latent's size, the sampler's seed and the first Load Image.
+pub fn suggest_slots(graph: &Value, task: Task) -> BTreeMap<String, Slot> {
+    let mut slots = BTreeMap::new();
+    let nodes = graph.as_object().cloned().unwrap_or_default();
+    let text_of = |id: &str| -> Option<Slot> {
+        let node = nodes.get(id)?;
+        ["text", "prompt", "text_g", "string"].iter()
+            .find(|k| node["inputs"][**k].is_string())
+            .map(|k| Slot { node: id.to_owned(), input: (*k).to_owned() })
+    };
+    // Follow a link back through conditioning nodes (up to a few steps) to the text.
+    let trace = |link: &Value| -> Option<Slot> {
+        let mut at = link.as_array()?.first()?.as_str().map(str::to_owned)
+            .or_else(|| link.as_array()?.first()?.as_u64().map(|n| n.to_string()))?;
+        for _ in 0..6 {
+            if let Some(slot) = text_of(&at) {
+                return Some(slot);
+            }
+            let node = nodes.get(&at)?;
+            let next = node["inputs"].as_object()?.values().find_map(|v| {
+                let a = v.as_array()?;
+                a.first()?.as_str().map(str::to_owned).or_else(|| a.first()?.as_u64().map(|n| n.to_string()))
+            })?;
+            at = next;
+        }
+        None
+    };
+    let wanted: Vec<&str> = slot_names(task).iter().map(|(n, _)| *n).collect();
+    for (id, node) in &nodes {
+        let inputs = &node["inputs"];
+        if wanted.contains(&"prompt") && !slots.contains_key("prompt")
+            && let Some(slot) = inputs.get("positive").and_then(trace)
+        {
+            slots.insert("prompt".to_owned(), slot);
+        }
+        if wanted.contains(&"seed") && !slots.contains_key("seed") {
+            for key in ["seed", "noise_seed"] {
+                if inputs[key].is_number() {
+                    slots.insert("seed".to_owned(), Slot { node: id.clone(), input: key.to_owned() });
+                    break;
+                }
+            }
+        }
+        let class = node["class_type"].as_str().unwrap_or("");
+        if wanted.contains(&"width") && class.starts_with("Empty") && class.contains("Latent")
+            && inputs["width"].is_number() && inputs["height"].is_number() && !slots.contains_key("width")
+        {
+            slots.insert("width".to_owned(), Slot { node: id.clone(), input: "width".into() });
+            slots.insert("height".to_owned(), Slot { node: id.clone(), input: "height".into() });
+        }
+        if wanted.contains(&"image") && class == "LoadImage" && !slots.contains_key("image") {
+            slots.insert("image".to_owned(), Slot { node: id.clone(), input: "image".into() });
+        }
+        if wanted.contains(&"mask") && class == "LoadImageMask" && !slots.contains_key("mask") {
+            slots.insert("mask".to_owned(), Slot { node: id.clone(), input: "image".into() });
+        }
+    }
+    if wanted.contains(&"prompt") && !slots.contains_key("prompt") {
+        let mut ids: Vec<&String> = nodes.keys().collect();
+        ids.sort_by_key(|id| id.parse::<u64>().unwrap_or(u64::MAX));
+        if let Some(slot) = ids.into_iter().find_map(|id| {
+            nodes[id]["class_type"].as_str().is_some_and(|c| c.contains("TextEncode")).then(|| text_of(id)).flatten()
+        }) {
+            slots.insert("prompt".to_owned(), slot);
+        }
+    }
+    slots
+}
+
+/// The workflows saved in ComfyUI (its Workflows panel), by path.
+pub async fn server_workflows(url: &str) -> Result<Vec<String>> {
+    let http = client()?;
+    let base = prompt_endpoint(&http, &address(url)?).await?;
+    let list: Value = http
+        .get(format!("{base}/api/userdata"))
+        .query(&[("dir", "workflows"), ("recurse", "true"), ("split", "false")])
+        .send()
+        .await?
+        .error_for_status()
+        .context("ComfyUI didn't list its saved workflows")?
+        .json()
+        .await?;
+    let mut names: Vec<String> = list.as_array().into_iter().flatten()
+        .filter_map(|v| v.as_str().or_else(|| v["path"].as_str()))
+        .filter(|p| p.to_ascii_lowercase().ends_with(".json"))
+        .map(str::to_owned)
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    Ok(names)
+}
+
+/// Fetch a workflow saved in ComfyUI, in API form.
+pub async fn import_server_workflow(url: &str, path: &str) -> Result<Value> {
+    let http = client()?;
+    let base = prompt_endpoint(&http, &address(url)?).await?;
+    let encoded: String = format!("workflows/{path}").bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect();
+    let workflow: Value = http
+        .get(format!("{base}/api/userdata/{encoded}"))
+        .send()
+        .await?
+        .error_for_status()
+        .with_context(|| format!("ComfyUI couldn't send {path}"))?
+        .json()
+        .await
+        .context("The saved workflow isn't JSON")?;
+    if crate::comfy_api::is_ui(&workflow) {
+        let info = crate::comfy_api::object_info(&http, &base).await?;
+        crate::comfy_api::ui_to_api(&workflow, &info)
+    } else {
+        Ok(workflow)
+    }
+}
+
+/// Where imported workflows are kept.
+pub fn imported_path(name: &str) -> Result<std::path::PathBuf> {
+    let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let dir = crate::state::data_dir()?.join("image-workflows");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{}.json", slug.trim_matches('-'))))
 }
 
 impl Workflow {
@@ -258,6 +449,13 @@ impl Workflow {
             "Choose an API workflow JSON file"
         );
         ensure!(self.parameters.len() <= 20, "Use up to 20 workflow options");
+        for name in self.slots.keys() {
+            ensure!(
+                slot_names(self.task()).iter().any(|(n, _)| n == name),
+                "{name} isn't a value {} workflows take",
+                self.task().label().to_lowercase()
+            );
+        }
         for (name, value) in &self.parameters {
             ensure!(
                 !name.is_empty()
@@ -396,6 +594,14 @@ impl Options {
 
     pub fn command(mut text: &str) -> Result<(Self, &str)> {
         let mut options = Self::default();
+        // A count before the prompt: "/image 4x a turkey" or "/image x4 a turkey".
+        if let Some((first, rest)) = text.trim_start().split_once(char::is_whitespace)
+            && let Some(n) = first.strip_suffix(['x', '×']).or_else(|| first.strip_prefix(['x', '×']))
+            && let Ok(n) = n.parse::<u32>()
+        {
+            options.count = Some(n);
+            text = rest.trim_start();
+        }
         while text.trim_start().starts_with("--") {
             let (flag, rest) = text
                 .trim_start()
@@ -495,7 +701,7 @@ impl Request {
         let mut request = Self::new(prompt);
         (request.width, request.height) = options.dimensions(&settings.aspect_ratio)?;
         request.use_source_dimensions = options.aspect_ratio.is_none() && options.width.is_none();
-        request.count = options.count.unwrap_or(1);
+        request.count = options.count.unwrap_or(settings.count.max(1));
         ensure!(
             (1..=MAX_IMAGES as u32).contains(&request.count),
             "Request one to {MAX_IMAGES} images"
@@ -1318,11 +1524,17 @@ pub async fn run(
             // A workflow saved from ComfyUI's editor: convert it with the server's node list.
             let info = crate::comfy_api::object_info(&http, &prompt_endpoint(&http, &address).await?).await?;
             workflow = crate::comfy_api::ui_to_api(&workflow, &info)?;
+            if let Some(profile) = profile {
+                apply_slots(&mut workflow, &profile.slots)?;
+            }
             auto_slots(&mut workflow, task);
             ensure!(
                 !task.prompt() || workflow.to_string().contains("{{prompt}}"),
                 "Type {{{{prompt}}}} into the prompt text of {workflow_path} in ComfyUI and save it, so Spindle knows where the description goes"
             );
+        }
+        if !editor && let Some(profile) = profile {
+            apply_slots(&mut workflow, &profile.slots)?;
         }
         let text = workflow.to_string();
         ensure!(
@@ -1439,6 +1651,36 @@ pub async fn run(
     };
     ensure!(!cancel.load(Ordering::Relaxed), "Stopped");
     let started = Instant::now();
+    let match_dimensions = selected.is_none() && matches!(task, Task::New | Task::Edit);
+    // A workflow that can't make a batch runs once per image, with a new seed each time.
+    let mut graph = graph;
+    let rounds = if r.count > 1 && selected.is_some() && !set_batch(&mut graph, r.count) { r.count } else { 1 };
+    let mut images = Vec::new();
+    for round in 0..rounds {
+        let mut graph = graph.clone();
+        if round > 0 {
+            reseed(&mut graph, r.seed.wrapping_add(u64::from(round)));
+        }
+        images.extend(submit(&http, &url, &graph, r, match_dimensions, started, &cancel).await?);
+    }
+    images.truncate(MAX_IMAGES);
+    Ok(Image {
+        images,
+        checkpoint,
+        seconds: started.elapsed().as_secs(),
+    })
+}
+
+/// Queue a graph, wait for it, and fetch the images it saved.
+async fn submit(
+    http: &reqwest::Client,
+    url: &str,
+    graph: &Value,
+    r: &Request,
+    match_dimensions: bool,
+    started: Instant,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<u8>>> {
     let queued: Value = http
         .post(format!("{url}/prompt"))
         .json(&json!({"prompt": graph, "client_id": format!("spindle-{}", r.seed)}))
@@ -1552,14 +1794,39 @@ pub async fn run(
             images.push(png_image(
                 read_response(&mut response, 128 * 1024 * 1024).await?,
                 r,
-                selected.is_none() && matches!(task, Task::New | Task::Edit),
+                match_dimensions,
             )?);
         }
-        return Ok(Image {
-            images,
-            checkpoint,
-            seconds: started.elapsed().as_secs(),
-        });
+        return Ok(images);
+    }
+}
+
+/// Set the batch size of a workflow's empty latent images. False when it has none.
+fn set_batch(graph: &mut Value, count: u32) -> bool {
+    let mut set = false;
+    for node in graph.as_object_mut().into_iter().flat_map(|n| n.values_mut()) {
+        let latent = node["class_type"].as_str().is_some_and(|c| c.contains("Latent") && c.starts_with("Empty"));
+        if let Some(slot) = node.get_mut("inputs").and_then(|i| i.get_mut("batch_size"))
+            && latent
+            && slot.is_number()
+        {
+            *slot = json!(count);
+            set = true;
+        }
+    }
+    set
+}
+
+/// Give every sampler a new seed.
+fn reseed(graph: &mut Value, seed: u64) {
+    for node in graph.as_object_mut().into_iter().flat_map(|n| n.values_mut()) {
+        for key in ["seed", "noise_seed"] {
+            if let Some(slot) = node.get_mut("inputs").and_then(|i| i.get_mut(key))
+                && slot.is_number()
+            {
+                *slot = json!(seed);
+            }
+        }
     }
 }
 
@@ -1834,6 +2101,40 @@ mod tests {
         assert_eq!(prompt_endpoint(&http, &url).await?, endpoint);
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn imported_workflows_take_values_where_the_user_pointed() {
+        let graph = json!({
+            "3": {"class_type": "KSampler", "inputs": {"seed": 5, "positive": ["6", 0], "negative": ["7", 0], "model": ["4", 0], "latent_image": ["5", 0]}},
+            "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "a.safetensors"}},
+            "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+            "6": {"class_type": "CLIPTextEncode", "_meta": {"title": "Positive"}, "inputs": {"text": "a cat", "clip": ["4", 1]}},
+            "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry", "clip": ["4", 1]}}
+        });
+        let slots = suggest_slots(&graph, Task::New);
+        assert_eq!(slots["prompt"], Slot { node: "6".into(), input: "text".into() });
+        assert_eq!(slots["seed"], Slot { node: "3".into(), input: "seed".into() });
+        assert_eq!(slots["width"].node, "5");
+        assert!(!slots.contains_key("negative"), "the workflow's own negative prompt stays unless chosen");
+        let mut filled = graph.clone();
+        apply_slots(&mut filled, &slots).unwrap();
+        let mut r = Request::new("a turkey");
+        r.width = 768;
+        let filled = fill(&filled, &r, None);
+        assert_eq!(filled["6"]["inputs"]["text"], "a turkey");
+        assert_eq!(filled["5"]["inputs"]["width"], 768);
+        assert_eq!(filled["7"]["inputs"]["text"], "blurry");
+        let inputs = widget_inputs(&graph);
+        assert!(inputs.iter().any(|(id, title, input, _)| id == "6" && title == "Positive" && input == "text"));
+        assert!(!inputs.iter().any(|(_, _, input, _)| input == "positive"), "links aren't offered");
+        let broken = BTreeMap::from([("prompt".to_owned(), Slot { node: "99".into(), input: "text".into() })]);
+        assert!(apply_slots(&mut graph.clone(), &broken).is_err());
+        let mut batch = graph.clone();
+        assert!(set_batch(&mut batch, 3));
+        assert_eq!(batch["5"]["inputs"]["batch_size"], 3);
+        let (options, prompt) = Options::command("4x a turkey").unwrap();
+        assert_eq!((options.count, prompt), (Some(4), "a turkey"));
     }
 
     #[test]

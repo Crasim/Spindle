@@ -58,6 +58,8 @@ impl File<'_> {
 #[derive(Default)]
 pub(super) struct Summary<'a> {
     pub files: BTreeMap<&'a str, File<'a>>,
+    /// Files already shown with their actions above the Files card (images).
+    pub shown: std::collections::BTreeSet<String>,
     pub applied: Vec<(usize, &'a Applied)>,
 }
 

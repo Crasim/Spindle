@@ -1,7 +1,8 @@
 //! Settings › Model providers › Image
 
 use super::*;
-use crate::comfy::{ASPECT_RATIOS, Backend, Catalog, Workflow};
+use crate::comfy::{ASPECT_RATIOS, Backend, Catalog, Slot, Task, Workflow};
+use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use std::sync::mpsc;
 
@@ -16,17 +17,86 @@ pub(super) struct ImagesForm {
     checkpoint: String,
     aspect_ratio: String,
     transparent: bool,
+    count: u32,
     profiles: Vec<WorkflowForm>,
     default_profile: String,
     catalog: Option<Catalog>,
     checking: Option<mpsc::Receiver<Result<Catalog>>>,
     status: String,
+    /// Importing a workflow saved in ComfyUI: its list, then the chosen one.
+    server_list: Option<mpsc::Receiver<Result<Vec<String>>>>,
+    server_workflows: Vec<String>,
+    fetching: Option<mpsc::Receiver<Result<(String, serde_json::Value)>>>,
+    import: Option<Import>,
+    save_now: bool,
+}
+
+/// A workflow fetched from ComfyUI, waiting for the user to say where values go.
+struct Import {
+    name: String,
+    task: Task,
+    graph: serde_json::Value,
+    slots: BTreeMap<String, Slot>,
+}
+
+fn background<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> mpsc::Receiver<anyhow::Result<T>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx
+}
+
+fn block_on<T>(future: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(future)
+}
+
+/// Choose, for each value Spindle fills in, the node input it goes to.
+fn slot_editor(ui: &mut egui::Ui, salt: impl std::hash::Hash + Copy, graph: &serde_json::Value, task: Task, slots: &mut BTreeMap<String, Slot>) {
+    let inputs = crate::comfy::widget_inputs(graph);
+    let describe = |slot: &Slot| {
+        inputs.iter().find(|(id, _, input, _)| *id == slot.node && *input == slot.input)
+            .map_or_else(|| format!("#{} {}", slot.node, slot.input), |(id, title, input, _)| format!("#{id} {title} › {input}"))
+    };
+    egui::Grid::new(("slot-editor", salt)).num_columns(2).spacing([10., 6.]).show(ui, |ui| {
+        for (name, label) in crate::comfy::slot_names(task) {
+            ui.label(label);
+            let text = matches!(name, "prompt" | "negative" | "image" | "mask");
+            let current = slots.get(name).map_or_else(|| "Not used".to_owned(), describe);
+            crate::widgets::InlineChoice::from_id_salt(("slot", salt, name)).selected_text(current).width(340.).show_ui(ui, |ui| {
+                if ui.selectable_label(!slots.contains_key(name), "Not used").clicked() {
+                    slots.remove(name);
+                }
+                for (id, title, input, value) in &inputs {
+                    if value.is_string() != text || (!text && !value.is_number()) {
+                        continue;
+                    }
+                    let mut preview = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+                    if preview.chars().count() > 40 {
+                        preview = preview.chars().take(40).collect::<String>() + "…";
+                    }
+                    let chosen = slots.get(name).is_some_and(|s| s.node == *id && s.input == *input);
+                    if ui.selectable_label(chosen, format!("#{id} {title} › {input}"))
+                        .on_hover_text(format!("Now: {preview}"))
+                        .clicked()
+                    {
+                        slots.insert(name.to_owned(), Slot { node: id.clone(), input: input.clone() });
+                    }
+                }
+            });
+            ui.end_row();
+        }
+    });
 }
 
 #[derive(Default)]
 struct WorkflowForm {
     value: Workflow,
     options: String,
+    /// The workflow's graph, read when its fields are shown.
+    graph: Option<serde_json::Value>,
 }
 
 impl From<&Workflow> for WorkflowForm {
@@ -34,6 +104,7 @@ impl From<&Workflow> for WorkflowForm {
         Self {
             value: value.clone(),
             options: serde_json::to_string_pretty(&value.parameters).unwrap_or_default(),
+            graph: None,
         }
     }
 }
@@ -50,6 +121,7 @@ impl ImagesForm {
             self.checkpoint.clone_from(&prefs.comfy_checkpoint);
             self.aspect_ratio.clone_from(&prefs.image_aspect_ratio);
             self.transparent = prefs.image_transparent;
+            self.count = prefs.image_count.max(1);
             self.profiles = prefs
                 .comfy_profiles
                 .iter()
@@ -123,6 +195,12 @@ impl ImagesForm {
                         ui.selectable_value(&mut self.aspect_ratio, ratio.to_owned(), ratio);
                     }
                 });
+                ui.label("Images per prompt");
+                crate::widgets::InlineChoice::from_id_salt("image-count").selected_text(self.count.max(1).to_string()).width(60.).show_ui(ui, |ui| {
+                    for n in 1..=4 {
+                        ui.selectable_value(&mut self.count, n, n.to_string());
+                    }
+                });
                 if self.backend == Backend::ComfyUi {
                     ui.checkbox(&mut self.transparent, "Transparent PNG by default");
                 }
@@ -130,7 +208,13 @@ impl ImagesForm {
             if self.backend == Backend::ComfyUi {
                 self.workflows(ui);
             }
-            ui.weak("Use /image with options before the prompt, for example /image --aspect 16:9 --count 2 clouds above a mountain.");
+            if std::mem::take(&mut self.save_now) {
+                match self.preferences(prefs) {
+                    Ok(updated) => return Some(format!("/preferences {}", serde_json::json!(updated))),
+                    Err(error) => self.status = error.to_string(),
+                }
+            }
+            ui.weak("Use /image with options before the prompt, for example /image 4x a turkey, or /image --aspect 16:9 --count 2 clouds above a mountain. Several images show as a gallery to pick from.");
             if !self.status.is_empty() {
                 ui.weak(&self.status);
             }
@@ -252,6 +336,19 @@ impl ImagesForm {
                         form.value.task = Some(task);
                         form.value.edit = task == crate::comfy::Task::Edit;
                     }
+                    if !form.value.slots.is_empty() || form.graph.is_some() {
+                        let graph = form.graph.get_or_insert_with(|| {
+                            std::fs::read(&form.value.path).ok()
+                                .and_then(|b| serde_json::from_slice(&b).ok())
+                                .filter(|g: &serde_json::Value| !crate::comfy_api::is_ui(g))
+                                .unwrap_or(serde_json::Value::Null)
+                        });
+                        if graph.is_object() {
+                            ui.label("Fields");
+                            let task = form.value.task();
+                            slot_editor(ui, ("profile", index), graph, task, &mut form.value.slots);
+                        }
+                    }
                     ui.label("Custom option defaults (JSON)");
                     ui.add(
                         egui::TextEdit::multiline(&mut form.options)
@@ -269,9 +366,22 @@ impl ImagesForm {
             }
             self.profiles.remove(index);
         }
-        if ui.button("Add workflow").clicked() {
-            self.profiles.push(WorkflowForm::default());
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add workflow").clicked() {
+                self.profiles.push(WorkflowForm::default());
+            }
+            if ui.add_enabled(self.server_list.is_none(), egui::Button::new("Import from ComfyUI…"))
+                .on_hover_text("Choose a workflow saved in ComfyUI and point Spindle at its prompt and other fields")
+                .clicked()
+            {
+                let url = if self.url.trim().is_empty() { crate::comfy::LOCAL_COMFYUI.to_owned() } else { self.url.clone() };
+                self.server_list = Some(background(move || block_on(crate::comfy::server_workflows(&url))));
+            }
+            if self.server_list.is_some() || self.fetching.is_some() {
+                ui.spinner();
+            }
+        });
+        self.import_panel(ui);
         if !self.workflow.is_empty() || !self.edit_workflow.is_empty() {
             egui::CollapsingHeader::new("Existing workflow paths").show(ui, |ui| {
                 ui.label("Generation");
@@ -282,11 +392,138 @@ impl ImagesForm {
         }
     }
 
+    fn import_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.server_list {
+            match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    if list.is_empty() {
+                        self.status = "ComfyUI has no saved workflows. Save one from its Workflow menu first.".into();
+                    }
+                    self.server_workflows = list;
+                    self.server_list = None;
+                }
+                Ok(Err(e)) => {
+                    self.status = format!("{e:#}");
+                    self.server_list = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)),
+                Err(mpsc::TryRecvError::Disconnected) => self.server_list = None,
+            }
+        }
+        if let Some(rx) = &self.fetching {
+            match rx.try_recv() {
+                Ok(Ok((path, graph))) => {
+                    let name = std::path::Path::new(&path).file_stem().map_or_else(|| path.clone(), |s| s.to_string_lossy().into_owned());
+                    let task = if graph.to_string().contains("\"LoadImage\"") { Task::Edit } else { Task::New };
+                    let slots = crate::comfy::suggest_slots(&graph, task);
+                    self.import = Some(Import { name: name.chars().take(48).collect(), task, graph, slots });
+                    self.fetching = None;
+                }
+                Ok(Err(e)) => {
+                    self.status = format!("{e:#}");
+                    self.fetching = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)),
+                Err(mpsc::TryRecvError::Disconnected) => self.fetching = None,
+            }
+        }
+        if !self.server_workflows.is_empty() && self.import.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Saved in ComfyUI");
+                let mut chosen = None;
+                crate::widgets::InlineChoice::from_id_salt("comfy-server-workflows")
+                    .selected_text("Choose a workflow…")
+                    .width(300.)
+                    .show_ui(ui, |ui| {
+                        for path in &self.server_workflows {
+                            if ui.selectable_label(false, path).clicked() {
+                                chosen = Some(path.clone());
+                            }
+                        }
+                    });
+                if ui.small_button("Cancel").clicked() {
+                    self.server_workflows.clear();
+                }
+                if let Some(path) = chosen {
+                    let url = if self.url.trim().is_empty() { crate::comfy::LOCAL_COMFYUI.to_owned() } else { self.url.clone() };
+                    self.fetching = Some(background(move || {
+                        let graph = block_on(crate::comfy::import_server_workflow(&url, &path))?;
+                        Ok((path, graph))
+                    }));
+                }
+            });
+        }
+        let Some(import) = &mut self.import else { return };
+        let mut done = None;
+        egui::Frame::new().fill(raised()).corner_radius(8).inner_margin(12).show(ui, |ui| {
+            ui.label(Text::new("Import workflow").strong());
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut import.name).char_limit(48).desired_width(240.));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Task");
+                let before = import.task;
+                crate::widgets::InlineChoice::from_id_salt("import-task").selected_text(import.task.label()).show_ui(ui, |ui| {
+                    for task in Task::ALL {
+                        ui.selectable_value(&mut import.task, task, task.label());
+                    }
+                });
+                if import.task != before {
+                    import.slots = crate::comfy::suggest_slots(&import.graph, import.task);
+                }
+            });
+            ui.weak("Point each value at the node field it goes in. Spindle's guesses are filled in; anything set to Not used keeps the workflow's own value. The model you choose in Spindle replaces the workflow's model loader.");
+            slot_editor(ui, "import", &import.graph, import.task, &mut import.slots);
+            ui.horizontal(|ui| {
+                if ui.button("Add workflow").clicked() {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        match done {
+            Some(true) => {
+                let import = self.import.take().unwrap();
+                let saved = crate::comfy::imported_path(&import.name).and_then(|path| {
+                    std::fs::write(&path, serde_json::to_vec_pretty(&import.graph)?)?;
+                    Ok(path)
+                });
+                match saved {
+                    Ok(path) => {
+                        let name = import.name.trim().to_owned();
+                        self.profiles.retain(|p| !p.value.name.eq_ignore_ascii_case(&name));
+                        self.profiles.push(WorkflowForm::from(&Workflow {
+                            name: name.clone(),
+                            path: path.to_string_lossy().into_owned(),
+                            task: Some(import.task),
+                            edit: import.task == Task::Edit,
+                            slots: import.slots,
+                            ..Default::default()
+                        }));
+                        self.server_workflows.clear();
+                        self.status = format!("Imported {name}");
+                        self.save_now = true;
+                    }
+                    Err(e) => {
+                        self.status = format!("Couldn't save the workflow: {e:#}");
+                        self.import = Some(import);
+                    }
+                }
+            }
+            Some(false) => self.import = None,
+            None => {}
+        }
+    }
+
     fn preferences(&self, prefs: &crate::state::Preferences) -> Result<crate::state::Preferences> {
         let mut updated = prefs.clone();
         updated.image_backend = self.backend;
         updated.image_aspect_ratio.clone_from(&self.aspect_ratio);
         updated.image_transparent = self.backend == Backend::ComfyUi && self.transparent;
+        updated.image_count = if self.count > 1 { self.count.min(4) } else { 0 };
         let address = |s: &str| {
             if s.trim().is_empty() {
                 Ok(String::new())

@@ -2,6 +2,7 @@
 //! side panel, the Memory settings tab and the project page's Git section.
 
 use super::*;
+use std::collections::BTreeMap;
 use crate::plan::{Step, Update};
 
 #[derive(Default)]
@@ -657,7 +658,10 @@ pub(super) fn file_summary(
             undo = Some(index);
         }
     }
-    let files = &summary.files;
+    let files: BTreeMap<&str, &super::reply_files::File<'_>> = summary.files.iter()
+        .filter(|(name, _)| !summary.shown.contains(**name))
+        .map(|(name, file)| (*name, file))
+        .collect();
     if files.is_empty() { return (None, undo); }
     let edits: Vec<_> = files.values().flat_map(|file| file.edits.iter().copied()).collect();
     let id = ui.id().with("file-summary");

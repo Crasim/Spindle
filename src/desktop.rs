@@ -692,11 +692,13 @@ fn artifact_gallery(
     selected
 }
 
+/// Images a reply made, shown with their Open and More actions right below them. Shown
+/// images are left out of the Files card under the reply.
 fn show_reply_images(
-    ui: &mut egui::Ui, files: &reply_files::Summary<'_>,
+    ui: &mut egui::Ui, files: &mut reply_files::Summary<'_>,
     images: &std::collections::HashMap<String, Option<egui::TextureHandle>>,
     missing: Option<&mut std::collections::BTreeSet<String>>,
-) {
+) -> Option<reply_files::Click> {
     let mut gallery = Vec::new();
     let mut missing = missing;
     for &name in files.files.keys().filter(|name| image_artifact(name)) {
@@ -708,18 +710,53 @@ fn show_reply_images(
             _ => {}
         }
     }
-    match gallery.as_slice() {
-        [(name, texture)] => {
-            let size = texture.size_vec2();
-            let scale = (ui.available_width() / size.x).min(350. / size.y).min(1.);
-            ui.add(egui::Image::new((texture.id(), size * scale)).alt_text(*name));
-        }
-        [_, _, ..] => {
-            let id = ui.make_persistent_id("artifact-gallery");
-            artifact_gallery(ui, id, &gallery);
-        }
-        [] => {}
+    if gallery.is_empty() {
+        return None;
     }
+    // One card the width of the image (or gallery), with the file's actions under it.
+    let available = ui.available_width() - 16.;
+    let id = ui.make_persistent_id("artifact-gallery");
+    let content_width = match gallery.as_slice() {
+        [(_, texture)] => {
+            let size = texture.size_vec2();
+            size.x * (available / size.x).min(350. / size.y).min(1.)
+        }
+        _ => {
+            let at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(gallery.len() - 1);
+            let wide = available >= 285.;
+            let strip = if wide { 54. + 12. } else { 0. };
+            let preview = (available - strip).min(640.);
+            let size = gallery[at].1.size_vec2();
+            let scaled = size.x * (preview / size.x).min(400. / size.y);
+            if wide { scaled + strip } else { preview }
+        }
+    };
+    let width = content_width.max(240.).min(available.max(0.));
+    let mut selected = None;
+    let click = egui::Frame::new().fill(raised()).corner_radius(10).inner_margin(8).show(ui, |ui| {
+        ui.set_width(width);
+        let shown = match gallery.as_slice() {
+            [(name, texture)] => {
+                let size = texture.size_vec2();
+                let scale = (width / size.x).min(350. / size.y).min(1.);
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new((texture.id(), size * scale)).corner_radius(6).alt_text(*name));
+                });
+                *name
+            }
+            _ => gallery[artifact_gallery(ui, id, &gallery)].0,
+        };
+        ui.add_space(4.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, ui.spacing().interact_size.y),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| reply_files::rows(ui, shown, &files.files[shown], &mut selected, None),
+        ).inner
+    }).inner;
+    // Images without edits to review only appear here, not again in the Files card.
+    let names: Vec<String> = gallery.iter().map(|(name, _)| (*name).to_owned()).collect();
+    files.shown.extend(names.into_iter().filter(|name| files.files[name.as_str()].edits.is_empty()));
+    click
 }
 
 impl TranscriptRows {
@@ -2466,8 +2503,9 @@ impl Desktop {
                                 }
                                 if !files.is_empty() {
                                     let (click, undo) = ui.push_id(("run-files", start), |ui| {
-                                        show_reply_images(ui, &files, &self.transcript.file_images, Some(&mut missing_thumbnails));
-                                        notes::file_summary(ui, &files, can_undo_edits)
+                                        let image_click = show_reply_images(ui, &mut files, &self.transcript.file_images, Some(&mut missing_thumbnails));
+                                        let (click, undo) = notes::file_summary(ui, &files, can_undo_edits);
+                                        (image_click.or(click), undo)
                                     }).inner;
                                     file_click = click.or(file_click.take());
                                     undo_at = undo.or(undo_at);
@@ -2592,10 +2630,13 @@ impl Desktop {
                     }
                     if groups[index].is_none() && !files.is_empty() {
                         let (click, undo) = ui.push_id(("reply-files", index), |ui| {
-                            if !user {
-                                show_reply_images(ui, &files, &self.transcript.file_images, (!copy_row).then_some(&mut missing_thumbnails));
-                            }
-                            notes::file_summary(ui, &files, can_undo_edits)
+                            let image_click = if user {
+                                None
+                            } else {
+                                show_reply_images(ui, &mut files, &self.transcript.file_images, (!copy_row).then_some(&mut missing_thumbnails))
+                            };
+                            let (click, undo) = notes::file_summary(ui, &files, can_undo_edits);
+                            (image_click.or(click), undo)
                         }).inner;
                         file_click = click.or(file_click.take());
                         undo_at = undo.or(undo_at);
@@ -4465,6 +4506,46 @@ mod transcript_tests {
             }], width);
         }
         assert!(app.reader.open && app.reader.browser.showing_html());
+    }
+
+    #[test]
+    fn a_made_image_carries_its_own_actions_in_place_of_the_files_card() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx, false, 18);
+        let texture = ctx.load_texture("turkey", egui::ColorImage::new([300, 200], egui::Color32::BROWN), Default::default());
+        let images = std::collections::HashMap::from([("turkey-2.png".to_owned(), Some(texture))]);
+        let mut turn = crate::state::Turn::default();
+        turn.files.push("turkey-2.png".into());
+        turn.files.push("notes.md".into());
+        let mut card = egui::Rect::NOTHING;
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 900.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut files = reply_files::Summary::default();
+                files.add_turn(1, &turn);
+                let top = ui.cursor().min;
+                let _ = show_reply_images(ui, &mut files, &images, None);
+                card = egui::Rect::from_min_max(top, ui.cursor().min);
+                assert!(files.shown.contains("turkey-2.png"));
+                let _ = notes::file_summary(ui, &files, true);
+            });
+        });
+        let texts: Vec<String> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        let count = |label: &str| texts.iter().filter(|t| *t == label).count();
+        assert_eq!(count("turkey-2.png"), 1, "the image is listed once, under itself: {texts:?}");
+        assert_eq!(count("Open"), 2, "{texts:?}");
+        assert_eq!(count("Files"), 1, "other files keep their card");
+        // The image's actions sit at the right edge of a card as wide as the image, not the pane.
+        let more = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == "More" => Some(text.pos.x + text.galley.size().x),
+            _ => None,
+        }).unwrap();
+        assert!(more > card.left() + 250. && more < card.left() + 320., "{more}");
     }
 
     #[test]
