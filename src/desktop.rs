@@ -1774,12 +1774,17 @@ impl Desktop {
                         }
                         if !compact {
                             // With nerd stats on, the build in use, so it's clear which one is running.
-                            if self.view.state.preferences.nerd_stats {
-                                ui.add(egui::Label::new(Text::new(build_label()).size(11.).color(muted())).selectable(false))
-                                    .on_hover_text(format!("Spindle {}", crate::version()));
-                            }
+                            // The version and the sync status share the row: with the version
+                            // shown, sync is its icon (its status is on hover), so they never overlap.
+                            let nerd = self.view.state.preferences.nerd_stats;
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                self.sync_indicator(ui, icon_only);
+                                self.sync_indicator(ui, icon_only || nerd);
+                                if nerd {
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add(egui::Label::new(Text::new(build_label()).size(11.).color(muted())).selectable(false).truncate())
+                                            .on_hover_text(format!("Spindle {}", crate::version()));
+                                    });
+                                }
                             });
                         }
                     });
@@ -4401,7 +4406,7 @@ mod transcript_tests {
             });
         }
         thread.turns.get_mut(&1).unwrap().call = Some(r#"{"name":"read","args":{"path":"source.rs"}}"#.into());
-        thread.turns.get_mut(&3).unwrap().permissions.push(crate::state::PermissionEvent {
+        thread.turns.get_mut(&3).unwrap().permissions.push(crate::state::PermissionEvent { trust: None,
             time: 123, request: Some(9), tool: "setup".into(),
             decision: crate::state::PermissionDecision::Approved(crate::policy::Level::Once),
             sandbox_prerequisite: None,

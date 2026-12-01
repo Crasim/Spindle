@@ -302,16 +302,25 @@ impl Engine {
                 let attachment = self.state.attachment.take();
                 let pending = self.state.pending.take();
                 self.state.switch_chat(Some(branch))?;
-                if let Err(error) = self.enqueue(&replacement, crate::state::Mode::Chat, String::new()) {
+                // An edited command, such as /image, runs as the command in the new version
+                // rather than going to the model as text.
+                let command = replacement.trim_start().starts_with('/');
+                let sent = if command {
+                    self.command(replacement.trim(), false).map(|_| ())
+                } else {
+                    self.enqueue(&replacement, crate::state::Mode::Chat, String::new()).map(|_| ())
+                };
+                if let Err(error) = sent {
                     self.state.switch_chat(Some(id))?;
                     self.state.chats.remove(&branch);
                     self.state.attachment = attachment;
                     self.state.pending = pending;
                     return Err(error);
                 }
-                let task = self.state.queue.back_mut().unwrap();
-                task.images = images;
-                task.pastes = pastes;
+                if !command && let Some(task) = self.state.queue.back_mut() {
+                    task.images = images;
+                    task.pastes = pastes;
+                }
                 let previous = &mut self.state.chats.get_mut(&id).unwrap().thread;
                 previous.prompt_family = Some(family);
                 previous.prompt_versions.entry(index)

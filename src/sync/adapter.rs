@@ -2503,7 +2503,7 @@ mod tests {
         assert_eq!(chat.thread.title, "Chat");
 
         // A decision can arrive while the tool is still running and the transcript is unchanged.
-        let approval = crate::state::PermissionEvent {
+        let approval = crate::state::PermissionEvent { trust: None,
             time: 120, request: Some(42), tool: "setup".into(),
             decision: crate::state::PermissionDecision::Approved(crate::policy::Level::Once),
             sandbox_prerequisite: None,

@@ -4196,7 +4196,7 @@ fn route_resolved_call(
             .filter_map(|(index, _)| thread.turns.get(&index)?.tool.as_ref())
             .any(|note| note.status == "Denied by you" && note.summary == summary)
     {
-        record_permission(state, chat, row, PermissionEvent {
+        record_permission(state, chat, row, PermissionEvent { trust: None,
             time: automation::now(), request: None, tool: env.call.name().into(),
             decision: PermissionDecision::AlreadyDenied, sandbox_prerequisite,
         });
@@ -4489,7 +4489,7 @@ fn route_resolved_call(
                     requested_tool: env.call.name().into(),
                     requirement: sandbox_requirement(state),
                 };
-                record_permission(state, chat, row, PermissionEvent {
+                record_permission(state, chat, row, PermissionEvent { trust: None,
                     time: automation::now(), request: None, tool: env.call.name().into(),
                     decision: PermissionDecision::Blocked, sandbox_prerequisite: Some(prerequisite),
                 });
@@ -8795,6 +8795,29 @@ mod tests {
         e.command("/undo", false).unwrap();
         assert!(e.state.history.is_empty());
         assert!(e.command("/undo", false).is_err());
+    }
+
+    #[test]
+    fn an_edited_command_runs_as_the_command_not_as_a_message_to_the_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = fixture(tmp.path());
+        e.command("Name a colour", false).unwrap();
+        finish(&mut e.state, "Blue.".into()).unwrap();
+        let chat = e.state.chat_id;
+        let action = serde_json::to_string(&crate::threads::Action::Resend {
+            index: 0,
+            original: "Name a colour".into(),
+            replacement: "/image 4x a turkey".into(),
+        }).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _inside = runtime.enter();
+        let result = e.command(&format!("/thread {chat} {action}"), false);
+        // The image command ran (or said why it couldn't); nothing went to the model.
+        assert!(e.state.queue.is_empty(), "{result:?}");
+        match result {
+            Ok(_) => assert!(e.jobs.running.as_deref().is_some_and(|j| j.contains("image")), "{:?}", e.jobs.running),
+            Err(error) => assert!(format!("{error:#}").contains("image server"), "{error:#}"),
+        }
     }
 
     #[test]

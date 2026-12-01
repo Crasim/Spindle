@@ -347,7 +347,10 @@ fn permission_label(event: &crate::state::PermissionEvent) -> String {
         "apply" => "Apply sandbox edits".into(),
         other => other.replace('_', " "),
     };
-    format!("{decision} · {tool}")
+    match &event.trust {
+        Some(level) => format!("Blocked · {level} model · {tool}"),
+        None => format!("{decision} · {tool}"),
+    }
 }
 
 pub(super) fn permission_history<'a>(ui: &mut egui::Ui, events: impl Iterator<Item = &'a crate::state::PermissionEvent>) {
@@ -385,6 +388,9 @@ pub(super) fn permission_history<'a>(ui: &mut egui::Ui, events: impl Iterator<It
                 });
                 if let PermissionDecision::UsedGrant { scope, grant } = event.decision {
                     ui.weak(format!("Permission #{grant} · {}", scope.label()));
+                }
+                if event.trust.is_some() {
+                    ui.weak("This model's trust level doesn't allow it; the attempt is listed in Settings › Sandbox. Choose a model's level in Settings › Models.");
                 }
                 if let Some(prerequisite) = &event.sandbox_prerequisite {
                     ui.weak(format!("{} · {}", prerequisite.requested_tool, prerequisite.requirement.label()));

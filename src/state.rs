@@ -228,6 +228,9 @@ pub struct PermissionEvent {
     pub decision: PermissionDecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_prerequisite: Option<SandboxPrerequisite>,
+    /// The trust level that blocked it, when that was the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
 }
 
 impl PermissionEvent {
@@ -281,6 +284,8 @@ impl Pending {
             time: crate::automation::now(),
             request: Some(self.id),
             tool: self.call.call.name().into(),
+            trust: (decision == PermissionDecision::Blocked && self.permit == Some(crate::trust::Permit::Deny))
+                .then(|| self.level.clone()),
             decision,
             sandbox_prerequisite: self.sandbox_prerequisite.clone(),
         }
