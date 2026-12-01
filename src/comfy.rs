@@ -1128,6 +1128,33 @@ fn workflow<'a>(
     Ok((!path.is_empty()).then_some((path.as_str(), None)))
 }
 
+/// Whether the user set a default workflow that does this task (rather than Automatic).
+fn chosen_default(settings: &Settings, task: Task) -> bool {
+    settings.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(&settings.default_profile) && p.task() == task)
+}
+
+/// Point a workflow's model loaders at `name`: checkpoint loaders for a checkpoint, diffusion
+/// model loaders for a diffusion model. False when the workflow has no loader of that kind.
+fn swap_model(graph: &mut Value, name: &str, models: &Catalog) -> bool {
+    let input = if models.checkpoints.iter().any(|c| c == name) {
+        "ckpt_name"
+    } else if models.diffusion.iter().any(|d| d == name) {
+        "unet_name"
+    } else {
+        return false;
+    };
+    let mut swapped = false;
+    for node in graph.as_object_mut().into_iter().flat_map(|n| n.values_mut()) {
+        if let Some(slot) = node.get_mut("inputs").and_then(|i| i.get_mut(input))
+            && slot.is_string()
+        {
+            *slot = json!(name);
+            swapped = true;
+        }
+    }
+    swapped
+}
+
 /// In a saved editor workflow, the first Load Image takes the source image (and a Load Image
 /// Mask the mask) unless the workflow already marks them with {{image}} and {{mask}}.
 fn auto_slots(graph: &mut Value, task: Task) {
@@ -1335,16 +1362,40 @@ pub async fn run(
             }
             request.parameters = options;
         }
+        // The model asked for, or the default model for making and editing images.
+        let wanted = r.model.clone().or_else(|| {
+            (matches!(task, Task::New | Task::Edit) && !settings.checkpoint.is_empty()).then(|| settings.checkpoint.clone())
+        });
+        let mut used_model = None;
         let url = if text.contains("{{model}}") {
-            let name = r.model.as_deref().unwrap_or(&settings.checkpoint);
+            let name = wanted.as_deref().unwrap_or("");
             let (url, models) = catalog_endpoint(&http, &address).await?;
             request.model = Some(models.model(name)?);
+            used_model = request.model.clone();
+            url
+        } else if let Some(wanted) = &wanted {
+            // Point the workflow's own model loader at the chosen model.
+            let (url, models) = catalog_endpoint(&http, &address).await?;
+            let name = models.model(wanted)?;
+            if !swap_model(&mut workflow, &name, &models) {
+                let label = profile.map_or(workflow_path, |p| p.name.as_str());
+                // A workflow picked automatically gives way to the built-in one, which can use
+                // the chosen model; a workflow asked for by name says why it can't.
+                if r.workflow.is_none() && !chosen_default(settings, task) && matches!(task, Task::New | Task::Edit)
+                    && (models.checkpoints.contains(&name) || Catalog::builtin_diffusion(&name))
+                {
+                    let mut builtin = r.clone();
+                    builtin.workflow = Some("builtin".into());
+                    builtin.model = Some(name);
+                    return Box::pin(run(settings, &builtin, source, None, cancel)).await;
+                }
+                bail!(
+                    "The workflow {label} has no model loader that can take {name}. Choose another model, or add {{{{model}}}} to its loader in ComfyUI"
+                );
+            }
+            used_model = Some(name);
             url
         } else {
-            ensure!(
-                r.model.is_none(),
-                "Add {{{{model}}}} to the workflow input to switch its model"
-            );
             prompt_endpoint(&http, &address).await?
         };
         let uploaded = upload(&http, &url, r.seed, source).await?;
@@ -1353,10 +1404,14 @@ pub async fn run(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let label = profile.map_or(name, |p| p.name.clone());
         (
             url,
             fill(&workflow, &request, uploaded.as_deref()),
-            profile.map_or(name, |p| p.name.clone()),
+            match used_model {
+                Some(model) => format!("{label} with {model}"),
+                None => label,
+            },
         )
     } else {
         let (url, models) = catalog_endpoint(&http, &address).await?;
@@ -1779,6 +1834,31 @@ mod tests {
         assert_eq!(prompt_endpoint(&http, &url).await?, endpoint);
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn a_workflow_takes_the_chosen_model_in_its_loader() {
+        let models = Catalog {
+            checkpoints: vec!["sdxl_base.safetensors".into(), "juggernaut.safetensors".into()],
+            diffusion: vec!["flux3-klein.safetensors".into()],
+            ..Default::default()
+        };
+        let mut sdxl = json!({
+            "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sdxl_base.safetensors"}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}", "clip": ["4", 1]}}
+        });
+        assert!(swap_model(&mut sdxl, "juggernaut.safetensors", &models));
+        assert_eq!(sdxl["4"]["inputs"]["ckpt_name"], "juggernaut.safetensors");
+        assert!(!swap_model(&mut sdxl, "flux3-klein.safetensors", &models), "a checkpoint loader can't take a diffusion model");
+        let mut flux = json!({"1": {"class_type": "UNETLoader", "inputs": {"unet_name": "other.safetensors", "weight_dtype": "default"}}});
+        assert!(swap_model(&mut flux, "flux3-klein.safetensors", &models));
+        assert_eq!(flux["1"]["inputs"]["unet_name"], "flux3-klein.safetensors");
+        let mut settings = Settings::default();
+        settings.profiles = vec![Workflow { name: "Flux".into(), task: Some(Task::New), ..Default::default() }];
+        assert!(!chosen_default(&settings, Task::New), "Automatic");
+        settings.default_profile = "flux".into();
+        assert!(chosen_default(&settings, Task::New));
+        assert!(!chosen_default(&settings, Task::Upscale));
     }
 
     #[test]
