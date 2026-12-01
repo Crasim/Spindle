@@ -54,31 +54,21 @@ if errorlevel 1 (
     )
 )
 
-rem One Spindle owns a workspace at a time. Offer to close the running copy.
+rem One Spindle owns a workspace at a time. Offer to force-close the running copy:
+rem closing it politely often only hides it in the tray, so it's ended outright.
 powershell.exe -NoProfile -Command "if (Get-Process spindle -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
 if errorlevel 1 (
-    choice /c YN /m "Spindle is running. Close it and open the new build"
+    choice /c YN /m "Spindle is running. Force it to close and open the new build? Anything it is in the middle of stops"
     if errorlevel 2 (
         echo The new build is ready. Close Spindle and run Start Spindle.cmd to use it.
         pause
         exit /b 0
     )
-    powershell.exe -NoProfile -Command "$p = Get-Process spindle -ErrorAction SilentlyContinue; $p | ForEach-Object { [void]$_.CloseMainWindow() }; $p | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue; if (Get-Process spindle -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
+    powershell.exe -NoProfile -Command "Get-Process spindle -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 800; if (Get-Process spindle -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
     if errorlevel 1 (
-        rem With background mode on, closing the window only hides Spindle to the tray.
-        echo Spindle is still running, probably in the background from its tray icon.
-        choice /c YN /m "Force it to close? Anything it is in the middle of stops"
-        if errorlevel 2 (
-            echo Close Spindle from its tray icon, then run Start Spindle.cmd.
-            pause
-            exit /b 1
-        )
-        powershell.exe -NoProfile -Command "Get-Process spindle -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 800; if (Get-Process spindle -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
-        if errorlevel 1 (
-            echo Spindle could not be closed. End it in Task Manager, then run Start Spindle.cmd.
-            pause
-            exit /b 1
-        )
+        echo Spindle could not be closed. End it in Task Manager, then run Start Spindle.cmd.
+        pause
+        exit /b 1
     )
 )
 
