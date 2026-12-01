@@ -1753,6 +1753,10 @@ async fn submit(
         .context("ComfyUI didn't return a prompt id")?
         .to_owned();
     let mut silent_since: Option<Instant> = None;
+    // Polls use a short timeout, so a ComfyUI that hangs or dies is noticed in under a minute.
+    let poll = crate::local_servers::client(Duration::from_secs(10))?;
+    let mut missing = 0;
+    let mut checked_queue = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = http
@@ -1773,7 +1777,7 @@ async fn submit(
             LIMIT.as_secs() / 60
         );
         tokio::time::sleep(Duration::from_millis(800)).await;
-        let history: Value = match http.get(format!("{url}/history/{id}")).send().await {
+        let history: Value = match poll.get(format!("{url}/history/{id}")).send().await {
             Ok(r) => {
                 silent_since = None;
                 r.json().await.unwrap_or(Value::Null)
@@ -1781,26 +1785,52 @@ async fn submit(
             Err(_) => {
                 let since = *silent_since.get_or_insert_with(Instant::now);
                 ensure!(
-                    since.elapsed() < Duration::from_secs(120),
+                    since.elapsed() < Duration::from_secs(45),
                     "ComfyUI stopped responding while making the image, so it has probably crashed. Check its console, restart it, and try again."
                 );
                 continue;
             }
         };
         let Some(entry) = history.get(&id) else {
+            // Not finished: it should be running or waiting in ComfyUI's queue. If it is in
+            // neither, ComfyUI lost it (usually a restart).
+            if checked_queue.elapsed() > Duration::from_secs(5) {
+                checked_queue = Instant::now();
+                if let Ok(response) = poll.get(format!("{url}/queue")).send().await
+                    && let Ok(queue) = response.json::<Value>().await
+                {
+                    let listed = ["queue_running", "queue_pending"].iter().any(|key| {
+                        queue[*key].as_array().into_iter().flatten().any(|item| item[1].as_str() == Some(id.as_str()))
+                    });
+                    missing = if listed { 0 } else { missing + 1 };
+                    ensure!(
+                        missing < 3,
+                        "ComfyUI no longer has this job, so it probably restarted while making the image. Try again."
+                    );
+                }
+            }
             continue;
         };
         if entry["status"]["status_str"] == "error" {
-            let message = entry["status"]["messages"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let messages = entry["status"]["messages"].as_array().cloned().unwrap_or_default();
+            if let Some(stopped) = messages.iter().find(|m| m[0] == "execution_interrupted") {
+                bail!(
+                    "ComfyUI's job was stopped{} before it finished",
+                    stopped[1]["node_type"].as_str().map(|n| format!(" at {n}")).unwrap_or_default()
+                );
+            }
+            let message = messages
+                .iter()
                 .filter(|m| m[0] == "execution_error")
-                .filter_map(|m| m[1]["exception_message"].as_str())
+                .map(|m| {
+                    let text = m[1]["exception_message"].as_str().unwrap_or("the workflow failed").trim();
+                    match m[1]["node_type"].as_str() {
+                        Some(node) => format!("{node}: {text}"),
+                        None => text.to_owned(),
+                    }
+                })
                 .next()
-                .unwrap_or("the workflow failed")
-                .trim()
-                .to_owned();
+                .unwrap_or_else(|| "the workflow failed".into());
             bail!("ComfyUI: {message}");
         }
         if entry["status"]["completed"] != true {

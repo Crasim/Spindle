@@ -797,34 +797,30 @@ fn diffusion_card(ui: &mut egui::Ui, job: &str) {
         start
     });
     let elapsed = time - started;
-    let size = egui::vec2(ui.available_width().min(360.), 240.);
+    let width = ui.available_width().min(440.);
     egui::Frame::new().fill(raised()).corner_radius(12).inner_margin(16).show(ui, |ui| {
-        ui.set_width(size.x);
-        // A cycle of about seven seconds: noise, then steps that settle it.
-        let cycle = 7.0;
+        ui.set_width(width);
+        // A slow cycle of about half a minute, noise settling and dissolving again. It says
+        // nothing about how far along the image is, since Spindle can't tell.
+        let cycle = 28.0;
         let phase = (elapsed % cycle) / cycle;
-        let stage = match phase {
-            p if p < 0.2 => "Adding noise",
-            p if p < 0.55 => "Denoising",
-            p if p < 0.85 => "Sharpening details",
-            _ => "One last tweak",
-        };
-        ui.label(Text::new(format!("{stage}…")).color(muted()).size(14.));
+        ui.label(Text::new("Denoising…").color(muted()).size(14.));
         ui.add_space(8.);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(size.x, 160.), egui::Sense::hover());
+        // Letterbox: 16:9.
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, width * 9. / 16.), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        let (cols, rows) = (28_usize, 14_usize);
+        let (cols, rows) = (32_usize, 18_usize);
         let step = egui::vec2(rect.width() / cols as f32, rect.height() / rows as f32);
         let max_r = step.x.min(step.y) * 0.42;
         // How settled the dots are: 0 is pure noise, 1 is the clean form.
         let settled = ((phase - 0.15) / 0.75).clamp(0.0, 1.0) as f32;
         let settled = settled * settled * (3.0 - 2.0 * settled);
-        let tick = (elapsed * 10.0) as u64;
+        let tick = (elapsed * 5.0) as u64;
         for row in 0..rows {
             for col in 0..cols {
                 let (x, y) = (col as f32 / (cols - 1) as f32, row as f32 / (rows - 1) as f32);
                 // The clean form: a soft glow that drifts slowly across the grid.
-                let drift = (elapsed as f32 * 0.25).sin() * 0.25;
+                let drift = (elapsed as f32 * 0.125).sin() * 0.25;
                 let (dx, dy) = (x - (0.35 + drift), y - 0.45);
                 let form = (1.0 - (dx * dx * 1.6 + dy * dy * 2.4).sqrt() * 1.35).clamp(0.0, 1.0);
                 let seed = (col as u64).wrapping_mul(73_856_093) ^ (row as u64).wrapping_mul(19_349_663) ^ tick.wrapping_mul(83_492_791);
