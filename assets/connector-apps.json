@@ -1,0 +1,6 @@
+{
+  "_note": "Spindle's public app registrations, one per provider, made once by the publisher. Users never see these: they only sign in. Replace each placeholder (see docs/publisher-setup.md), or enter the values in Settings > Connectors > Publisher setup.",
+  "microsoft": { "client_id": "00000000-0000-0000-0000-000000000000" },
+  "google": { "client_id": "REPLACE-WITH-DESKTOP-CLIENT-ID.apps.googleusercontent.com", "client_secret": "REPLACE-WITH-DESKTOP-CLIENT-SECRET" },
+  "dropbox": { "client_id": "REPLACE-WITH-DROPBOX-APP-KEY" }
+}

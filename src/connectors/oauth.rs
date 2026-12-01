@@ -127,7 +127,104 @@ fn provider(service: Service) -> Provider<'static> {
     }
 }
 
+/// One provider's public registration of Spindle.
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct PublisherApp {
+    #[serde(default)]
+    pub client_id: String,
+    /// Google's desktop clients send a secret too; Google says it isn't treated as secret.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+}
+
+/// Which registration a service signs in with.
+pub fn publisher_key(service: Service) -> Option<&'static str> {
+    match service {
+        Service::OneDrive | Service::Outlook => Some("microsoft"),
+        Service::Gmail | Service::GoogleDrive => Some("google"),
+        Service::Dropbox => Some("dropbox"),
+        Service::GitHub | Service::Box => None,
+    }
+}
+
+const BUNDLED_APPS: &str = include_str!("../../assets/connector-apps.json");
+
+fn publisher_file() -> std::path::PathBuf {
+    crate::runtime::data_dir().join("connector-apps.json")
+}
+
+/// The registrations: values entered in Publisher setup on this device, then the ones Spindle
+/// was built with.
+pub fn publisher_apps() -> std::collections::BTreeMap<String, PublisherApp> {
+    let parse = |text: &str| -> std::collections::BTreeMap<String, PublisherApp> {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with('_'))
+            .filter_map(|(k, v)| Some((k, serde_json::from_value(v).ok()?)))
+            .collect()
+    };
+    let mut apps = parse(BUNDLED_APPS);
+    if let Ok(text) = std::fs::read_to_string(publisher_file()) {
+        for (key, app) in parse(&text) {
+            if !app.client_id.trim().is_empty() {
+                apps.insert(key, app);
+            }
+        }
+    }
+    apps
+}
+
+pub fn save_publisher_app(key: &str, app: &PublisherApp) -> Result<()> {
+    let mut saved: std::collections::BTreeMap<String, PublisherApp> = std::fs::read_to_string(publisher_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let app = PublisherApp { client_id: app.client_id.trim().to_owned(), client_secret: app.client_secret.trim().to_owned() };
+    ensure!(app.client_id.len() <= 200 && app.client_secret.len() <= 200, "That value is too long");
+    if app.client_id.is_empty() {
+        saved.remove(key);
+    } else {
+        saved.insert(key.to_owned(), app);
+    }
+    let path = publisher_file();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(&saved)?)?;
+    Ok(())
+}
+
+/// Whether a registration is still the placeholder Spindle ships with.
+pub fn is_placeholder(value: &str) -> bool {
+    let v = value.trim();
+    v.is_empty() || v.contains("REPLACE") || v.chars().all(|c| c == '0' || c == '-')
+}
+
+fn client_secret(service: Service) -> Option<String> {
+    let key = publisher_key(service)?;
+    option_env!("SPINDLE_GOOGLE_DESKTOP_CLIENT_SECRET")
+        .filter(|_| key == "google")
+        .map(str::to_owned)
+        .or_else(|| publisher_apps().get(key).map(|a| a.client_secret.clone()))
+        .filter(|s| !s.trim().is_empty() && !is_placeholder(s))
+}
+
 fn client_id(service: Service) -> Option<std::borrow::Cow<'static, str>> {
+    let built = built_client_id(service);
+    if built.is_some() || service == Service::GitHub || service == Service::Box {
+        return built;
+    }
+    let app = publisher_apps().remove(publisher_key(service)?)?;
+    Some(std::borrow::Cow::<str>::Owned(app.client_id)).filter(|id| !id.trim().is_empty())
+}
+
+/// Whether this service still signs in with placeholder registration.
+pub fn needs_publisher(service: Service) -> bool {
+    publisher_key(service).is_some() && client_id(service).is_none_or(|id| is_placeholder(&id))
+}
+
+fn built_client_id(service: Service) -> Option<std::borrow::Cow<'static, str>> {
     if service == Service::GitHub && let Some(local) = local_github_app() {
         return Some(local.client_id.into());
     }
@@ -349,6 +446,16 @@ struct DeviceChallenge {
 }
 
 pub(crate) const DEVICE_URL: &str = GITHUB_DEVICE;
+
+/// A refused token exchange while Spindle still has placeholder registration says so.
+async fn publisher_hint(service: Service, response: Response) -> Result<Response> {
+    if !response.status().is_success() && needs_publisher(service) {
+        bail!("{}", PUBLISHER_NOTE);
+    }
+    Ok(response)
+}
+
+pub const PUBLISHER_NOTE: &str = "This Spindle build doesn't have its registration with the provider yet, so the provider refuses the sign-in. Whoever publishes Spindle sets it up once in Settings › Connectors › Publisher setup.";
 
 async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
     ensure!(
@@ -605,17 +712,19 @@ pub(super) async fn sign_in(
     webbrowser::open(url.as_str()).context("Open the system browser for sign-in")?;
     let code = wait_callback(listener, &state, cancel)?;
     cancelled(cancel)?;
-    let response = http
-        .post(app.token)
-        .form(&[
-            ("client_id", client_id),
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("redirect_uri", &redirect),
-            ("code_verifier", &verifier),
-        ])
-        .send()
-        .await?;
+    let secret = client_secret(service);
+    let mut form = vec![
+        ("client_id", client_id),
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", &redirect),
+        ("code_verifier", &verifier),
+    ];
+    if let Some(secret) = &secret {
+        form.push(("client_secret", secret));
+    }
+    let response = http.post(app.token).form(&form).send().await.map_err(anyhow::Error::from)?;
+    let response = publisher_hint(service, response).await?;
     let token: TokenResponse = json(response).await?;
     token.verify_scopes(&permissions.scope(service, app.scope))?;
     token.credential(client_id, None)
@@ -636,11 +745,17 @@ pub(super) async fn refresh(
     let response = http
         .post(provider(service).token)
         .header("Accept", "application/json")
-        .form(&[
-            ("client_id", client_id),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh),
-        ])
+        .form(&{
+            let mut form = vec![
+                ("client_id", client_id.to_owned()),
+                ("grant_type", "refresh_token".to_owned()),
+                ("refresh_token", refresh.clone()),
+            ];
+            if let Some(secret) = client_secret(service) {
+                form.push(("client_secret", secret));
+            }
+            form
+        })
         .send()
         .await?;
     let token: TokenResponse = json(response).await?;
@@ -652,6 +767,24 @@ pub(super) async fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spindle_ships_placeholder_registrations_that_still_open_sign_in() {
+        let bundled: serde_json::Value = serde_json::from_str(BUNDLED_APPS).unwrap();
+        for key in ["microsoft", "google", "dropbox"] {
+            let app: PublisherApp = serde_json::from_value(bundled[key].clone()).unwrap();
+            assert!(is_placeholder(&app.client_id), "{key}");
+        }
+        assert!(!is_placeholder("a1b2c3d4-0000-4000-8000-123456789abc"));
+        assert!(!is_placeholder("123-abc.apps.googleusercontent.com"));
+        // Sign-in goes to the provider's page rather than to publisher registration.
+        if option_env!("SPINDLE_ONEDRIVE_CLIENT_ID").is_none() {
+            assert!(sign_in_blocker(Service::OneDrive).is_none());
+            assert!(sign_in_blocker(Service::Dropbox).is_none());
+        }
+        assert_eq!(publisher_key(Service::Outlook), Some("microsoft"));
+        assert_eq!(publisher_key(Service::Gmail), Some("google"));
+    }
 
     #[test]
     fn declined_mail_scope_does_not_enable_sending() {

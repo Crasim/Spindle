@@ -655,7 +655,8 @@ impl ConnectorSetup {
             ctx.request_repaint();
         });
         self.job = Some(ConnectorJob { service, action, cancel, events, code: None });
-        self.status = None;
+        self.status = (action == ConnectorAction::SignIn && crate::connectors::needs_publisher(service))
+            .then(|| (service, format!("Opened the {} sign-in page. {}", service.label(), crate::connectors::PUBLISHER_NOTE)));
     }
 
     fn poll(&mut self) {
@@ -2458,7 +2459,7 @@ impl Desktop {
                         }
                     }
                 } else if !connected {
-                    if blocker == Some(crate::connectors::SignInBlocker::PublisherSetup)
+                    if (service == Service::GitHub && blocker == Some(crate::connectors::SignInBlocker::PublisherSetup))
                         || (service == Service::GitHub && form.github_error.as_ref()
                             .and_then(|error| error.downcast_ref::<crate::connectors::GitHubSetup>()) == Some(&crate::connectors::GitHubSetup::DeviceFlow)) {
                         form.registration_button(ui, service);
@@ -2525,6 +2526,8 @@ impl Desktop {
                 form.select(Some(ConnectorPage::Obsidian));
             }
         });
+        ui.add_space(12.);
+        publisher_setup(ui);
     }
 
     fn connector_form(&mut self, ui: &mut egui::Ui, service: crate::connectors::Service) {
@@ -2548,7 +2551,7 @@ impl Desktop {
             ui.hyperlink_to("Choose GitHub repositories", url.as_str());
         }
         ui.horizontal_wrapped(|ui| {
-            if blocker == Some(crate::connectors::SignInBlocker::PublisherSetup) {
+            if service == crate::connectors::Service::GitHub && blocker == Some(crate::connectors::SignInBlocker::PublisherSetup) {
                 form.registration_button(ui, service);
             }
             if !connected {
@@ -3653,4 +3656,65 @@ impl Desktop {
             ));
         }
     }
+}
+
+/// Settings › Connectors › Publisher setup: Spindle's own registration with each provider,
+/// made once by whoever publishes Spindle. Separate from signing in, which only opens the
+/// provider's sign-in page for the user.
+fn publisher_setup(ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new(Text::new("Publisher setup").color(muted()))
+        .id_salt("publisher-setup")
+        .show(ui, |ui| {
+            ui.weak("For whoever publishes Spindle, not for signing in. Each provider needs Spindle registered once; after that everyone just signs in and approves access. Spindle ships with placeholders until these are filled in.");
+            ui.hyperlink_to("How to register Spindle with each provider", "https://github.com/Crasim/Spindle/blob/main/docs/publisher-setup.md");
+            let apps = crate::connectors::publisher_apps();
+            for (key, label, console, secret) in [
+                ("microsoft", "Microsoft (OneDrive, Outlook)", "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade", false),
+                ("google", "Google (Gmail, Google Drive)", "https://console.cloud.google.com/auth/overview", true),
+                ("dropbox", "Dropbox", "https://www.dropbox.com/developers/apps", false),
+            ] {
+                ui.add_space(6.);
+                let saved = apps.get(key).cloned().unwrap_or_default();
+                let id = egui::Id::new(("publisher-app", key));
+                let mut edit: crate::connectors::PublisherApp = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| saved.clone());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(Text::new(label).strong());
+                    if crate::connectors::needs_publisher(match key {
+                        "microsoft" => crate::connectors::Service::OneDrive,
+                        "google" => crate::connectors::Service::GoogleDrive,
+                        _ => crate::connectors::Service::Dropbox,
+                    }) {
+                        ui.label(Text::new("Placeholder").color(accent()).size(12.));
+                    }
+                    ui.hyperlink_to("Open developer console", console);
+                });
+                egui::Grid::new(("publisher-grid", key)).num_columns(2).show(ui, |ui| {
+                    ui.label(if key == "dropbox" { "App key" } else { "Client ID" });
+                    ui.add(egui::TextEdit::singleline(&mut edit.client_id).desired_width(340.));
+                    ui.end_row();
+                    if secret {
+                        ui.label("Client secret");
+                        ui.add(egui::TextEdit::singleline(&mut edit.client_secret).desired_width(340.))
+                            .on_hover_text("Google's desktop clients come with a secret that Google doesn't treat as confidential");
+                        ui.end_row();
+                    }
+                });
+                if edit != saved {
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            match crate::connectors::save_publisher_app(key, &edit) {
+                                Ok(()) => ui.data_mut(|d| d.remove::<crate::connectors::PublisherApp>(id)),
+                                Err(error) => {
+                                    ui.label(error.to_string());
+                                }
+                            }
+                        } else if ui.button("Cancel").clicked() {
+                            ui.data_mut(|d| d.remove::<crate::connectors::PublisherApp>(id));
+                        } else {
+                            ui.data_mut(|d| d.insert_temp(id, edit.clone()));
+                        }
+                    });
+                }
+            }
+        });
 }

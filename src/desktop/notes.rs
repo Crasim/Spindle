@@ -2101,9 +2101,11 @@ mod tests {
                 .collect();
             let one_drive = labels.iter().find(|(name, _)| name == "OneDrive").unwrap().1;
             assert!(actions.iter().all(|pos| pos.x > one_drive.x && pos.x < width));
-            for removed in ["Access token", "Details", "Check for updates", "Publisher setup"] {
+            for removed in ["Access token", "Details", "Check for updates"] {
                 assert!(!labels.iter().any(|(name, _)| name == removed));
             }
+            // Registering Spindle with providers is its own section, apart from signing in.
+            assert!(labels.iter().any(|(name, _)| name == "Publisher setup"));
             obsidian_action = *actions.last().unwrap();
         }
         let labels = click(&mut app, &ctx, obsidian_action);
@@ -2117,7 +2119,7 @@ mod tests {
     }
 
     #[test]
-    fn connector_cards_open_the_matching_provider_registration() {
+    fn connector_cards_sign_in_without_sending_users_to_registration() {
         use crate::connectors::{Service, SignInBlocker};
         let ctx = egui::Context::default();
         ctx.style_mut(|style| style.animation_time = 0.);
@@ -2136,9 +2138,13 @@ mod tests {
             let labels = label_positions(&draw_at(&mut app, &ctx, vec![], size));
             let title_y = labels.iter().find(|(text, _)| text == service.label()).unwrap().1.y;
             let row = |label: &str| labels.iter().find(|(text, pos)| text == label && (pos.y - title_y).abs() < 24.);
+            if service != Service::GitHub {
+                // Signing in never opens a developer console; publisher setup is separate.
+                assert!(row("Set up").is_none(), "{}", service.label());
+                if service.sign_in_blocker().is_none() { assert!(row("Sign in").is_some(), "{}", service.label()); }
+                continue;
+            }
             if service.sign_in_blocker() != Some(SignInBlocker::PublisherSetup) {
-                assert!(row("Set up").is_none());
-                if service.sign_in_blocker().is_none() { assert!(row("Sign in").is_some()); }
                 continue;
             }
             let pos = row("Set up").expect(service.label()).1;
