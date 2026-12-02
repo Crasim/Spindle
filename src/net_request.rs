@@ -59,7 +59,7 @@ impl Spec {
     pub fn url(&self) -> Result<Url> {
         let value = self.url.trim();
         ensure!(value.len() <= 4096, "The URL is too long");
-        let url = Url::parse(value).context("Use a complete URL, such as http://mundell-pc-1:8188/system_stats")?;
+        let url = Url::parse(value).context("Use a complete URL, such as http://image-server:8188/system_stats")?;
         ensure!(
             matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|h| !h.is_empty()),
             "Use an HTTP or HTTPS URL with a host name"
@@ -71,7 +71,7 @@ impl Spec {
         Ok(url)
     }
 
-    /// The server this reaches, as the user sees it: `http://mundell-pc-1:8188`.
+    /// The server this reaches, with its explicit port.
     pub fn origin(&self) -> Result<String> {
         origin(&self.url()?)
     }
