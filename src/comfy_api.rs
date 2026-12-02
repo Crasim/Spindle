@@ -28,7 +28,7 @@ const MAX_OUTPUT_TOTAL: u64 = 8 << 30;
 const MAX_OUTPUT_FILES: usize = 64;
 const MAX_INFO: usize = 128 << 20;
 /// How long a run waits by default, and at most, for the workflow to finish.
-const DEFAULT_MINUTES: u64 = 20;
+pub(crate) const DEFAULT_MINUTES: u64 = 20;
 const MAX_MINUTES: u64 = 180;
 /// How long ComfyUI may stay unreachable during a run before Spindle gives up on it.
 const UNREACHABLE: Duration = Duration::from_secs(120);
@@ -217,7 +217,7 @@ pub async fn object_info(http: &reqwest::Client, url: &str) -> Result<Value> {
     get_json(http, &format!("{url}/object_info"), MAX_INFO).await
 }
 
-async fn get_json(http: &reqwest::Client, url: &str, limit: usize) -> Result<Value> {
+pub(crate) async fn get_json(http: &reqwest::Client, url: &str, limit: usize) -> Result<Value> {
     let mut response = http
         .get(url)
         .send()
@@ -1225,7 +1225,7 @@ mod dynamic_option_order {
     use serde_json::json;
 
     /// The node list's JSON sorts a dynamic option's inputs by name; the saved node keeps the
-    /// order the values were written in (TextGenerate in Jimmy's Flux 3 Klein workflow).
+    /// order the values were written in (TextGenerate in a FLUX.3 Klein workflow).
     #[test]
     fn a_dynamic_options_values_follow_the_saved_nodes_order() {
         let info = json!({"TextGenerate": {"input": {"required": {

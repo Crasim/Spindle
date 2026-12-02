@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// How long one image may take before Spindle gives up.
-const LIMIT: Duration = Duration::from_secs(600);
+/// Give the guided image tool the same per-job wait as the general ComfyUI tool.
+const COMFY_JOB_LIMIT: Duration = Duration::from_secs(60 * crate::comfy_api::DEFAULT_MINUTES);
 pub(crate) const LOCAL_COMFYUI: &str = "http://127.0.0.1:8188";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -208,12 +208,16 @@ impl Settings {
             }));
             lines.extend(self.profiles.iter().map(|p| {
                 format!(
-                    "Workflow {} ({}) · options: {}",
+                    "Workflow {} ({}){} · options: {}",
                     p.name,
                     p.task().key(),
+                    if p.name.eq_ignore_ascii_case(&self.default_profile) { " · selected" } else { "" },
                     json!(p.parameters)
                 )
             }));
+            if !self.profiles.is_empty() {
+                lines.push("For a saved workflow, leave model unset to use its saved weights and encoders.".into());
+            }
             for task in Task::ALL {
                 let tagged: Vec<_> = self.profiles.iter().filter(|p| p.task() == task).map(|p| p.name.as_str()).collect();
                 let how = if !tagged.is_empty() {
@@ -286,7 +290,8 @@ fn apply_slots(graph: &mut Value, slots: &BTreeMap<String, Slot>) -> Result<()> 
             .get_mut(&slot.node)
             .and_then(|n| n.get_mut("inputs"))
             .and_then(|i| i.get_mut(&slot.input))
-            .with_context(|| format!("The workflow no longer has node {} input {} for the {name}. Import it again.", slot.node, slot.input))?;
+            .filter(|input| !input.is_array() && !input.is_object())
+            .with_context(|| format!("Node {} input {} can no longer take the {name}. Reload the saved workflow and check Edit fields in Image settings.", slot.node, slot.input))?;
         *input = json!(format!("{{{{{name}}}}}"));
     }
     Ok(())
@@ -310,42 +315,81 @@ pub fn widget_inputs(graph: &Value) -> Vec<(String, String, String, Value)> {
     found
 }
 
-/// Good first guesses for where each value goes: the text that feeds a sampler's positive and
-/// negative inputs, the empty latent's size, the sampler's seed and the first Load Image.
+fn prompt_source(graph: &Value, link: &Value) -> Option<Slot> {
+    let mut pending = vec![link];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(link) = pending.pop() {
+        let Some(id) = link.as_array().and_then(|a| a.first()).and_then(|id| {
+            id.as_str().map(str::to_owned).or_else(|| id.as_u64().map(|n| n.to_string()))
+        }) else { continue };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let node = &graph[&id];
+        let inputs = &node["inputs"];
+        let fields: &[&str] = match node["class_type"].as_str() {
+            Some("ComfySwitchNode") => match inputs["switch"].as_bool() {
+                Some(true) => &["on_true"],
+                Some(false) => &["on_false"],
+                None => continue,
+            },
+            Some("PrimitiveString" | "PrimitiveStringMultiline") => &["value"],
+            _ => &["text", "prompt", "text_g", "string", "conditioning", "positive", "source"],
+        };
+        for &field in fields {
+            if inputs[field].is_string() {
+                return Some(Slot { node: id, input: field.to_owned() });
+            }
+        }
+        pending.extend(fields.iter().rev().filter_map(|&field| inputs.get(field)));
+    }
+    None
+}
+
+fn conditioning_slot(graph: &Value, input: &str) -> Option<Slot> {
+    // Different samplers may share one source. Ambiguous graphs are mapped in Edit fields.
+    let mut slots = graph.as_object()?.values()
+        .filter_map(|node| node["inputs"].get(input).filter(|value| value.is_array()))
+        .map(|link| prompt_source(graph, link));
+    let first = slots.next()??;
+    slots.all(|slot| slot.as_ref() == Some(&first)).then_some(first)
+}
+
+pub fn correct_prompt_slot(graph: &Value, slots: &mut BTreeMap<String, Slot>) -> bool {
+    let Some(saved) = slots.get("prompt") else { return false };
+    if conditioning_slot(graph, "negative").as_ref() != Some(saved) {
+        return false;
+    }
+    let Some(positive) = conditioning_slot(graph, "positive").filter(|positive| positive != saved) else {
+        return false;
+    };
+    if slots.values().any(|slot| slot == &positive) {
+        return false;
+    }
+    slots.insert("prompt".to_owned(), positive);
+    true
+}
+
+/// Good first guesses for where each value goes in the saved workflow.
 pub fn suggest_slots(graph: &Value, task: Task) -> BTreeMap<String, Slot> {
     let mut slots = BTreeMap::new();
-    let nodes = graph.as_object().cloned().unwrap_or_default();
-    let text_of = |id: &str| -> Option<Slot> {
-        let node = nodes.get(id)?;
-        ["text", "prompt", "text_g", "string"].iter()
-            .find(|k| node["inputs"][**k].is_string())
-            .map(|k| Slot { node: id.to_owned(), input: (*k).to_owned() })
-    };
-    // Follow a link back through conditioning nodes (up to a few steps) to the text.
-    let trace = |link: &Value| -> Option<Slot> {
-        let mut at = link.as_array()?.first()?.as_str().map(str::to_owned)
-            .or_else(|| link.as_array()?.first()?.as_u64().map(|n| n.to_string()))?;
-        for _ in 0..6 {
-            if let Some(slot) = text_of(&at) {
-                return Some(slot);
-            }
-            let node = nodes.get(&at)?;
-            let next = node["inputs"].as_object()?.values().find_map(|v| {
-                let a = v.as_array()?;
-                a.first()?.as_str().map(str::to_owned).or_else(|| a.first()?.as_u64().map(|n| n.to_string()))
-            })?;
-            at = next;
+    let Some(nodes) = graph.as_object() else { return slots };
+    if task.prompt() && let Some(slot) = conditioning_slot(graph, "positive").or_else(|| {
+        if nodes.values().any(|node| node["inputs"]["positive"].is_array()) {
+            return None;
         }
-        None
-    };
+        let mut encoders = nodes.iter().filter(|(_, node)| {
+            node["class_type"].as_str().is_some_and(|class| class.contains("TextEncode"))
+                && node["inputs"]["text"].is_string()
+        });
+        let (node, _) = encoders.next()?;
+        encoders.next().is_none().then(|| Slot { node: node.clone(), input: "text".into() })
+    }) {
+        slots.insert("prompt".to_owned(), slot);
+    }
     let wanted: Vec<&str> = slot_names(task).iter().map(|(n, _)| *n).collect();
-    for (id, node) in &nodes {
+    for (id, node) in nodes {
         let inputs = &node["inputs"];
-        if wanted.contains(&"prompt") && !slots.contains_key("prompt")
-            && let Some(slot) = inputs.get("positive").and_then(trace)
-        {
-            slots.insert("prompt".to_owned(), slot);
-        }
         if wanted.contains(&"seed") && !slots.contains_key("seed") {
             for key in ["seed", "noise_seed"] {
                 if inputs[key].is_number() {
@@ -368,15 +412,6 @@ pub fn suggest_slots(graph: &Value, task: Task) -> BTreeMap<String, Slot> {
             slots.insert("mask".to_owned(), Slot { node: id.clone(), input: "image".into() });
         }
     }
-    if wanted.contains(&"prompt") && !slots.contains_key("prompt") {
-        let mut ids: Vec<&String> = nodes.keys().collect();
-        ids.sort_by_key(|id| id.parse::<u64>().unwrap_or(u64::MAX));
-        if let Some(slot) = ids.into_iter().find_map(|id| {
-            nodes[id]["class_type"].as_str().is_some_and(|c| c.contains("TextEncode")).then(|| text_of(id)).flatten()
-        }) {
-            slots.insert("prompt".to_owned(), slot);
-        }
-    }
     slots
 }
 
@@ -385,7 +420,7 @@ pub async fn server_workflows(url: &str) -> Result<Vec<String>> {
     let http = client()?;
     let base = prompt_endpoint(&http, &address(url)?).await?;
     let list: Value = http
-        .get(format!("{base}/api/userdata"))
+        .get(userdata_endpoint(&base))
         .query(&[("dir", "workflows"), ("recurse", "true"), ("split", "false")])
         .send()
         .await?
@@ -402,25 +437,38 @@ pub async fn server_workflows(url: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn userdata_endpoint(base: &str) -> String {
+    let base = base.strip_suffix("/api").unwrap_or(base);
+    format!("{base}/api/userdata")
+}
+
 /// Fetch a workflow saved in ComfyUI, in API form.
 pub async fn import_server_workflow(url: &str, path: &str) -> Result<Value> {
     let http = client()?;
     let base = prompt_endpoint(&http, &address(url)?).await?;
+    let workflow = fetch_server_workflow(&http, &base, path).await?;
+    api_workflow(&http, &base, workflow).await
+}
+
+async fn fetch_server_workflow(http: &reqwest::Client, base: &str, path: &str) -> Result<Value> {
     let encoded: String = format!("workflows/{path}").bytes().map(|b| match b {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
         _ => format!("%{b:02X}"),
     }).collect();
-    let workflow: Value = http
-        .get(format!("{base}/api/userdata/{encoded}"))
+    let mut response = http
+        .get(format!("{}/{encoded}", userdata_endpoint(base)))
+        .timeout(CATALOG_TIMEOUT)
         .send()
         .await?
         .error_for_status()
-        .with_context(|| format!("ComfyUI couldn't send {path}"))?
-        .json()
-        .await
-        .context("The saved workflow isn't JSON")?;
+        .with_context(|| format!("ComfyUI couldn't send {path}"))?;
+    serde_json::from_slice(&read_response(&mut response, 32 * 1024 * 1024).await?)
+        .context("The saved workflow isn't JSON")
+}
+
+async fn api_workflow(http: &reqwest::Client, base: &str, workflow: Value) -> Result<Value> {
     if crate::comfy_api::is_ui(&workflow) {
-        let info = crate::comfy_api::object_info(&http, &base).await?;
+        let info = crate::comfy_api::object_info(http, base).await?;
         crate::comfy_api::ui_to_api(&workflow, &info)
     } else {
         Ok(workflow)
@@ -1302,7 +1350,9 @@ fn workflow<'a>(
     task: Task,
 ) -> Result<Option<(&'a str, Option<&'a Workflow>)>> {
     let wanted = r.workflow.as_deref().unwrap_or("");
-    if wanted.eq_ignore_ascii_case("builtin") {
+    if wanted.eq_ignore_ascii_case("builtin")
+        || wanted.is_empty() && settings.default_profile.eq_ignore_ascii_case("builtin")
+    {
         ensure!(
             r.parameters.is_empty(),
             "Choose a registered workflow to set custom node options"
@@ -1528,39 +1578,38 @@ pub async fn run(
     let http = client()?;
     let selected = workflow(settings, r, task)?;
     let (url, graph, checkpoint) = if let Some((workflow_path, profile)) = selected {
-        let text = std::fs::read_to_string(workflow_path)
-            .with_context(|| format!("Couldn't read the workflow {workflow_path}"))?;
-        let mut workflow: Value = serde_json::from_str(&text)
-            .context("The workflow isn't valid JSON. Save it from ComfyUI again.")?;
-        // A workflow set up from ComfyUI's list runs from ComfyUI's current copy, converted now,
-        // so changes there (and fixes in Spindle's conversion) apply. The saved copy is the
-        // fallback when ComfyUI can't send it.
-        if let Some(source) = profile.and_then(|p| server_source(p, workflow_path))
-            && let Ok(fresh) = import_server_workflow(&settings.url, &source).await
-        {
-            if fresh != workflow && let Ok(bytes) = serde_json::to_vec_pretty(&fresh) {
-                let _ = std::fs::write(workflow_path, bytes);
+        let base = prompt_endpoint(&http, &address).await?;
+        // Use the current server workflow. A cached import is only needed if an older
+        // profile points to a file the server no longer lists.
+        let cached = || -> Result<Value> {
+            let text = std::fs::read_to_string(workflow_path)
+                .with_context(|| format!("Couldn't read the workflow {workflow_path}"))?;
+            serde_json::from_str(&text).context("The workflow isn't valid JSON. Save it from ComfyUI again.")
+        };
+        let workflow = if let Some(source) = profile.and_then(|p| server_source(p, workflow_path)) {
+            match fetch_server_workflow(&http, &base, &source).await {
+                Ok(workflow) => workflow,
+                Err(_) if profile.is_some_and(|profile| profile.source.is_none()) => cached()?,
+                Err(error) => return Err(error).with_context(|| format!("Couldn't refresh the saved ComfyUI workflow {source}")),
             }
-            workflow = fresh;
-        }
+        } else {
+            cached()?
+        };
         let editor = crate::comfy_api::is_ui(&workflow);
-        if editor {
-            // A workflow saved from ComfyUI's editor: convert it with the server's node list.
-            let info = crate::comfy_api::object_info(&http, &prompt_endpoint(&http, &address).await?).await?;
-            workflow = crate::comfy_api::ui_to_api(&workflow, &info)?;
-            if let Some(profile) = profile {
-                apply_slots(&mut workflow, &profile.slots)?;
-            }
-            auto_slots(&mut workflow, task);
-            ensure!(
-                !task.prompt() || workflow.to_string().contains("{{prompt}}"),
-                "Type {{{{prompt}}}} into the prompt text of {workflow_path} in ComfyUI and save it, so Spindle knows where the description goes"
-            );
+        let mut workflow = api_workflow(&http, &base, workflow).await?;
+        if let Some(profile) = profile {
+            let mut slots = profile.slots.clone();
+            correct_prompt_slot(&workflow, &mut slots);
+            apply_slots(&mut workflow, &slots)?;
         }
-        if !editor && let Some(profile) = profile {
-            apply_slots(&mut workflow, &profile.slots)?;
+        if editor {
+            auto_slots(&mut workflow, task);
         }
         let text = workflow.to_string();
+        ensure!(
+            !task.prompt() || !(editor || profile.is_some()) || text.contains("{{prompt}}"),
+            "Choose the Prompt input in Edit fields for this workflow, or add {{{{prompt}}}} to the workflow in ComfyUI"
+        );
         ensure!(
             workflow
                 .as_object()
@@ -1581,7 +1630,6 @@ pub async fn run(
                 "The workflow needs {{{{image}}}} in an input, usually Load Image's image field"
             );
         }
-        let _ = editor;
         let mut request = r.clone();
         if let Some(profile) = profile {
             let mut options = profile.parameters.clone();
@@ -1598,20 +1646,21 @@ pub async fn run(
             }
             request.parameters = options;
         }
-        // The model asked for, or the default model for making and editing images.
+        // A saved workflow supplies its own model and encoder pairing. A request can
+        // override it explicitly, and workflows with a model slot use the default.
         let wanted = r.model.clone().or_else(|| {
-            (matches!(task, Task::New | Task::Edit) && !settings.checkpoint.is_empty()).then(|| settings.checkpoint.clone())
+            (text.contains("{{model}}") && !settings.checkpoint.is_empty()).then(|| settings.checkpoint.clone())
         });
         let mut used_model = None;
         let url = if text.contains("{{model}}") {
             let name = wanted.as_deref().unwrap_or("");
-            let (url, models) = catalog_endpoint(&http, &address).await?;
+            let models = catalog_at(&http, &base).await?;
             request.model = Some(models.model(name)?);
             used_model = request.model.clone();
-            url
+            base
         } else if let Some(wanted) = &wanted {
             // Point the workflow's own model loader at the chosen model.
-            let (url, models) = catalog_endpoint(&http, &address).await?;
+            let models = catalog_at(&http, &base).await?;
             let name = models.model(wanted)?;
             if !swap_model(&mut workflow, &name, &models) {
                 let label = profile.map_or(workflow_path, |p| p.name.as_str());
@@ -1630,9 +1679,9 @@ pub async fn run(
                 );
             }
             used_model = Some(name);
-            url
+            base
         } else {
-            prompt_endpoint(&http, &address).await?
+            base
         };
         let uploaded = upload(&http, &url, r.seed, source).await?;
         let workflow = fill_task(&workflow, r, uploaded.as_deref());
@@ -1685,7 +1734,7 @@ pub async fn run(
         if round > 0 {
             reseed(&mut graph, r.seed.wrapping_add(u64::from(round)));
         }
-        images.extend(submit(&http, &url, &graph, r, match_dimensions, started, &cancel).await?);
+        images.extend(submit(&http, &url, &graph, r, match_dimensions, &cancel).await?);
     }
     images.truncate(MAX_IMAGES);
     Ok(Image {
@@ -1702,17 +1751,18 @@ async fn submit(
     graph: &Value,
     r: &Request,
     match_dimensions: bool,
-    started: Instant,
     cancel: &AtomicBool,
 ) -> Result<Vec<Vec<u8>>> {
-    let queued: Value = http
+    let client_id = format!("spindle-{}", crate::sync::core::hex(&crate::vault::random::<8>()?));
+    let mut response = http
         .post(format!("{url}/prompt"))
-        .json(&json!({"prompt": graph, "client_id": format!("spindle-{}", r.seed)}))
+        .json(&json!({"prompt": graph, "client_id": client_id}))
         .send()
         .await
-        .with_context(|| format!("Couldn't reach ComfyUI at {url}"))?
-        .json()
-        .await?;
+        .with_context(|| format!("Couldn't submit to ComfyUI at {url}. Check its queue before retrying."))?;
+    let status = response.status();
+    let queued: Value = serde_json::from_slice(&read_response(&mut response, 4 * 1024 * 1024).await?)
+        .with_context(|| format!("ComfyUI returned an invalid submission response (HTTP {status})"))?;
     if let Some(err) = queued.get("error") {
         let details = queued["node_errors"]
             .as_object()
@@ -1748,11 +1798,13 @@ async fn submit(
             }
         );
     }
+    ensure!(status.is_success(), "ComfyUI couldn't queue the workflow (HTTP {status})");
     let id = queued["prompt_id"]
         .as_str()
         .context("ComfyUI didn't return a prompt id")?
         .to_owned();
     let mut silent_since: Option<Instant> = None;
+    let started = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = http
@@ -1768,21 +1820,21 @@ async fn submit(
             bail!("Stopped");
         }
         ensure!(
-            started.elapsed() < LIMIT,
-            "ComfyUI took longer than {} minutes",
-            LIMIT.as_secs() / 60
+            started.elapsed() < COMFY_JOB_LIMIT,
+            "ComfyUI took longer than {} minutes. Check whether job {id} is still running before retrying.",
+            COMFY_JOB_LIMIT.as_secs() / 60
         );
         tokio::time::sleep(Duration::from_millis(800)).await;
-        let history: Value = match http.get(format!("{url}/history/{id}")).send().await {
-            Ok(r) => {
+        let history: Value = match crate::comfy_api::get_json(http, &format!("{url}/history/{id}"), 64 << 20).await {
+            Ok(history) => {
                 silent_since = None;
-                r.json().await.unwrap_or(Value::Null)
+                history
             }
-            Err(_) => {
+            Err(error) => {
                 let since = *silent_since.get_or_insert_with(Instant::now);
                 ensure!(
                     since.elapsed() < Duration::from_secs(120),
-                    "ComfyUI stopped responding while making the image, so it has probably crashed. Check its console, restart it, and try again."
+                    "Couldn't read the status of ComfyUI job {id}: {error:#}"
                 );
                 continue;
             }
@@ -1796,11 +1848,13 @@ async fn submit(
                 .into_iter()
                 .flatten()
                 .filter(|m| m[0] == "execution_error")
-                .filter_map(|m| m[1]["exception_message"].as_str())
+                .map(|m| format!("node {} {}: {}",
+                    m[1]["node_id"].as_str().unwrap_or("?"),
+                    m[1]["node_type"].as_str().unwrap_or(""),
+                    m[1]["exception_message"].as_str().unwrap_or("the workflow failed").trim(),
+                ))
                 .next()
-                .unwrap_or("the workflow failed")
-                .trim()
-                .to_owned();
+                .unwrap_or_else(|| "the workflow failed".to_owned());
             bail!("ComfyUI: {message}");
         }
         if entry["status"]["completed"] != true {
@@ -1870,7 +1924,7 @@ async fn stable_diffusion(
     cancel: Arc<AtomicBool>,
 ) -> Result<Image> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let http = crate::local_servers::client(LIMIT)?;
+    let http = crate::local_servers::client(Duration::from_secs(600))?;
     let url = crate::local_servers::address(url)?;
     ensure!(
         !r.transparent && r.workflow.is_none() && r.parameters.is_empty(),
@@ -2171,6 +2225,74 @@ mod tests {
     }
 
     #[test]
+    fn finds_flux_prompt_through_preview_and_switch() {
+        let mut graph = json!({
+            "1": {"class_type": "KSampler", "inputs": {"positive": ["2", 0], "negative": ["3", 0]}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": ["4", 0]}},
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry"}},
+            "4": {"class_type": "PreviewAny", "inputs": {"source": ["5", 0]}},
+            "5": {"class_type": "ComfySwitchNode", "inputs": {"switch": false, "on_false": ["6", 0], "on_true": ["7", 0]}},
+            "6": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "original text"}},
+            "7": {"class_type": "TextGenerate", "inputs": {"prompt": ["6", 0], "system_prompt": ["8", 0]}},
+            "8": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "instructions"}},
+        });
+        let prompt_slot = Slot { node: "6".into(), input: "value".into() };
+        assert_eq!(suggest_slots(&graph, Task::New)["prompt"], prompt_slot);
+        graph["5"]["inputs"]["switch"] = json!(true);
+        let negative_slot = Slot { node: "3".into(), input: "text".into() };
+        let mut old = BTreeMap::from([("prompt".to_owned(), negative_slot)]);
+        assert!(correct_prompt_slot(&graph, &mut old));
+        assert_eq!(old["prompt"], prompt_slot);
+        apply_slots(&mut graph, &old).unwrap();
+        let filled = fill(&graph, &Request::new("red mug"), None);
+        assert_eq!(filled["6"]["inputs"]["value"], "red mug");
+        assert_eq!(filled["3"]["inputs"]["text"], "blurry");
+        assert_eq!(filled["8"]["inputs"]["value"], "instructions");
+        graph["7"]["inputs"]["prompt"] = json!(["5", 0]);
+        assert!(!suggest_slots(&graph, Task::New).contains_key("prompt"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SPINDLE_TEST_COMFY_WORKFLOW and a running local ComfyUI server with its weights"]
+    async fn saved_flux_workflow_generates_images() -> Result<()> {
+        let source = std::env::var("SPINDLE_TEST_COMFY_WORKFLOW")?;
+        let base = format!("{LOCAL_COMFYUI}/api");
+        assert!(server_workflows(&base).await?.contains(&source));
+        let graph = import_server_workflow(&base, &source).await?;
+        let mut slots = suggest_slots(&graph, Task::New);
+        let positive = slots.get("prompt").context("Missing positive prompt")?.clone();
+        let negative = conditioning_slot(&graph, "negative").context("Missing negative prompt")?;
+        assert_ne!(positive, negative);
+        slots.insert("prompt".to_owned(), negative);
+        let temp = tempfile::tempdir()?;
+        let settings = Settings {
+            url: base,
+            checkpoint: "this-default-belongs-to-another-workflow.safetensors".into(),
+            default_profile: "FLUX".into(),
+            profiles: vec![Workflow {
+                name: "FLUX".into(),
+                path: temp.path().join("missing-cache.json").to_string_lossy().into_owned(),
+                slots,
+                source: Some(source),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = Request {
+            width: 256,
+            height: 256,
+            ..Request::new("A small red enamel mug on a white table, product photograph")
+        };
+        let result = run(&settings, &request, None, None, Arc::new(AtomicBool::new(false))).await?;
+        assert_eq!(result.checkpoint, "FLUX");
+        assert_eq!(result.images.len(), 1);
+        let decoded = image::load_from_memory_with_format(&result.images[0], image::ImageFormat::Png)?;
+        assert_eq!((decoded.width(), decoded.height()), (256, 256));
+        println!("FLUX image decoded at 256 × 256 in {} s", result.seconds);
+        Ok(())
+    }
+
+    #[test]
     fn a_workflow_takes_the_chosen_model_in_its_loader() {
         let models = Catalog {
             checkpoints: vec!["sdxl_base.safetensors".into(), "juggernaut.safetensors".into()],
@@ -2193,6 +2315,8 @@ mod tests {
         settings.default_profile = "flux".into();
         assert!(chosen_default(&settings, Task::New));
         assert!(!chosen_default(&settings, Task::Upscale));
+        settings.default_profile = "builtin".into();
+        assert!(workflow(&settings, &Request::new("a mug"), Task::New).unwrap().is_none());
     }
 
     #[test]

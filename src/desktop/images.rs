@@ -250,7 +250,7 @@ impl ImagesForm {
     }
 
     fn model_picker(&mut self, ui: &mut egui::Ui) {
-        ui.label("Default model");
+        ui.label("Default model for built-in workflows");
         let label = if self.checkpoint.is_empty() {
             "Automatic"
         } else {
@@ -442,6 +442,7 @@ impl ImagesForm {
         let editing_id = egui::Id::new(("workflow-fields-open", index));
         let mut reload = None;
         let mut editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
+        let was_editing = editing;
         egui::Frame::new().fill(raised()).corner_radius(8).inner_margin(12).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -477,7 +478,7 @@ impl ImagesForm {
                         ui.end_row();
                     }
                 });
-                ui.weak("The model you choose in Spindle replaces the workflow's model loader, and Images per prompt sets its batch size.");
+                ui.weak("Uses the workflow's saved model unless a request selects another. Images per prompt sets its batch size.");
             } else if api {
                 let text = graph.to_string();
                 let used: Vec<&str> = ["prompt", "negative", "image", "mask", "seed", "width", "height", "count", "model"]
@@ -513,6 +514,9 @@ impl ImagesForm {
             });
             if editing && api {
                 ui.add_space(6.);
+                if !was_editing {
+                    crate::comfy::correct_prompt_slot(graph, &mut form.value.slots);
+                }
                 let task = form.value.task();
                 slot_editor(ui, ("selected", index), graph, task, &mut form.value.slots);
                 ui.weak("Save image settings to keep changes.");
@@ -598,7 +602,7 @@ impl ImagesForm {
                     import.slots = crate::comfy::suggest_slots(&import.graph, import.task);
                 }
             });
-            ui.weak("Point each value at the node field it goes in. Spindle's guesses are filled in; anything set to Not used keeps the workflow's own value. The model you choose in Spindle replaces the workflow's model loader.");
+            ui.weak("Check where Spindle sends the prompt and other values. Unassigned fields keep their saved values.");
             slot_editor(ui, "import", &import.graph, import.task, &mut import.slots);
             ui.horizontal(|ui| {
                 if ui.button("Use this workflow").clicked() {
