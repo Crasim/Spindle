@@ -323,10 +323,10 @@ mod tests {
 
     #[test]
     fn a_request_names_one_server_and_keeps_secrets_out() {
-        let s = spec(serde_json::json!({"url": "http://Mundell-PC-1:8188/system_stats"}));
+        let s = spec(serde_json::json!({"url": "http://Image-Server:8188/system_stats"}));
         assert_eq!(s.method().unwrap(), Method::GET);
-        assert_eq!(s.origin().unwrap(), "http://mundell-pc-1:8188");
-        assert_eq!(target(&s).unwrap(), PathBuf::from("network/http/mundell-pc-1/8188"));
+        assert_eq!(s.origin().unwrap(), "http://image-server:8188");
+        assert_eq!(target(&s).unwrap(), PathBuf::from("network/http/image-server/8188"));
         let https = spec(serde_json::json!({"url": "https://api.example.com/v1/x"}));
         assert_eq!(https.origin().unwrap(), "https://api.example.com:443");
         assert!(spec(serde_json::json!({"url": "http://u:p@host/"})).validate().is_err());
