@@ -41,7 +41,9 @@ pub(super) fn request(state: &State, task: &Task, window: u64) -> Option<Vec<Mes
     } else {
         &task.text
     };
-    let mut user = format!("Current request\n{original}");
+    let mut user = if task.queued_follow_up {
+        format!("The wait for the prior task is over. User originally placed this item in the queue:\n{}\n\nWhat deliverable should the answering model produce right now?", serde_json::Value::String(original.to_owned()))
+    } else { format!("Current request\n{original}") };
     if !task.images.is_empty() {
         let _ = write!(
             user,
@@ -55,7 +57,7 @@ pub(super) fn request(state: &State, task: &Task, window: u64) -> Option<Vec<Mes
     let mut system = INSTRUCTIONS.to_owned();
     if task.queued_follow_up {
         system.push_str(super::follow_up::DISPATCH);
-        system.push_str(" Write the brief for producing that deliverable on this turn.");
+        system.push_str(" Rewrite this item as a short present-tense action instruction, starting with an imperative verb. Discard only instructions about waiting for the prior task. Preserve other times, approvals, subject, audience, format and scope. Use prior tasks as reference. Never copy their formatting into an independent new task.");
     }
     system.push_str("\nIn addition to brief, you may return a workers array of two or three distinct, self-contained assignments. Use parallel helpers when the user requests multiple independent deliverables, including work added during a turn. Put all needed facts in each assignment and ask for a concrete finding the lead can check. Keep the original tasks when the user adds another. Replace or drop work they correct or cancel. Preserve the exact text of any unaffected earlier assignment. For a clarification, a single task, dependent steps, or changes to the same file, return an empty array. Helpers only see their assignment and cannot access tools, files or other chats. The lead performs and verifies all actions.");
     if !state.preferences.over_18 {
