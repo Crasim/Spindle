@@ -1757,7 +1757,9 @@ fn paint_graph(models: &Catalog, r: &Request, checkpoint: &str, image: &str, reg
         ensure!(flux_klein(checkpoint),
             "Choose a compatible paint model or register an {} workflow for {checkpoint}", r.task.key());
         let mut graph = flux_graph(checkpoint, models, r, None)?;
-        graph["4"]["inputs"]["text"] = json!(flux_paint_prompt(r));
+        if r.task == Task::Inpaint {
+            graph["4"]["inputs"]["text"] = json!(flux_inpaint_prompt(&r.prompt));
+        }
         (graph, "20", "21", "7", json!(["3", 0]))
     } else {
         (json!({
@@ -1791,29 +1793,15 @@ fn paint_graph(models: &Catalog, r: &Request, checkpoint: &str, image: &str, reg
     } else {
         (canvas.clone(), full_mask, 0, 0)
     };
-    let retain_pixels = diffusion && r.task == Task::Inpaint;
-    if diffusion && (retain_pixels || models.reference) {
-        let reference_pixels = if retain_pixels { pixels.clone() } else {
-            // The reference provides scene context. The padded target still renders at full size.
-            let scale = 384.0 / f64::from(r.width.max(r.height));
-            if scale < 1.0 {
-                graph["32"] = json!({"class_type": "ImageScaleBy", "inputs": {
-                    "image": original, "upscale_method": "lanczos", "scale_by": scale
-                }});
-                json!(["32", 0])
-            } else {
-                original.clone()
-            }
-        };
-        graph["23"] = json!({"class_type": "VAEEncode", "inputs": {"pixels": reference_pixels, "vae": vae}});
+    if diffusion && r.task == Task::Inpaint {
+        graph["23"] = json!({"class_type": "VAEEncode", "inputs": {"pixels": pixels, "vae": vae}});
         if models.reference {
             reference_conditioning(&mut graph, "23");
         }
-    }
-    if retain_pixels {
         // Start with the intact subject and add noise only where the user painted.
         graph[encode] = json!({"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["23", 0], "mask": mask}});
     } else {
+        // The adjacent pixels guide outpainting. A separate subject reference can copy it into the new strip.
         graph[encode] = json!({"class_type": "VAEEncodeForInpaint", "inputs": {
             "pixels": pixels, "vae": vae, "mask": mask, "grow_mask_by": 8
         }});
@@ -1838,11 +1826,8 @@ fn feather_mask(graph: &mut Value, mask: Value) -> Value {
     json!(["31", 0])
 }
 
-fn flux_paint_prompt(r: &Request) -> String {
-    let prompt = r.prompt.trim_end_matches('.');
-    if r.task == Task::Outpaint {
-        return format!("Extend the reference image into the new canvas as one continuous scene. {prompt}. Match the existing background, perspective, scale, lighting, and style. Integrate new elements naturally into the scene without duplicating the original subject.");
-    }
+fn flux_inpaint_prompt(prompt: &str) -> String {
+    let prompt = prompt.trim_end_matches('.');
     // A one-word object name is an addition in a local edit, not a new-image caption.
     if !prompt.is_empty() && prompt.chars().all(|c| c.is_alphabetic() || c == '-')
         && !["blur", "brighten", "darken", "delete", "erase", "fix", "recolor", "remove", "sharpen", "smooth"]
@@ -3043,8 +3028,8 @@ mod tests {
         assert_eq!(model, flux);
         let graph = paint_graph(&models, &r, &model, "turkey.png", None)?;
         assert_eq!(graph["11"]["inputs"]["left"], 48);
-        assert_eq!(graph["23"]["inputs"]["pixels"], json!(["32", 0]));
-        assert_eq!(graph["32"]["inputs"]["image"], json!(["20", 0]));
+        assert!(graph.get("13").is_none(), "Outpainting takes its context from the existing edge");
+        assert_eq!(graph["4"]["inputs"]["text"], r.prompt);
         assert_eq!(graph["21"]["inputs"]["pixels"], json!(["11", 0]));
         assert_eq!(graph["22"]["inputs"]["destination"], json!(["11", 0]));
         assert!(PaintRegion::beside_extension((768, 768), r.pad).is_none());
