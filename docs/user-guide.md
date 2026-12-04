@@ -11,7 +11,8 @@
 - Adjust the per-request tool budget in **Settings → Preferences → Tool step limits**. Conversations default to 30 steps and Bobbins to 12.
 - **Ask two models** lets you choose each worker's role and model. Workers run sequentially and the coordinator synthesizes their findings. From any chat, use `/swarm Check boundary conditions --worker reviewer=qwen3.5:9b` for one worker or append a second `--worker role=model`. Use `/steer --worker reviewer <correction>` for one role.
 - **Attach file** previews a workspace file for approval. The harness sends the approved snapshot with the next submitted task. The native picker supports UTF-8 text files up to 6,000 bytes. You can ask for analysis or a proposed patch.
-- In **Skills**, create a named draft from a brief, inspect its Markdown, try an example, and install it. Invoke it as `/<name> <task>`. The first-pass package format is one UTF-8 `SKILL.md` with simple front matter containing `name` and `description`, followed by its instructions. Installing from the workspace copies that definition into the local registry. Reinstall to update.
+- **Skill library** includes guides for image generation and editing, ComfyUI workflows, workspace files, HTML previews, web research, notes, project recall, Browser Link, and Android builds. Spindle includes one relevant built-in guide automatically for matching requests. You can also invoke any guide with `/<name> <task>`.
+- To add your own, create and test a draft in **Skill library**, or review and install a local UTF-8 `SKILL.md` with `name`, `description`, and instructions. Spindle copies the definition into the local registry. Reinstall to update it.
 
 ## Notes
 

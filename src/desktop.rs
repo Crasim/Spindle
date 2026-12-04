@@ -5315,8 +5315,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/image outpaint ", "Extend the canvas on any side"),
     ("/image server ", "Set the local ComfyUI address"),
     ("/council", "Independent review of the last answer"),
-    ("/android-apk ", "Choose an Android APK build workflow"),
-    ("/browser-use ", "Use Spindle’s browser or Browser Link"),
     ("/swarm ", "Ask worker models, then combine their findings"),
     ("/steer ", "Correct the answer in progress"),
     ("/queue", "Show or manage queued messages"),
@@ -5464,15 +5462,15 @@ fn command_matches(
         })
         .map(|(c, d)| ((*c).to_owned(), (*d).to_owned()))
         .collect();
-    out.extend(
-        skills
-            .keys()
-            .filter(|name| {
-                !crate::state::BUILTIN_SKILLS.iter().any(|(key, _)| *key == name.as_str())
-                    && name.to_lowercase().starts_with(&word)
-            })
-            .map(|name| (format!("/{name} "), "Installed skill".to_owned())),
-    );
+    let bundled = crate::state::BUILTIN_SKILLS.into_iter()
+        .filter(|(name, _)| !skills.contains_key(*name));
+    let installed = skills.iter().map(|(name, definition)| (name.as_str(), definition.as_str()));
+    out.extend(bundled.chain(installed).filter(|(name, _)| name.starts_with(&word))
+        .map(|(name, definition)| {
+            let description = crate::state::skill_description(definition);
+            let label = if description.is_empty() { "Installed skill" } else { description };
+            (format!("/{name} "), label.chars().take(140).collect())
+        }));
     out
 }
 
@@ -5485,6 +5483,8 @@ mod command_tests {
         let all = super::command_matches("/", &skills);
         assert!(all.iter().any(|(c, _)| c == "/new"));
         assert!(all.iter().any(|(c, _)| c == "/release-notes "));
+        assert!(super::command_matches("/image-g", &skills).iter()
+            .any(|(c, description)| c == "/image-generation " && description.contains("aspect ratio")));
         assert_eq!(all[0].0, "/new");
         assert!(all.iter().any(|(c, _)| c == "/model") && super::shortcut("/model") == "Ctrl+K");
         let co = super::command_matches("/co", &skills);

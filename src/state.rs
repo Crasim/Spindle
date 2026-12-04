@@ -1036,11 +1036,31 @@ pub const APK_SKILL_NAME: &str = "android-apk";
 pub const APK_SKILL: &str = include_str!("../skills/android-apk/SKILL.md");
 pub const BROWSER_SKILL_NAME: &str = "browser-use";
 pub const BROWSER_SKILL: &str = include_str!("../skills/browser-use/SKILL.md");
-pub const BUILTIN_SKILLS: [(&str, &str); 3] = [
+pub const BUILTIN_SKILLS: [(&str, &str); 11] = [
     (APK_SKILL_NAME, APK_SKILL),
     (BROWSER_SKILL_NAME, BROWSER_SKILL),
     ("spindle", include_str!("../skills/spindle/SKILL.md")),
+    ("image-generation", include_str!("../skills/image-generation/SKILL.md")),
+    ("image-editing", include_str!("../skills/image-editing/SKILL.md")),
+    ("comfyui-workflows", include_str!("../skills/comfyui-workflows/SKILL.md")),
+    ("workspace-files", include_str!("../skills/workspace-files/SKILL.md")),
+    ("web-research", include_str!("../skills/web-research/SKILL.md")),
+    ("html-preview", include_str!("../skills/html-preview/SKILL.md")),
+    ("notes-workflow", include_str!("../skills/notes-workflow/SKILL.md")),
+    ("project-recall", include_str!("../skills/project-recall/SKILL.md")),
 ];
+
+pub(crate) fn builtin_skill(name: &str) -> Option<&'static str> {
+    BUILTIN_SKILLS.iter().find(|(key, _)| *key == name).map(|(_, text)| *text)
+}
+
+pub(crate) fn skill_description(definition: &str) -> &str {
+    definition.lines()
+        .skip(1)
+        .take_while(|line| *line != "---")
+        .find_map(|line| line.strip_prefix("description:").map(str::trim))
+        .unwrap_or("")
+}
 
 impl State {
     pub(crate) fn available_provider_name(&self, label: &str) -> String {
@@ -1083,21 +1103,18 @@ impl State {
         self.skills
             .get(name)
             .map(String::as_str)
-            .or_else(|| BUILTIN_SKILLS.iter().find(|(key, _)| *key == name).map(|(_, text)| *text))
+            .or_else(|| builtin_skill(name))
     }
 
-    pub fn skill_catalog(&self, limit: usize) -> String {
-        BUILTIN_SKILLS.iter().map(|(name, _)| *name)
-            .chain(self.skills.keys().map(String::as_str).filter(|name| !BUILTIN_SKILLS.iter().any(|(key, _)| key == name)))
+    pub fn skill_catalog(&self, limit: usize, include_builtins: bool) -> String {
+        BUILTIN_SKILLS.iter().filter(|_| include_builtins).map(|(name, _)| *name)
+            .chain(self.skills.keys().map(String::as_str).filter(|name| {
+                !include_builtins || builtin_skill(name).is_none()
+            }))
             .take(limit)
             .filter_map(|name| {
                 let definition = self.skill_definition(name)?;
-                let description: String = definition
-                    .lines()
-                    .skip(1)
-                    .take_while(|line| *line != "---")
-                    .find_map(|line| line.strip_prefix("description:").map(str::trim))
-                    .unwrap_or("")
+                let description: String = skill_description(definition)
                     .chars()
                     .take(140)
                     .collect();

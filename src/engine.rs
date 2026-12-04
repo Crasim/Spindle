@@ -11,6 +11,8 @@ use std::{
 };
 use tokio::{sync::mpsc as channel, task::JoinHandle};
 
+mod skill_guidance;
+
 pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
 
 #[derive(Clone, Default)]
@@ -2328,8 +2330,11 @@ The user denied this action. Continue with other work or explain the denial. Do 
         let (name, brief) = split(arg);
         match cmd {
             "" | "list" => Ok(format!(
-                "Built-in: council, {}\nInstalled: {}\nDrafts: {}",
-                crate::state::APK_SKILL_NAME,
+            "Built-in: {}\nInstalled: {}\nDrafts: {}",
+            std::iter::once("council")
+                .chain(crate::state::BUILTIN_SKILLS.iter().map(|(name, _)| *name))
+                .collect::<Vec<_>>()
+                .join(", "),
                 self.state
                     .skills
                     .keys()
@@ -2410,9 +2415,12 @@ fn check_steering_budget(changes: &[String], next: &str) -> Result<()> {
 
 fn contains_image_request(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    ["image", "picture", "photo", "illustration", "drawing", "logo", "icon",
-        "artwork", "wallpaper", "sprite", "render"]
-        .into_iter().any(|word| text.contains(word))
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(word, "image" | "images" | "picture" | "pictures" | "photo" | "photos"
+            | "illustration" | "illustrations" | "drawing" | "drawings" | "logo" | "logos"
+            | "icon" | "icons" | "artwork" | "wallpaper" | "sprite" | "sprites" | "render"
+            | "draw" | "illustrate" | "sketch" | "inpaint" | "outpaint" | "upscale")
+    }) || text.contains("remove the background") || text.contains("remove background")
 }
 
 fn can_read_paired_tab(state: &State, chat: u64) -> bool {
@@ -2769,6 +2777,7 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             h.len().checked_sub(1).and_then(|i| t.turns.get(&i)).is_some_and(|turn| turn.read_span.is_some())) {
             browser_prompt(state, origin)
         } else { &task.text };
+        let request_intent = browser_request_text(state, origin, &task.text, task.tool_result);
         system = chat_instructions(
             state,
             task.origin.unwrap_or(state.chat_id),
@@ -2777,16 +2786,9 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             cfg!(target_os = "android"),
             task.tool_result,
         );
-        let apk_guidance = crate::state::APK_SKILL;
-        if task.skill.is_none()
-            && !task.context.contains(apk_guidance)
-            && (android_apk_request(intent)
-                || history.iter().find(|message| message.role == "user")
-                    .is_some_and(|message| android_apk_request(&message.content)))
-        {
-            system.push_str("\n\nAndroid build reference for this task:\n");
-            system.push_str(apk_guidance);
-        }
+        let first = history.iter().find(|message| message.role == "user")
+            .map_or("", |message| message.content.as_str());
+        skill_guidance::append(&mut system, state, task, request_intent, first);
     }
     if !state.preferences.over_18 {
         system.push_str("\n\nKeep language and content suitable for minors.");
@@ -3004,11 +3006,11 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     if mentions(&["import chat", "import conversation"]) || mentions(&["codex", "claude"]) && mentions(&["import", "migrate", "bring", "copy"]) {
         tools.push(r#"- Open the local chat picker: {"name":"import_conversations","args":{"source":"codex"}}. Source is codex or claude. The user chooses which chats to copy."#.into());
     }
-    if format!("{request} {first_user}").to_ascii_lowercase().contains("html") {
+    if mentions(&["html", "interactive preview"]) {
         let html = if crate::html_preview::is_html(Path::new(&page)) { page.as_str() } else { "index.html" };
         tools.push(format!(r#"- Present saved HTML: {{"name":"preview_html","args":{{"path":"{html}"}}}}. Link its path in the final answer."#));
     }
-    let wants_image = contains_image_request(request) || contains_image_request(&first_user);
+    let wants_image = [request, first_user.as_str(), original].into_iter().any(contains_image_request);
     let speech = crate::speech::available();
     if mentions(&[
             "speak", "voice", "aloud", "narrat", "audio", "speech", "say it", "tts", "podcast",
@@ -3159,8 +3161,10 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         text.push_str(browser_link_status(state, chat));
         text.push_str("\n\n");
     }
-    text.push_str("Skills:\n");
-    text.push_str(&state.skill_catalog(12));
+    if !state.skills.is_empty() {
+        text.push_str("Installed skills:\n");
+        text.push_str(&state.skill_catalog(6, false));
+    }
     if paired_tab && [request, &first_user].iter().any(|prompt|
         prompt.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case("cart"))
     ) {
@@ -5006,7 +5010,7 @@ impl Engine {
             if let crate::tools::Call::ReadSkill { name } = &p.call.call {
                 let name = name.trim().trim_start_matches('/');
                 let result = if name.is_empty() {
-                    Some(format!("Installed skills:\n{}", self.state.skill_catalog(80)))
+                    Some(format!("Available skills:\n{}", self.state.skill_catalog(80, true)))
                 } else {
                     self.state.skill_definition(name).map(|definition| {
                         format!("Installed skill {name}. Existing tool permissions apply.\n{definition}")
@@ -7344,6 +7348,69 @@ mod tests {
         assert!(next.tool_result && matches!(next.mode, Mode::Chat));
         assert!(next.text.contains(definition));
         assert!(e.state.actions.last().unwrap().ok);
+    }
+
+    #[test]
+    fn bundled_skills_are_discoverable_and_their_examples_are_valid_calls() -> Result<()> {
+        let mut engine = fixture(Path::new("."));
+        let listing = engine.command("/skills list", false)?;
+        for (name, definition) in crate::state::BUILTIN_SKILLS {
+            assert_eq!(parse_skill(definition)?, name);
+            assert!(listing.contains(name), "Missing {name} from the CLI skill list");
+            assert_eq!(engine.command(&format!("/skills show {name}"), false)?, definition);
+            let normalized = definition.replace("\r\n", "\n");
+            for snippet in normalized.split("\n```spindle-tool\n").skip(1) {
+                let (body, _) = snippet.split_once("\n```").expect("close the tool example");
+                let example = format!("```spindle-tool\n{body}\n```");
+                assert!(matches!(crate::tools::extract(&example).1, Some(Ok(_))), "{name}: {body}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_requests_get_one_relevant_builtin_skill() -> Result<()> {
+        let mut engine = fixture(Path::new("."));
+        engine.state.preferences.comfyui = "http://127.0.0.1:8188".into();
+        for (prompt, expected) in [
+            ("Generate a turkey picture in 4:3", "image-generation"),
+            ("Inpaint sunglasses on the turkey", "image-editing"),
+            ("Run the ComfyUI workflow for my video", "comfyui-workflows"),
+            ("Fix the source files in the sandbox", "workspace-files"),
+            ("Build an interactive HTML preview", "html-preview"),
+            ("Find the current price of this monitor", "web-research"),
+            ("Search my Obsidian notes for the test plan", "notes-workflow"),
+            ("What did we decide in the previous conversation?", "project-recall"),
+            ("Read the current tab using Browser Link", "browser-use"),
+        ] {
+            engine.command(prompt, false)?;
+            let task = engine.state.queue.pop_back().unwrap();
+            let (_, messages) = request(&engine.state, &task)?;
+            let system = &messages[0].content;
+            for (name, definition) in crate::state::BUILTIN_SKILLS {
+                assert_eq!(system.contains(definition), name == expected, "{prompt}: {name}");
+            }
+        }
+
+        engine.state.skills.insert("image-generation".into(), "Local override".into());
+        engine.command("Generate a turkey picture", false)?;
+        let task = engine.state.queue.pop_back().unwrap();
+        let (_, messages) = request(&engine.state, &task)?;
+        assert!(!messages[0].content.contains("Local override"));
+
+        engine.state.history.push(Message::new("user", "Look up the current price of this monitor"));
+        let mut followup = task;
+        followup.text = "Tool result fixture: generate a picture and inpaint the background".into();
+        followup.tool_result = true;
+        let (_, messages) = request(&engine.state, &followup)?;
+        assert!(messages[0].content.contains(crate::state::builtin_skill("web-research").unwrap()));
+        assert!(!messages[0].content.contains(crate::state::builtin_skill("image-editing").unwrap()));
+
+        engine.command("Hello", false)?;
+        let task = engine.state.queue.pop_back().unwrap();
+        let (_, messages) = request(&engine.state, &task)?;
+        assert!(!messages[0].content.contains("Task guide ("));
+        Ok(())
     }
 
     #[test]
