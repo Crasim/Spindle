@@ -671,6 +671,10 @@ impl ReaderPane {
         }
     }
 
+    pub(super) fn showing_plan(&self) -> bool {
+        self.open && self.tab == side_tabs::Tab::Plan && self.history.is_none() && self.edit_excerpt.is_none()
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,

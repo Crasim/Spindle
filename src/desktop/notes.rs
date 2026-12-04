@@ -3236,4 +3236,77 @@ mod tests {
             "{sent:?}"
         );
     }
+
+    #[test]
+    fn a_wide_chat_caps_its_composer_and_keeps_the_plan_beside_it() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.view.state.history.push(crate::ollama::Message::new(
+            "assistant",
+            "Checking the project",
+        ));
+        app.view.state.thread.steps.push(Step {
+            text: "Review the build output".into(),
+            done: false,
+        });
+        app.draft = "Keep this draft".into();
+        let wide = egui::vec2(1900., 920.);
+        draw_at(&mut app, &ctx, vec![], wide);
+        let output = draw_at(&mut app, &ctx, vec![], wide);
+        let labels: BTreeMap<_, _> = label_positions(&output).into_iter().collect();
+        let composer = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.corner_radius == egui::CornerRadius::same(14)
+                        && shape.rect.top() > wide.y / 2.
+                        && shape.rect.width() > 400. =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .expect("The wide chat has a composer");
+        assert!(composer.width() <= 881., "{composer:?}");
+        assert!(labels["Review the build output"].x > composer.right());
+        assert!(labels["Checking the project"].x >= composer.left());
+        assert!(!app.reader.open, "An active plan floats without opening the reader");
+
+        let close = labels["×"];
+        for pressed in [true, false] {
+            draw_at(
+                &mut app,
+                &ctx,
+                vec![
+                    Event::PointerMoved(close),
+                    Event::PointerButton {
+                        pos: close,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                wide,
+            );
+        }
+        let labels = run_at(&mut app, &ctx, vec![], wide);
+        assert!(!labels.contains_key("Review the build output"), "The float stays closed");
+
+        app.reader.open = true;
+        app.reader.tab = side_tabs::Tab::Plan;
+        let narrow = egui::vec2(860., 900.);
+        run_at(&mut app, &ctx, vec![], narrow);
+        let labels = run_at(&mut app, &ctx, vec![], narrow);
+        assert!(labels.contains_key("Review the build output") && labels.contains_key("Add a step"));
+        assert!(!labels.contains_key("Plan"), "The plan stays in the side panel at this width");
+        let labels = run_at(&mut app, &ctx, vec![], wide);
+        assert!(labels.contains_key("Plan") && labels.contains_key("Review the build output"));
+        assert_eq!(app.draft, "Keep this draft");
+    }
 }

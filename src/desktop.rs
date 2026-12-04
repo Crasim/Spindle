@@ -11,6 +11,7 @@ use std::sync::{
 mod audio;
 mod attachments;
 mod chat_selection;
+mod chat_layout;
 mod audio_settings;
 mod html_preview;
 mod images;
@@ -1865,6 +1866,14 @@ impl Desktop {
                         .on_hover_text("Show the side panel: viewer, files, library, browser and plan")
                         .clicked()
                         {
+                            if self.reader.showing_plan() {
+                                chat_layout::dismiss_plan(ctx, self.view.state.chat_id);
+                            }
+                            if !self.reader.open && self.reader.tab == side_tabs::Tab::Plan
+                                && chat_layout::Layout::room_for_plan(ctx)
+                            {
+                                self.reader.tab = side_tabs::Tab::Viewer;
+                            }
                             self.reader.open = !self.reader.open;
                         }
                         if self.page == Page::Chat && small(ui, Icon::More, "Conversation settings")
@@ -1917,11 +1926,11 @@ impl Desktop {
             });
     }
 
-    fn composer(&mut self, ctx: &egui::Context) {
+    fn composer(&mut self, ctx: &egui::Context, lane: egui::Rangef) {
         egui::TopBottomPanel::bottom("composer")
             .min_height(0.)
-            .frame(egui::Frame::new().fill(surface()).inner_margin(16))
-            .show(ctx, |ui| self.composer_contents(ui));
+            .frame(egui::Frame::new().fill(surface()).inner_margin(egui::Margin::symmetric(chat_layout::margin(ctx), 16)))
+            .show(ctx, |ui| chat_layout::column(ui, lane, |ui| self.composer_contents(ui)));
     }
 
     fn composer_contents(&mut self, ui: &mut egui::Ui) {
@@ -3735,9 +3744,13 @@ impl eframe::App for Desktop {
             self.reader.preview.hide();
             self.reader.browser.hide();
         }
+        let chat_visible = self.page == Page::Chat && !detail;
+        let detach_plan = chat_visible
+            && self.reader.showing_plan()
+            && chat_layout::Layout::room_for_plan(ctx);
         let mut attachment = None;
         self.reader.prompt_context = self.view.prompt_context.clone();
-        if self.reader.open && !detail
+        if self.reader.open && !detail && !detach_plan
             && self.reader_files_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
             self.reader.chat_files = self.chat_files();
             self.reader_files_at = Some(std::time::Instant::now());
@@ -3752,7 +3765,7 @@ impl eframe::App for Desktop {
         } else if !self.reader.open {
             self.reader_files_at = None;
         }
-        if self.reader.preview.active() && (self.page != Page::Chat || detail) {
+        if detach_plan || self.reader.preview.active() && (self.page != Page::Chat || detail) {
             self.reader.preview.hide();
             self.reader.browser.hide();
         } else if !detail {
@@ -3767,22 +3780,31 @@ impl eframe::App for Desktop {
                 prefs, browser_chat,
                 self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && self.view.state.requests.is_empty());
         }
-        match self.reader.picked.take() {
+        let active_plan = !self.view.state.thread.steps.is_empty()
+            || !self.view.state.goal.trim().is_empty();
+        let show_plan = chat_visible
+            && (detach_plan
+                || active_plan && !self.reader.showing_plan()
+                    && !chat_layout::plan_dismissed(ctx, self.view.state.chat_id));
+        let layout = chat_layout::Layout::new(ctx, show_plan);
+        let plan_pick = layout.plan.and_then(|rect| self.floating_plan(ctx, rect, detach_plan));
+        let picks = self.reader.picked.take().into_iter().chain(plan_pick);
+        picks.for_each(|picked| match picked {
             #[cfg(windows)]
-            Some(side_tabs::Pick::PanelResult { id, snapshot, error }) => {
+            side_tabs::Pick::PanelResult { id, snapshot, error } => {
                 let _ = self.tx.send(format!("/browser-panel-result {}", serde_json::json!([id, snapshot, error])));
             }
-            Some(side_tabs::Pick::DisconnectBrowser(chat)) => self.send(format!("/browser-link stop {chat}")),
+            side_tabs::Pick::DisconnectBrowser(chat) => self.send(format!("/browser-link stop {chat}")),
             #[cfg(windows)]
-            Some(side_tabs::Pick::ShareBrowserPage { id, snapshot }) => {
+            side_tabs::Pick::ShareBrowserPage { id, snapshot } => {
                 let _ = self.tx.send(format!("/browser-preview-read [{id},{snapshot}]"));
             }
-            Some(side_tabs::Pick::PlanSteps(steps)) => self.set_steps(steps),
-            Some(side_tabs::Pick::RevisePlan { change, replace_goal }) => {
+            side_tabs::Pick::PlanSteps(steps) => self.set_steps(steps),
+            side_tabs::Pick::RevisePlan { change, replace_goal } => {
                 let command = if replace_goal { "/goal replace" } else { "/plan revise" };
                 self.send(format!("{command} {change}"));
             }
-            Some(side_tabs::Pick::ChatFile { name, disk, text }) => {
+            side_tabs::Pick::ChatFile { name, disk, text } => {
                 let html = crate::html_preview::is_html(Path::new(&name));
                 let source = || {
                     disk.as_ref()
@@ -3805,7 +3827,7 @@ impl eframe::App for Desktop {
                     self.reader.preview.show_source();
                 }
             }
-            Some(side_tabs::Pick::Path(path)) => {
+            side_tabs::Pick::Path(path) => {
                 let name = path.to_string_lossy().into_owned();
                 if crate::documents::readable(&name) {
                     let html = crate::html_preview::is_html(&path);
@@ -3831,14 +3853,13 @@ impl eframe::App for Desktop {
                     }
                 }
             }
-            Some(side_tabs::Pick::Reveal(path)) => {
+            side_tabs::Pick::Reveal(path) => {
                 if let Err(e) = reveal(&path) {
                     self.notice = format!("Could not open the folder: {e}");
                 }
             }
-            Some(side_tabs::Pick::History(path)) => self.open_file_history(path),
-            None => {}
-        }
+            side_tabs::Pick::History(path) => self.open_file_history(path),
+        });
         if std::mem::take(&mut self.reader.preview_requested) {
             self.reader.load(self.reader.file.clone());
             self.page = Page::Chat;
@@ -3849,16 +3870,16 @@ impl eframe::App for Desktop {
         }
         if self.page == Page::Chat && !detail {
             if self.view.state.bobbins.runs.contains_key(&self.view.state.chat_id) {
-                self.bobbin_run_footer(ctx);
+                self.bobbin_run_footer(ctx, layout.column);
             } else {
-                self.composer(ctx);
+                self.composer(ctx, layout.column);
             }
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(surface())
-                    .inner_margin(if narrow(ctx) { 10 } else { 24 }),
+                    .inner_margin(chat_layout::margin(ctx)),
             )
             .show(ctx, |ui| {
                 if detail {
@@ -3866,7 +3887,7 @@ impl eframe::App for Desktop {
                     return;
                 }
                 match self.page {
-                    Page::Chat => self.conversation(ui),
+                    Page::Chat => chat_layout::column(ui, layout.column, |ui| self.conversation(ui)),
                     Page::Notes => self.notes_page(ui),
                     Page::Bobbins => egui::ScrollArea::vertical().id_salt("bobbins").show(ui, |ui| self.bobbins_page(ui)).inner,
                     Page::ChatSearch => self.search_chats(ui),
@@ -4829,7 +4850,7 @@ mod transcript_tests {
                     ctx.run(egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 480.))),
                         events, ..Default::default()
-                    }, |ctx| app.composer(ctx))
+                    }, |ctx| app.composer(ctx, chat_layout::Layout::new(ctx, false).column))
                 };
                 frame(&mut app, vec![]);
                 let output = frame(&mut app, vec![]);

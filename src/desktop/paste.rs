@@ -38,7 +38,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(raw, |ctx| {
-                app.composer(ctx);
+                app.composer(ctx, super::chat_layout::Layout::new(ctx, false).column);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut other_text).id(other_id));
                 });
@@ -94,7 +94,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| app.composer(ctx));
+            let _ = ctx.run(input, |ctx| app.composer(ctx, super::chat_layout::Layout::new(ctx, false).column));
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![egui::Event::Paste("short".into())]);

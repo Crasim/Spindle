@@ -278,13 +278,13 @@ impl Desktop {
         self.bobbins = screen;
     }
 
-    pub(super) fn bobbin_run_footer(&mut self, ctx: &egui::Context) {
+    pub(super) fn bobbin_run_footer(&mut self, ctx: &egui::Context, lane: egui::Rangef) {
         let chat = self.view.state.chat_id;
         let run = &self.view.state.bobbins.runs[&chat];
         let activity = run_activity(&self.view, chat, run);
         let (back, cancel) = egui::TopBottomPanel::bottom("bobbin-run")
             .frame(egui::Frame::new().fill(panel()).inner_margin(10))
-            .show(ctx, |ui| {
+            .show(ctx, |ui| super::chat_layout::column(ui, lane, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let back = control(ui, Icon::Back, "Bobbin runs", egui::vec2(126., 30.), false)
                         .clicked();
@@ -301,7 +301,7 @@ impl Desktop {
                     )
                 })
                 .inner
-            })
+            }))
             .inner;
         if back {
             self.bobbins.selected = self
