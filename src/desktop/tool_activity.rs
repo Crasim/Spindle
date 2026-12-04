@@ -281,7 +281,7 @@ fn response_failed(text: &str) -> bool {
             .is_some_and(|line| line.starts_with("Error:") || line.starts_with("The user denied"))
 }
 
-fn row(ui: &mut egui::Ui, icon: Icon, label: &str, error: bool, show: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn row(ui: &mut egui::Ui, icon: Icon, label: &str, error: bool, show: impl FnOnce(&mut egui::Ui)) {
     let id = ui.make_persistent_id("activity-details");
     let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or_default());
     if !open && TranscriptRows::skip(ui, ROW_HEIGHT) {

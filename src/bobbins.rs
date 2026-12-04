@@ -523,6 +523,7 @@ fn queue(
     );
     state.serial += 1;
     state.queue.push_back(Task {
+        subagent: false,
         queued_follow_up: false,
         queued_at: Some(crate::automation::now()),
         steps: 0,

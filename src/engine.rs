@@ -14,6 +14,7 @@ use tokio::{sync::mpsc as channel, task::JoinHandle};
 
 mod enhancement;
 mod follow_up;
+mod helper_activity;
 mod skill_guidance;
 
 pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
@@ -509,6 +510,7 @@ impl Engine {
                     c.thread.started = true;
                 }
                 self.state.queue.push_back(Task {
+                    subagent: false,
                     queued_follow_up: false,
                     queued_at: Some(automation::now()),
                     steps: 0,
@@ -603,6 +605,7 @@ impl Engine {
         }
         self.state.thread.started = true;
         self.state.queue.push_back(Task {
+            subagent: false,
             queued_follow_up: false,
             queued_at: Some(automation::now()),
             steps: 0,
@@ -2049,7 +2052,14 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     _ => bail!("Use /branch version|merge|main|delete CHAT BRANCH"),
                 }
             }
-            "/help" => Ok(HELP.into()),
+            "/help" => Ok(format!("{HELP}\n/helpers   Show helper activity in this chat")),
+            "/helpers" => {
+                let records = &self.state.thread.helper_runs;
+                if records.is_empty() { return Ok("No helper activity in this chat yet.".into()); }
+                Ok(records.iter().rev().map(|r| format!("{} · {} · task #{} · started {}{}\n{}{}",
+                    r.status.label(), r.model, r.task, automation::local_time(r.started), r.finished.map_or_else(String::new, |t| format!(" · finished {}", automation::local_time(t))),
+                    r.assignment, if r.result.is_empty() { String::new() } else { format!("\n{}", r.result) })).collect::<Vec<_>>().join("\n\n"))
+            }
             "/subagent" => {
                 let (model, brief) = split(args);
                 need(brief, "Use /subagent <model> <assignment>")?;
@@ -2065,7 +2075,9 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 let result = self.enqueue(brief, Mode::Chat, String::new());
                 self.state.model = prior;
                 if result.is_ok() {
-                    self.state.queue.back_mut().unwrap().chain.clear();
+                    let task = self.state.queue.back_mut().unwrap();
+                    task.subagent = true;
+                    task.chain.clear();
                 }
                 result
             }
@@ -4004,8 +4016,10 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
     state.serial += 1;
     let thread = if chat == state.chat_id { Some(&mut state.thread) }
         else { state.chats.get_mut(&chat).map(|conversation| &mut conversation.thread) };
+    let subagent = thread.as_ref().and_then(|t| t.turns.values().next_back()).is_some_and(|turn| turn.subagent);
     let steering = thread.map_or_else(Vec::new, |thread| std::mem::take(&mut thread.pending_steering));
     let task = Task {
+        subagent,
         queued_follow_up: false,
         queued_at: Some(automation::now()),
         steps,
@@ -5695,6 +5709,7 @@ fn finish_turn(
         _ => answer,
     };
     let task = state.queue.pop_front().unwrap();
+    turn.subagent = task.subagent;
     let mut answer = answer;
     let origin = task.origin.unwrap_or(state.chat_id);
     let is_bobbin = state.bobbins.runs.contains_key(&origin);
@@ -10285,6 +10300,7 @@ impl Engine {
         crate::sync::project_sync::normalize_bindings(&mut self.state);
         if background && !self.state.automation.background { return Ok(()); }
         crate::bobbins::recover(&mut self.state);
+        self.state.recover_helpers();
         let mut inference = tokio::task::JoinSet::new();
         let mut active = std::collections::BTreeMap::<u64, RunningReply>::new();
         let mut prepared = std::collections::BTreeMap::<u64, enhancement::Preparation>::new();
@@ -10802,20 +10818,35 @@ impl Engine {
                                     api.1 = (!preparing).then_some(sender);
                                     let threshold = self.state.automation.reported_percent;
                                     let over_18 = self.state.preferences.over_18;
+                                    let single_assignment = (!preparing).then(|| match &task.mode {
+                                        Mode::Swarm(members) | Mode::Council(members) => members.iter().find(|w| w.answer.is_none())
+                                            .map(|w| format!("{}\n{}", w.role, task.text)),
+                                        _ if task.subagent && task.tool_result => Some(format!("Continue the assignment after a tool result.\n{}", browser_prompt(&self.state, origin))),
+                                        _ if task.subagent => Some(task.text.clone()),
+                                        _ => None,
+                                    }).flatten();
+                                    let single_call = single_assignment.as_deref().map(|assignment|
+                                        follow_ups.activity.start(&mut self.state, origin, id, &model, assignment)).transpose()?;
+                                    let helper_calls = workers.into_iter().filter(|_| consulting).map(|assignment| {
+                                        let call = follow_ups.activity.start(&mut self.state, origin, id, &model, &assignment)?;
+                                        Ok((assignment, call))
+                                    }).collect::<Result<Vec<_>>>()?;
                                     let handle = inference.spawn(async move {
                                         let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting, helper_references, ..Default::default() };
                                         let result = if consulting {
-                                            let run = |assignment: String| {
+                                            let run = |(assignment, receipt): (String, helper_activity::Call)| {
                                                 let (api, model, provider, obs) = (&api, &model, provider.as_ref(), observation());
                                                 async move {
                                                     let messages = enhancement::worker_messages(&assignment, over_18);
                                                     let (obs, result) = model_reply(api, model, provider, &messages, threshold, obs).await;
+                                                    receipt.finish(&obs, &result);
                                                     (assignment, obs, result)
                                                 }
                                             };
-                                            InferenceReply::Helpers(futures_util::future::join_all(workers.into_iter().map(run)).await)
+                                            InferenceReply::Helpers(futures_util::future::join_all(helper_calls.into_iter().map(run)).await)
                                         } else {
                                             let (obs, answer) = model_reply(&api, &model, provider.as_ref(), &msgs, threshold, observation()).await;
+                                            if let Some(call) = single_call { call.finish(&obs, &answer); }
                                             InferenceReply::Model(obs, answer)
                                         };
                                         (model, result)
@@ -11145,6 +11176,7 @@ impl Engine {
                         notice = message;
                     }
                 }
+                Some(event) = follow_ups.activity.events.recv() => event.save(&mut self.state),
                 Some(done) = inference.join_next_with_id(), if !inference.is_empty() => {
                     let worker = match &done { Ok((id, _)) => *id, Err(error) => error.id() };
                     let Some((&chat, reply)) = active.iter().find(|(_, r)| r.handle.id() == worker) else { continue };
@@ -11168,7 +11200,7 @@ impl Engine {
                                 let mut count = 0;
                                 for (assignment, obs, answer) in results {
                                     record_inference_usage(&mut self.state, &model, &obs);
-                                    let finding = answer.ok().filter(|text| !obs.rejected && !obs.output_limited && !text.trim().is_empty());
+                                    let finding = answer.ok().map(|s| helper_activity::public_result(&s)).filter(|text| !obs.rejected && !obs.output_limited && !text.trim().is_empty());
                                     if let Some(slot) = preparation.reports.get_mut(&assignment) {
                                         *slot = finding.map(|text| text[..text.floor_char_boundary(text.len().min(4096))].to_owned());
                                         count += usize::from(slot.is_some());
@@ -11232,6 +11264,9 @@ impl Engine {
             }
         }
         inference.shutdown().await;
+        follow_ups.jobs.shutdown().await;
+        follow_ups.activity.drain(&mut self.state);
+        self.state.recover_helpers();
         if let Some(fetch) = startup_catalog { fetch.abort(); }
         self.jobs.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.close_browser_link();

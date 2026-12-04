@@ -11,7 +11,7 @@ use super::project_sync::{self, Policies, make_project, project_id};
 use super::space::{Identity, Space};
 use super::transport::{Progress, Transport};
 use crate::ollama::Message;
-use crate::state::State;
+use crate::state::{HelperRun, State};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1076,6 +1076,9 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             value["context_summary"] = json!({"through": turn.h, "summary": summary});
         }
         let key = format!("chat:{gid}");
+        if !thread.helper_runs.is_empty() {
+            value["helper_runs"] = json!(thread.helper_runs);
+        }
         let f = fingerprint(&value);
         if !resend && !switched && pending_merge.is_none() && sync.seen.get(&key) == Some(&f) {
             continue;
@@ -1090,6 +1093,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             value["merges"] = serde_json::to_value(copies)?;
         }
         value.as_object_mut().unwrap().remove("turns");
+        value.as_object_mut().unwrap().remove("helper_runs");
         if !resend
             && let Some(summary) = value.get("context_summary")
             && records
@@ -1131,6 +1135,11 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
                 n += 1;
             }
         }
+        // One revision per changed helper lets peers merge concurrent work by run ID.
+        // Full resends also carry the helper records learned from other devices.
+        let mut helpers = transcript.helper_runs.clone();
+        HelperRun::merge(&mut helpers, thread.helper_runs.iter().cloned());
+        let known: BTreeMap<_, _> = transcript.helper_runs.iter().map(|run| (&run.id, run)).collect();
         n += publish_chat_updates(
             space,
             &gid,
@@ -1140,6 +1149,10 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             resend || before.is_none(),
             compress,
         )?;
+        for run in helpers.iter().filter(|run| resend || known.get(&run.id).copied() != Some(*run)) {
+            space.put_chat(&gid, json!({"project": project, "helper_run": run}), vec!["helper_run".into()], compress)?;
+            n += 1;
+        }
         sync.resend_chats.remove(&id);
         sync.pending_main.remove(&gid);
         sync.pending_merges.remove(&gid);
@@ -1689,6 +1702,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
                 .collect::<Vec<_>>(),
             "summary": summary,
             "branch_summaries": branch_summaries,
+            "helper_runs": transcript.helper_runs,
             "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
@@ -1726,6 +1740,15 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         let title_or_project_changed = v["title"].as_str().is_some_and(|title| title != thread.title)
             || ((project.is_some() || v.get("project").is_some_and(Value::is_null)) && project != thread.project)
             || (thread.archived && v["archived"].as_bool() == Some(false));
+        let helpers_changed = if thread.helper_runs == transcript.helper_runs {
+            false
+        } else {
+            let mut merged = transcript.helper_runs;
+            HelperRun::merge(&mut merged, thread.helper_runs.iter().cloned());
+            let changed = thread.helper_runs != merged;
+            thread.helper_runs = merged;
+            changed
+        };
         let messages = to_messages(&view.main);
         let messages_changed = history.as_slice() != messages.as_slice();
         if messages_changed {
@@ -1844,7 +1867,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         } else {
             sync.branches.insert(id, branches);
         }
-        if messages_changed || branches_changed || local.is_none() {
+        if messages_changed || branches_changed || helpers_changed || local.is_none() {
             state.note_thread_update(id);
         }
         if before != after || added > 0 {
@@ -1912,6 +1935,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     saved.thread.turns.clear();
     saved.thread.summary = None;
     saved.thread.prompt_versions.clear();
+    saved.thread.helper_runs.clear();
     let outgoing = BranchInfo {
         id: line_tip(&previous.history[..=fork]),
         device: sync.identity.device.id.clone(),
@@ -1951,6 +1975,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     thread.project = previous.thread.project;
     thread.prompt_family = previous.thread.prompt_family;
     thread.forked_from = previous.thread.forked_from;
+    HelperRun::merge(&mut thread.helper_runs, previous.thread.helper_runs);
     thread.imported_from = previous.thread.imported_from;
     thread.model = previous.thread.model;
     thread.compaction = previous.thread.compaction;
@@ -2225,6 +2250,50 @@ mod tests {
     fn say(state: &mut State, role: &str, text: &str) {
         state.history.push(Message::new(role, text));
         state.thread.title = "Chat".into();
+    }
+
+    #[tokio::test]
+    async fn helpers_converge_after_concurrent_updates_stale_replay_and_full_resend() -> Result<()> {
+        use crate::state::HelperStatus;
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        say(&mut a, "user", "Review the project");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let gid = a.space.as_ref().unwrap().chats[&a.chat_id].clone();
+        let id = *b.space.as_ref().unwrap().chats.keys().next().unwrap();
+        assert!(b.thread_data(id).unwrap().0.helper_runs.is_empty());
+
+        // Task numbers are local. Independent helpers may have exactly the same number.
+        let first = a.start_helper(a.chat_id, 1, "desktop-model", "Check the data")?;
+        let running = a.thread.helper_runs[0].clone();
+        let second = b.start_helper(id, 1, "phone-model", "Check the copy")?;
+        b.finish_helper(&second, HelperStatus::NeedsLead, "Needs a source".into(), crate::automation::now());
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        a.finish_helper(&first, HelperStatus::Completed, "Data checked".into(), crate::automation::now());
+        round(&mut a, &mut desktop, &network, false).await?;
+        // A reconnected peer sends the older 'running' snapshot after the completion.
+        phone.put_chat(&gid, json!({"project": null, "helper_run": running}), vec!["helper_run".into()], false)?;
+        round(&mut b, &mut phone, &network, false).await?;
+        a.space.as_mut().unwrap().resend_chats.insert(a.chat_id);
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let (thread, messages) = b.thread_data(id).unwrap();
+        assert_eq!(thread.helper_runs, a.thread.helper_runs);
+        assert_eq!(thread.helper_runs.len(), 2);
+        assert!(thread.helper_runs.iter().any(|r| r.id == first && r.status == HelperStatus::Completed && r.result == "Data checked"));
+        assert!(thread.helper_runs.iter().any(|r| r.id == second && r.status == HelperStatus::NeedsLead));
+        assert_eq!(messages, a.history.as_slice());
+        assert!(b.space.as_ref().unwrap().branches.is_empty());
+        assert!(desktop.item(Kind::Chat, &gid).iter().all(|r| r.2.value.get("helper_run").is_none() || r.2.value.get("turns").is_none()));
+        let count = desktop.item(Kind::Chat, &gid).len();
+        round(&mut a, &mut desktop, &network, false).await?;
+        assert_eq!(desktop.item(Kind::Chat, &gid).len(), count);
+        Ok(())
     }
 
     #[tokio::test]

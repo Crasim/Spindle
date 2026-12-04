@@ -55,6 +55,7 @@ type Output = (Observation, anyhow::Result<String>);
 
 #[derive(Default)]
 pub(super) struct Router {
+    pub(super) activity: super::helper_activity::Activity,
     entries: BTreeMap<u64, Entry>,
     pub(super) jobs: JoinSet<Output>,
 }
@@ -207,6 +208,7 @@ impl Router {
     }
 
     pub(super) fn pump(&mut self, engine: &mut Engine, active: &Active, enabled: bool) {
+        self.activity.drain(&mut engine.state);
         let ids: Vec<_> = self.entries.keys().copied().collect();
         let mut classifying = BTreeSet::new();
         for id in ids {
@@ -291,6 +293,21 @@ impl Router {
                 self.discard(id);
                 continue;
             }
+            let receipt = if classify {
+                None
+            } else {
+                let assignment = task.text.clone();
+                match self
+                    .activity
+                    .start(&mut engine.state, e.chat, id, &model, &assignment)
+                {
+                    Ok(call) => Some(call),
+                    Err(_) => {
+                        self.discard(id);
+                        continue;
+                    }
+                }
+            };
             engine.state.automation.debit(&model);
             let mut api = engine.api.clone();
             api.1 = None;
@@ -309,8 +326,10 @@ impl Router {
                     ..Default::default()
                 };
                 let call = model_reply(&api, &model, provider.as_ref(), &messages, threshold, obs);
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(if classify { 60 } else { 180 }),
+                let output = tokio::time::timeout(
+                    // Local reasoning models can take over a minute. A stale classifier
+                    // is already cancelled as soon as the task it was judging finishes.
+                    std::time::Duration::from_secs(180),
                     call,
                 )
                 .await
@@ -319,7 +338,11 @@ impl Router {
                         Observation::default(),
                         Err(anyhow::anyhow!("Follow-up timed out")),
                     )
-                })
+                });
+                if let Some(receipt) = receipt {
+                    receipt.finish(&output.0, &output.1);
+                }
+                output
             });
             self.entries.get_mut(&id).unwrap().handle = Some(handle);
         }
@@ -360,8 +383,9 @@ impl Router {
         let queued = || Some((chat, format!("Follow-up #{id} queued for later")));
         let Some(text) = result else { return queued() };
         if stage == Stage::Helper {
-            let finding = text.trim();
-            if finding.starts_with("NEEDS_LEAD") {
+            let public = super::helper_activity::public_result(&text);
+            let finding = public.trim();
+            if finding.is_empty() || finding.starts_with("NEEDS_LEAD") {
                 return queued();
             }
             let bounded = &finding[..finding.floor_char_boundary(finding.len().min(4096))];

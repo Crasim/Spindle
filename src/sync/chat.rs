@@ -6,6 +6,7 @@
 //! made main); every other line is a branch named for the device that started it.
 
 use super::core::{Body, Envelope, Hlc, hex, sha256};
+use crate::state::HelperRun;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,12 +131,18 @@ pub(super) fn collect(records: &[(&String, &Envelope, &Body)]) -> Transcript {
         .max();
     let mut turns: BTreeMap<String, Placed> = BTreeMap::new();
     let mut copies = BTreeSet::<MergeCopy>::new();
+    let mut helper_updates = Vec::new();
     for (_, e, b) in records {
         if since.as_ref().is_some_and(|s| e.clock <= *s) {
             continue;
         }
         if let Some(entries) = b.value["merges"].as_array() {
             copies.extend(entries.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()));
+        }
+        if let Some(value) = b.value.get("helper_run")
+            && let Ok(run) = serde_json::from_value::<HelperRun>(value.clone())
+        {
+            helper_updates.push(run);
         }
         let Some(list) = b.value.get("turns").and_then(|t| t.as_array()) else {
             continue;
@@ -168,12 +175,15 @@ pub(super) fn collect(records: &[(&String, &Envelope, &Body)]) -> Transcript {
             }
         }
     }
-    Transcript { turns, copies }
+    let mut helper_runs = Vec::new();
+    HelperRun::merge(&mut helper_runs, helper_updates);
+    Transcript { turns, copies, helper_runs }
 }
 
 pub(super) struct Transcript {
     pub turns: BTreeMap<String, Placed>,
     pub copies: BTreeSet<MergeCopy>,
+    pub helper_runs: Vec<HelperRun>,
 }
 
 #[cfg(test)]
@@ -211,7 +221,7 @@ pub(super) fn view_transcript(
     main: Option<&str>,
     dropped: &BTreeSet<String>,
 ) -> View {
-    let Transcript { turns, copies } = transcript;
+    let Transcript { turns, copies, .. } = transcript;
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for t in turns.values() {
         if dropped.contains(&t.turn.h) {

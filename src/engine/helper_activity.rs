@@ -1,0 +1,176 @@
+use super::{HelperStatus, Observation, State};
+use tokio::sync::mpsc;
+
+pub(super) struct Event {
+    id: String,
+    status: HelperStatus,
+    result: String,
+    at: i64,
+}
+
+impl Event {
+    pub(super) fn save(self, state: &mut State) {
+        state.finish_helper(&self.id, self.status, self.result, self.at);
+    }
+}
+
+pub(super) struct Activity {
+    sender: mpsc::UnboundedSender<Event>,
+    pub(super) events: mpsc::UnboundedReceiver<Event>,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        let (sender, events) = mpsc::unbounded_channel();
+        Self { sender, events }
+    }
+}
+
+impl Activity {
+    pub(super) fn start(
+        &self,
+        state: &mut State,
+        chat: u64,
+        task: u64,
+        model: &str,
+        assignment: &str,
+    ) -> anyhow::Result<Call> {
+        Ok(Call {
+            id: Some(state.start_helper(chat, task, model, assignment)?),
+            sender: self.sender.clone(),
+        })
+    }
+    pub(super) fn drain(&mut self, state: &mut State) {
+        while let Ok(event) = self.events.try_recv() {
+            event.save(state);
+        }
+    }
+}
+
+pub(super) struct Call {
+    id: Option<String>,
+    sender: mpsc::UnboundedSender<Event>,
+}
+
+pub(super) fn public_result(text: &str) -> String {
+    let mut content = text.to_owned();
+    for tag in ["think", "thinking", "analysis"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        while let Some(start) = content.find(&open) {
+            let end = content[start..]
+                .find(&close)
+                .map_or(content.len(), |pos| start + pos + close.len());
+            content.replace_range(start..end, "");
+        }
+    }
+    let content = content.trim();
+    if content.len() <= 16384 {
+        return content.into();
+    }
+    format!(
+        "{}\n[Output excerpt ends here]",
+        &content[..content.floor_char_boundary(16384)]
+    )
+}
+
+impl Call {
+    fn send(&mut self, status: HelperStatus, result: String) {
+        if let Some(id) = self.id.take() {
+            let _ = self.sender.send(Event {
+                id,
+                status,
+                result,
+                at: crate::automation::now(),
+            });
+        }
+    }
+
+    pub(super) fn finish(mut self, obs: &Observation, answer: &anyhow::Result<String>) {
+        let (status, result) = match answer {
+            _ if obs.rejected => (
+                HelperStatus::Failed,
+                "The provider limited this request.".into(),
+            ),
+            Ok(text) if obs.output_limited => (
+                HelperStatus::Failed,
+                format!("Output limit reached.\n{}", public_result(text)),
+            ),
+            Ok(text) => {
+                let text = public_result(text);
+                if text.starts_with("NEEDS_LEAD") {
+                    (
+                        HelperStatus::NeedsLead,
+                        "The helper needs information or tools available to the lead.".into(),
+                    )
+                } else if text.is_empty() {
+                    (
+                        HelperStatus::Failed,
+                        "The helper returned no public answer.".into(),
+                    )
+                } else {
+                    (HelperStatus::Completed, text)
+                }
+            }
+            Err(err) if err.to_string() == "Follow-up timed out" => {
+                (HelperStatus::Failed, "The helper timed out.".into())
+            }
+            Err(_) => (
+                HelperStatus::Failed,
+                "The helper request failed before it returned a finding.".into(),
+            ),
+        };
+        self.send(status, result);
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if self.id.is_some() {
+            self.send(
+                HelperStatus::Stopped,
+                "The helper call was interrupted.".into(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn results_arrive_individually_and_interrupted_calls_survive_reopen() -> anyhow::Result<()> {
+        let mut state = State::default();
+        let chat = state.chat_id;
+        let mut activity = Activity::default();
+        let first = activity.start(&mut state, chat, 10, "local", "Check the total")?;
+        let second = activity.start(&mut state, chat, 10, "local", "Draft the title")?;
+        let third = activity.start(&mut state, chat, 11, "local", "Check another task")?;
+        assert!(state.thread.helper_runs.iter().all(|run| run.status == HelperStatus::Running));
+        first.finish(&Observation::default(), &Ok("The total is 43.".into()));
+        activity.drain(&mut state);
+        assert_eq!(state.thread.helper_runs[0].result, "The total is 43.");
+        assert_eq!(state.thread.helper_runs[1].status, HelperStatus::Running);
+        drop(second);
+        activity.drain(&mut state);
+        assert_eq!(state.thread.helper_runs[1].status, HelperStatus::Stopped);
+        let snapshot = serde_json::to_value(&state)?;
+        let mut restored: State = serde_json::from_value(snapshot)?;
+        restored.recover_helpers();
+        assert_eq!(restored.thread.helper_runs[0].status, HelperStatus::Completed);
+        assert_eq!(restored.thread.helper_runs[2].status, HelperStatus::Stopped);
+        assert!(restored.thread.helper_runs.iter().all(|run| run.finished.is_some()));
+        drop(third);
+        Ok(())
+    }
+
+    #[test]
+    fn helper_receipts_contain_only_public_output() {
+        assert_eq!(
+            public_result("<think>internal</think> Finding A <analysis>private"),
+            "Finding A"
+        );
+        assert_eq!(public_result(""), "");
+    }
+}

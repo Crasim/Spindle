@@ -273,6 +273,7 @@ impl Engine {
                 let thread = &mut version.thread;
                 thread.prompt_versions = versions.into_iter().filter(|(row, _)| *row < index).collect();
                 thread.turns.retain(|k, _| *k < index);
+                thread.helper_runs.retain(|run| run.history_row < index);
                 thread.edited_messages.retain(|k| *k < index);
                 thread.tool_results.retain(|k| *k < index);
                 thread.compactions.retain(|k, _| *k <= index);
@@ -524,6 +525,7 @@ impl Engine {
 }
 
 fn make_branch(c: &mut Conversation) {
+    c.thread.helper_runs.retain(|r| r.status != crate::state::HelperStatus::Running);
     let label = c
         .thread
         .label(&c.history)

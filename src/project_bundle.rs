@@ -300,6 +300,8 @@ mod tests {
         chat.thread.produced = vec!["local.png".into()];
         chat.history = vec![message("user", "When to plant?"), message("assistant", "Spring.")].into();
         state.chats.insert(7, chat);
+        let helper = state.start_helper(7, 1, "fixture-model", "Check planting date").unwrap();
+        state.finish_helper(&helper, crate::state::HelperStatus::Completed, "The ground should be warm".into(), crate::automation::now());
         let mut other = Conversation::default();
         other.thread.title = "Elsewhere".into();
         state.chats.insert(8, other);
@@ -327,6 +329,7 @@ mod tests {
         let read = read_chats(&archive).unwrap();
         assert_eq!(read[0].thread.title, "Tomatoes");
         assert_eq!(read[0].history.len(), 2);
+        assert_eq!(read[0].thread.helper_runs, state.chats[&7].thread.helper_runs);
     }
 
     #[test]

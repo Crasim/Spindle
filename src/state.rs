@@ -1,4 +1,6 @@
 use crate::ollama::Message;
+mod helpers;
+pub use helpers::{HelperRun, HelperStatus};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -80,6 +82,9 @@ pub enum Mode {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Task {
+    /// A user explicitly assigned this turn to a subagent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
     /// This turn was explicitly queued behind work in the same chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued_follow_up: bool,
@@ -333,6 +338,9 @@ pub struct BrowserRead {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    /// Calls owned by this process, retained locally for crash recovery.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) local_helper_runs: BTreeMap<String, u64>,
     /// Explicitly attached snapshots used in chats for the matching project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_notes: BTreeMap<PathBuf, Vec<Attachment>>,
@@ -832,6 +840,8 @@ pub struct PromptVersion {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helper_runs: Vec<HelperRun>,
     /// The chat trusts its model more than usual, for this chat only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_bump: Option<crate::trust::Bump>,
@@ -925,6 +935,8 @@ pub struct ModelChange {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

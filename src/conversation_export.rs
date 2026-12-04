@@ -148,6 +148,8 @@ mod tests {
             ..State::default()
         };
         state.thread.prompt_family = Some("versions".into());
+        let run = state.start_helper(10, 7, "fixture-model", "Review the entry")?;
+        state.finish_helper(&run, crate::state::HelperStatus::NeedsLead, "The entry needs a decision".into(), crate::automation::now());
         state.history = vec![
             Message::new("user", "Find the entry"),
             Message::new("assistant", "I'll read it."),
@@ -187,6 +189,7 @@ mod tests {
             .history
             .push(Message::new("user", "unrelated private chat"));
         state.chats.insert(13, unrelated);
+        state.start_helper(13, 8, "other-model", "Private assignment from another chat")?;
         for (id, chat, ok) in [(1, 10, false), (2, 11, true), (3, 13, false)] {
             state.actions.push(ActionRecord {
                 id,
@@ -216,6 +219,13 @@ mod tests {
         let bytes = archive(&state, 10, Some((10, "reply still streaming")))?;
         let output: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(output["chats"].as_array().unwrap().len(), 3);
+        let helper = &output["chats"][0]["thread"]["helper_runs"][0];
+        assert_eq!(helper["id"], run);
+        assert_eq!(helper["model"], "fixture-model");
+        assert_eq!(helper["assignment"], "Review the entry");
+        assert_eq!(helper["status"], "needs_lead");
+        assert!(helper["finished"].as_i64() >= helper["started"].as_i64());
+        assert_eq!(helper["result"], "The entry needs a decision");
         assert_eq!(output["chats"][0]["thread"]["turns"]["1"]["reply_at"], 105);
         assert_eq!(
             output["chats"][0]["thread"]["turns"]["1"]["model_selection"]["to"],
@@ -242,6 +252,7 @@ mod tests {
             assert!(text.contains(value));
         }
         assert!(!text.contains("unrelated private chat"));
+        assert!(!text.contains("Private assignment from another chat"));
         assert!(output.get("providers").is_none());
         Ok(())
     }

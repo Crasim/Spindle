@@ -38,6 +38,7 @@ mod sync_view;
 mod tasks;
 mod thread_view;
 mod tool_activity;
+mod helper_activity;
 mod tool_syntax;
 mod transcript_rail;
 
@@ -2364,6 +2365,7 @@ impl Desktop {
         // Branches from other devices, above the conversation.
         self.branch_bar(ui);
         self.build_outputs(ui);
+        helper_activity::show(ui, self.view.state.chat_id, &self.view.state.thread.helper_runs);
         let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
             let copy = ui.small_button("Copy selection");
             let add = ui.small_button("Add to Note");
@@ -4984,6 +4986,62 @@ mod transcript_tests {
     }
 
     #[test]
+    fn helper_activity_shows_the_owning_chat_and_saved_result_at_phone_width() {
+        use crate::state::{HelperRun, HelperStatus};
+        use egui::{Event, Modifiers, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 2);
+        let owner = app.view.state.chat_id;
+        let assignment = "Check the units and independently verify the temperatures and pressure readings at the top of Table 7.";
+        app.view.state.thread.helper_runs.push(HelperRun {
+            id: "test-run".into(),
+            task: 42,
+            history_row: app.view.state.history.len(),
+            model: "fixture".into(),
+            assignment: assignment.into(),
+            started: 1_700_000_000,
+            finished: None,
+            status: HelperStatus::Running,
+            result: String::new(),
+        });
+        draw_at_width(&ctx, &mut app, 0, vec![], 320.);
+        let running = draw_at_width(&ctx, &mut app, 1, vec![], 320.);
+        assert!(visible_text(&running, "Helper activity · 1 running").is_some());
+        let heading = format!("Running · {assignment}");
+        let pos = visible_text(&running, &heading).unwrap();
+        assert!(running.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == heading && t.galley.elided
+                && t.galley.rect.translate(t.pos.to_vec2()).right() <= 320.
+        )));
+        for (frame, pressed) in [(2, true), (3, false)] {
+            draw_at_width(&ctx, &mut app, frame, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }], 320.);
+        }
+        let run = &mut app.view.state.thread.helper_runs[0];
+        run.status = HelperStatus::Completed;
+        run.finished = Some(run.started + 12);
+        run.result = "The inputs use metres.".into();
+        let finished = draw_at_width(&ctx, &mut app, 4, vec![], 320.);
+        assert!(finished.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == assignment && t.galley.rows.len() > 1
+                && t.galley.rect.translate(t.pos.to_vec2()).right() <= 320.
+        )));
+        assert!(visible_text(&finished, "fixture · Task #42").is_some());
+        assert!(visible_text(&finished, "The inputs use metres.").is_some());
+        app.view.state.switch_chat(None).unwrap();
+        let other = draw_at_width(&ctx, &mut app, 5, vec![], 320.);
+        assert!(visible_text(&other, "Helper activity · 1").is_none());
+        app.view.state.switch_chat(Some(owner)).unwrap();
+        let saved = serde_json::to_vec(&app.view.state.thread).unwrap();
+        let (fresh_ctx, mut reopened) = fixture(dir.path(), 0);
+        reopened.view.state.thread = serde_json::from_slice(&saved).unwrap();
+        let loaded = draw_at_width(&fresh_ctx, &mut reopened, 0, vec![], 320.);
+        assert!(visible_text(&loaded, "Helper activity · 1").is_some());
+        assert_eq!(reopened.view.state.thread.helper_runs[0].result, "The inputs use metres.");
+    }
+
+    #[test]
     fn a_saved_png_is_painted_in_the_transcript_with_inline_links() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, mut app) = fixture(dir.path(), 0);
@@ -5386,6 +5444,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/image server ", "Set the local ComfyUI address"),
     ("/council", "Independent review of the last answer"),
     ("/swarm ", "Ask worker models, then combine their findings"),
+    ("/subagent ", "Assign a task to a model"),
+    ("/helpers", "Show helper activity for this chat"),
     ("/follow-up ", "Let Spindle route a follow-up"),
     ("/steer ", "Correct the answer in progress"),
     ("/queue", "Show or manage queued messages"),
