@@ -1023,6 +1023,11 @@ impl Source {
         self.dimensions
     }
 
+    fn paint_region(&self) -> Result<Option<PaintRegion>> {
+        let image = image::load_from_memory_with_format(&self.bytes, self.format)?.into_rgba8();
+        Ok(PaintRegion::around_mask(&image))
+    }
+
     pub fn new(bytes: Vec<u8>) -> Result<Self> {
         ensure!(bytes.len() <= MAX_SOURCE_BYTES, "Use an image up to 6 MB");
         let format = image::guess_format(&bytes).context("Select a PNG or JPEG to edit")?;
@@ -1042,6 +1047,57 @@ impl Source {
             format,
             dimensions,
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PaintRegion {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl PaintRegion {
+    /// Keep enough surrounding image for the model to see the feature being edited.
+    fn around_mask(image: &image::RgbaImage) -> Option<Self> {
+        let (width, height) = image.dimensions();
+        let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+        for (x, y, _) in image.enumerate_pixels().filter(|(_, _, pixel)| pixel[3] < 255) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let margin = ((right - left).max(bottom - top) / 2).clamp(64, 192);
+        let axis = |start: u32, end: u32, size: u32| {
+            let length = (end - start + 2 * margin).max(384).next_multiple_of(16).min(size);
+            let offset = ((start + end).saturating_sub(length) / 2).min(size - length);
+            (offset, length)
+        };
+        let (x, crop_width) = axis(left, right, width);
+        let (y, crop_height) = axis(top, bottom, height);
+        (crop_width < width || crop_height < height).then_some(Self { x, y, width: crop_width, height: crop_height })
+    }
+
+    /// A one-sided extension needs the new strip plus enough of the adjacent scene to blend it.
+    fn beside_extension((width, height): (u32, u32), [left, top, right, bottom]: [u32; 4]) -> Option<Self> {
+        let horizontal = left.max(right);
+        let vertical = top.max(bottom);
+        if left.min(right) == 0 && vertical == 0 && horizontal > 0 && width > 400 {
+            let crop = (384 + horizontal).next_multiple_of(16);
+            let x = if right > 0 { width + right - crop } else { 0 };
+            Some(Self { x, y: 0, width: crop, height })
+        } else if top.min(bottom) == 0 && horizontal == 0 && vertical > 0 && height > 400 {
+            let crop = (384 + vertical).next_multiple_of(16);
+            let y = if bottom > 0 { height + bottom - crop } else { 0 };
+            Some(Self { x: 0, y, width, height: crop })
+        } else {
+            None
+        }
     }
 }
 
@@ -1468,14 +1524,19 @@ fn flux_graph(name: &str, models: &Catalog, r: &Request, source: Option<&str>) -
         );
         graph["11"] = json!({"class_type":"LoadImage","inputs":{"image":source}});
         graph["12"] = json!({"class_type":"VAEEncode","inputs":{"pixels":["11",0],"vae":["3",0]}});
-        for (id, input, conditioning) in [("13", "positive", "4"), ("14", "negative", "5")] {
-            graph[id] = json!({"class_type":"ReferenceLatent","inputs":{
-                "conditioning":[conditioning,0],"latent":["12",0]
-            }});
-            graph["7"]["inputs"][input] = json!([id, 0]);
-        }
+        reference_conditioning(&mut graph, "12");
     }
     Ok(graph)
+}
+
+fn reference_conditioning(graph: &mut Value, latent: &str) {
+    for (id, input) in [("13", "positive"), ("14", "negative")] {
+        let conditioning = graph["7"]["inputs"][input].clone();
+        graph[id] = json!({"class_type":"ReferenceLatent","inputs":{
+            "conditioning": conditioning, "latent": [latent, 0]
+        }});
+        graph["7"]["inputs"][input] = json!([id, 0]);
+    }
 }
 
 fn transparent_output(graph: &mut Value, models: &Catalog) -> Result<()> {
@@ -1690,16 +1751,17 @@ fn upscale_graph(models: &Catalog, image: &str, (w, h): (u32, u32), scale: f32) 
     Ok((graph, label))
 }
 
-fn paint_graph(models: &Catalog, r: &Request, configured_model: &str, image: &str) -> Result<(Value, String)> {
-    let checkpoint = models.paint_model(r.model.as_deref().unwrap_or(configured_model))?;
-    let diffusion = models.diffusion.contains(&checkpoint);
+fn paint_graph(models: &Catalog, r: &Request, checkpoint: &str, image: &str, region: Option<PaintRegion>) -> Result<Value> {
+    let diffusion = models.diffusion.iter().any(|name| name == checkpoint);
     let (mut graph, load, encode, sampler, vae) = if diffusion {
-        ensure!(flux_klein(&checkpoint),
+        ensure!(flux_klein(checkpoint),
             "Choose a compatible paint model or register an {} workflow for {checkpoint}", r.task.key());
-        (flux_graph(&checkpoint, models, r, None)?, "20", "21", "7", json!(["3", 0]))
+        let mut graph = flux_graph(checkpoint, models, r, None)?;
+        graph["4"]["inputs"]["text"] = json!(flux_paint_prompt(r));
+        (graph, "20", "21", "7", json!(["3", 0]))
     } else {
         (json!({
-        "4": checkpoint_loader(&checkpoint),
+        "4": checkpoint_loader(checkpoint),
         "6": {"class_type": "CLIPTextEncode", "inputs": {"text": r.prompt, "clip": ["4", 1]}},
         "7": {"class_type": "CLIPTextEncode", "inputs": {"text": r.negative, "clip": ["4", 1]}},
         "3": {"class_type": "KSampler", "inputs": {
@@ -1711,25 +1773,85 @@ fn paint_graph(models: &Catalog, r: &Request, configured_model: &str, image: &st
         }), "1", "5", "3", json!(["4", 2]))
     };
     graph[load] = json!({"class_type": "LoadImage", "inputs": {"image": image}});
-    let (pixels, mask) = if r.task == Task::Outpaint {
+    let original = json!([load, 0]);
+    let (canvas, full_mask) = if r.task == Task::Outpaint {
         let [left, top, right, bottom] = r.pad;
+        let feathering = (r.width.min(r.height) / 12).clamp(24, 96);
         graph["11"] = json!({"class_type": "ImagePadForOutpaint", "inputs": {
-            "image": [load, 0], "left": left, "top": top, "right": right, "bottom": bottom, "feathering": 40
+            "image": original, "left": left, "top": top, "right": right, "bottom": bottom, "feathering": feathering
         }});
         (json!(["11", 0]), json!(["11", 1]))
     } else {
-        (json!([load, 0]), json!([load, 1]))
+        (original.clone(), json!([load, 1]))
     };
-    graph[encode] = json!({"class_type": "VAEEncodeForInpaint", "inputs": {
-        "pixels": pixels, "vae": vae, "mask": mask, "grow_mask_by": 8
-    }});
+    let (pixels, mask, x, y) = if let Some(PaintRegion { x, y, width, height }) = region {
+        graph["26"] = json!({"class_type": "ImageCrop", "inputs": {"image": canvas, "x": x, "y": y, "width": width, "height": height}});
+        graph["27"] = json!({"class_type": "CropMask", "inputs": {"mask": full_mask, "x": x, "y": y, "width": width, "height": height}});
+        (json!(["26", 0]), json!(["27", 0]), x, y)
+    } else {
+        (canvas.clone(), full_mask, 0, 0)
+    };
+    let retain_pixels = diffusion && r.task == Task::Inpaint;
+    if diffusion && (retain_pixels || models.reference) {
+        let reference_pixels = if retain_pixels { pixels.clone() } else {
+            // The reference provides scene context. The padded target still renders at full size.
+            let scale = 384.0 / f64::from(r.width.max(r.height));
+            if scale < 1.0 {
+                graph["32"] = json!({"class_type": "ImageScaleBy", "inputs": {
+                    "image": original, "upscale_method": "lanczos", "scale_by": scale
+                }});
+                json!(["32", 0])
+            } else {
+                original.clone()
+            }
+        };
+        graph["23"] = json!({"class_type": "VAEEncode", "inputs": {"pixels": reference_pixels, "vae": vae}});
+        if models.reference {
+            reference_conditioning(&mut graph, "23");
+        }
+    }
+    if retain_pixels {
+        // Start with the intact subject and add noise only where the user painted.
+        graph[encode] = json!({"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["23", 0], "mask": mask}});
+    } else {
+        graph[encode] = json!({"class_type": "VAEEncodeForInpaint", "inputs": {
+            "pixels": pixels, "vae": vae, "mask": mask, "grow_mask_by": 8
+        }});
+    }
     graph[sampler]["inputs"]["latent_image"] = json!([encode, 0]);
-    // Composite over the original so unmasked pixels remain exact.
+    let composite_mask = if r.task == Task::Inpaint { feather_mask(&mut graph, mask) } else { mask };
+    // Keep all pixels outside the original mask exact, including on a cropped render.
     graph["22"] = json!({"class_type": "ImageCompositeMasked", "inputs": {
-        "destination": pixels, "source": ["8", 0], "x": 0, "y": 0, "resize_source": false, "mask": mask
+        "destination": canvas, "source": ["8", 0], "x": x, "y": y, "resize_source": false, "mask": composite_mask
     }});
     graph["9"]["inputs"]["images"] = json!(["22", 0]);
-    Ok((graph, checkpoint))
+    Ok(graph)
+}
+
+fn feather_mask(graph: &mut Value, mask: Value) -> Value {
+    graph["28"] = json!({"class_type": "MaskToImage", "inputs": {"mask": mask}});
+    graph["29"] = json!({"class_type": "ImageBlur", "inputs": {"image": ["28", 0], "blur_radius": 8, "sigma": 3.0}});
+    graph["30"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["29", 0], "channel": "red"}});
+    graph["31"] = json!({"class_type": "MaskComposite", "inputs": {
+        "destination": mask, "source": ["30", 0], "operation": "multiply", "x": 0, "y": 0
+    }});
+    json!(["31", 0])
+}
+
+fn flux_paint_prompt(r: &Request) -> String {
+    let prompt = r.prompt.trim_end_matches('.');
+    if r.task == Task::Outpaint {
+        return format!("Extend the reference image into the new canvas as one continuous scene. {prompt}. Match the existing background, perspective, scale, lighting, and style. Integrate new elements naturally into the scene without duplicating the original subject.");
+    }
+    // A one-word object name is an addition in a local edit, not a new-image caption.
+    if !prompt.is_empty() && prompt.chars().all(|c| c.is_alphabetic() || c == '-')
+        && !["blur", "brighten", "darken", "delete", "erase", "fix", "recolor", "remove", "sharpen", "smooth"]
+            .iter().any(|verb| prompt.eq_ignore_ascii_case(verb))
+    {
+        format!("Add {prompt} to the existing subject in the reference image. Keep its original head, anatomy, pose, lighting, and style. Fit the {prompt} naturally to the existing subject.")
+    } else {
+        format!("Edit the reference image locally: {prompt}. Preserve existing subjects, anatomy, pose, and style except where the requested edit changes them. Fit additions naturally to the existing subject.")
+    }
 }
 
 pub async fn run(
@@ -1921,12 +2043,21 @@ pub async fn run(
                 transparent_output(&mut graph, &models)?;
             }
             (url, graph, checkpoint)
+        } else if matches!(task, Task::Inpaint | Task::Outpaint) {
+            let model = models.paint_model(r.model.as_deref().unwrap_or(&settings.checkpoint))?;
+            let source = source.context("Missing the source image")?;
+            let region = if !flux_klein(&model) { None }
+                else if task == Task::Inpaint { source.paint_region()? }
+                else { PaintRegion::beside_extension(source.dimensions(), r.pad) };
+            let uploaded = upload(&http, &url, r.seed, Some(source)).await?.context("Missing the source image")?;
+            let graph = paint_graph(&models, r, &model, &uploaded, region)?;
+            (url, graph, model)
         } else {
             let uploaded = upload(&http, &url, r.seed, source).await?.context("Missing the source image")?;
-            let (graph, label) = match task {
-                Task::RemoveBackground => remove_background_graph(&models, &uploaded)?,
-                Task::Upscale => upscale_graph(&models, &uploaded, source_dimensions.unwrap_or((1024, 1024)), r.scale)?,
-                _ => paint_graph(&models, r, &settings.checkpoint, &uploaded)?,
+            let (graph, label) = if task == Task::RemoveBackground {
+                remove_background_graph(&models, &uploaded)?
+            } else {
+                upscale_graph(&models, &uploaded, source_dimensions.unwrap_or((1024, 1024)), r.scale)?
             };
             (url, graph, label)
         }
@@ -2850,13 +2981,14 @@ mod tests {
         };
         let mut r = Request::new("a lighthouse");
         r.task = Task::Inpaint;
-        let (graph, used) = paint_graph(&models, &r, "", "src.png").unwrap();
+        let used = models.paint_model("").unwrap();
         assert_eq!(used, "juggernautXL_inpaint.safetensors");
+        let graph = paint_graph(&models, &r, &used, "src.png", None).unwrap();
         assert_eq!(graph["5"]["inputs"]["mask"], json!(["1", 1]), "the mask is the source's transparency");
         assert_eq!(graph["9"]["inputs"]["images"], json!(["22", 0]), "pasted back over the original");
         r.task = Task::Outpaint;
         r.pad = [0, 0, 256, 0];
-        let (graph, _) = paint_graph(&models, &r, "", "src.png").unwrap();
+        let graph = paint_graph(&models, &r, &used, "src.png", None).unwrap();
         assert_eq!(graph["11"]["inputs"]["right"], 256);
         assert_eq!(graph["5"]["inputs"]["mask"], json!(["11", 1]));
         let (graph, used) = remove_background_graph(&models, "src.png").unwrap();
@@ -2874,7 +3006,7 @@ mod tests {
     }
 
     #[test]
-    fn masked_edits_keep_configured_flux_and_share_the_mask_with_the_compositor() -> Result<()> {
+    fn flux_edits_keep_source_context_and_clip_the_feather_to_the_mask() -> Result<()> {
         let flux = "flux3_image_klein_sd_bf16.safetensors";
         let sdxl = "sdxl-inpaint.safetensors";
         let mut models = Catalog {
@@ -2882,28 +3014,51 @@ mod tests {
             diffusion: vec![flux.into()],
             encoders: vec!["qwen3vl_4b_bf16.safetensors".into()],
             vaes: vec!["flux2-vae.safetensors".into()],
+            reference: true,
             ..Default::default()
         };
-        let mut r = Request { task: Task::Inpaint, ..Request::new("Fit sunglasses across both eyes") };
-        let (graph, model) = paint_graph(&models, &r, "", "skull.png")?;
+        let mut r = Request { task: Task::Inpaint, ..Request::new("sunglasses") };
+        let model = models.paint_model("")?;
         assert_eq!(model, flux);
+        let mut image = image::RgbaImage::from_pixel(768, 768, image::Rgba([60, 70, 80, 255]));
+        image.put_pixel(494, 112, image::Rgba([60, 70, 80, 0]));
+        image.put_pixel(684, 192, image::Rgba([60, 70, 80, 80]));
+        let region = PaintRegion::around_mask(&image);
+        assert_eq!(region, Some(PaintRegion { x: 384, y: 0, width: 384, height: 384 }));
+        let graph = paint_graph(&models, &r, &model, "turkey.png", region)?;
         assert_eq!(graph["1"]["inputs"]["unet_name"], flux);
         assert_eq!(graph["7"]["inputs"]["latent_image"], json!(["21", 0]));
-        assert_eq!(graph["21"]["inputs"]["mask"], json!(["20", 1]));
-        assert_eq!(graph["22"]["inputs"]["mask"], graph["21"]["inputs"]["mask"]);
-        assert_eq!(graph["4"]["inputs"]["text"], r.prompt);
+        assert_eq!(graph["21"]["class_type"], "SetLatentNoiseMask");
+        assert_eq!(graph["21"]["inputs"]["samples"], graph["13"]["inputs"]["latent"]);
+        assert_eq!(graph["23"]["inputs"]["pixels"], json!(["26", 0]));
+        assert_eq!(graph["27"]["inputs"]["mask"], json!(["20", 1]));
+        assert_eq!(graph["31"]["inputs"]["destination"], graph["21"]["inputs"]["mask"]);
+        assert_eq!(graph["31"]["inputs"]["operation"], "multiply");
+        assert_eq!(graph["22"]["inputs"]["mask"], json!(["31", 0]));
+        assert_eq!(graph["22"]["inputs"]["x"], 384);
+        assert!(graph["4"]["inputs"]["text"].as_str().unwrap().starts_with("Add sunglasses"));
         r.task = Task::Outpaint;
         r.pad = [48, 0, 64, 0];
-        let (graph, model) = paint_graph(&models, &r, "flux3", "skull.png")?;
+        let model = models.paint_model("flux3")?;
         assert_eq!(model, flux);
+        let graph = paint_graph(&models, &r, &model, "turkey.png", None)?;
         assert_eq!(graph["11"]["inputs"]["left"], 48);
+        assert_eq!(graph["23"]["inputs"]["pixels"], json!(["32", 0]));
+        assert_eq!(graph["32"]["inputs"]["image"], json!(["20", 0]));
+        assert_eq!(graph["21"]["inputs"]["pixels"], json!(["11", 0]));
         assert_eq!(graph["22"]["inputs"]["destination"], json!(["11", 0]));
-        r.model = Some(sdxl.into());
-        assert_eq!(paint_graph(&models, &r, flux, "skull.png")?.1, sdxl);
-        r.model = None;
+        assert!(PaintRegion::beside_extension((768, 768), r.pad).is_none());
+        r.pad = [0, 0, 256, 0];
+        let edge = PaintRegion::beside_extension((768, 768), r.pad);
+        assert_eq!(edge, Some(PaintRegion { x: 384, y: 0, width: 640, height: 768 }));
+        let graph = paint_graph(&models, &r, &model, "turkey.png", edge)?;
+        assert_eq!(graph["27"]["inputs"]["mask"], json!(["11", 1]));
+        assert_eq!(graph["22"]["inputs"]["destination"], json!(["11", 0]));
+        assert_eq!(graph["22"]["inputs"]["x"], 384);
+        assert_eq!(models.paint_model(sdxl)?, sdxl);
         models.encoders.clear();
-        assert_eq!(paint_graph(&models, &r, "", "skull.png")?.1, sdxl);
-        assert!(paint_graph(&models, &r, flux, "skull.png").unwrap_err().to_string().contains("qwen3vl4b"));
+        assert_eq!(models.paint_model("")?, sdxl);
+        assert!(paint_graph(&models, &r, flux, "turkey.png", None).unwrap_err().to_string().contains("qwen3vl4b"));
         Ok(())
     }
 
