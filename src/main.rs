@@ -727,7 +727,7 @@ fn main() -> Result<()> {
             println!("{}", cli::USAGE);
             println!("  spindle --troubleshooting-report [--local]        (read the saved report without opening the workspace)");
             println!(
-                "\nOther: spindle [--cli | --eval --model M [--ollama URL | --provider-url URL] [--thinking default|off|low|medium|high] [--dir DIR] [--minutes N] [--goal] [--allow-setup] [--seed DIR] PROMPT | --discover [HOST] | --models | --ask MODEL PROMPT | --read [--section N] FILE | --run-due PROJECT | --setup-python | --probe]\nDefault: open desktop workspace in the current directory."
+                "\nOther: spindle [--cli | --eval --model M [--ollama URL | --provider-url URL] [--thinking default|off|low|medium|high] [--dir DIR] [--minutes N] [--goal] [--enhance] [--allow-setup] [--seed DIR] PROMPT | --discover [HOST] | --models | --ask MODEL PROMPT | --read [--section N] FILE | --run-due PROJECT | --setup-python | --probe]\nDefault: open desktop workspace in the current directory."
             );
             return Ok(());
         }

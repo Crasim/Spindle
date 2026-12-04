@@ -6557,6 +6557,33 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn enhancement_keeps_followups_grounded_and_handles_attachments_and_plans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = fixture(dir.path());
+        engine.state.preferences.enhancement_workflows = true;
+        engine.state.history = vec![Message::new("assistant", format!("An observatory. {} The star blinks twice.", "🌙".repeat(600)))].into();
+        engine.enqueue("Keep the ending and change the lighting.", Mode::Chat, "Use the existing illustration.".into())?;
+        let mut task = engine.state.queue[0].clone();
+        task.images.push("image-bytes-stay-in-the-answering-call".into());
+        task.pastes.push(crate::state::Attachment { path: "outline.md".into(), text: "Mara returns the star.".into() });
+        task.steering.push("Keep the lantern blue.".into());
+        for mode in [Mode::Chat, Mode::Conversation, Mode::Plan(1)] {
+            task.mode = mode;
+            assert!(enhancement::eligible(&engine.state, &task));
+            let prep = enhancement::request(&engine.state, &task, 8192).unwrap();
+            let input = &prep[1].content;
+            assert!(input.contains("Mara returns the star.") && input.contains("Use the existing illustration."));
+            assert!(input.contains("An observatory.") && input.contains("The star blinks twice."));
+            assert!(input.contains("1 attached image") && prep[1].images.is_empty());
+            assert!(input.ends_with("Keep the lantern blue."));
+        }
+        assert!(enhancement::request(&engine.state, &task, 64).is_none());
+        task.tool_result = true;
+        assert!(!enhancement::eligible(&engine.state, &task));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn enhancement_prepares_new_requests_once_and_preserves_the_original() -> Result<()> {
         use axum::{Json, Router, routing::{get, post}};
@@ -6593,6 +6620,7 @@ mod tests {
         engine.models = vec![model.into()];
         engine.state.model = model.into();
         engine.state.tuning.entry(model.into()).or_default().context = Some(8192);
+        engine.state.tuning.get_mut(model).unwrap().thinking = Thinking::High;
         engine.state.automation.rules.push(automation::Rule {
             scope: model.into(), period: 3600, cap: 6, percent: 100, used: 0,
             reset: automation::now() + 3600, pause: true,
@@ -6617,36 +6645,39 @@ mod tests {
             let (prep, respond) = received.recv().await.unwrap();
             let system = prep["messages"][0]["content"].as_str().unwrap();
             let user = prep["messages"][1]["content"].as_str().unwrap();
-            assert!(system.contains("core rules, controls, scoring"));
+            assert!(system.contains("Expand the current request"));
             assert!(prep.get("tools").is_none());
-            assert_eq!(prep["max_tokens"], enhancement::OUTPUT_CAP);
-            assert!(user.contains(original) && user.contains("Keep the controls keyboard-friendly")
+            assert!(prep["max_tokens"].as_u64().is_some_and(|n| n > 384 && n < 8192));
+            assert_eq!(prep["reasoning_effort"], "high");
+            assert!(user.ends_with(original) && user.contains("Keep the controls keyboard-friendly")
                 && user.contains("Use large high-contrast controls"));
             respond.send(r#"{"brief":"Use arrow keys to steer, grow on food, and check collisions."}"#.into()).unwrap();
 
             let (main, respond) = received.recv().await.unwrap();
+            assert_eq!(main["reasoning_effort"], "high");
             let main = main["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             assert!(main.contains(original) && main.contains("Optional task brief")
                 && main.contains("check collisions"));
             respond.send(r#"{"name":"list","args":{"path":"."}}"#.into()).unwrap();
 
             let (continuation, respond) = received.recv().await.unwrap();
-            assert!(!continuation["messages"][0]["content"].as_str().unwrap().contains("You prepare a short task brief"));
+            assert!(!continuation["messages"][0]["content"].as_str().unwrap().contains("Expand the current request"));
             let continuation = continuation["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             assert!(continuation.contains("Tool result") && continuation.contains("check collisions"));
             respond.send("The game request is complete.".into()).unwrap();
 
             let (prep, respond) = received.recv().await.unwrap();
-            assert_eq!(prep["max_tokens"], enhancement::OUTPUT_CAP);
+            assert!(prep["messages"][0]["content"].as_str().unwrap().contains("Expand the current request"));
             respond.send(r#"{"name":"create","args":{"path":"unapproved.txt","content":"Discard this"}}"#.into()).unwrap();
             let (main, respond) = received.recv().await.unwrap();
+            assert!(main["messages"][0]["content"].as_str().unwrap().contains("Choose reversible defaults"));
             let main = main["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             assert!(main.contains(second) && !main.contains("Optional task brief")
                 && !main.contains("unapproved.txt"));
             respond.send("The release note is ready.".into()).unwrap();
 
             let (main, respond) = received.recv().await.unwrap();
-            assert_ne!(main["max_tokens"], enhancement::OUTPUT_CAP, "Save the last request for the answer");
+            assert!(main["messages"][0]["content"].as_str().unwrap().contains("Choose reversible defaults"));
             assert!(main["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains(third));
             respond.send("The counter gives one point per pickup.".into()).unwrap();
 
@@ -10334,7 +10365,8 @@ impl Engine {
                                         request_window = known_window.or(previous);
                                     }
                                     let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
-                                    let preparation = (!prepared.contains_key(&id) && model == primary
+                                    let enhance_input = enhancement::eligible(&self.state, task);
+                                    let preparation = (enhance_input && !prepared.contains_key(&id) && model == primary
                                         && self.state.automation.can_prepare_prompt(&model))
                                         .then(|| enhancement::request(&self.state, task, window)).flatten();
                                     let preparing = preparation.is_some();
@@ -10352,6 +10384,9 @@ impl Engine {
                                         if enhancement::apply(brief, &mut msgs, window) && !task.tool_result {
                                             enhancement_brief = Some(brief.to_owned());
                                         }
+                                    }
+                                    if enhance_input && !preparing && enhancement_brief.is_none() {
+                                        enhancement::inline(&mut msgs, window);
                                     }
                                     if use_history && !preparing {
                                         let task = self.state.queue.front().unwrap();
@@ -10402,34 +10437,15 @@ impl Engine {
                                     api.1 = (!preparing).then_some(sender);
                                     let threshold = self.state.automation.reported_percent;
                                     let handle = inference.spawn(async move {
-                                        let mut obs = Observation {
-                                            tuning,
-                                            output_cap: preparing.then_some(enhancement::OUTPUT_CAP),
-                                            ..Default::default()
-                                        };
-                                        if preparing {
-                                            obs.tuning.thinking = Thinking::Default;
-                                            obs.tuning.think_value = None;
-                                        }
-                                        obs.window = request_window;
+                                        let mut obs = Observation { tuning, window: request_window, ..Default::default() };
                                         let started = std::time::Instant::now();
                                         let (id, tag) = route(&model);
-                                        let call = async {
-                                            if matches!(id, "ollama" | "ollama-cloud") {
-                                                api.chat_metered(&model, &msgs, threshold, &mut obs).await
-                                            } else if let Some(p) = provider {
-                                                p.chat(&api, tag, &msgs, threshold, &mut obs).await
-                                            } else {
-                                                Err(anyhow::anyhow!("Provider disconnected"))
-                                            }
-                                        };
-                                        let result = if preparing {
-                                            tokio::time::timeout(enhancement::TIMEOUT, call)
-                                                .await
-                                                .context("Prompt preparation timed out")
-                                                .and_then(|answer| answer)
+                                        let result = if matches!(id, "ollama" | "ollama-cloud") {
+                                            api.chat_metered(&model, &msgs, threshold, &mut obs).await
+                                        } else if let Some(p) = provider {
+                                            p.chat(&api, tag, &msgs, threshold, &mut obs).await
                                         } else {
-                                            call.await
+                                            Err(anyhow::anyhow!("Provider disconnected"))
                                         };
                                         if obs.rate.is_none() && obs.output > 0 {
                                             obs.rate = Some(

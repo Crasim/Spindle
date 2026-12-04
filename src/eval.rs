@@ -1,5 +1,5 @@
 //! Headless test runs: `spindle --eval --model M [--ollama URL] [--dir DIR] [--minutes N]
-//! [--goal] [--allow-setup] [--seed DIR] PROMPT`. Setup and package installs
+//! [--goal] [--enhance] [--allow-setup] [--seed DIR] PROMPT`. Setup and package installs
 //! are denied unless --allow-setup. Runs one chat end to end with no window, approving every request once
 //! (it's meant for a throwaway folder), then writes a report of every reply, tool call and
 //! result. Used to see how a model gets on with Spindle without anyone at the keyboard.
@@ -18,6 +18,7 @@ pub fn main(args: &[String]) -> Result<()> {
     let mut dir = None;
     let mut minutes = 15u64;
     let mut goal = false;
+    let mut enhance = false;
     let mut allow_setup = false;
     let mut seed: Option<PathBuf> = None;
     let mut prompt = vec![];
@@ -38,6 +39,7 @@ pub fn main(args: &[String]) -> Result<()> {
             "--dir" => dir = it.next().map(PathBuf::from),
             "--minutes" => minutes = it.next().context("--minutes N")?.parse()?,
             "--goal" => goal = true,
+            "--enhance" => enhance = true,
             "--allow-setup" => allow_setup = true,
             "--seed" => seed = it.next().map(PathBuf::from),
             other => prompt.push(other.to_owned()),
@@ -75,6 +77,7 @@ pub fn main(args: &[String]) -> Result<()> {
         ..Default::default()
     };
     state.tuning.entry(model.clone()).or_default().thinking = thinking;
+    state.preferences.enhancement_workflows = enhance;
     // Running code works when Spindle's Python is here and the sandbox check passes.
     if let Some(rt) = crate::runtime::installed() {
         let report = crate::sandbox::probe(&rt, &crate::runtime::data_dir().join("probe"));
@@ -216,6 +219,9 @@ fn report(view: &View, dir: &std::path::Path, timed_out: bool) -> String {
         let who = if m.role == "user" { "User" } else { "Model" };
         let _ = writeln!(out, "## [{i}] {who}\n{}\n", m.content.trim());
         if let Some(t) = s.thread.turns.get(&i) {
+            if let Some(brief) = &t.enhancement_brief {
+                let _ = writeln!(out, "Applied task brief\n\n{brief}\n");
+            }
             if let Some(call) = &t.call {
                 let call: String = call.chars().take(1500).collect();
                 let _ = writeln!(out, "Call: `{call}`\n");

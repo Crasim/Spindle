@@ -4487,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "spindle"
-version = "0.3.0-beta.114"
+version = "0.3.0-beta.115"
 dependencies = [
  "anyhow",
  "arboard",
