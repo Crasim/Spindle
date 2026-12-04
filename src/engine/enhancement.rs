@@ -26,6 +26,7 @@ pub(super) fn eligible(state: &State, task: &Task) -> bool {
         && matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_))
         && ((task.steps == 0 && !task.tool_result) || !task.steering.is_empty())
         && task.schedule.is_none()
+        && !task.context.starts_with(super::follow_up::FINDING)
         && !task.continuation.pending()
         && !task.text.starts_with(super::NUDGE)
         && !super::browser_retry(&task.text)
@@ -52,6 +53,10 @@ pub(super) fn request(state: &State, task: &Task, window: u64) -> Option<Vec<Mes
         let _ = write!(user, "\nLatest user message while working\n{correction}");
     }
     let mut system = INSTRUCTIONS.to_owned();
+    if task.queued_follow_up {
+        system.push_str(super::follow_up::DISPATCH);
+        system.push_str(" Write the brief for producing that deliverable on this turn.");
+    }
     system.push_str("\nIn addition to brief, you may return a workers array of two or three distinct, self-contained assignments. Use parallel helpers when the user requests multiple independent deliverables, including work added during a turn. Put all needed facts in each assignment and ask for a concrete finding the lead can check. Keep the original tasks when the user adds another. Replace or drop work they correct or cancel. Preserve the exact text of any unaffected earlier assignment. For a clarification, a single task, dependent steps, or changes to the same file, return an empty array. Helpers only see their assignment and cannot access tools, files or other chats. The lead performs and verifies all actions.");
     if !state.preferences.over_18 {
         system.push_str("\nKeep the brief suitable for minors.");

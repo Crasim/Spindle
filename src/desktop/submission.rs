@@ -44,13 +44,32 @@ impl Desktop {
         self.submissions.pending.is_some()
     }
 
+    pub(super) fn followup_needs_attachments(&self) -> bool {
+        let state = &self.view.state;
+        state.preferences.enhancement_workflows
+            && (state.attachment.is_some() || self.page == Page::Notes || state.thread.note.is_some()
+                || state.thread.project.as_ref().and_then(|path| state.project_notes.get(path))
+                    .is_some_and(|notes| !notes.is_empty()))
+    }
+
+    pub(super) fn automatic_followups(&self) -> bool {
+        let state = &self.view.state;
+        self.view.can_steer && state.preferences.enhancement_workflows
+            && !state.bobbins.runs.contains_key(&state.chat_id)
+            && self.view.reply_in(state.chat_id)
+                .and_then(|id| state.queue.iter().find(|task| task.id == id))
+                .is_none_or(|task| matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_)))
+    }
+
     pub(super) fn submit_chat(&mut self, steer: bool) {
         if self.awaiting_submission() {
             return;
         }
         let thread = self.view.state.chat_id;
+        let is_command = self.draft.trim_start().starts_with('/');
+        let steer = steer && !is_command && !self.followup_needs_attachments();
         let has_files = self.paste_drafts.files.contains_key(&thread);
-        let note_files = if !steer && self.image_drafts.is_empty() && !self.draft.trim_start().starts_with('/') {
+        let note_files = if !steer && self.image_drafts.is_empty() && !is_command {
             self.note_evidence()
         } else { Vec::new() };
         if !note_files.is_empty() {
@@ -95,8 +114,12 @@ impl Desktop {
                 "/send-pastes {}",
                 serde_json::to_string(&submission).expect("Serializable draft")
             )
+        } else if steer && self.automatic_followups() {
+            format!("/follow-up {text}")
         } else if steer {
             format!("/steer {text}")
+        } else if self.view.can_steer && !is_command {
+            format!("/queue add {text}")
         } else {
             text.clone()
         };
@@ -242,6 +265,55 @@ mod tests {
                 assert_eq!(ctx.input_mut(|input| composer_enter(input, active, plain, prefs)), expected);
             });
         }
+    }
+
+    #[test]
+    fn busy_chat_routes_plain_followups_and_respects_explicit_commands() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Chat;
+        for (busy, enhanced, follow, draft, expected) in [
+            (true, true, true, "Check the units", "/follow-up Check the units"),
+            (true, true, false, "Check the units", "/queue add Check the units"),
+            (true, true, true, "/steer Use Celsius", "/steer Use Celsius"),
+            (true, true, true, "/queue add Tomorrow", "/queue add Tomorrow"),
+            (true, false, true, "Use Celsius", "/steer Use Celsius"),
+            (false, true, false, "Estimate distance", "Estimate distance"),
+        ] {
+            app.view.can_steer = busy;
+            app.view.state.preferences.enhancement_workflows = enhanced;
+            app.draft = draft.into();
+            app.submit_chat(follow);
+            let id = app.submissions.next;
+            assert_eq!(commands.try_recv().unwrap(), format!("/ui-submit {id} 0 {expected}"));
+            app.observe_submission(&View { composer_receipt: Some((id, true)), ..View::default() });
+        }
+        app.view.can_steer = true;
+        app.view.state.preferences.enhancement_workflows = true;
+        let project = root.path().to_owned();
+        app.view.state.thread.project = Some(project.clone());
+        app.view.state.project_notes.insert(project, vec![crate::state::Attachment {
+            path: "Requirements.md".into(), text: "Use Celsius".into(),
+        }]);
+        app.draft = "Apply the project requirements".into();
+        app.submit_chat(true);
+        let id = app.submissions.next;
+        assert_eq!(commands.try_recv().unwrap(), format!("/ui-submit {id} 0 /queue add Apply the project requirements"));
+        app.observe_submission(&View { composer_receipt: Some((id, true)), ..View::default() });
+
+        app.attach_text("Units.md".into(), "Use Celsius".into());
+        app.draft = "Check this note".into();
+        app.submit_chat(false);
+        let command = commands.try_recv().unwrap();
+        let (_, payload) = command.split_once("/send-pastes ").unwrap();
+        let submission: Submission = serde_json::from_str(payload).unwrap();
+        assert_eq!(submission.prompt, "Check this note");
+        assert_eq!(submission.names, ["Units.md"]);
+        assert_eq!(submission.pastes, ["Use Celsius"]);
     }
 
     #[test]

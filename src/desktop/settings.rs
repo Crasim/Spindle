@@ -1116,11 +1116,12 @@ impl Desktop {
                         .color(muted()),
                     );
                     ui.label("While the current conversation is working");
-                    changed |= ui.radio_value(&mut prefs.enter_steers, true, "Enter steers · Ctrl+Enter queues").changed();
-                    changed |= ui.radio_value(&mut prefs.enter_steers, false, "Enter queues · Ctrl+Enter steers").changed();
+                    let send = if prefs.enhancement_workflows { "sends a follow-up" } else { "steers" };
+                    changed |= ui.radio_value(&mut prefs.enter_steers, true, format!("Enter {send} · Ctrl+Enter queues")).changed();
+                    changed |= ui.radio_value(&mut prefs.enter_steers, false, format!("Enter queues · Ctrl+Enter {send}")).changed();
                     ui.add_space(8.);
                     changed |= ui.checkbox(&mut prefs.enhancement_workflows, "Use Enhancement workflows").changed();
-                    ui.weak("Prepare a task brief and consult helpers on independent tasks. Extra model calls use more tokens.");
+                    ui.weak("Prepare a task brief and decide which follow-ups to address now, queue for later, or give to a read-only helper. Extra model calls use more tokens.");
                 });
             ui.add_space(14.);
             ui.heading("Tool step limits");
@@ -3362,7 +3363,7 @@ fn enhancement_switch(ui: &mut egui::Ui, enabled: &mut bool) -> bool {
         ui.add(egui::Label::new(label).wrap());
         changed
     }).inner;
-    ui.weak("Can consult helpers on independent tasks. Uses more calls and tokens.");
+    ui.weak("Routes follow-ups and can consult read-only helpers. Uses more calls and tokens.");
     changed
 }
 

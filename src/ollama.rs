@@ -674,7 +674,10 @@ impl Ollama {
             "model": model, "messages": messages, "stream": true,
             "options": options
         });
-        if obs.preparing_brief && !remote {
+        if obs.routing_follow_up && !remote {
+            body["format"] = json!({"type":"object","properties":{"route":{"type":"string",
+                "enum":["now","later","parallel"]}},"required":["route"],"additionalProperties":false});
+        } else if obs.preparing_brief && !remote {
             body["format"] = json!({
                 "type": "object", "properties": {"brief": {"type": "string"},
                     "workers": {"type": "array", "maxItems": 3, "items": {"type": "string"}}},

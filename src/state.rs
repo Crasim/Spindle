@@ -80,6 +80,9 @@ pub enum Mode {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Task {
+    /// This turn was explicitly queued behind work in the same chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued_follow_up: bool,
     /// When this prompt or continuation entered the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<i64>,

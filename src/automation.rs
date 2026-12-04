@@ -81,6 +81,7 @@ pub struct Meter {
 pub struct Observation {
     /// Only the preparatory call requests a structured task brief on supporting providers.
     pub preparing_brief: bool,
+    pub routing_follow_up: bool,
     pub helper_references: usize,
     pub output_budget: Option<u64>,
     pub output_limited: bool,
@@ -289,6 +290,7 @@ pub fn due(state: &mut State, t: i64) -> bool {
     }
     state.serial += 1;
     state.queue.push_back(Task {
+        queued_follow_up: false,
         queued_at: Some(now()),
         steps: 0,
         tool_result: false,

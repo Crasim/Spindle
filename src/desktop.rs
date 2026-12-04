@@ -2046,13 +2046,16 @@ impl Desktop {
                 }
                 let active = self.view.can_steer;
                 let prefs = &self.view.state.preferences;
-                let plain = !has_pastes && self.image_drafts.is_empty() && !self.draft.trim_start().starts_with('/');
+                let plain = !has_pastes && self.image_drafts.is_empty() && !self.draft.trim_start().starts_with('/')
+                    && !self.followup_needs_attachments();
                 let key_submission = (!menu_open && ui.memory(|memory| memory.has_focus(id)))
                     .then(|| ui.input_mut(|input| composer_enter(input, active, plain, prefs))).flatten();
                 let mut submit = key_submission.is_some();
                 let mut steer = key_submission == Some(true);
+                let automatic = plain && self.automatic_followups();
                 let queue_hint = if prefs.enter_steers { "Queue · Ctrl+Enter" } else { "Queue · Enter" };
                 let steer_hint = if prefs.enter_steers { "Steer · Enter" } else { "Steer · Ctrl+Enter" };
+                let follow_hint = if prefs.enter_steers { "Send follow-up · Enter" } else { "Send follow-up · Ctrl+Enter" };
                 let hint = "Message Spindle…   / for commands";
                 let composer = egui::Frame::new()
                     .fill(raised())
@@ -2085,7 +2088,11 @@ impl Desktop {
                         // Allocate the message controls before optional toolbar items can take their space.
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 33.),
                             egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if active || self.view.state.held {
+                            let label = if automatic {
+                                "Send follow-up"
+                            } else if !has_pastes && self.image_drafts.is_empty() && self.draft.trim_start().starts_with('/') {
+                                "Send command"
+                            } else if active || self.view.state.held {
                                 "Queue"
                             } else {
                                 "Send"
@@ -2121,9 +2128,10 @@ impl Desktop {
                                     label,
                                 )
                             });
-                            if ready && res.on_hover_text(if active { queue_hint } else { label }).clicked() {
+                            let hint = if automatic { follow_hint } else if label == "Queue" && active { queue_hint } else { label };
+                            if ready && res.on_hover_text(hint).clicked() {
                                 submit = true;
-                                steer = false;
+                                steer = automatic;
                             }
                             if let Some(target) = self.view.stop {
                                 if small(ui, Icon::Stop, "Stop the running task") {
@@ -2132,7 +2140,12 @@ impl Desktop {
                             } else if (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && (t.hold_reason.as_deref() == Some(crate::engine::CHAT_PAUSED) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
                                 self.send("/resume");
                             }
-                            if active {
+                            if automatic {
+                                if ui.add_enabled_ui(ready, |ui| small(ui, Icon::Queue, queue_hint)).inner {
+                                    submit = true;
+                                    steer = false;
+                                }
+                            } else if active {
                                 steer |= ui.add_enabled_ui(!self.awaiting_submission() && plain && !self.draft.trim().is_empty(),
                                     |ui| small(ui, Icon::Steer, steer_hint)).inner;
                             }
@@ -2870,7 +2883,7 @@ impl Desktop {
                             } else if replying {
                                 format!("Thinking · {secs}s")
                             } else {
-                                "Queued".into()
+                                self.view.follow_up_status.get(&t.id).copied().unwrap_or("Queued").into()
                             })
                             .color(accent()),
                         );
@@ -2891,7 +2904,8 @@ impl Desktop {
                     task.origin.unwrap_or(chat) == chat && active_task.is_none_or(|active| active.id != task.id)
                 }) {
                     if !task.tool_result {
-                        pending_user_message(ui, "You · Queued", &task.text);
+                        let status = self.view.follow_up_status.get(&task.id).copied().unwrap_or("Queued");
+                        pending_user_message(ui, &format!("You · {status}"), &task.text);
                     }
                 }
                 if let Some(text) = self.chat_selection.update(ui, chat_text, copy_selection) {
@@ -2973,9 +2987,12 @@ impl Desktop {
         for t in self.view.state.queue.clone() {
             let chat = t.origin.unwrap_or(self.view.state.chat_id);
             let running = self.view.reply_in(chat) == Some(t.id);
+            let status = if running { "Running" } else {
+                self.view.follow_up_status.get(&t.id).copied().or(t.hold_reason.as_deref()).unwrap_or("Queued")
+            };
             ui.group(|ui| {
                 ui.label(
-                    Text::new(format!("#{} · {} · {} · {}", t.id, self.view.state.thread_data(chat).map(|(thread, _)| thread.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("New chat"), if running { "Running" } else { t.hold_reason.as_deref().unwrap_or("Queued") }, t.model))
+                    Text::new(format!("#{} · {} · {} · {}", t.id, self.view.state.thread_data(chat).map(|(thread, _)| thread.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("New chat"), status, t.model))
                         .strong()
                         .color(accent()),
                 );
@@ -5369,8 +5386,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/image server ", "Set the local ComfyUI address"),
     ("/council", "Independent review of the last answer"),
     ("/swarm ", "Ask worker models, then combine their findings"),
+    ("/follow-up ", "Let Spindle route a follow-up"),
     ("/steer ", "Correct the answer in progress"),
     ("/queue", "Show or manage queued messages"),
+    ("/queue add ", "Queue a message for later"),
     ("/cancel", "Stop the current task"),
     ("/resume", "Release held work"),
     ("/compact status", "Show the compaction setting"),
