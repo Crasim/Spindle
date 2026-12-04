@@ -398,7 +398,7 @@ impl Desktop {
             let (width, height) = dialog.source.dimensions();
             match dialog.task {
                 Task::Inpaint => {
-                    ui.weak("Paint over the area to regenerate.");
+                    ui.weak("Paint the entire area the change should occupy. Describe what to add and how it should fit the image.");
                     dialog.painter.show_mask(ui);
                 }
                 Task::Outpaint => {

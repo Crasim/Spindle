@@ -336,10 +336,11 @@ fn apply_slots(graph: &mut Value, slots: &BTreeMap<String, Slot>) -> Result<()> 
     Ok(())
 }
 
-fn check_slot_classes(graph: &Value, profile: &Workflow) -> Result<()> {
+fn check_slot_classes(graph: &Value, profile: &Workflow, repaired_prompt: bool) -> Result<()> {
     let roles = profile.slots.iter().map(|(name, slot)| (name.as_str(), slot))
         .chain(profile.sampler_steps.as_ref().map(|slot| ("steps", slot)));
     for (name, slot) in roles {
+        if name == "prompt" && repaired_prompt { continue; }
         if let Some(expected) = profile.slot_classes.get(name) {
             let actual = graph[&slot.node]["class_type"].as_str().unwrap_or("missing");
             ensure!(actual == expected, "Node {} for {name} changed from {expected} to {actual}. Reload the workflow and choose the field again.", slot.node);
@@ -453,19 +454,29 @@ fn prompt_source(graph: &Value, link: &Value) -> Option<Slot> {
 
 fn conditioning_slot(graph: &Value, input: &str) -> Option<Slot> {
     // Different samplers may share one source. Ambiguous graphs are mapped in Edit fields.
-    let mut slots = graph.as_object()?.values()
-        .filter_map(|node| node["inputs"].get(input).filter(|value| value.is_array()))
+    let nodes = graph.as_object()?;
+    let mut active = std::collections::HashSet::new();
+    let mut pending: Vec<&str> = nodes.iter()
+        .filter(|(_, node)| node["class_type"].as_str().is_some_and(|name| name.starts_with("SaveImage")))
+        .map(|(id, _)| id.as_str()).collect();
+    while let Some(id) = pending.pop() {
+        if active.insert(id) {
+            pending.extend(graph[id]["inputs"].as_object().into_iter().flat_map(|inputs| inputs.values())
+                .filter_map(|value| value.as_array()?.first()?.as_str()));
+        }
+    }
+    let mut slots = nodes.iter().filter(|(id, _)| active.is_empty() || active.contains(id.as_str()))
+        .filter_map(|(_, node)| {
+            let field = if input == "positive" && node["class_type"] == "BasicGuider" { "conditioning" } else { input };
+            node["inputs"].get(field).filter(|value| value.is_array())
+        })
         .map(|link| prompt_source(graph, link));
     let first = slots.next()??;
     slots.all(|slot| slot.as_ref() == Some(&first)).then_some(first)
 }
 
 pub fn correct_prompt_slot(graph: &Value, slots: &mut BTreeMap<String, Slot>) -> bool {
-    let Some(saved) = slots.get("prompt") else { return false };
-    if conditioning_slot(graph, "negative").as_ref() != Some(saved) {
-        return false;
-    }
-    let Some(positive) = conditioning_slot(graph, "positive").filter(|positive| positive != saved) else {
+    let Some(positive) = conditioning_slot(graph, "positive") else {
         return false;
     };
     if slots.values().any(|slot| slot == &positive) {
@@ -473,6 +484,27 @@ pub fn correct_prompt_slot(graph: &Value, slots: &mut BTreeMap<String, Slot>) ->
     }
     slots.insert("prompt".to_owned(), positive);
     true
+}
+
+/// A prompt marker on an inactive switch branch can't affect the sampled image.
+fn bind_workflow_prompt(graph: &mut Value) -> Result<()> {
+    let has_marker = graph.as_object().into_iter().flat_map(|nodes| nodes.values())
+        .flat_map(|node| node["inputs"].as_object().into_iter().flat_map(|inputs| inputs.values()))
+        .any(|value| value.as_str().is_some_and(|text| text.contains("{{prompt}}")));
+    if let Some(active) = conditioning_slot(graph, "positive") {
+        let input = &mut graph[&active.node]["inputs"][&active.input];
+        if input.as_str().is_some_and(|value| value.contains("{{prompt}}")) {
+            return Ok(());
+        }
+        ensure!(!has_marker && !input.as_str().is_some_and(|value| value.contains("{{")),
+            "The prompt doesn't reach the workflow's active text input (node {} {}). Choose that field in Image settings.",
+            active.node, active.input);
+        *input = json!("{{prompt}}");
+        return Ok(());
+    }
+    ensure!(has_marker,
+        "Choose the Prompt input in Edit fields for this workflow, or add {{{{prompt}}}} to the workflow in ComfyUI");
+    Ok(())
 }
 
 /// Good first guesses for where each value goes in the saved workflow.
@@ -1230,11 +1262,7 @@ impl Catalog {
         match task {
             Task::New | Task::Edit => (self.model_count() > 0).then(|| "built-in".into()),
             Task::RemoveBackground => self.background.first().map(|m| format!("built-in with {m}")),
-            Task::Inpaint | Task::Outpaint => self
-                .inpaint_checkpoint()
-                .cloned()
-                .or_else(|| pick(&self.checkpoints))
-                .map(|m| format!("built-in with {m}")),
+            Task::Inpaint | Task::Outpaint => self.paint_model("").ok().map(|m| format!("built-in with {m}")),
             Task::Upscale => Some(match self.upscalers.first() {
                 Some(m) => format!("built-in with {m}"),
                 None => "built-in (Lanczos resize; add an upscale model for detail)".into(),
@@ -1247,6 +1275,21 @@ impl Catalog {
         name.contains("flux3") && name.contains("klein")
             || name.contains("flux2") && name.contains("klein")
             || name.contains("flux1") && (name.contains("schnell") || name.contains("dev"))
+    }
+
+    fn paint_model(&self, wanted: &str) -> Result<String> {
+        if !wanted.is_empty() {
+            return self.model(wanted);
+        }
+        // Keep masked edits on a compatible FLUX Klein stack when it is available.
+        // Check the encoder and VAE as well as the diffusion weight before choosing it.
+        self.diffusion.iter().find(|name| {
+            let family = normal_model(name);
+            flux_klein(name) && has_weight(&self.encoders, klein_encoder(&family)).is_some()
+                && has_weight(&self.vaes, "flux2vae").is_some()
+        }).cloned().or_else(|| self.inpaint_checkpoint().cloned())
+            .or_else(|| pick(&self.checkpoints))
+            .context("ComfyUI lists no compatible paint model. Register an Inpaint or Outpaint workflow.")
     }
 
     fn model(&self, wanted: &str) -> Result<String> {
@@ -1277,6 +1320,21 @@ impl Catalog {
             .cloned()
             .with_context(|| format!("ComfyUI does not list the image model {wanted}"))
     }
+}
+
+fn flux_klein(name: &str) -> bool {
+    let name = normal_model(name);
+    name.contains("klein") && (name.contains("flux2") || name.contains("flux3"))
+}
+
+fn klein_encoder(family: &str) -> &'static str {
+    if family.contains("flux3") { "qwen3vl4b" }
+    else if family.contains("9b") { "qwen38b" }
+    else { "qwen34b" }
+}
+
+fn has_weight<'a>(weights: &'a [String], needle: &str) -> Option<&'a String> {
+    weights.iter().find(|name| normal_model(name).contains(needle))
 }
 
 fn normal_model(name: &str) -> String {
@@ -1344,19 +1402,10 @@ fn flux_graph(name: &str, models: &Catalog, r: &Request, source: Option<&str>) -
     let klein = family.contains("klein");
     let full = family.contains("base");
     let required = |list: &[String], needle: &str| -> Result<String> {
-        list.iter()
-            .find(|n| normal_model(n).contains(needle))
-            .cloned()
-            .with_context(|| format!("ComfyUI is missing {needle} for {name}"))
+        has_weight(list, needle).cloned().with_context(|| format!("ComfyUI is missing {needle} for {name}"))
     };
     let (clip, vae, steps, cfg, latent) = if new || klein {
-        let encoder = if new {
-            "qwen3vl4b"
-        } else if family.contains("9b") {
-            "qwen38b"
-        } else {
-            "qwen34b"
-        };
+        let encoder = klein_encoder(&family);
         let clip = json!({"class_type":"CLIPLoader","inputs":{
             "clip_name":required(&models.encoders,encoder)?,
             "type":if new {"flux3"} else {"flux2"},"device":"default"
@@ -1641,48 +1690,45 @@ fn upscale_graph(models: &Catalog, image: &str, (w, h): (u32, u32), scale: f32) 
     Ok((graph, label))
 }
 
-/// Inpaint and outpaint with an SDXL-style checkpoint: an inpainting one when installed.
-fn paint_graph(models: &Catalog, r: &Request, image: &str, task: Task) -> Result<(Value, String)> {
-    let checkpoint = match &r.model {
-        Some(name) => models.model(name)?,
-        None => models
-            .inpaint_checkpoint()
-            .cloned()
-            .or_else(|| pick(&models.checkpoints))
-            .context("ComfyUI lists no checkpoint for inpainting. Register a workflow tagged inpaint or outpaint")?,
-    };
-    ensure!(
-        !models.diffusion.contains(&checkpoint),
-        "Register a workflow tagged {} for {checkpoint}",
-        task.key()
-    );
-    let mut graph = json!({
+fn paint_graph(models: &Catalog, r: &Request, configured_model: &str, image: &str) -> Result<(Value, String)> {
+    let checkpoint = models.paint_model(r.model.as_deref().unwrap_or(configured_model))?;
+    let diffusion = models.diffusion.contains(&checkpoint);
+    let (mut graph, load, encode, sampler, vae) = if diffusion {
+        ensure!(flux_klein(&checkpoint),
+            "Choose a compatible paint model or register an {} workflow for {checkpoint}", r.task.key());
+        (flux_graph(&checkpoint, models, r, None)?, "20", "21", "7", json!(["3", 0]))
+    } else {
+        (json!({
         "4": checkpoint_loader(&checkpoint),
-        "1": {"class_type": "LoadImage", "inputs": {"image": image}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"text": r.prompt, "clip": ["4", 1]}},
         "7": {"class_type": "CLIPTextEncode", "inputs": {"text": r.negative, "clip": ["4", 1]}},
-        "5": {"class_type": "VAEEncodeForInpaint", "inputs": {"pixels": ["1", 0], "vae": ["4", 2], "mask": ["1", 1], "grow_mask_by": 8}},
         "3": {"class_type": "KSampler", "inputs": {
             "seed": r.seed, "steps": 30, "cfg": 6.5, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1.0,
-            "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]
+            "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0]
         }},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
         "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "spindle", "images": ["8", 0]}}
-    });
-    if task == Task::Outpaint {
+        }), "1", "5", "3", json!(["4", 2]))
+    };
+    graph[load] = json!({"class_type": "LoadImage", "inputs": {"image": image}});
+    let (pixels, mask) = if r.task == Task::Outpaint {
         let [left, top, right, bottom] = r.pad;
         graph["11"] = json!({"class_type": "ImagePadForOutpaint", "inputs": {
-            "image": ["1", 0], "left": left, "top": top, "right": right, "bottom": bottom, "feathering": 40
+            "image": [load, 0], "left": left, "top": top, "right": right, "bottom": bottom, "feathering": 40
         }});
-        graph["5"]["inputs"]["pixels"] = json!(["11", 0]);
-        graph["5"]["inputs"]["mask"] = json!(["11", 1]);
+        (json!(["11", 0]), json!(["11", 1]))
     } else {
-        // Keep everything outside the mask exactly as it was.
-        graph["10"] = json!({"class_type": "ImageCompositeMasked", "inputs": {
-            "destination": ["1", 0], "source": ["8", 0], "x": 0, "y": 0, "resize_source": false, "mask": ["1", 1]
-        }});
-        graph["9"]["inputs"]["images"] = json!(["10", 0]);
-    }
+        (json!([load, 0]), json!([load, 1]))
+    };
+    graph[encode] = json!({"class_type": "VAEEncodeForInpaint", "inputs": {
+        "pixels": pixels, "vae": vae, "mask": mask, "grow_mask_by": 8
+    }});
+    graph[sampler]["inputs"]["latent_image"] = json!([encode, 0]);
+    // Composite over the original so unmasked pixels remain exact.
+    graph["22"] = json!({"class_type": "ImageCompositeMasked", "inputs": {
+        "destination": pixels, "source": ["8", 0], "x": 0, "y": 0, "resize_source": false, "mask": mask
+    }});
+    graph["9"]["inputs"]["images"] = json!(["22", 0]);
     Ok((graph, checkpoint))
 }
 
@@ -1761,20 +1807,19 @@ pub async fn run(
         let mut workflow = api_workflow(&http, &base, workflow).await?;
         let mut request = r.clone();
         if let Some(profile) = profile {
-            check_slot_classes(&workflow, profile)?;
-            apply_preset(&mut workflow, profile, &mut request)?;
             let mut slots = profile.slots.clone();
-            correct_prompt_slot(&workflow, &mut slots);
+            let repaired_prompt = task.prompt() && correct_prompt_slot(&workflow, &mut slots);
+            check_slot_classes(&workflow, profile, repaired_prompt)?;
+            apply_preset(&mut workflow, profile, &mut request)?;
             apply_slots(&mut workflow, &slots)?;
         }
         if editor {
             auto_slots(&mut workflow, task);
         }
+        if task.prompt() {
+            bind_workflow_prompt(&mut workflow)?;
+        }
         let text = workflow.to_string();
-        ensure!(
-            !task.prompt() || !(editor || profile.is_some()) || text.contains("{{prompt}}"),
-            "Choose the Prompt input in Edit fields for this workflow, or add {{{{prompt}}}} to the workflow in ComfyUI"
-        );
         ensure!(
             workflow
                 .as_object()
@@ -1881,7 +1926,7 @@ pub async fn run(
             let (graph, label) = match task {
                 Task::RemoveBackground => remove_background_graph(&models, &uploaded)?,
                 Task::Upscale => upscale_graph(&models, &uploaded, source_dimensions.unwrap_or((1024, 1024)), r.scale)?,
-                _ => paint_graph(&models, r, &uploaded, task)?,
+                _ => paint_graph(&models, r, &settings.checkpoint, &uploaded)?,
             };
             (url, graph, label)
         }
@@ -2365,6 +2410,35 @@ mod tests {
         assert!(!suggest_slots(&graph, Task::New).contains_key("prompt"));
     }
 
+    #[test]
+    fn saved_workflow_uses_the_active_prompt_and_rejects_an_inactive_marker() -> Result<()> {
+        let mut graph = json!({
+            "1": {"class_type": "KSampler", "inputs": {"positive": ["2", 0]}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": ["3", 0]}},
+            "3": {"class_type": "ComfySwitchNode", "inputs": {"switch": false, "on_false": ["4", 0], "on_true": ["5", 0]}},
+            "4": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "a magical skull"}},
+            "5": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "{{prompt}}"}},
+            "6": {"class_type": "VAEDecode", "inputs": {"samples": ["1", 0]}},
+            "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0]}},
+            "8": {"class_type": "KSampler", "inputs": {"positive": ["9", 0]}},
+            "9": {"class_type": "CLIPTextEncode", "inputs": {"text": "unused sampler"}}
+        });
+        assert!(bind_workflow_prompt(&mut graph).unwrap_err().to_string().contains("active text input"));
+        graph["5"]["inputs"]["value"] = json!("unused switch branch");
+        let mut stale = BTreeMap::from([("prompt".to_owned(), Slot { node: "5".into(), input: "value".into() })]);
+        assert!(correct_prompt_slot(&graph, &mut stale));
+        let mut mapped = graph.clone();
+        apply_slots(&mut mapped, &stale)?;
+        bind_workflow_prompt(&mut mapped)?;
+        bind_workflow_prompt(&mut graph)?;
+        assert_eq!(mapped, graph, "old mappings and legacy files use the same active input");
+        let request = Request::new("a turkey");
+        let graph = fill(&graph, &request, None);
+        assert_eq!(graph["4"]["inputs"]["value"], "a turkey");
+        assert_eq!(graph["5"]["inputs"]["value"], "unused switch branch");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn image_progress_reconnects_without_submitting_again() -> Result<()> {
         use axum::{Json, Router, extract::ws::{Message, WebSocketUpgrade}, response::IntoResponse, routing::{get, post}};
@@ -2464,7 +2538,7 @@ mod tests {
             slot_classes: BTreeMap::from([("width".into(), "EmptyFlux2LatentImage".into())]),
             ..Default::default()
         };
-        check_slot_classes(&graph, &profile)?;
+        check_slot_classes(&graph, &profile, false)?;
         apply_preset(&mut graph, &profile, &mut request)?;
         apply_slots(&mut graph, &profile.slots)?;
         let filled = fill(&graph, &request, None);
@@ -2473,7 +2547,7 @@ mod tests {
         assert_eq!(filled["9"]["inputs"]["width"], 640);
         assert_eq!(filled["9"]["inputs"]["height"], 512);
         graph["9"]["class_type"] = json!("OtherNode");
-        assert!(check_slot_classes(&graph, &profile).unwrap_err().to_string().contains("Node 9 for width changed"));
+        assert!(check_slot_classes(&graph, &profile, false).unwrap_err().to_string().contains("Node 9 for width changed"));
         Ok(())
     }
 
@@ -2776,13 +2850,13 @@ mod tests {
         };
         let mut r = Request::new("a lighthouse");
         r.task = Task::Inpaint;
-        let (graph, used) = paint_graph(&models, &r, "src.png", Task::Inpaint).unwrap();
+        let (graph, used) = paint_graph(&models, &r, "", "src.png").unwrap();
         assert_eq!(used, "juggernautXL_inpaint.safetensors");
         assert_eq!(graph["5"]["inputs"]["mask"], json!(["1", 1]), "the mask is the source's transparency");
-        assert_eq!(graph["9"]["inputs"]["images"], json!(["10", 0]), "pasted back over the original");
+        assert_eq!(graph["9"]["inputs"]["images"], json!(["22", 0]), "pasted back over the original");
         r.task = Task::Outpaint;
         r.pad = [0, 0, 256, 0];
-        let (graph, _) = paint_graph(&models, &r, "src.png", Task::Outpaint).unwrap();
+        let (graph, _) = paint_graph(&models, &r, "", "src.png").unwrap();
         assert_eq!(graph["11"]["inputs"]["right"], 256);
         assert_eq!(graph["5"]["inputs"]["mask"], json!(["11", 1]));
         let (graph, used) = remove_background_graph(&models, "src.png").unwrap();
@@ -2797,6 +2871,40 @@ mod tests {
         models.background.clear();
         assert!(remove_background_graph(&models, "src.png").is_err());
         assert!(models.builtin_task(Task::RemoveBackground).is_none());
+    }
+
+    #[test]
+    fn masked_edits_keep_configured_flux_and_share_the_mask_with_the_compositor() -> Result<()> {
+        let flux = "flux3_image_klein_sd_bf16.safetensors";
+        let sdxl = "sdxl-inpaint.safetensors";
+        let mut models = Catalog {
+            checkpoints: vec![sdxl.into()],
+            diffusion: vec![flux.into()],
+            encoders: vec!["qwen3vl_4b_bf16.safetensors".into()],
+            vaes: vec!["flux2-vae.safetensors".into()],
+            ..Default::default()
+        };
+        let mut r = Request { task: Task::Inpaint, ..Request::new("Fit sunglasses across both eyes") };
+        let (graph, model) = paint_graph(&models, &r, "", "skull.png")?;
+        assert_eq!(model, flux);
+        assert_eq!(graph["1"]["inputs"]["unet_name"], flux);
+        assert_eq!(graph["7"]["inputs"]["latent_image"], json!(["21", 0]));
+        assert_eq!(graph["21"]["inputs"]["mask"], json!(["20", 1]));
+        assert_eq!(graph["22"]["inputs"]["mask"], graph["21"]["inputs"]["mask"]);
+        assert_eq!(graph["4"]["inputs"]["text"], r.prompt);
+        r.task = Task::Outpaint;
+        r.pad = [48, 0, 64, 0];
+        let (graph, model) = paint_graph(&models, &r, "flux3", "skull.png")?;
+        assert_eq!(model, flux);
+        assert_eq!(graph["11"]["inputs"]["left"], 48);
+        assert_eq!(graph["22"]["inputs"]["destination"], json!(["11", 0]));
+        r.model = Some(sdxl.into());
+        assert_eq!(paint_graph(&models, &r, flux, "skull.png")?.1, sdxl);
+        r.model = None;
+        models.encoders.clear();
+        assert_eq!(paint_graph(&models, &r, "", "skull.png")?.1, sdxl);
+        assert!(paint_graph(&models, &r, flux, "skull.png").unwrap_err().to_string().contains("qwen3vl4b"));
+        Ok(())
     }
 
     #[test]

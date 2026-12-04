@@ -575,8 +575,10 @@ impl ImagesForm {
             });
             if editing && api {
                 ui.add_space(6.);
-                if !was_editing {
-                    crate::comfy::correct_prompt_slot(graph, &mut form.value.slots);
+                if !was_editing && form.value.task().prompt()
+                    && crate::comfy::correct_prompt_slot(graph, &mut form.value.slots)
+                {
+                    form.value.slot_classes.remove("prompt");
                 }
                 let task = form.value.task();
                 slot_editor(ui, ("selected", index), graph, task, &mut form.value.slots, &mut form.value.slot_classes);
