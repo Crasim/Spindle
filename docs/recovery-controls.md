@@ -38,11 +38,19 @@ Each route declares the **trigger**, the evidence that distinguishes it from a l
 
 ### When the reviewer can solve it but the worker stays stuck
 
-Give the worker **one answer-free diagnosis and one opportunity to act on it** in the live task. Judge progress against the failed check. If it now passes, the worker can continue. If an independently verifiable subproblem is resolved, let the worker finish normal execution within budget. Repeating the same failed check on unchanged evidence, paraphrasing the hint or promising a different approach earns no extra coaching turn.
+While the step is unresolved, allow **at most one answer-free diagnosis and one opportunity to act on it** in the live task. If an eligible solver is already known to handle this failure and its coaching has repeatedly failed, dispatch the solve directly. Judge progress against the failed check. If it now passes, the worker can continue. If an independently verifiable subproblem is resolved, let the worker finish normal execution within budget. Repeating the same failed check on unchanged evidence, paraphrasing the hint or promising a different approach earns no extra coaching turn.
 
 If the escalated model already has a fix that passes the task check, use that result as soon as the handoff is authorized and it is valid for the current workspace revision. Do not make the user wait for the worker to reproduce it. If the reviewer only *says* it can fix the issue, let it perform the bounded step under the applicable permissions and verify the output. Advice-only approval leaves execution with the lead or requires a separate takeover decision. Credit the verified outcome to the solver, then return the remaining work to the lead. A coaching attempt that failed to transfer can still yield a successful user task.
 
 One failed handoff ends coaching for this incident. It gives us a case for the [offline coaching viability test](feedback-routing.md#when-to-retire-a-coaching-route). Keep review of that case within the user's maintenance and retention settings. If a route has already failed its offline viability test for this worker, reviewer and task family, skip coaching and offer the proven solver directly.
+
+### When to spend more tokens on a lesson
+
+Once the solver has delivered a verified fix, close the live incident. If retention permits, record a small review item using the evidence already produced: the failure signature, model/tool versions, checkpoint reference, public diagnostic if one exists, verifier result and usage. This bookkeeping takes no inference call. Keep the verified solution on the evaluator's side of a future replay. A useful diagnostic that came with the fix is already a candidate; generating a retrospective explanation has an additional cost.
+
+Group repeat incidents within their allowed scope. A one-off can remain saved without scheduling any model work. At the next enabled maintenance window, prioritize recurring expensive escalations where several future tasks could benefit before the lesson goes stale. Estimate the number of eligible future incidents times the expected savings per incident, including failed coaching retries. Compare that with the incremental cost of drafting, testing and maintaining the lesson. Use the actual provider price or quota units where available. The completed live solve is already paid for. Local evaluation still consumes device capacity. A user can prioritize an important quality issue explicitly when cost savings alone would not justify a trial.
+
+Use an existing candidate and an eligible local worker first. Request a fresh paid diagnosis only within the user's separate maintenance allowance. Put a cap on the whole experiment, including validation on fresh cases. Pause at the cap or when foreground work resumes, and retain completed trials. If the candidate fails or has poor payback, keep the verified direct route. An idle window changes *when* resources are used; the spending decision still applies.
 
 ## When feedback is bad
 
