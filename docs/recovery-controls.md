@@ -36,6 +36,14 @@ Each route declares the **trigger**, the evidence that distinguishes it from a l
 
 **Pilot budget.** Try a given intervention once per cause and evidence revision. Allow one reviewer diagnosis and one original-worker retry on that diagnosis per incident. The proposed initial task allowance is two auxiliary model calls across all recovery incidents, including any specialist call. Reserve them against the task's remaining steps and provider limits before dispatch. The original worker uses its next ordinary, budgeted step for the retry. Rewording feedback, switching models, restarting, or moving to another device does not refill the allowance. Tune these pilot defaults using the evaluation data. A user can explicitly extend an exhausted allowance for a named step.
 
+### When the reviewer can solve it but the worker stays stuck
+
+Give the worker **one answer-free diagnosis and one opportunity to act on it** in the live task. Judge progress against the failed check. If it now passes, the worker can continue. If an independently verifiable subproblem is resolved, let the worker finish normal execution within budget. Repeating the same failed check on unchanged evidence, paraphrasing the hint or promising a different approach earns no extra coaching turn.
+
+If the escalated model already has a fix that passes the task check, use that result as soon as the handoff is authorized and it is valid for the current workspace revision. Do not make the user wait for the worker to reproduce it. If the reviewer only *says* it can fix the issue, let it perform the bounded step under the applicable permissions and verify the output. Advice-only approval leaves execution with the lead or requires a separate takeover decision. Credit the verified outcome to the solver, then return the remaining work to the lead. A coaching attempt that failed to transfer can still yield a successful user task.
+
+One failed handoff ends coaching for this incident. It gives us a case for the [offline coaching viability test](feedback-routing.md#when-to-retire-a-coaching-route). Keep review of that case within the user's maintenance and retention settings. If a route has already failed its offline viability test for this worker, reviewer and task family, skip coaching and offer the proven solver directly.
+
 ## When feedback is bad
 
 For example, a reviewer says an image workflow uses an obsolete input. The installed schema says the input is valid. Discard the advice before editing the graph, record the contradiction, and check what Spindle transmitted. That gives the worker a genuinely different next action. If feedback is relevant but the verifier still fails, record an unsuccessful attempt. If it breaks a previously passing check, restore the isolated recovery edit where possible and flag the lesson for review. Record missing evidence or cancellation as inconclusive.

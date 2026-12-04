@@ -68,6 +68,16 @@ A failed run can produce a candidate even if it never finishes. Candidates enter
 
 The primary comparison is the paired difference in verified original-model completion between C and A, and between C and B. Apply the same leakage rubric to stored notes and live diagnoses. Keep every assigned case in the denominator, including leaks, timeouts and budget exhaustion. Report rescues, regressions, ties, unnecessary interruptions, repeated calls, and token use by model and task family. Report uncertainty across distinct tasks. Multiple seeds on one bug measure repeatability. Before opening the held-out set, record the minimum useful gain and maximum acceptable interruption rate. If the results are inconclusive, keep the route experimental.
 
+## When to retire a coaching route
+
+A specialist passing a task establishes that a solution exists under its conditions. It leaves open why the original worker failed. First check that the worker actually received the hint, could access the same relevant inputs and tools, and had room to act after compaction. Fix a delivery or capability mismatch before grading the feedback.
+
+During maintenance, replay the same checkpoint in fresh sessions with an ordinary retry, the reviewer's original hint, and a materially different answer-free hint such as a verified general rule or an independent reviewer's observation. Run a direct specialist solve in a separate arm and keep its patch and successful continuation out of the coaching arms. Verify all outputs against the same task outcome. If the alternate hint helps consistently on unseen cases, replace the ineffective feedback and keep the worker eligible. If only the specialist succeeds reliably, favor the specialist for this family.
+
+Before testing, fix a sample budget, evaluation points and the smallest worthwhile increase in independent worker completions over ordinary retry. For example, if coaching needs to rescue five additional tasks per hundred, and at the planned decision point even the upper uncertainty bound is three, retire that coaching route for the tested worker, reviewer and failure family. Those numbers illustrate the decision. Choose the actual margin for the workload. If the budget ends with the interval still spanning the target, leave automatic coaching off and mark the result inconclusive. Compare total verified completions and usage of coaching followed by fallback against direct takeover as a separate product decision.
+
+Keep the failure fixture. Reopen the trial when the worker or reviewer changes version, a missing tool becomes available, or a genuinely different teaching method is proposed. Another rephrasing of the same hint does not restart the trial.
+
 ## How to test knowledge and routing
 
 Use a synthetic, versioned workflow node with an executable validator. Change the node name, data and contract across task families. Freeze a corpus containing a current reference, a plausible older reference and unrelated material. The hidden checker also verifies that the requested output was produced. For a second domain, use a project with a documented convention and a conflicting convention in a different project. This tests source selection and access boundaries independently of ComfyUI.
