@@ -26,7 +26,7 @@ struct Draft {
 #[derive(Default)]
 pub(super) struct Submissions {
     next: u64,
-    pending: Option<(u64, Draft)>,
+    pending: Option<(u64, Draft, crate::diagnostics::Timing)>,
 }
 
 fn restore_text(target: &mut String, mut original: String) {
@@ -137,7 +137,7 @@ impl Desktop {
     fn start_submission(&mut self, command: String, draft: Draft) {
         self.submissions.next += 1;
         let id = self.submissions.next;
-        self.submissions.pending = Some((id, draft));
+        self.submissions.pending = Some((id, draft, crate::diagnostics::Timing::start("Composer submission acknowledgment")));
         match self.dispatch(command, Some(id)) {
             Dispatch::Handled => {
                 self.submissions.pending = None;
@@ -148,7 +148,7 @@ impl Desktop {
     }
 
     pub(super) fn reject_submission(&mut self) {
-        let Some((_, mut draft)) = self.submissions.pending.take() else {
+        let Some((_, mut draft, _)) = self.submissions.pending.take() else {
             return;
         };
         match draft.destination {
@@ -184,12 +184,12 @@ impl Desktop {
             .submissions
             .pending
             .as_ref()
-            .is_none_or(|(pending, _)| *pending != id)
+            .is_none_or(|(pending, ..)| *pending != id)
         {
             return;
         }
         if accepted {
-            let (_, draft) = self.submissions.pending.take().unwrap();
+            let (_, draft, _) = self.submissions.pending.take().unwrap();
             match draft.destination {
                 Destination::Project(path) if self.page == Page::Project
                     && self.projects.home.as_ref().is_some_and(|p| p.path == path) => {
@@ -203,7 +203,7 @@ impl Desktop {
                 _ => {}
             }
         } else {
-            if matches!(self.submissions.pending.as_ref().map(|(_, draft)| &draft.destination),
+            if matches!(self.submissions.pending.as_ref().map(|(_, draft, _)| &draft.destination),
                 Some(Destination::ImageEditor(chat)) if self.image_task.as_ref().is_some_and(|dialog| dialog.chat == *chat))
                 && let Some(dialog) = &mut self.image_task
             {

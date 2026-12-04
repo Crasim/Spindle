@@ -426,6 +426,13 @@ mod tests {
 }
 
 impl Ollama {
+    pub(crate) fn clear_model_metadata(&self) {
+        self.2.lock().unwrap().clear();
+        self.3.lock().unwrap().clear();
+        self.4.lock().unwrap().clear();
+        self.5.lock().unwrap().clear();
+    }
+
     pub(crate) const DEFAULT_CONTEXT: u64 = 16_384;
 
     pub fn new() -> Result<Self> {

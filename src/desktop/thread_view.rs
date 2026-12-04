@@ -777,6 +777,7 @@ impl Desktop {
                                 )
                                 .on_hover_text(&title);
                                 if r.clicked() {
+                                    self.opening_thread = Some((id, std::time::Instant::now()));
                                     let _ = self.tx.send(format!("/open {id}"));
                                     self.page = Page::Chat;
                                 }

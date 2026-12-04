@@ -39,6 +39,29 @@ struct Live {
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// Decrypt the saved space once, off the window's command loop. Pairing can
+/// install a newer space while the read runs, so only fill an empty cache.
+pub(crate) fn preload(state: &State) -> Option<tokio::task::JoinHandle<Result<Space>>> {
+    let sync = state.space.as_ref()?;
+    if LIVE.lock().unwrap().as_ref().and_then(|l| l.space.as_ref()).is_some() { return None; }
+    let identity = sync.identity.clone();
+    Some(tokio::task::spawn_blocking(move || {
+        let _time = crate::diagnostics::Timing::start("Background sync store load");
+        let dir = store_dir(&crate::runtime::data_dir(), &identity.keys.space);
+        Space::open(identity, Some(dir))
+    }))
+}
+
+pub(crate) fn accept_preload(state: &State, space: Space) {
+    if !state.space.as_ref().is_some_and(|s| s.identity.keys.space == space.id.keys.space
+        && s.identity.device.id == space.id.device.id) { return; }
+    let mut guard = LIVE.lock().unwrap();
+    let live = guard.get_or_insert_with(|| Live {
+        root: crate::runtime::data_dir(), space: None, jobs: Vec::new(), next: None,
+    });
+    if live.space.is_none() { live.space = Some(space); }
+}
 /// Set by a server's live channel when another device published something.
 static WAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// One live-channel watcher per server.
@@ -204,8 +227,8 @@ pub fn want(state: &mut State, why: Want) {
     if let Some(s) = state.space.as_mut() {
         let allowed = match why {
             Want::Now => true,
-            Want::Open => s.switches.on_open,
-            Want::Send => s.switches.before_send,
+            Want::Open => !s.paused && s.switches.on_open && s.project_conversations(state.thread.project.as_deref()),
+            Want::Send => !s.paused && s.switches.before_send && s.project_conversations(state.thread.project.as_deref()),
         };
         if allowed && !s.links.is_empty() {
             s.wanted = Some(why);
@@ -807,7 +830,7 @@ async fn run_with(state: &mut State, live: &mut Live, why: Want) -> Option<Strin
     if let Some(s) = state.space.as_mut() {
         s.status.syncing = true;
     }
-    match round(state, space, &ts, why == Want::Send).await {
+    match round(state, space, &ts, why != Want::Now).await {
         Ok((r, _)) if r > 0 && notice.is_none() => {
             notice = Some(format!(
                 "Synced {r} change{}",

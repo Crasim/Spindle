@@ -705,7 +705,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(args.len() == 1 || (args.len() == 2 && local), "Use --troubleshooting-report [--local] from the workspace folder");
         let root = std::env::current_dir()?.canonicalize()?;
         let saved = state::Store::troubleshooting(&root)?;
-        let text = diagnostics::review_report(&saved.failures, &saved.sync_diagnostics, saved.diagnostic_capture.as_ref(),
+        let text = diagnostics::review_report(&saved.failures, &saved.sync_diagnostics, &saved.slow_operations, saved.diagnostic_capture.as_ref(),
             diagnostics::ReportOptions { now: automation::now(), include_models: local, chat_references: local });
         print!("{text}");
         return Ok(());
@@ -935,7 +935,7 @@ fn main() -> Result<()> {
     let (tx, input) = channel::unbounded_channel();
     let (output, rx) = mpsc::channel();
     if background {
-        return runtime.block_on(engine.run(input, output, true));
+        return runtime.block_on(engine.run(input, output, engine::SessionMode::Background));
     }
     // The owner of the workspace also answers the CLI and MCP (control.rs). Every view the
     // engine makes goes to the control channel and on to the window or terminal.
@@ -1009,8 +1009,9 @@ fn main() -> Result<()> {
     });
     let desktop_shutdown = std::sync::Arc::new(desktop::DesktopShutdown::default());
     let shutdown = desktop_shutdown.clone();
+    let mode = if args.is_empty() { engine::SessionMode::Window } else { engine::SessionMode::Headless };
     let runner = thread::spawn(move || {
-        let result = runtime.block_on(engine.run(input, engine_out, false));
+        let result = runtime.block_on(engine.run(input, engine_out, mode));
         drop(runtime);
         if result.is_ok() {
             shutdown.finish();

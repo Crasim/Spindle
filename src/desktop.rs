@@ -22,6 +22,7 @@ mod trust_settings;
 mod notebook;
 mod chat_search;
 mod file_versions;
+mod file_scan;
 mod bobbins;
 mod paste;
 mod submission;
@@ -320,6 +321,7 @@ pub struct Desktop {
     #[cfg(target_os = "android")]
     handles_system_back: bool,
     reported_view: Option<u64>,
+    opening_thread: Option<(u64, std::time::Instant)>,
     message_editors: message_edit::MessageEditors,
     paste_drafts: paste::PasteDrafts,
     attachment_picker: notebook::AttachmentPicker,
@@ -397,8 +399,9 @@ pub struct Desktop {
     web_location_probe: Option<WebLocationProbe>,
     chat_selection: chat_selection::Selection,
     transcript: TranscriptRows,
-    build_files: Option<(u64, std::time::Instant, Vec<String>)>,
-    reader_files_at: Option<std::time::Instant>,
+    build_files: Vec<String>,
+    build_scan: file_scan::Scan<Vec<String>>,
+    reader_scan: file_scan::Scan<Vec<side_tabs::ChatFile>>,
     /// Text to put on the clipboard on the next frame.
     pending_copy: Option<String>,
     /// The task being worked on and when it started, for the elapsed time.
@@ -1321,8 +1324,9 @@ impl Desktop {
             bobbins: Default::default(),
             reader: Default::default(),
             transcript: Default::default(),
-            build_files: None,
-            reader_files_at: None,
+            build_files: Vec::new(),
+            build_scan: Default::default(),
+            reader_scan: Default::default(),
             images: Default::default(),
             voice: Default::default(),
             sync_form: Default::default(),
@@ -1332,6 +1336,7 @@ impl Desktop {
             #[cfg(target_os = "android")]
             handles_system_back: false,
             reported_view: None,
+            opening_thread: None,
             ollama_address: None,
             ollama_key: String::new(),
             sync_tab: false,
@@ -1460,7 +1465,11 @@ impl Desktop {
     }
 
     fn send(&mut self, text: impl Into<String>) {
-        self.dispatch(text.into(), None);
+        let text = text.into();
+        if let Some(id) = text.strip_prefix("/open ").and_then(|id| id.parse().ok()) {
+            self.opening_thread = Some((id, std::time::Instant::now()));
+        }
+        self.dispatch(text, None);
     }
 
     fn report_view(&mut self, chat: Option<u64>) {
@@ -2923,10 +2932,11 @@ impl Desktop {
             return;
         }
         let chat = self.view.state.chat_id;
-        if self.build_files.as_ref().is_none_or(|(id, at, _)| *id != chat || at.elapsed() >= Duration::from_secs(2)) {
-            self.build_files = Some((chat, std::time::Instant::now(), crate::native::outputs(&self.root, chat)));
-        }
-        let files = &self.build_files.as_ref().unwrap().2;
+        if let Some(files) = self.build_scan.poll(ui.ctx(), || {
+            let root = self.root.clone();
+            move || crate::native::outputs(&root, chat)
+        }) { self.build_files = files; }
+        let files = &self.build_files;
         if files.is_empty() {
             return;
         }
@@ -3376,6 +3386,7 @@ impl eframe::App for Desktop {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let _time = crate::diagnostics::Timing::start("UI frame");
         if ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && (crate::computer_use::current().is_some()
                 || self.view.state.requests.iter().any(|p| matches!(p.call.call, crate::tools::Call::DesktopControl(_))))
@@ -3415,13 +3426,21 @@ impl eframe::App for Desktop {
             self.chat_search.activate();
         }
         while let Ok(v) = self.rx.try_recv() {
+            if let Some((id, started)) = self.opening_thread && id == v.state.chat_id {
+                crate::diagnostics::Timing::since("Chat switch acknowledgment", started);
+                self.opening_thread = None;
+            }
             self.transcript.observe(&self.view.state, &v.state);
-            if v.job != self.view.job || v.job_chat != self.view.job_chat { self.build_files = None; }
+            if v.job != self.view.job || v.job_chat != self.view.job_chat || v.state.chat_id != self.view.state.chat_id {
+                self.build_scan.invalidate();
+                self.build_files.clear();
+            }
             let switched_version = v.notice == "Prompt version opened"
                 && !self.view.state.history.shares_messages(&v.state.history);
             if v.state.chat_id != self.view.state.chat_id || switched_version || v.job != self.view.job
                 || v.state.history.len() != self.view.state.history.len() {
-                self.reader_files_at = None;
+                self.reader_scan.invalidate();
+                self.reader.chat_files.clear();
             }
             self.observe_submission(&v);
             if let Some(source) = &v.import_panel {
@@ -3750,11 +3769,11 @@ impl eframe::App for Desktop {
             && chat_layout::Layout::room_for_plan(ctx);
         let mut attachment = None;
         self.reader.prompt_context = self.view.prompt_context.clone();
-        if self.reader.open && !detail && !detach_plan
-            && self.reader_files_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
-            self.reader.chat_files = self.chat_files();
-            self.reader_files_at = Some(std::time::Instant::now());
+        if self.reader.open && !detail && !detach_plan {
             let state = &self.view.state;
+            if let Some(files) = self.reader_scan.poll(ctx, || Self::chat_file_scan(state, &self.root)) {
+                self.reader.chat_files = files;
+            }
             self.reader.library_root = state.thread.project.clone().map(|p| {
                 let name = p
                     .file_name()
@@ -3762,8 +3781,6 @@ impl eframe::App for Desktop {
                     .unwrap_or_else(|| "Project".into());
                 (p, name)
             });
-        } else if !self.reader.open {
-            self.reader_files_at = None;
         }
         if detach_plan || self.reader.preview.active() && (self.page != Page::Chat || detail) {
             self.reader.preview.hide();
@@ -4181,32 +4198,17 @@ impl Desktop {
     }
 
     /// Files attached to and made in the current chat, for the side panel's Files tab.
-    fn chat_files(&self) -> Vec<side_tabs::ChatFile> {
-        let state = &self.view.state;
-        let files_root = state.files_root(&self.root, state.chat_id);
-        let disk =
-            |name: &str| crate::artifacts::existing_file(&files_root, state.chat_id, name).ok();
-        let mut out: Vec<side_tabs::ChatFile> = vec![];
+    fn chat_file_scan(state: &crate::state::State, workspace: &Path) -> impl FnOnce() -> Vec<side_tabs::ChatFile> + use<> {
+        let chat = state.chat_id;
+        let project = state.thread.project.clone();
+        let bobbin = state.bobbins.runs.contains_key(&chat);
+        let workspace = workspace.to_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut rows = vec![];
         let mut add = |name: &str, input: bool, text: &str, preview: bool| {
-            if out.iter().any(|f| f.name == name && f.input == input) {
-                return;
+            if seen.insert((input, name.to_owned())) {
+                rows.push((name.to_owned(), input, text.to_owned(), preview));
             }
-            let path = if preview { preview_disk(state, &self.root, name) } else { disk(name) };
-            let size = if text.is_empty() {
-                path.as_ref()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map(|m| m.len() as usize)
-                    .unwrap_or(0)
-            } else {
-                text.len()
-            };
-            out.push(side_tabs::ChatFile {
-                name: name.to_owned(),
-                input,
-                disk: path,
-                text: text.to_owned(),
-                size,
-            });
         };
         for (index, message) in state.history.iter().enumerate() {
             if message.role == "user" {
@@ -4229,20 +4231,37 @@ impl Desktop {
                 }
             }
         }
-        out
+        move || {
+            if rows.is_empty() { return vec![]; }
+            let root = crate::threads::files_root(&workspace, project.as_deref().filter(|_| !bobbin));
+            let preview_root = if rows.iter().any(|(_, _, _, preview)| *preview) {
+                match &project {
+                    Some(p) => Some(crate::engine::sandbox_copy(chat, p).unwrap_or_else(|| p.clone())),
+                    None => crate::artifacts::folder(&root, chat).ok(),
+                }
+            } else { None };
+            rows.into_iter().map(|(name, input, text, preview)| {
+                let disk = if preview { preview_root.as_ref().and_then(|p| resolve_preview(p, &name)) }
+                    else { crate::artifacts::existing_file(&root, chat, &name).ok() };
+                let size = if text.is_empty() { disk.as_ref().and_then(|p| p.metadata().ok()).map_or(0, |m| m.len() as usize) }
+                    else { text.len() };
+                side_tabs::ChatFile { name, input, text, disk, size }
+            }).collect()
+        }
     }
 }
 
 fn preview_disk(state: &crate::state::State, workspace: &Path, name: &str) -> Option<PathBuf> {
     let (root, project) = crate::engine::tool_folder(state, state.chat_id, Some(workspace))?;
-    let resolve = |root: &Path| {
-        let (path, inside) = crate::tools::resolve(root, name).ok()?;
-        (inside && path.is_file() && crate::html_preview::is_html(&path)).then_some(path)
-    };
     if project && let Some(copy) = crate::engine::sandbox_copy(state.chat_id, &root) {
-        return resolve(&copy);
+        return resolve_preview(&copy, name);
     }
-    resolve(&root)
+    resolve_preview(&root, name)
+}
+
+fn resolve_preview(root: &Path, name: &str) -> Option<PathBuf> {
+    let (path, inside) = crate::tools::resolve(root, name).ok()?;
+    (inside && path.is_file() && crate::html_preview::is_html(&path)).then_some(path)
 }
 
 fn reveal_folder(path: &std::path::Path) -> std::io::Result<()> {

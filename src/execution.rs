@@ -7,7 +7,6 @@ use crate::sandbox::{Outcome, Report, Spec};
 use crate::state::{Pending, State};
 use crate::tools::Call;
 use anyhow::{Context, Result, bail, ensure};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,8 +55,7 @@ pub enum JobDone {
         chat: u64,
         backend: &'static str,
         command: String,
-        path: PathBuf,
-        result: Result<crate::comfy::Image>,
+        result: Result<(Vec<String>, String, u64)>,
     },
 }
 
@@ -410,34 +408,45 @@ impl Engine {
             "Set an image server in Settings › Model providers › Image."
         );
         let request = crate::comfy::Request::configured(prompt, options, &settings)?;
-        let load = |path: &str| -> Result<crate::comfy::Source> {
-            if path == "attached" {
-                use base64::Engine as _;
-                let (thread, history) = self.state.thread_data(p.chat).context("Conversation unavailable")?;
-                let image = history.iter().enumerate().rev()
-                    .find(|(i, m)| m.role == "user" && !thread.tool_results.contains(i))
-                    .and_then(|(_, m)| m.images.first()).context("Attach an image to this prompt or name a saved image")?;
-                ensure!(image.len() <= crate::comfy::MAX_SOURCE_BYTES.div_ceil(3) * 4, "Use an image up to 6 MB");
-                return crate::comfy::Source::new(base64::engine::general_purpose::STANDARD.decode(image)?);
-            }
-            let file = crate::state::project_path(&p.root, path)
-                .or_else(|_| crate::artifacts::existing_file(&self.state.files_root(&self.root, p.chat), p.chat, path))?;
-            let mut bytes = Vec::new();
-            std::fs::File::open(file)?.take(crate::comfy::MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-            crate::comfy::Source::new(bytes)
-        };
-        let source = source.as_deref().map(load).transpose()?;
-        let mask = options.mask.as_deref().map(load).transpose().context("Couldn't read the mask image")?;
+        let source = source.clone();
+        let mask = options.mask.clone();
+        let chat = p.chat;
+        let root = p.root.clone();
+        let workspace = self.root.clone();
+        let thread = self.state.thread_data(chat);
+        let project = thread.and_then(|(t, _)| t.project.clone())
+            .filter(|_| !self.state.bobbins.runs.contains_key(&chat));
+        let attachment = if [source.as_deref(), mask.as_deref()].contains(&Some("attached")) {
+            let (thread, history) = thread.context("Conversation unavailable")?;
+            let image = history.iter().enumerate().rev()
+                .find(|(i, m)| m.role == "user" && !thread.tool_results.contains(i))
+                .and_then(|(_, m)| m.images.first()).context("Attach an image to this prompt or name a saved image")?;
+            ensure!(image.len() <= crate::comfy::MAX_SOURCE_BYTES.div_ceil(3) * 4, "Use an image up to 6 MB");
+            Some(image.clone())
+        } else { None };
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         self.jobs.track_tool(&p);
         let progress = self.jobs.track_image();
         let pending = Box::new(p);
         self.jobs.started = Some(tokio::spawn(async move {
-            JobDone::Image {
-                result: crate::comfy::run(&settings, &request, source, mask, cancel, Some(&progress)).await,
-                pending,
-            }
+            let result = async {
+                let (source, mask) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let _time = crate::diagnostics::Timing::start("Image file preparation");
+                    let load = |path: &str| {
+                        if path == "attached" {
+                            return crate::comfy::Source::from_base64(attachment.as_deref().context("Missing attachment")?);
+                        }
+                        let file = crate::state::project_path(&root, path).or_else(|_|
+                            crate::artifacts::existing_file(&crate::threads::files_root(&workspace, project.as_deref()), chat, path))?;
+                        crate::comfy::Source::read(&file)
+                    };
+                    Ok((source.as_deref().map(load).transpose()?, mask.as_deref().map(load).transpose().context("Couldn't read the mask image")?))
+                }).await??;
+                ensure!(!cancel.load(Ordering::Relaxed), "Image generation stopped");
+                crate::comfy::run(&settings, &request, source, mask, cancel, Some(&progress)).await
+            }.await;
+            JobDone::Image { result, pending }
         }));
         Ok(())
     }
@@ -537,14 +546,12 @@ impl Engine {
     }
 
     /// An image in this workspace or chat, by name.
-    fn chat_image(&self, name: &str) -> Result<crate::comfy::Source> {
+    fn chat_image(root: &std::path::Path, chat: u64, name: &str) -> Result<crate::comfy::Source> {
         let name = name.trim().trim_matches('"');
         ensure!(!name.is_empty(), "Choose a PNG or JPEG");
-        let chat = self.state.chat_id;
-        let root = self.state.files_root(&self.root, chat);
-        let path = crate::state::project_path(&root, name)
+        let path = crate::state::project_path(root, name)
             .or_else(|_| {
-                let folder = crate::artifacts::folder(&root, chat)?.canonicalize()?;
+                let folder = crate::artifacts::folder(root, chat)?.canonicalize()?;
                 crate::state::project_path(&folder, name)
             })
             .with_context(|| format!("Couldn't find an image in this workspace or chat: {name}"))?;
@@ -584,10 +591,7 @@ impl Engine {
             "Attach a PNG or JPEG, or use /image {verb} <file>{}",
             if task.prompt() { " -- <description>" } else { "" }
         );
-        let source = match attachment {
-            Some(source) => source,
-            None => self.chat_image(&name)?,
-        };
+        let source = attachment.map(ImageInput::Ready).unwrap_or_else(|| ImageInput::File(name.clone()));
         let shown = if name.is_empty() { String::new() } else { format!("{name} ") };
         let rest = rest.strip_prefix("-- ").map(str::to_owned).unwrap_or(rest);
         let hint = (!name.is_empty()).then(|| crate::comfy::task_file_name(&name, task));
@@ -598,11 +602,11 @@ impl Engine {
         &mut self,
         prompt: &str,
         command: String,
-        source: Option<crate::comfy::Source>,
+        source: Option<ImageInput>,
         name_hint: Option<String>,
     ) -> Result<String> {
         let (options, prompt) = crate::comfy::Options::command(prompt.trim())?;
-        let mask = options.mask.as_deref().map(|m| self.chat_image(m)).transpose().context("Couldn't read the mask image")?;
+        let mask = options.mask.clone().map(ImageInput::File);
         self.launch_user_image(&options, prompt, command, source, mask, name_hint)
     }
 
@@ -620,7 +624,7 @@ impl Engine {
             extend: edit.extend,
             ..Default::default()
         };
-        self.launch_user_image(&options, prompt, command, Some(source), mask, None)
+        self.launch_user_image(&options, prompt, command, Some(ImageInput::Ready(source)), mask.map(ImageInput::Ready), None)
     }
 
     fn launch_user_image(
@@ -628,8 +632,8 @@ impl Engine {
         options: &crate::comfy::Options,
         prompt: &str,
         command: String,
-        source: Option<crate::comfy::Source>,
-        mask: Option<crate::comfy::Source>,
+        source: Option<ImageInput>,
+        mask: Option<ImageInput>,
         name_hint: Option<String>,
     ) -> Result<String> {
         let task = options.task.unwrap_or(if source.is_some() { crate::comfy::Task::Edit } else { crate::comfy::Task::New });
@@ -646,14 +650,14 @@ impl Engine {
             "Set an image server in Settings › Model providers › Image first"
         );
         let chat = self.state.chat_id;
-        let folder = crate::artifacts::folder(&self.state.files_root(&self.root, chat), chat)?;
         let name = match name_hint {
             Some(hint) if !task.prompt() || prompt.is_empty() => hint,
             _ if prompt.is_empty() => crate::comfy::task_file_name("image", task),
             _ => crate::comfy::file_name(prompt),
         };
-        let path = unused(&folder.join(&name));
         let request = crate::comfy::Request::configured(prompt, options, &settings)?;
+        let workspace = self.root.clone();
+        let project = self.state.thread.project.clone().filter(|_| !self.state.bobbins.runs.contains_key(&chat));
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         let editing = source.is_some();
@@ -665,12 +669,33 @@ impl Engine {
         });
         let progress = self.jobs.track_image();
         self.jobs.started = Some(tokio::spawn(async move {
+            let result = async {
+                let (folder, source, mask) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let _time = crate::diagnostics::Timing::start("Image file preparation");
+                    let root = crate::threads::files_root(&workspace, project.as_deref());
+                    let folder = crate::artifacts::folder(&root, chat)?;
+                    let load = |input| match input {
+                        ImageInput::Ready(image) => Ok(image),
+                        ImageInput::File(name) => Self::chat_image(&root, chat, &name),
+                    };
+                    Ok((folder, source.map(load).transpose()?, mask.map(load).transpose().context("Couldn't read the mask image")?))
+                }).await??;
+                ensure!(!cancel.load(Ordering::Relaxed), "Image generation stopped");
+                let image = crate::comfy::run(&settings, &request, source, mask, cancel.clone(), Some(&progress)).await?;
+                tokio::task::spawn_blocking(move || {
+                    let _time = crate::diagnostics::Timing::start("Image output write");
+                    let path = unused(&folder.join(name));
+                    ensure!(!cancel.load(Ordering::Relaxed), "Image generation stopped");
+                    let files = save_images(&path, &image.images, false)?;
+                    let names = files.into_iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+                    Ok((names, image.checkpoint, image.seconds))
+                }).await?
+            }.await;
             JobDone::UserImage {
                 backend: settings.label(),
-                result: crate::comfy::run(&settings, &request, source, mask, cancel, Some(&progress)).await,
+                result,
                 chat,
                 command,
-                path,
             }
         }));
         Ok(if editing { "Editing the image…" } else { "Generating the image…" }.into())
@@ -1265,6 +1290,7 @@ impl Engine {
                 let summary = p.call.call.summary();
                 let mut images = vec![];
                 let saved = result.and_then(|image| {
+                    let _time = crate::diagnostics::Timing::start("Model image output write on command loop");
                     let files = save_images(&p.target, &image.images, p.confirmed_change())?;
                     let root = self.state.files_root(&self.root, p.chat);
                     let gallery = crate::artifacts::folder(&root, p.chat)?;
@@ -1420,13 +1446,10 @@ impl Engine {
                 chat,
                 backend,
                 command,
-                path,
                 result,
             } => {
-                let saved = result.and_then(|image| Ok((save_images(&path, &image.images, false)?, image)));
-                match saved {
-                    Ok((files, image)) => {
-                        let names: Vec<String> = files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+                match result {
+                    Ok((names, checkpoint, seconds)) => {
                         let body = names.iter().map(|name| format!("Saved file: {name}")).collect::<Vec<_>>().join("\n\n");
                         let notice = if names.len() == 1 { format!("Image saved: {}", names[0]) } else { format!("{} images saved", names.len()) };
                         crate::engine::add_exchange(
@@ -1435,7 +1458,7 @@ impl Engine {
                             backend,
                             command,
                             format!(
-                                "Made with {} in {} s.\n\n{body}", image.checkpoint, image.seconds
+                                "Made with {checkpoint} in {seconds} s.\n\n{body}"
                             ),
                             names,
                         );
@@ -1597,6 +1620,11 @@ fn unused(path: &std::path::Path) -> PathBuf {
         .map(|n| path.with_file_name(format!("{stem}-{n}.{ext}")))
         .find(|p| !p.exists())
         .unwrap()
+}
+
+enum ImageInput {
+    Ready(crate::comfy::Source),
+    File(String),
 }
 
 fn save_images(target: &std::path::Path, images: &[Vec<u8>], replace: bool) -> Result<Vec<PathBuf>> {

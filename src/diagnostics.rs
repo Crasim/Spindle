@@ -2,6 +2,53 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
+/// Timings contain only developer-defined phase labels, wall-clock times and durations.
+/// Workers and the UI never write diagnostic files or wait on the session store.
+pub(crate) struct Timing(&'static str, std::time::Instant);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlowOperation {
+    time: i64,
+    phase: String,
+    millis: u64,
+}
+
+static SLOW: std::sync::Mutex<VecDeque<SlowOperation>> = std::sync::Mutex::new(VecDeque::new());
+const RECENT_TIMINGS: usize = 128;
+
+impl Timing {
+    pub(crate) fn start(phase: &'static str) -> Self { Self(phase, std::time::Instant::now()) }
+    pub(crate) fn since(phase: &'static str, started: std::time::Instant) { drop(Self(phase, started)); }
+}
+
+impl Drop for Timing {
+    fn drop(&mut self) {
+        let millis = self.1.elapsed().as_millis();
+        if millis < 250 { return; }
+        if let Ok(mut events) = SLOW.lock() {
+            if events.len() == RECENT_TIMINGS { events.pop_front(); }
+            events.push_back(SlowOperation { time: crate::automation::now(), phase: self.0.into(), millis: millis as u64 });
+        }
+    }
+}
+
+pub(crate) fn collect_timings(state: &mut crate::state::State) {
+    let Ok(mut pending) = SLOW.lock() else { return };
+    for event in pending.drain(..) {
+        // A slow save must not trigger a new diagnostic write on every engine tick.
+        // Keep a longer repeat immediately, otherwise sample a phase once a minute.
+        if state.slow_operations.iter().rev().find(|old| old.phase == event.phase)
+            .is_some_and(|old| event.time - old.time < 60 && event.millis < old.millis.saturating_mul(2)) {
+            continue;
+        }
+        if let Some(capture) = &mut state.diagnostic_capture {
+            capture.push(event.time, Entry::Timing(event.clone()));
+        }
+        if state.slow_operations.len() >= RECENT_TIMINGS { state.slow_operations.pop_front(); }
+        state.slow_operations.push_back(event);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Reason {
     InvalidCall,
@@ -140,6 +187,7 @@ pub struct SyncEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Entry {
+    Timing(SlowOperation),
     Failure(Failure),
     Sync(SyncEvent),
     BrowserLink {
@@ -195,6 +243,8 @@ impl Capture {
 
 #[derive(Deserialize)]
 pub struct SavedDiagnostics {
+    #[serde(default)]
+    pub slow_operations: VecDeque<SlowOperation>,
     #[serde(default)]
     pub failures: Vec<Failure>,
     #[serde(default)]
@@ -372,6 +422,7 @@ pub struct ReportOptions {
 pub fn review_report(
     failures: &[Failure],
     sync_events: &[SyncEvent],
+    timings: &VecDeque<SlowOperation>,
     capture: Option<&Capture>,
     options: ReportOptions,
 ) -> String {
@@ -428,7 +479,7 @@ pub fn review_report(
     let mut lines = Vec::new();
     let mut add = |time, chat, peers: &[u64], description: String| {
         let mut line = format!("{} · {description}", utc(time));
-        if options.chat_references {
+        if options.chat_references && chat != 0 {
             let _ = write!(line, " · chat #{chat}");
             for peer in peers {
                 let _ = write!(line, " #{peer}");
@@ -449,6 +500,7 @@ pub fn review_report(
     if capture.is_some() {
         for entry in entries {
             match entry {
+                Entry::Timing(slow) => add(slow.time, 0, &[], format!("{} took {} ms", slow.phase, slow.millis)),
                 Entry::Failure(event) => {
                     let (time, chat, text) = add_failure(event);
                     add(time, chat, &[], text);
@@ -474,6 +526,9 @@ pub fn review_report(
             }
         }
     } else {
+        for slow in timings {
+            add(slow.time, 0, &[], format!("{} took {} ms", slow.phase, slow.millis));
+        }
         for event in failures {
             let (time, chat, text) = add_failure(event);
             add(time, chat, &[], text);
@@ -495,6 +550,27 @@ pub fn review_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_phases_survive_a_session_roundtrip_and_sample_repeats() {
+        let now = crate::automation::now();
+        let mut state = crate::state::State::default();
+        state.diagnostic_capture = Some(Capture::start(now, 2).unwrap());
+        let phase = "Fixture window repaint";
+        let mut pending = SLOW.lock().unwrap();
+        for millis in [500, 510, 30000] {
+            pending.push_back(SlowOperation { time: now, phase: phase.into(), millis });
+        }
+        drop(pending);
+        collect_timings(&mut state);
+        let saved: crate::state::State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for capture in [None, saved.diagnostic_capture.as_ref()] {
+            let report = review_report(&[], &[], &saved.slow_operations, capture,
+                ReportOptions { now, include_models: false, chat_references: false });
+            assert_eq!(report.matches(phase).count(), 2);
+            assert!(report.contains("30000 ms") && !report.contains("510 ms"));
+        }
+    }
 
     #[test]
     fn capture_restores_its_window_and_filters_late_events() {
@@ -520,6 +596,7 @@ mod tests {
         let text = review_report(
             &[],
             &[],
+            &Default::default(),
             Some(&restored),
             ReportOptions {
                 now: end,
@@ -579,6 +656,7 @@ mod tests {
         let report = review_report(
             &[],
             &state.sync_diagnostics,
+            &state.slow_operations,
             None,
             ReportOptions {
                 now: 20,

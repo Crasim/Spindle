@@ -119,7 +119,7 @@ pub fn main(args: &[String]) -> Result<()> {
     };
     let (tx, input) = tokio::sync::mpsc::unbounded_channel();
     let (output, views) = std::sync::mpsc::channel::<View>();
-    let runner = std::thread::spawn(move || runtime.block_on(engine.run(input, output, false)));
+    let runner = std::thread::spawn(move || runtime.block_on(engine.run(input, output, crate::engine::SessionMode::Headless)));
     let send = |s: String| {
         let _ = tx.send(s);
     };

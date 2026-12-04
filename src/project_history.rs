@@ -12,13 +12,21 @@ fn separator(c: char) -> bool {
     !c.is_alphanumeric() && c != '_'
 }
 
-fn term(word: &str) -> String {
-    let word = word.to_lowercase();
+fn term(word: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let word = if word.is_ascii() && !word.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(word)
+    } else {
+        Cow::Owned(word.to_lowercase())
+    };
     if word.len() > 4
         && !word.ends_with("ss")
-        && let Some(singular) = word.strip_suffix('s')
+        && word.ends_with('s')
     {
-        return singular.to_owned();
+        return match word {
+            Cow::Borrowed(s) => Cow::Borrowed(&s[..s.len() - 1]),
+            Cow::Owned(mut s) => { s.pop(); Cow::Owned(s) }
+        };
     }
     word
 }
@@ -30,8 +38,8 @@ fn query_terms(query: &str) -> Vec<String> {
         if word.chars().count() < 3 || COMMON.split_whitespace().any(|s| s == word) {
             continue;
         }
-        if !terms.contains(&word) {
-            terms.push(word);
+        if !terms.iter().any(|t| t == &word) {
+            terms.push(word.into_owned());
             if terms.len() == 24 {
                 break;
             }
@@ -52,6 +60,7 @@ fn matches(text: &str, terms: &[String]) -> (u32, usize) {
         if let Some(i) = terms.iter().position(|t| *t == word) {
             mask |= 1 << i;
             first_match.get_or_insert(offset);
+            if mask == (1 << terms.len()) - 1 { break; }
         }
         offset += part.len();
     }
@@ -143,15 +152,17 @@ pub fn related(state: &State, chat: u64, query: &str) -> Option<String> {
             };
             if relevant {
                 let score = overlap * 4 + title_mask.count_ones() * 2 + body_mask.count_ones();
-                candidates.push((score, id, index, thread, history, offset));
+                let rank = (score, id, index);
+                let slot = candidates.partition_point(|&(s, c, i, ..)| (s, c, i) > rank);
+                if slot < EXCERPTS {
+                    candidates.insert(slot, (score, id, index, thread, history, offset));
+                    candidates.truncate(EXCERPTS);
+                }
             }
         }
     }
-    candidates
-        .sort_unstable_by_key(|&(score, id, index, ..)| std::cmp::Reverse((score, id, index)));
     let excerpts = candidates
         .into_iter()
-        .take(EXCERPTS)
         .map(|(_, id, index, thread, history, offset)| {
             let message = &history[index];
             let title = excerpt(thread.label(history), 0)

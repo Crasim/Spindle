@@ -1798,7 +1798,7 @@ impl Desktop {
         let state = &self.view.state;
         let failures = &state.failures;
         let sync_events = &state.sync_diagnostics;
-        let make_report = |include_models| review_report(failures, sync_events, state.diagnostic_capture.as_ref(),
+        let make_report = |include_models| review_report(failures, sync_events, &state.slow_operations, state.diagnostic_capture.as_ref(),
             ReportOptions { now, include_models, chat_references: false });
         ui.weak("The report uses the current capture when one exists. Reports stay on this device until you share them.");
         ui.checkbox(&mut self.diagnostic_models, "Include model names in the report");

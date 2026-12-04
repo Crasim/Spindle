@@ -1848,6 +1848,7 @@ pub async fn run(
     progress: Option<&ProgressTx>,
 ) -> Result<Image> {
     render::report(progress, Progress::new("Checking image settings"));
+    let _time = crate::diagnostics::Timing::start("Background image generation");
     ensure!(
         settings.ready(),
         "Set the image server in Settings › Model providers › Image"
@@ -1855,17 +1856,16 @@ pub async fn run(
     let task = if r.task == Task::New && source.is_some() { Task::Edit } else { r.task };
     ensure!(!task.prompt() || !r.prompt.is_empty(), "Describe the image to make");
     ensure!(!task.source() || source.is_some(), "{} needs an image to work on", task.label());
-    let source = match (task, source, mask) {
-        (Task::Inpaint, Some(source), Some(mask)) => Some(source.masked(&mask)?),
-        (Task::Inpaint, Some(source), None) => {
-            ensure!(
-                source.has_transparency(),
-                "Paint the area to change, or give a mask image (white where it should change)"
-            );
-            Some(source)
-        }
-        (_, source, _) => source,
-    };
+    let source = if task == Task::Inpaint {
+        let source = source.context("Missing the source image")?;
+        Some(tokio::task::spawn_blocking(move || {
+            let _time = crate::diagnostics::Timing::start("Image mask preparation");
+            if let Some(mask) = mask { return source.masked(&mask); }
+            ensure!(source.has_transparency(),
+                "Paint the area to change, or give a mask image (white where it should change)");
+            Ok(source)
+        }).await??)
+    } else { source };
     let source_dimensions = source.as_ref().map(|s| s.dimensions);
     let mut request = r.clone();
     if r.use_source_dimensions
@@ -2031,9 +2031,15 @@ pub async fn run(
         } else if matches!(task, Task::Inpaint | Task::Outpaint) {
             let model = models.paint_model(r.model.as_deref().unwrap_or(&settings.checkpoint))?;
             let source = source.context("Missing the source image")?;
-            let region = if !flux_klein(&model) { None }
-                else if task == Task::Inpaint { source.paint_region()? }
-                else { PaintRegion::beside_extension(source.dimensions(), r.pad) };
+            let (source, region) = if flux_klein(&model) && task == Task::Inpaint {
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let region = source.paint_region()?;
+                    Ok((source, region))
+                }).await??
+            } else {
+                let region = flux_klein(&model).then(|| PaintRegion::beside_extension(source.dimensions(), r.pad)).flatten();
+                (source, region)
+            };
             let uploaded = upload(&http, &url, r.seed, Some(source)).await?.context("Missing the source image")?;
             let graph = paint_graph(&models, r, &model, &uploaded, region)?;
             (url, graph, model)
@@ -2157,7 +2163,8 @@ async fn submit(
                 }
             }
         };
-        images.push(png_image(bytes, r, match_dimensions)?);
+        let request = r.clone();
+        images.push(tokio::task::spawn_blocking(move || png_image(bytes, &request, match_dimensions)).await??);
     }
     Ok(images)
 }
@@ -2242,31 +2249,34 @@ async fn stable_diffusion(
             .await
             .with_context(|| format!("Couldn't reach Stable Diffusion WebUI at {url}"))?
             .error_for_status()?;
-        let body: Value =
-            serde_json::from_slice(&read_response(&mut response, 90 * 1024 * 1024).await?)?;
-        let first = body["info"]
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|info| info["index_of_first_image"].as_u64())
-            .unwrap_or(0) as usize;
-        let images = body["images"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .skip(first)
-            .take(MAX_IMAGES)
-            .filter_map(Value::as_str)
-            .map(|encoded| png_image(STANDARD.decode(encoded)?, r, true))
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            !images.is_empty(),
-            "Stable Diffusion WebUI returned no image"
-        );
-        Ok(Image {
-            images,
-            checkpoint: "Stable Diffusion WebUI".into(),
-            seconds: started.elapsed().as_secs(),
-        })
+        let bytes = read_response(&mut response, 90 * 1024 * 1024).await?;
+        let options = r.clone();
+        tokio::task::spawn_blocking(move || {
+            let body: Value = serde_json::from_slice(&bytes)?;
+            let first = body["info"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|info| info["index_of_first_image"].as_u64())
+                .unwrap_or(0) as usize;
+            let images = body["images"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .skip(first)
+                .take(MAX_IMAGES)
+                .filter_map(Value::as_str)
+                .map(|encoded| png_image(STANDARD.decode(encoded)?, &options, true))
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                !images.is_empty(),
+                "Stable Diffusion WebUI returned no image"
+            );
+            Ok(Image {
+                images,
+                checkpoint: "Stable Diffusion WebUI".into(),
+                seconds: started.elapsed().as_secs(),
+            })
+        }).await?
     };
     tokio::select! {
         result = request => result,
@@ -2291,6 +2301,7 @@ pub(crate) async fn read_response(response: &mut reqwest::Response, limit: usize
 }
 
 fn png_image(bytes: Vec<u8>, r: &Request, match_dimensions: bool) -> Result<Vec<u8>> {
+    let _time = crate::diagnostics::Timing::start("Image decode and resize");
     let format =
         image::guess_format(&bytes).context("The image server returned an unreadable file")?;
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);

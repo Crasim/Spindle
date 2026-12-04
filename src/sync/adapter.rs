@@ -2104,7 +2104,7 @@ async fn pass(
     state: &mut State,
     space: &mut Space,
     transports: &[(usize, Transport)],
-    limit: std::time::Duration,
+    deadline: Option<tokio::time::Instant>,
 ) -> (usize, usize, Vec<String>, Vec<String>, bool) {
     let mut got = 0;
     let mut out = 0;
@@ -2116,7 +2116,15 @@ async fn pass(
         .into_iter()
         .map(|m| (m.id, m.name))
         .collect();
-    for (i, t) in transports {
+    for (position, (i, t)) in transports.iter().enumerate() {
+        // A navigation or send gets one network budget across both passes.
+        // Reserve a share for later peers even if the first device is asleep.
+        let limit = match deadline {
+            Some(end) => end.saturating_duration_since(tokio::time::Instant::now())
+                .div_f64((transports.len() - position) as f64),
+            None => std::time::Duration::from_secs(30),
+        };
+        if limit.is_zero() { more = true; break; }
         let mut progress = state
             .space
             .as_ref()
@@ -2144,7 +2152,7 @@ async fn pass(
                 _ => t.label(),
             }),
             Ok(Err(e)) => errors.push(format!("{}: {e:#}", t.label())),
-            Err(_) => errors.push(format!("{}: no answer in {} s", t.label(), limit.as_secs())),
+            Err(_) => errors.push(format!("{}: timed out after {} ms", t.label(), limit.as_millis())),
         }
     }
     // Only worth saying when nothing at all was reached.
@@ -2164,18 +2172,20 @@ pub async fn round(
     quick: bool,
 ) -> Result<(usize, usize)> {
     space.advertise_deflate()?;
-    let limit = std::time::Duration::from_secs(if quick { 3 } else { 30 });
+    let deadline = quick.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(3));
     let mut received = 0;
     let mut sent = 0;
-    let (r1, s1, mut errors, mut away, mut more) = pass(state, space, transports, limit).await;
+    let (r1, s1, mut errors, mut away, mut more) = pass(state, space, transports, deadline).await;
     received += r1;
     sent += s1;
     if export(state, space)? > 0 {
-        let (r2, s2, e2, a2, m2) = pass(state, space, transports, limit).await;
+        let (r2, s2, e2, a2, m2) = pass(state, space, transports, deadline).await;
         received += r2;
         sent += s2;
-        errors = e2;
-        away = a2;
+        if deadline.is_none_or(|end| tokio::time::Instant::now() < end) || s2 + r2 > 0 {
+            errors = e2;
+            away = a2;
+        }
         more = m2;
     }
     import(state, space)?;

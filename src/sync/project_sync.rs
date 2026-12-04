@@ -52,7 +52,11 @@ pub fn link(state: &mut State, from: &str, to: &str) -> Result<String> {
 /// Adopt saved IDs before minting any new ones. Older Windows imports stored both
 /// extended-length and ordinary spellings of a single folder.
 pub(crate) fn normalize_bindings(state: &mut State) {
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let _time = crate::diagnostics::Timing::start("Project folder normalization");
+    // Many chats and memories point to the same project, including network shares.
+    let mut canonical_paths = BTreeMap::new();
+    let mut canonical = |p: &Path| canonical_paths.entry(p.to_owned())
+        .or_insert_with(|| p.canonicalize().unwrap_or_else(|_| p.to_owned())).clone();
     let mut homes = BTreeMap::<String, PathBuf>::new();
     let mut paths = BTreeMap::new();
     if let Some(sync) = &mut state.space {
@@ -80,7 +84,7 @@ pub(crate) fn normalize_bindings(state: &mut State) {
             }
         }
     }
-    let resolve = |p: &mut PathBuf| {
+    let mut resolve = |p: &mut PathBuf| {
         let path = canonical(p);
         *p = paths.get(&path).cloned().unwrap_or(path);
     };

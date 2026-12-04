@@ -1174,7 +1174,7 @@ mod tests {
                 api: crate::ollama::Ollama::new()?,
                 jobs: Default::default(),
             };
-            runtime.block_on(engine.run(input, output, false))
+            runtime.block_on(engine.run(input, output, crate::engine::SessionMode::Headless))
         });
         let checked = (|| -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(150);

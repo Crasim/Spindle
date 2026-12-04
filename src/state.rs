@@ -403,6 +403,8 @@ pub struct State {
     pub failures: Vec<crate::diagnostics::Failure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sync_diagnostics: Vec<crate::diagnostics::SyncEvent>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub slow_operations: VecDeque<crate::diagnostics::SlowOperation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_capture: Option<crate::diagnostics::Capture>,
     /// Projects whose memory is turned off.
@@ -1272,6 +1274,7 @@ impl Store {
     }
 
     pub(crate) fn open_directory(dir: &Path) -> Result<(Self, State)> {
+        let _time = crate::diagnostics::Timing::start("Session load");
         fs::create_dir_all(dir)?;
         let lock = File::options()
             .write(true)
@@ -1282,10 +1285,13 @@ impl Store {
             .context("This workspace is already open or its session lock is unavailable")?;
         let path = dir.join("session.json");
         let mut migrate = false;
+        let mut saved_digest = None;
         let mut state: State = match fs::read(&path) {
             Ok(bytes) => {
                 let plain = if let Some(sealed) = bytes.strip_prefix(SESSION_MAGIC) {
-                    crate::vault::local(sealed, false)?
+                    let plain = crate::vault::local(sealed, false)?;
+                    saved_digest = Some(ring::digest::digest(&ring::digest::SHA256, &plain).as_ref().try_into()?);
+                    plain
                 } else {
                     migrate = true;
                     bytes
@@ -1312,7 +1318,7 @@ impl Store {
         let store = Self {
             path,
             _lock: lock,
-            digest: Default::default(),
+            digest: std::cell::Cell::new(saved_digest),
         };
         if migrate {
             store.save(&state)?;
@@ -1321,6 +1327,7 @@ impl Store {
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
+        let _time = crate::diagnostics::Timing::start("Session save");
         let plain = serde_json::to_vec(state)?;
         let hash: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, &plain)
             .as_ref()
