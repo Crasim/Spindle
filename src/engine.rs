@@ -150,9 +150,109 @@ pub struct Engine {
 struct RunningReply {
     task: u64,
     preparing: bool,
+    consulting: bool,
     enhancement_brief: Option<String>,
     handle: tokio::task::AbortHandle,
     preview: tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
+}
+
+enum InferenceReply {
+    Model(Observation, Result<String>),
+    Helpers(Vec<(String, Observation, Result<String>)>),
+}
+
+async fn model_reply(
+    api: &Ollama,
+    model: &str,
+    provider: Option<&Provider>,
+    messages: &[Message],
+    threshold: u32,
+    mut obs: Observation,
+) -> (Observation, Result<String>) {
+    let started = std::time::Instant::now();
+    let (id, tag) = route(model);
+    let result = if matches!(id, "ollama" | "ollama-cloud") {
+        api.chat_metered(model, messages, threshold, &mut obs).await
+    } else if let Some(p) = provider {
+        p.chat(api, tag, messages, threshold, &mut obs).await
+    } else {
+        Err(anyhow::anyhow!("Provider disconnected"))
+    };
+    if obs.rate.is_none() && obs.output > 0 {
+        obs.rate = Some(obs.output as f64 / started.elapsed().as_secs_f64().max(0.001));
+    }
+    (obs, result)
+}
+
+fn record_inference_usage(state: &mut State, model: &str, obs: &Observation) {
+    let meter = state.automation.meters.entry(model.to_owned()).or_default();
+    if !obs.headers.is_empty() {
+        state.automation.provider_stats.insert(
+            route(model).0.into(),
+            (automation::now(), obs.headers.clone()),
+        );
+    }
+    if !obs.windows.is_empty() {
+        state.automation.provider_windows.insert(
+            route(model).0.into(),
+            (automation::now(), obs.windows.clone()),
+        );
+    }
+    meter.input += obs.input;
+    meter.output += obs.output;
+    crate::meter::note_activity(
+        state,
+        route(model).0,
+        automation::now(),
+        obs.input,
+        obs.output,
+    );
+    {
+        let (scope, tag) = route(model);
+        let price = state
+            .tuning
+            .get(model)
+            .and_then(|t| t.price_in.zip(t.price_out))
+            .map(|(i, o)| (i / 1e6, o / 1e6))
+            .or_else(|| {
+                state
+                    .providers
+                    .iter()
+                    .find(|p| p.id == scope && p.metered())
+                    .and_then(|p| p.price(tag))
+            });
+        if let Some((i, o)) =
+            price.filter(|_| state.providers.iter().any(|p| p.id == scope && p.metered()))
+        {
+            let scope = scope.to_owned();
+            crate::meter::record(
+                state,
+                &scope,
+                automation::now(),
+                obs.input as f64 * i + obs.output as f64 * o,
+            );
+        }
+    }
+    if let Some(mut limit) = obs.limit.clone() {
+        if limit.reset.is_none() {
+            limit.reset = state
+                .automation
+                .rules
+                .iter()
+                .filter(|r| r.scope == route(model).0 || r.scope == model)
+                .map(|r| r.reset)
+                .max();
+            if limit.reset.is_some() {
+                limit
+                    .reason
+                    .push_str(" · next check at configured budget reset");
+            }
+        }
+        state
+            .automation
+            .record(format!("{} · {}", route(model).0, limit.reason));
+        state.automation.limits.insert(route(model).0.into(), limit);
+    }
 }
 
 pub(crate) const CHAT_PAUSED: &str = "Stopped in this chat. Resume to continue.";
@@ -2858,7 +2958,7 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
         user.push_str(&format!("\n\n{}", task.context));
     }
     for correction in &task.steering {
-        user.push_str(&format!("\nUser correction: {correction}"));
+        user.push_str(&format!("\nUser follow-up (keep earlier work unless superseded): {correction}"));
     }
     // Limit the optional continuation excerpt. The active model's context window
     // is applied in add_chat_history after provider and fallback selection.
@@ -6700,6 +6800,8 @@ mod tests {
         }
         assert!(enhancement::request(&engine.state, &task, 64).is_none());
         task.tool_result = true;
+        assert!(enhancement::eligible(&engine.state, &task));
+        task.steering.clear();
         assert!(!enhancement::eligible(&engine.state, &task));
         Ok(())
     }
@@ -6742,7 +6844,7 @@ mod tests {
         engine.state.tuning.entry(model.into()).or_default().context = Some(8192);
         engine.state.tuning.get_mut(model).unwrap().thinking = Thinking::High;
         engine.state.automation.rules.push(automation::Rule {
-            scope: model.into(), period: 3600, cap: 6, percent: 100, used: 0,
+            scope: model.into(), period: 3600, cap: 12, percent: 100, used: 0,
             reset: automation::now() + 3600, pause: true,
         });
         engine.state.thread.steps.push(crate::plan::Step {
@@ -6755,6 +6857,7 @@ mod tests {
         let original = "Make a Snake-style game for my browser";
         let second = "Write a short release note";
         let third = "Explain the score counter";
+        engine.command("Check the meeting time and the materials count.", false)?;
         engine.command(original, false)?;
         engine.command(second, false)?;
         engine.command(third, false)?;
@@ -6762,6 +6865,39 @@ mod tests {
         let (input, commands) = channel::unbounded_channel();
         let (output, views) = mpsc::channel();
         let scenario = async {
+            let (_, respond) = received.recv().await.unwrap();
+            respond.send(r#"{"brief":"Check both entries.","workers":["Check the time.","Count the materials."]}"#.into()).unwrap();
+            // Both requests must arrive before either helper is allowed to return.
+            let a = received.recv().await.unwrap();
+            let b = received.recv().await.unwrap();
+            input.send("/steer Replace the materials count with a duration check.".into()).unwrap();
+            loop {
+                if views.try_iter().any(|v: View| v.state.queue.iter().any(|t| !t.steering.is_empty())) { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for (body, respond) in [a,b] {
+                assert!(body.get("tools").is_none());
+                assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+                let report = match body["messages"][1]["content"].as_str().unwrap() {
+                    "Check the time." => "Meet at noon.",
+                    "Count the materials." => "OBSOLETE MATERIALS",
+                    other => panic!("Unexpected assignment {other}"),
+                };
+                respond.send(report.into()).unwrap();
+            }
+            let (revised, respond) = received.recv().await.unwrap();
+            let user = revised["messages"][1]["content"].as_str().unwrap();
+            assert!(user.contains("Check the time.") && user.contains("duration check"));
+            respond.send(r#"{"brief":"Check the revised entries.","workers":["Check the time.","Check the duration."]}"#.into()).unwrap();
+            let (helper, respond) = received.recv().await.unwrap();
+            assert_eq!(helper["messages"][1]["content"], "Check the duration.");
+            respond.send("Allow one hour.".into()).unwrap();
+            let (lead, respond) = received.recv().await.unwrap();
+            let user = lead["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(user.contains("Meet at noon.") && user.contains("Allow one hour."));
+            assert!(!user.contains("OBSOLETE MATERIALS"));
+            respond.send("Meet at noon for one hour.".into()).unwrap();
+
             let (prep, respond) = received.recv().await.unwrap();
             let system = prep["messages"][0]["content"].as_str().unwrap();
             let user = prep["messages"][1]["content"].as_str().unwrap();
@@ -6804,7 +6940,7 @@ mod tests {
             loop {
                 if let Some(view) = views.try_iter().find(|v: &View| v.state.queue.is_empty()) {
                     let usage = &view.state.automation.meters[model];
-                    assert_eq!((usage.attempts, usage.input, usage.output), (6, 720, 180));
+                    assert_eq!((usage.attempts, usage.input, usage.output), (12, 1440, 360));
                     assert!(view.state.history.iter().any(|m| m.role == "user" && m.content == original));
                     assert!(view.state.history.iter().all(|m| !m.content.contains("Optional task brief")
                         && !m.content.contains("unapproved.txt")));
@@ -10120,7 +10256,7 @@ impl Engine {
         crate::bobbins::recover(&mut self.state);
         let mut inference = tokio::task::JoinSet::new();
         let mut active = std::collections::BTreeMap::<u64, RunningReply>::new();
-        let mut prepared = std::collections::BTreeMap::<u64, Option<String>>::new();
+        let mut prepared = std::collections::BTreeMap::<u64, enhancement::Preparation>::new();
         let mut prompts = std::collections::BTreeMap::<u64, std::sync::Arc<crate::compaction::PromptSnapshot>>::new();
         // Resolve legacy unbound tasks once, before the user navigates elsewhere.
         for task in &mut self.state.queue { task.origin.get_or_insert(self.state.chat_id); }
@@ -10528,16 +10664,28 @@ impl Engine {
                                     }
                                     let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
                                     let enhance_input = enhancement::eligible(&self.state, task);
-                                    let preparation = (enhance_input && !prepared.contains_key(&id) && model == primary
-                                        && self.state.automation.can_prepare_prompt(&model))
+                                    let preparation = (enhance_input && !prepared.get(&id).is_some_and(|p| p.attempted) && model == primary
+                                        && self.state.automation.can_run_helpers(&model, 1))
                                         .then(|| enhancement::request(&self.state, task, window)).flatten();
-                                    let preparing = preparation.is_some();
+                                    let workers = if enhance_input && model == primary && preparation.is_none() {
+                                        prepared.get(&id).map(|p| p.pending()).unwrap_or_default()
+                                    } else { Vec::new() };
+                                    let consulting = !workers.is_empty() && self.state.automation.can_run_helpers(&model, workers.len() as u32)
+                                        && enhancement::workers_fit(&workers, self.state.preferences.over_18, window);
+                                    let preparing = preparation.is_some() || consulting;
                                     let mut enhancement_brief = None;
-                                    let mut msgs = if let Some(preparation) = preparation {
-                                        prepared.insert(id, None);
+                                    let mut msgs = if let Some(mut preparation) = preparation {
+                                        let entry = prepared.entry(id).or_default();
+                                        entry.reuse_context(&mut preparation, window);
+                                        entry.attempted = true;
                                         notice_chat = Some(origin);
                                         notice = "Enhancing the request…".into();
                                         preparation
+                                    } else if consulting {
+                                        notice_chat = Some(origin);
+                                        notice = format!("{} helpers are working on independent tasks", workers.len());
+                                        for w in &workers { prepared.get_mut(&id).unwrap().reports.insert(w.clone(), None); }
+                                        Vec::new()
                                     } else {
                                         match request(&self.state, task) {
                                             Ok((_, msgs)) => msgs,
@@ -10548,14 +10696,19 @@ impl Engine {
                                             }
                                         }
                                     };
+                                    let current_brief = prepared.get(&id).and_then(|p| p.brief());
                                     if !preparing && model == primary
                                         && self.state.preferences.enhancement_workflows
-                                        && let Some(brief) = prepared.get(&id).and_then(|brief| brief.as_deref())
-                                            .or_else(|| enhancement::retained(&self.state, task, &model))
+                                        && let Some(brief) = current_brief.as_deref()
+                                            .or_else(|| task.steering.is_empty().then(|| enhancement::retained(&self.state, task, &model)).flatten())
                                     {
-                                        if enhancement::apply(brief, &mut msgs, window) && !task.tool_result {
-                                            enhancement_brief = Some(brief.to_owned());
+                                        if enhancement::apply(brief, &mut msgs, window) && current_brief.is_some() {
+                                            enhancement_brief = current_brief;
                                         }
+                                    }
+                                    if task.tool_result && !preparing && !task.steering.is_empty() && enhancement_brief.is_none() {
+                                        // A steer supersedes the previous brief, even when the new brief was unavailable.
+                                        enhancement_brief = Some(String::new());
                                     }
                                     if enhance_input && !preparing && enhancement_brief.is_none() {
                                         enhancement::inline(&mut msgs, window);
@@ -10584,7 +10737,9 @@ impl Engine {
                                     self.state.queue.front_mut().unwrap().actual =
                                         Some(model.clone());
                                     crate::bobbins::start(&mut self.state, origin, &model);
-                                    self.state.automation.debit(&model);
+                                    for _ in 0..if consulting { workers.len() } else { 1 } {
+                                        self.state.automation.debit(&model);
+                                    }
                                     if let Some(s) = &self.store {
                                         s.save(&self.state)?;
                                     }
@@ -10603,31 +10758,34 @@ impl Engine {
                                         prompts.insert(origin, std::sync::Arc::new(snapshot));
                                     }
                                     let (sender, preview) = tokio::sync::watch::channel(crate::ollama::ReplyPreview {
-                                        owner: Some((origin, id)), text: task.continuation.text.clone(),
+                                        owner: Some((origin, id)),
+                                        text: if consulting {
+                                            format!("Working on independent tasks\n• {}", workers.join("\n• "))
+                                        } else { task.continuation.text.clone() },
                                     });
                                     let mut api = self.api.clone();
                                     api.1 = (!preparing).then_some(sender);
                                     let threshold = self.state.automation.reported_percent;
+                                    let over_18 = self.state.preferences.over_18;
                                     let handle = inference.spawn(async move {
-                                        let mut obs = Observation { tuning, window: request_window, preparing_brief: preparing, ..Default::default() };
-                                        let started = std::time::Instant::now();
-                                        let (id, tag) = route(&model);
-                                        let result = if matches!(id, "ollama" | "ollama-cloud") {
-                                            api.chat_metered(&model, &msgs, threshold, &mut obs).await
-                                        } else if let Some(p) = provider {
-                                            p.chat(&api, tag, &msgs, threshold, &mut obs).await
+                                        let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting, ..Default::default() };
+                                        let result = if consulting {
+                                            let run = |assignment: String| {
+                                                let (api, model, provider, obs) = (&api, &model, provider.as_ref(), observation());
+                                                async move {
+                                                    let messages = enhancement::worker_messages(&assignment, over_18);
+                                                    let (obs, result) = model_reply(api, model, provider, &messages, threshold, obs).await;
+                                                    (assignment, obs, result)
+                                                }
+                                            };
+                                            InferenceReply::Helpers(futures_util::future::join_all(workers.into_iter().map(run)).await)
                                         } else {
-                                            Err(anyhow::anyhow!("Provider disconnected"))
+                                            let (obs, answer) = model_reply(&api, &model, provider.as_ref(), &msgs, threshold, observation()).await;
+                                            InferenceReply::Model(obs, answer)
                                         };
-                                        if obs.rate.is_none() && obs.output > 0 {
-                                            obs.rate = Some(
-                                                obs.output as f64
-                                                    / started.elapsed().as_secs_f64().max(0.001),
-                                            );
-                                        }
-                                        (model, obs, result)
+                                        (model, result)
                                     });
-                                    active.insert(origin, RunningReply { task: id, preparing, enhancement_brief, preview, handle });
+                                    active.insert(origin, RunningReply { task: id, preparing, consulting, enhancement_brief, preview, handle });
                                 }
                             }
                         }
@@ -10896,8 +11054,15 @@ impl Engine {
                         }
                         let changed_plan = matches!(cmd.to_ascii_lowercase().as_str(), "/plan-steps" | "/plan" | "/goal")
                             && self.state.queue.front().map(|q| q.id) != current;
+                        let steered = steer_active || (cmd == "/queue" && split(args).0 == "steer");
+                        if steered && let Some(entry) = current.and_then(|id| prepared.get_mut(&id)) {
+                            entry.revise();
+                        }
+                        // Read-only helpers can finish across a steer. The revised plan must
+                        // explicitly retain an assignment before its answer reaches the lead.
+                        let keep_helpers = steered && active.get(&chat).is_some_and(|r| r.consulting);
                         if current.is_some() && (changed_plan || (cmd == "/plan-steps" && message == "Plan updated") ||
-                            matches!(cmd, "/cancel" | "/defer") || steer_active || (cmd == "/queue" && split(args).0 == "steer")
+                            matches!(cmd, "/cancel" | "/defer") || (steered && !keep_helpers)
                             || !self.state.queue.iter().any(|q| Some(q.id) == current)) {
                             if let Some(reply) = active.remove(&chat) { reply.handle.abort(); }
                         }
@@ -10944,31 +11109,24 @@ impl Engine {
                         let chat = task.origin.unwrap_or(self.state.chat_id);
                         self.state.thread_data(chat).map(|(_, history)| (chat, history.len()))
                     });
-                    let outcome=result.context("Inference task stopped").and_then(|(model,obs,answer)|{
-                        let meter=self.state.automation.meters.entry(model.clone()).or_default();
-                        if !obs.headers.is_empty(){self.state.automation.provider_stats.insert(route(&model).0.into(),(automation::now(),obs.headers.clone()));}
-                        if !obs.windows.is_empty(){self.state.automation.provider_windows.insert(route(&model).0.into(),(automation::now(),obs.windows.clone()));}
-                        meter.input+=obs.input;meter.output+=obs.output;
-                        crate::meter::note_activity(&mut self.state, route(&model).0, automation::now(), obs.input, obs.output);
-                        {
-                            let (scope, tag) = route(&model);
-                            let price = self.state.tuning.get(&model)
-                                .and_then(|t| t.price_in.zip(t.price_out))
-                                .map(|(i, o)| (i / 1e6, o / 1e6))
-                                .or_else(|| self.state.providers.iter().find(|p| p.id == scope && p.metered()).and_then(|p| p.price(tag)));
-                            if let Some((i, o)) = price.filter(|_| self.state.providers.iter().any(|p| p.id == scope && p.metered())) {
-                                let scope = scope.to_owned();
-                                crate::meter::record(&mut self.state, &scope, automation::now(), obs.input as f64 * i + obs.output as f64 * o);
+                    let outcome=result.context("Inference task stopped").and_then(|(model,inference_reply)|{
+                        let (obs, answer) = match inference_reply {
+                            InferenceReply::Model(obs, answer) => (obs, answer),
+                            InferenceReply::Helpers(results) => {
+                                let preparation = prepared.entry(task).or_default();
+                                let mut count = 0;
+                                for (assignment, obs, answer) in results {
+                                    record_inference_usage(&mut self.state, &model, &obs);
+                                    let finding = answer.ok().filter(|text| !obs.rejected && !obs.output_limited && !text.trim().is_empty());
+                                    if let Some(slot) = preparation.reports.get_mut(&assignment) {
+                                        *slot = finding.map(|text| text[..text.floor_char_boundary(text.len().min(4096))].to_owned());
+                                        count += usize::from(slot.is_some());
+                                    }
+                                }
+                                return Ok(format!("Received {count} helper findings"));
                             }
-                        }
-                        if let Some(mut limit)=obs.limit{
-                            if limit.reset.is_none(){
-                                limit.reset=self.state.automation.rules.iter().filter(|r|r.scope==route(&model).0 || r.scope==model).map(|r|r.reset).max();
-                                if limit.reset.is_some(){limit.reason.push_str(" · next check at configured budget reset");}
-                            }
-                            self.state.automation.record(format!("{} · {}",route(&model).0,limit.reason));
-                            self.state.automation.limits.insert(route(&model).0.into(),limit);
-                        }
+                        };
+                        record_inference_usage(&mut self.state, &model, &obs);
                         if preparing {
                             let brief = if !obs.rejected && !obs.output_limited {
                                 answer.ok().and_then(|text| enhancement::Brief::parse(&text))
@@ -10976,7 +11134,7 @@ impl Engine {
                                 None
                             };
                             let ready = brief.is_some();
-                            prepared.insert(task, brief);
+                            prepared.entry(task).or_default().set_plan(brief);
                             return Ok(if ready { "Request prepared".into() }
                                 else { "Using the original request".into() });
                         }

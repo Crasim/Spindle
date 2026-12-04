@@ -676,8 +676,9 @@ impl Ollama {
         });
         if obs.preparing_brief && !remote {
             body["format"] = json!({
-                "type": "object", "properties": {"brief": {"type": "string"}},
-                "required": ["brief"], "additionalProperties": false
+                "type": "object", "properties": {"brief": {"type": "string"},
+                    "workers": {"type": "array", "maxItems": 3, "items": {"type": "string"}}},
+                "required": ["brief", "workers"], "additionalProperties": false
             });
         }
         // Models with built-in tool calling get real tool definitions, so they call tools by

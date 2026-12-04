@@ -239,8 +239,8 @@ impl Automation {
     }
 
     /// Leave at least one request available for the user's actual reply.
-    pub(crate) fn can_prepare_prompt(&self, model: &str) -> bool {
-        !self.rules.iter().any(|rule| rule.hits_after(model, 1))
+    pub(crate) fn can_run_helpers(&self, model: &str, calls: u32) -> bool {
+        !self.rules.iter().any(|rule| rule.hits_after(model, calls))
     }
     pub fn recover(&mut self, t: i64) {
         self.roll(t);

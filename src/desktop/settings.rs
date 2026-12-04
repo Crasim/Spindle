@@ -1120,7 +1120,7 @@ impl Desktop {
                     changed |= ui.radio_value(&mut prefs.enter_steers, false, "Enter queues · Ctrl+Enter steers").changed();
                     ui.add_space(8.);
                     changed |= ui.checkbox(&mut prefs.enhancement_workflows, "Use Enhancement workflows").changed();
-                    ui.weak("Prepare a clearer task brief before replying. This uses more tokens and takes an extra model call.");
+                    ui.weak("Prepare a task brief and consult helpers on independent tasks. Extra model calls use more tokens.");
                 });
             ui.add_space(14.);
             ui.heading("Tool step limits");
@@ -3362,7 +3362,7 @@ fn enhancement_switch(ui: &mut egui::Ui, enabled: &mut bool) -> bool {
         ui.add(egui::Label::new(label).wrap());
         changed
     }).inner;
-    ui.weak("Uses an extra model call and more tokens.");
+    ui.weak("Can consult helpers on independent tasks. Uses more calls and tokens.");
     changed
 }
 

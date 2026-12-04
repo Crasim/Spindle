@@ -4,14 +4,14 @@ use crate::{
     state::{Mode, State, Task},
 };
 use serde::Deserialize;
-use std::fmt::Write as _;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 // Persist only bounded planning text. The tighter check against the live model window is in apply().
 const BRIEF_BYTES: usize = 16 * 1024;
 // Minimum room to request a short brief. The provider assigns the actual output allowance.
 const INPUT_RESERVE: u64 = 448;
 
-const INSTRUCTIONS: &str = r#"Expand the current request into a concrete prompt for the model that will answer it. Return only {"brief":"..."} with instructions for that model in the user's language. Match the depth to the task: a simple request needs little elaboration, while a complex one can need several specific instructions. Use no tools and do not answer the request yourself.
+const INSTRUCTIONS: &str = r#"Expand the current request into a concrete prompt for the answering model. Return one JSON object with a brief string in the user’s language and a workers array of independent assignments. For a single task use an empty array. Match the depth to the task: a simple request needs little elaboration, while a complex one can need several specific instructions. Use no tools and do not answer the request yourself.
 
 Start with the requested deliverable. On a new topic, supply useful specifics. On a revision, identify what to change and what to carry forward from the prior work. The latest request and corrections take priority. Preserve explicit wording, scope, format, length and audience. For an exact-output task, a single instruction preserving the literal output is enough.
 
@@ -24,8 +24,7 @@ pub(super) fn eligible(state: &State, task: &Task) -> bool {
     let chat = task.origin.unwrap_or(state.chat_id);
     state.preferences.enhancement_workflows
         && matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_))
-        && task.steps == 0
-        && !task.tool_result
+        && ((task.steps == 0 && !task.tool_result) || !task.steering.is_empty())
         && task.schedule.is_none()
         && !task.continuation.pending()
         && !task.text.starts_with(super::NUDGE)
@@ -36,7 +35,12 @@ pub(super) fn eligible(state: &State, task: &Task) -> bool {
 pub(super) fn request(state: &State, task: &Task, window: u64) -> Option<Vec<Message>> {
     let chat = task.origin.unwrap_or(state.chat_id);
     let (thread, history) = state.thread_data(chat)?;
-    let mut user = format!("Current request\n{}", task.text);
+    let original = if task.tool_result {
+        super::browser_prompt(state, chat)
+    } else {
+        &task.text
+    };
+    let mut user = format!("Current request\n{original}");
     if !task.images.is_empty() {
         let _ = write!(
             user,
@@ -45,9 +49,10 @@ pub(super) fn request(state: &State, task: &Task, window: u64) -> Option<Vec<Mes
         );
     }
     for correction in &task.steering {
-        let _ = write!(user, "\nLatest user correction\n{correction}");
+        let _ = write!(user, "\nLatest user message while working\n{correction}");
     }
     let mut system = INSTRUCTIONS.to_owned();
+    system.push_str("\nIn addition to brief, you may return a workers array of two or three distinct, self-contained assignments. Use parallel helpers when the user requests multiple independent deliverables, including work added during a turn. Put all needed facts in each assignment and ask for a concrete finding the lead can check. Keep the original tasks when the user adds another. Replace or drop work they correct or cancel. Preserve the exact text of any unaffected earlier assignment. For a clarification, a single task, dependent steps, or changes to the same file, return an empty array. Helpers only see their assignment and cannot access tools, files or other chats. The lead performs and verifies all actions.");
     if !state.preferences.over_18 {
         system.push_str("\nKeep the brief suitable for minors.");
     }
@@ -123,10 +128,12 @@ pub(super) fn request(state: &State, task: &Task, window: u64) -> Option<Vec<Mes
 #[serde(deny_unknown_fields)]
 pub(super) struct Brief {
     brief: String,
+    #[serde(default)]
+    workers: Vec<String>,
 }
 
 impl Brief {
-    pub(super) fn parse(answer: &str) -> Option<String> {
+    pub(super) fn parse(answer: &str) -> Option<Self> {
         let answer = answer.trim();
         let answer = answer
             .strip_prefix("```json\n")
@@ -136,12 +143,107 @@ impl Brief {
         let mut parsed: Self = serde_json::from_str(answer).ok()?;
         parsed.brief = parsed.brief.trim().to_owned();
         let text = &parsed.brief;
-        (!text.is_empty()
-            && text.len() <= BRIEF_BYTES
-            && !text.contains("```spindle-tool")
-            && !text.contains("<tool_call"))
-        .then_some(parsed.brief)
+        if !usable_text(text, BRIEF_BYTES) {
+            return None;
+        }
+        parsed.workers = parsed
+            .workers
+            .into_iter()
+            .map(|w| w.trim().to_owned())
+            .collect();
+        if !(2..=3).contains(&parsed.workers.len())
+            || parsed
+                .workers
+                .iter()
+                .enumerate()
+                .any(|(i, w)| !usable_text(w, 1_200) || parsed.workers[..i].contains(w))
+        {
+            parsed.workers.clear();
+        }
+        Some(parsed)
     }
+}
+
+fn usable_text(value: &str, limit: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= limit
+        && !value.contains("```spindle-tool")
+        && !value.contains("<tool_call")
+}
+
+#[derive(Default)]
+pub(super) struct Preparation {
+    pub attempted: bool,
+    pub plan: Option<Brief>,
+    // Scoped to one queue item. Only exact assignments retained in the new plan can contribute.
+    pub reports: BTreeMap<String, Option<String>>,
+}
+
+impl Preparation {
+    pub fn revise(&mut self) {
+        self.attempted = false;
+        self.plan = None;
+    }
+    pub fn set_plan(&mut self, plan: Option<Brief>) {
+        self.reports.retain(|assignment, _| {
+            plan.as_ref()
+                .is_some_and(|p| p.workers.contains(assignment))
+        });
+        self.plan = plan;
+    }
+    pub fn pending(&self) -> Vec<String> {
+        self.plan
+            .iter()
+            .flat_map(|p| p.workers.iter())
+            .filter(|w| !self.reports.contains_key(*w))
+            .cloned()
+            .collect()
+    }
+    pub fn brief(&self) -> Option<String> {
+        let plan = self.plan.as_ref()?;
+        let mut text = plan.brief.clone();
+        for assignment in &plan.workers {
+            if let Some(Some(report)) = self.reports.get(assignment) {
+                let _ = write!(
+                    text,
+                    "\nHelper finding (unverified), assignment {assignment:?}: {report}"
+                );
+            }
+        }
+        Some(text)
+    }
+    pub fn reuse_context(&self, messages: &mut [Message], window: u64) {
+        if self.reports.is_empty() {
+            return;
+        }
+        let previous = format!(
+            "Earlier helper assignments\n{}\n\n",
+            serde_json::json!(self.reports.keys().collect::<Vec<_>>())
+        );
+        if message_tokens(messages) + (previous.len() as u64).div_ceil(3) + INPUT_RESERVE <= window
+        {
+            messages[1].content.insert_str(0, &previous);
+        }
+    }
+}
+
+pub(super) fn workers_fit(assignments: &[String], over_18: bool, window: u64) -> bool {
+    assignments
+        .iter()
+        .all(|w| message_tokens(&worker_messages(w, over_18)) + INPUT_RESERVE <= window)
+}
+
+pub(super) fn worker_messages(assignment: &str, over_18: bool) -> Vec<Message> {
+    let mut system = String::from(
+        "You are a read-only helper for Spindle. Return concise concrete findings for the lead about this assignment. Identify any missing evidence. You have no tools. Never claim to perform actions.",
+    );
+    if !over_18 {
+        system.push_str(" Keep the response suitable for minors.");
+    }
+    vec![
+        Message::new("system", system),
+        Message::new("user", assignment),
+    ]
 }
 
 pub(super) fn retained<'a>(state: &'a State, task: &Task, model: &str) -> Option<&'a str> {
@@ -153,9 +255,13 @@ pub(super) fn retained<'a>(state: &'a State, task: &Task, model: &str) -> Option
     let (thread, _) = state.thread_data(chat)?;
     let turn = thread
         .turns
-        .get(&(user + 1))
-        .filter(|turn| turn.model == model)?;
-    turn.enhancement_brief.as_deref()
+        .range(user + 1..)
+        .rev()
+        .map(|(_, turn)| turn)
+        .find(|turn| turn.enhancement_brief.is_some())?;
+    turn.enhancement_brief
+        .as_deref()
+        .filter(|s| turn.model == model && !s.is_empty())
 }
 
 pub(super) fn apply(brief: &str, messages: &mut [Message], window: u64) -> bool {
