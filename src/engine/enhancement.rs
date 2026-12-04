@@ -130,6 +130,8 @@ pub(super) struct Brief {
     brief: String,
     #[serde(default)]
     workers: Vec<String>,
+    #[serde(default)]
+    keep: Vec<usize>,
 }
 
 impl Brief {
@@ -151,7 +153,7 @@ impl Brief {
             .into_iter()
             .map(|w| w.trim().to_owned())
             .collect();
-        if !(2..=3).contains(&parsed.workers.len())
+        if parsed.workers.len() > 3
             || parsed
                 .workers
                 .iter()
@@ -159,6 +161,7 @@ impl Brief {
                 .any(|(i, w)| !usable_text(w, 1_200) || parsed.workers[..i].contains(w))
         {
             parsed.workers.clear();
+            parsed.keep.clear();
         }
         Some(parsed)
     }
@@ -177,14 +180,34 @@ pub(super) struct Preparation {
     pub plan: Option<Brief>,
     // Scoped to one queue item. Only exact assignments retained in the new plan can contribute.
     pub reports: BTreeMap<String, Option<String>>,
+    // The IDs shown in this planning request, scoped to this task revision.
+    references: Vec<String>,
 }
 
 impl Preparation {
     pub fn revise(&mut self) {
         self.attempted = false;
         self.plan = None;
+        self.references.clear();
     }
-    pub fn set_plan(&mut self, plan: Option<Brief>) {
+    pub fn set_plan(&mut self, mut plan: Option<Brief>) {
+        if let Some(plan) = &mut plan {
+            for id in &plan.keep {
+                if let Some(assignment) = id
+                    .checked_sub(1)
+                    .and_then(|index| self.references.get(index))
+                    && !plan.workers.contains(assignment)
+                {
+                    plan.workers.push(assignment.clone());
+                }
+            }
+            if plan.workers.len() > 3
+                || (plan.workers.len() == 1 && !self.reports.contains_key(&plan.workers[0]))
+            {
+                plan.workers.clear();
+            }
+        }
+        self.references.clear();
         self.reports.retain(|assignment, _| {
             plan.as_ref()
                 .is_some_and(|p| p.workers.contains(assignment))
@@ -212,18 +235,33 @@ impl Preparation {
         }
         Some(text)
     }
-    pub fn reuse_context(&self, messages: &mut [Message], window: u64) {
-        if self.reports.is_empty() {
-            return;
+    pub fn reuse_context(&mut self, messages: &mut [Message], window: u64) -> usize {
+        self.references.clear();
+        let available: Vec<_> = self
+            .reports
+            .iter()
+            .filter(|(_, result)| result.is_some())
+            .map(|(key, _)| key.clone())
+            .collect();
+        if available.is_empty() {
+            return 0;
         }
+        let list: BTreeMap<_, _> = (1..).zip(&available).collect();
         let previous = format!(
-            "Earlier helper assignments\n{}\n\n",
-            serde_json::json!(self.reports.keys().collect::<Vec<_>>())
+            "Available completed helper findings by ID\n{}\n\n",
+            serde_json::json!(list)
         );
-        if message_tokens(messages) + (previous.len() as u64).div_ceil(3) + INPUT_RESERVE <= window
+        let rules = "\nRevise the assignments using the completed findings listed by ID. Put IDs of findings that still apply in keep. Put ONLY new or changed assignments in workers. Omit findings the user replaced or cancelled. Example: the user keeps assignment 1 and changes assignment 2. Return keep:[1] and exactly one new assignment in workers. Do not rewrite work you are keeping.";
+        if message_tokens(messages)
+            + ((previous.len() + rules.len()) as u64).div_ceil(3)
+            + INPUT_RESERVE
+            <= window
         {
+            messages[0].content.push_str(rules);
             messages[1].content.insert_str(0, &previous);
+            self.references = available;
         }
+        self.references.len()
     }
 }
 
@@ -285,5 +323,37 @@ pub(super) fn inline(messages: &mut [Message], window: u64) {
         <= window
     {
         messages[0].content.push_str(guidance);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_ids_only_resolve_to_findings_shown_in_this_revision() {
+        let mut prep = Preparation::default();
+        prep.reports
+            .insert("Audit the totals".into(), Some("42".into()));
+        prep.reports
+            .insert("Draft a label".into(), Some("Old label".into()));
+        prep.revise();
+        let messages = || {
+            vec![
+                Message::new("system", "Plan"),
+                Message::new("user", "Keep the totals"),
+            ]
+        };
+        assert_eq!(prep.reuse_context(&mut messages(), 8192), 2);
+        let revised =
+            r#"{"brief":"Use the revised brief","keep":[1,1,0,32],"workers":["Review the chart"]}"#;
+        prep.set_plan(Brief::parse(revised));
+        assert_eq!(prep.pending(), ["Review the chart"]);
+        let brief = prep.brief().unwrap();
+        assert!(brief.contains("42") && !brief.contains("Old label"));
+        prep.revise();
+        assert_eq!(prep.reuse_context(&mut messages(), 20), 0);
+        prep.set_plan(Brief::parse(r#"{"brief":"Just answer","keep":[1]}"#));
+        assert_eq!(prep.brief().as_deref(), Some("Just answer"));
     }
 }

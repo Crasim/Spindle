@@ -6888,7 +6888,7 @@ mod tests {
             let (revised, respond) = received.recv().await.unwrap();
             let user = revised["messages"][1]["content"].as_str().unwrap();
             assert!(user.contains("Check the time.") && user.contains("duration check"));
-            respond.send(r#"{"brief":"Check the revised entries.","workers":["Check the time.","Check the duration."]}"#.into()).unwrap();
+            respond.send(r#"{"brief":"Check the revised entries.","keep":[1],"workers":["Check the duration."]}"#.into()).unwrap();
             let (helper, respond) = received.recv().await.unwrap();
             assert_eq!(helper["messages"][1]["content"], "Check the duration.");
             respond.send("Allow one hour.".into()).unwrap();
@@ -10674,9 +10674,10 @@ impl Engine {
                                         && enhancement::workers_fit(&workers, self.state.preferences.over_18, window);
                                     let preparing = preparation.is_some() || consulting;
                                     let mut enhancement_brief = None;
+                                    let mut helper_references = 0;
                                     let mut msgs = if let Some(mut preparation) = preparation {
                                         let entry = prepared.entry(id).or_default();
-                                        entry.reuse_context(&mut preparation, window);
+                                        helper_references = entry.reuse_context(&mut preparation, window);
                                         entry.attempted = true;
                                         notice_chat = Some(origin);
                                         notice = "Enhancing the request…".into();
@@ -10768,7 +10769,7 @@ impl Engine {
                                     let threshold = self.state.automation.reported_percent;
                                     let over_18 = self.state.preferences.over_18;
                                     let handle = inference.spawn(async move {
-                                        let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting, ..Default::default() };
+                                        let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting, helper_references, ..Default::default() };
                                         let result = if consulting {
                                             let run = |assignment: String| {
                                                 let (api, model, provider, obs) = (&api, &model, provider.as_ref(), observation());

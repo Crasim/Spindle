@@ -680,6 +680,11 @@ impl Ollama {
                     "workers": {"type": "array", "maxItems": 3, "items": {"type": "string"}}},
                 "required": ["brief", "workers"], "additionalProperties": false
             });
+            if obs.helper_references > 0 {
+                body["format"]["properties"]["keep"] = json!({"type":"array","maxItems":obs.helper_references,
+                    "items":{"type":"integer", "enum":(1..=obs.helper_references).collect::<Vec<_>>()}});
+                body["format"]["required"] = json!(["brief", "keep", "workers"]);
+            }
         }
         // Models with built-in tool calling get real tool definitions, so they call tools by
         // name instead of imitating the written format.
