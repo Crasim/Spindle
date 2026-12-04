@@ -2134,7 +2134,7 @@ impl Desktop {
                                     let current = self.view.state.model.clone();
                                     self.capability_icons(ui, &current, 16., false);
                                 }
-                                self.thinking_toggle(ui, compact);
+                                self.response_settings(ui, compact);
                                 if !compact || (!active && !self.view.state.held
                                     && self.voice.recording().is_none() && ui.available_width() >= 202.)
                                 {
@@ -4763,6 +4763,10 @@ mod transcript_tests {
             app.view.state.model = "@test/reasoning-model".into();
             app.view.models = vec![app.view.state.model.clone(), "@test/second-model".into()];
             app.view.reasoning.insert(app.view.state.model.clone());
+            app.view.think_levels.insert(app.view.state.model.clone(), crate::ollama::ThinkInfo {
+                values: ["none", "medium", "high", "xhigh"].map(str::to_owned).into(),
+                default: Some("medium".into()),
+            });
             app.view.state.providers.push(serde_json::from_value(serde_json::json!({
                 "id": "test", "name":"Test provider", "base":"https://example.com/v1",
                 "protocol":"Responses", "models":["reasoning-model", "second-model"]
@@ -4781,7 +4785,7 @@ mod transcript_tests {
                             anchors[0] = ui.cursor().min + egui::vec2(16., 15.);
                             app.model_picker(ui, width < NARROW);
                             anchors[1] = ui.cursor().min + egui::vec2(16., 13.);
-                            app.thinking_toggle(ui, width < NARROW);
+                            app.response_settings(ui, width < NARROW);
                             anchors[2] = ui.cursor().min + egui::vec2(13., 13.);
                             anchors[3] = anchors[2] + egui::vec2(26. + ui.spacing().item_spacing.x, 0.);
                             app.usage_rings(ui);
@@ -4798,7 +4802,7 @@ mod transcript_tests {
                     }]);
                 }
             };
-            for (index, title) in ["Choose a model", "Thinking", "Plan usage", "API budget"].into_iter().enumerate() {
+            for (index, title) in ["Choose a model", "Response settings", "Plan usage", "API budget"].into_iter().enumerate() {
                 let (_, anchors) = frame(&mut app, vec![]);
                 click(&mut app, anchors[index]);
                 let (out, _) = frame(&mut app, vec![]);
@@ -4808,7 +4812,25 @@ mod transcript_tests {
                 assert!(app.page == Page::Chat && !app.has_detail_panel());
                 match index {
                     0 => click(&mut app, visible_text(&out, "second-model").unwrap()),
-                    1 => click(&mut app, visible_text(&out, "High").unwrap()),
+                    1 => {
+                        assert!(visible_text(&out, "Auto · Medium").is_some());
+                        let track = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(rect) if rect.rect.width() > 140.
+                                && rect.rect.height() <= 12.
+                                && rect.rect.top() > place.y && rect.rect.bottom() < anchors[index].y
+                                && shape.clip_rect.contains_rect(rect.rect) => Some(rect.rect),
+                            _ => None,
+                        }).expect("thinking slider track stays within the popup");
+                        click(&mut app, egui::pos2(track.right() - 4., track.center().y));
+                        let (out, _) = frame(&mut app, vec![]);
+                        assert!(visible_text(&out, "Extra high").is_some());
+                        assert!(visible_text(&out, "Use Enhancement workflows").is_some());
+                        let switch = visible_text(&out, "Off").expect("Enhancements default to off");
+                        click(&mut app, switch);
+                        assert!(app.view.state.preferences.enhancement_workflows);
+                        assert!(settings::ComposerMenu::current(&ctx).is_some());
+                        app.go_back(&ctx);
+                    }
                     2 => app.go_back(&ctx),
                     _ => {
                         frame(&mut app, vec![Event::Key {
@@ -4819,14 +4841,26 @@ mod transcript_tests {
                 }
                 assert!(settings::ComposerMenu::current(&ctx).is_none());
             }
+            app.view.reasoning.clear();
+            app.view.think_levels.clear();
+            let (_, anchors) = frame(&mut app, vec![]);
+            click(&mut app, anchors[1]);
+            let (out, _) = frame(&mut app, vec![]);
+            assert!(visible_text(&out, "Thinking level").is_none());
+            assert!(visible_text(&out, "Use Enhancement workflows").is_some());
+            click(&mut app, visible_text(&out, "On").unwrap());
+            assert!(!app.view.state.preferences.enhancement_workflows);
+            app.go_back(&ctx);
             assert_eq!(app.draft, "Keep this draft");
             let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
             assert!(sent.iter().any(|command| command == "/model @test/second-model"));
             let (model, tuning) = sent.iter().find_map(|command| command.strip_prefix("/model-tuning "))
                 .map(|json| serde_json::from_str::<(String, crate::state::Tuning)>(json).unwrap())
-                .expect("selecting a thinking level should send a change");
+                .expect("moving the thinking slider should send a change");
             assert_eq!(model, "@test/reasoning-model");
-            assert_eq!(tuning.thinking, crate::state::Thinking::High);
+            assert_eq!(tuning.think_value.as_deref(), Some("xhigh"));
+            assert!(sent.iter().any(|command| command == "/enhancement-workflows true"));
+            assert!(sent.iter().any(|command| command == "/enhancement-workflows false"));
         }
     }
 

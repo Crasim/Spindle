@@ -101,7 +101,7 @@ pub(super) enum ProviderSetup {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ComposerMenu {
     Models,
-    Thinking,
+    ResponseSettings,
     PlanUsage,
     Budget,
     Attachments,
@@ -140,7 +140,7 @@ impl ProviderKind {
 }
 
 impl ComposerMenu {
-    const ALL: [Self; 5] = [Self::Models, Self::Thinking, Self::PlanUsage, Self::Budget, Self::Attachments];
+    const ALL: [Self; 5] = [Self::Models, Self::ResponseSettings, Self::PlanUsage, Self::Budget, Self::Attachments];
 
     fn id(self) -> egui::Id {
         egui::Id::new(("composer-menu", self))
@@ -149,7 +149,7 @@ impl ComposerMenu {
     fn title(self) -> &'static str {
         match self {
             Self::Models => "Choose a model",
-            Self::Thinking => "Thinking",
+            Self::ResponseSettings => "Response settings",
             Self::PlanUsage => "Plan usage",
             Self::Budget => "API budget",
             Self::Attachments => "Attach to message",
@@ -3144,7 +3144,6 @@ impl Desktop {
 
     /// The advanced settings window for one model, opened only from Settings → Models.
     pub(super) fn tuning_panel(&mut self, ui: &mut egui::Ui) {
-        use crate::state::Thinking;
         let Some((model, tuning)) = &mut self.tuning_editor else {
             return;
         };
@@ -3191,38 +3190,7 @@ impl Desktop {
                 ui.weak(
                     "For reasoning models. Others ignore it, and a few may reject the request.",
                 );
-                let shown = match &tuning.think_value {
-                    Some(v) => crate::ollama::ThinkInfo::label(v),
-                    None => tuning.thinking.label().to_owned(),
-                };
-                let reported = self.view.think_levels.get(model).filter(|info| info.supported());
-                crate::widgets::InlineChoice::from_id_salt("tuning-thinking")
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        let standard = if reported.is_some() { &Thinking::ALL[..1] } else { &Thinking::ALL[..] };
-                        for &t in standard {
-                            if ui
-                                .selectable_label(
-                                    tuning.think_value.is_none() && tuning.thinking == t,
-                                    t.label(),
-                                )
-                                .clicked()
-                            {
-                                tuning.thinking = t;
-                                tuning.think_value = None;
-                            }
-                        }
-                        if let Some(info) = reported {
-                            for value in &info.values {
-                                if ui.selectable_label(tuning.think_value.as_ref() == Some(value),
-                                    crate::ollama::ThinkInfo::label(value)).clicked()
-                                {
-                                    tuning.thinking = Thinking::Default;
-                                    tuning.think_value = Some(value.clone());
-                                }
-                            }
-                        }
-                    });
+                ThinkingScale::new(self.view.think_levels.get(model)).show(ui, tuning);
                 ui.add_space(8.);
                 ui.label(Text::new("Trust level").strong());
                 let custom = &self.view.state.preferences.trust_levels;
@@ -3332,79 +3300,30 @@ impl Desktop {
 }
 
 impl Desktop {
-    /// Adjust this model's thinking level for all chats.
-    pub(super) fn thinking_toggle(&mut self, ui: &mut egui::Ui, compact: bool) {
-        use crate::ollama::ThinkInfo;
-        use crate::state::Thinking;
-        #[derive(Clone, PartialEq)]
-        enum Step {
-            Value(String),
-            Level(Thinking),
-        }
+    pub(super) fn response_settings(&mut self, ui: &mut egui::Ui, compact: bool) {
         let model = self.view.state.model.clone();
-        let menu = ComposerMenu::Thinking;
-        if !self.view.reasoning.contains(&model) {
-            if ComposerMenu::current(ui.ctx()) == Some(menu) {
-                ComposerMenu::dismiss(ui.ctx());
-            }
-            return;
-        }
-        let mut tuning = self
-            .view
-            .state
-            .tuning
-            .get(&model)
-            .cloned()
-            .unwrap_or_default();
-        // Use the levels the model reports about itself; otherwise a generic scale.
-        let reported = self
-            .view
-            .think_levels
-            .get(&model)
-            .filter(|i| i.supported())
-            .cloned();
-        let steps: Vec<(String, Step)> = match &reported {
-            Some(info) => info
-                .values
-                .iter()
-                .map(|v| (ThinkInfo::label(v), Step::Value(v.clone())))
-                .collect(),
-            None => [
-                Thinking::Off,
-                Thinking::Low,
-                Thinking::Medium,
-                Thinking::High,
-            ]
-            .into_iter()
-            .map(|t| (t.label().to_owned(), Step::Level(t)))
-            .collect(),
+        let reported = self.view.think_levels.get(&model);
+        let scale = (self.view.reasoning.contains(&model)
+            || reported.is_some_and(|info| info.supported()))
+            .then(|| ThinkingScale::new(reported));
+        let mut tuning = self.view.state.tuning.get(&model).cloned().unwrap_or_default();
+        let mut enhanced = self.view.state.preferences.enhancement_workflows;
+        let (current, set, icon) = if let Some(scale) = &scale {
+            let index = scale.selected(&tuning);
+            (scale.options[index].label.as_str(), index != 0 || enhanced, Icon::Brain)
+        } else {
+            ("Enhance", enhanced, Icon::Settings)
         };
-        let selected = |t: &crate::state::Tuning| {
-            steps.iter().position(|(_, s)| match s {
-                Step::Value(v) => t.think_value.as_ref() == Some(v)
-                    || (t.think_value.is_none()
-                        && (t.thinking.effort() == Some(v.as_str()) || (v == "none" && t.thinking == Thinking::Off))),
-                Step::Level(l) => t.think_value.is_none() && t.thinking == *l,
-            })
-        };
-        let auto = match reported.as_ref().and_then(|i| i.default.as_deref()) {
-            Some(d) => format!("Auto · {}", ThinkInfo::label(d)),
-            None => "Auto".into(),
-        };
-        let index = selected(&tuning);
-        let current = index.map_or(auto.as_str(), |i| steps[i].0.as_str());
-        let set = index.is_some();
         let color = if set { accent() } else { muted() };
-        // Leave room for the brain icon painted over the button's left edge.
         let button = if compact {
-            control(ui, Icon::Brain, "", egui::vec2(34., 33.), set)
+            control(ui, icon, "", egui::vec2(34., 33.), set)
         } else {
             let button = ui.add(egui::Button::new(
                 Text::new(format!("      {current}")).size(13.).color(color),
             ));
             draw(
                 ui,
-                Icon::Brain,
+                icon,
                 egui::Rect::from_center_size(
                     button.rect.left_center() + egui::vec2(17., 0.),
                     egui::vec2(17., 17.),
@@ -3414,39 +3333,102 @@ impl Desktop {
             button
         };
         button.widget_info(|| egui::WidgetInfo::labeled(
-            egui::WidgetType::ComboBox, true, format!("Thinking: {current}"),
+            egui::WidgetType::Button, ui.is_enabled(), format!("Response settings · {current}"),
         ));
-        let button = button.on_hover_text("Thinking level for this model in every chat");
-        menu.show(ui, &button, 218., |ui, height| {
-            let chosen = egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                let mut chosen = None;
-                for (label, step, active) in std::iter::once((auto.as_str(), None, !set))
-                    .chain(steps.iter().enumerate().map(|(i, (label, step))| (
-                        label.as_str(), Some(step), index == Some(i),
-                    )))
-                {
-                    if ui.add_sized([ui.available_width(), 30.], egui::SelectableLabel::new(active, label)).clicked() {
-                        chosen = Some(step);
+        let button = button.on_hover_text("Thinking level and enhancement workflows");
+        ComposerMenu::ResponseSettings.show(ui, &button, 304., |ui, height| {
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                if let Some(scale) = &scale {
+                    ui.label(Text::new("Thinking level").strong());
+                    if scale.show(ui, &mut tuning) {
+                        self.view.state.tuning.insert(model.clone(), tuning.clone());
+                        self.send(format!("/model-tuning {}", serde_json::json!([model, tuning])));
                     }
+                    ui.separator();
                 }
-                chosen
-            }).inner;
-            if let Some(chosen) = chosen {
-                let before = (tuning.thinking, tuning.think_value.take());
-                (tuning.thinking, tuning.think_value) = match chosen {
-                    Some(Step::Value(value)) => (Thinking::Default, Some(value.clone())),
-                    Some(Step::Level(level)) => (*level, None),
-                    None => (Thinking::Default, None),
-                };
-                if (tuning.thinking, &tuning.think_value) != (before.0, &before.1) {
-                    let _ = self.tx.send(format!(
-                        "/model-tuning {}",
-                        serde_json::to_string(&(model, tuning)).expect("Serializable tuning")
-                    ));
+                if enhancement_switch(ui, &mut enhanced) {
+                    self.view.state.preferences.enhancement_workflows = enhanced;
+                    self.send(format!("/enhancement-workflows {enhanced}"));
                 }
-                ComposerMenu::dismiss(ui.ctx());
-            }
+            });
         });
+    }
+}
+
+fn enhancement_switch(ui: &mut egui::Ui, enabled: &mut bool) -> bool {
+    let label = "Use Enhancement workflows";
+    let changed = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let changed = crate::widgets::switch(ui, enabled, label).changed();
+        ui.add(egui::Label::new(label).wrap());
+        changed
+    }).inner;
+    ui.weak("Uses an extra model call and more tokens.");
+    changed
+}
+
+struct ThinkingOption {
+    label: String,
+    level: crate::state::Thinking,
+    value: Option<String>,
+}
+
+struct ThinkingScale {
+    options: Vec<ThinkingOption>,
+}
+
+impl ThinkingScale {
+    fn new(reported: Option<&crate::ollama::ThinkInfo>) -> Self {
+        use crate::{ollama::ThinkInfo, state::Thinking};
+        let reported = reported.filter(|info| info.supported());
+        let auto = reported.and_then(|info| info.default.as_deref())
+            .map_or_else(|| "Auto".into(), |value| format!("Auto · {}", ThinkInfo::label(value)));
+        let mut steps = vec![ThinkingOption { label: auto, level: Thinking::Default, value: None }];
+        if let Some(info) = reported {
+            steps.extend(info.values.iter().map(|value| ThinkingOption {
+                label: ThinkInfo::label(value), level: Thinking::Default, value: Some(value.clone()),
+            }));
+        } else {
+            steps.extend(Thinking::ALL[1..].iter().map(|&level| ThinkingOption {
+                label: level.label().into(), level, value: None,
+            }));
+        }
+        Self { options: steps }
+    }
+
+    fn selected(&self, tuning: &crate::state::Tuning) -> usize {
+        use crate::state::Thinking;
+        self.options.iter().position(|step| {
+            match (&step.value, &tuning.think_value) {
+                (Some(value), Some(saved)) => value == saved,
+                (Some(value), None) => tuning.thinking.effort() == Some(value.as_str())
+                    || (matches!(value.as_str(), "none" | "false") && tuning.thinking == Thinking::Off),
+                (None, None) => step.level == tuning.thinking,
+                (None, Some(_)) => false,
+            }
+        }).unwrap_or_default()
+    }
+
+    fn show(&self, ui: &mut egui::Ui, tuning: &mut crate::state::Tuning) -> bool {
+        let selected = self.selected(tuning);
+        let mut index = selected;
+        let slider = ui.scope(|ui| {
+            ui.spacing_mut().slider_width = ui.available_width().clamp(1., 280.);
+            ui.add(egui::Slider::new(&mut index, 0..=self.options.len() - 1)
+                .show_value(false)
+                .trailing_fill(true))
+        }).inner;
+        let option = &self.options[index];
+        slider.widget_info(|| egui::WidgetInfo::slider(
+            ui.is_enabled(), index as f64, format!("Thinking level · {}", option.label),
+        ));
+        slider.on_hover_text("Adjust this model's thinking level in every chat");
+        ui.label(Text::new(&option.label).strong());
+        if index == selected {
+            return false;
+        }
+        tuning.thinking = option.level;
+        tuning.think_value = option.value.clone();
+        true
     }
 }
 

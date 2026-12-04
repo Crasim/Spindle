@@ -1604,6 +1604,11 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 }
                 Ok("Built-in browser access saved on this device".into())
             }
+            "/enhancement-workflows" => {
+                self.state.preferences.enhancement_workflows = args.parse::<bool>()
+                    .context("Use /enhancement-workflows true or false")?;
+                Ok("Enhancement preference saved on this device".into())
+            }
             "/preferences" => {
                 let mut pref: Preferences = serde_json::from_str(args)?;
                 pref.web_access = self.state.preferences.web_access.clone();
