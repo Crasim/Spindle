@@ -6,11 +6,12 @@ use crate::{
 use serde::Deserialize;
 use std::fmt::Write as _;
 
-const BRIEF_BYTES: usize = 2_400;
+// Persist only bounded planning text. The tighter check against the live model window is in apply().
+const BRIEF_BYTES: usize = 16 * 1024;
 // Minimum room to request a short brief. The provider assigns the actual output allowance.
 const INPUT_RESERVE: u64 = 448;
 
-const INSTRUCTIONS: &str = r#"Expand the current request into a concrete prompt for the model that will answer it. Return only {"brief":"..."} with instructions for that model, in the user's language, under 150 words. Use no tools and do not answer the request yourself.
+const INSTRUCTIONS: &str = r#"Expand the current request into a concrete prompt for the model that will answer it. Return only {"brief":"..."} with instructions for that model in the user's language. Match the depth to the task: a simple request needs little elaboration, while a complex one can need several specific instructions. Use no tools and do not answer the request yourself.
 
 Start with the requested deliverable. On a new topic, supply useful specifics. On a revision, identify what to change and what to carry forward from the prior work. The latest request and corrections take priority. Preserve explicit wording, scope, format, length and audience. For an exact-output task, a single instruction preserving the literal output is enough.
 
