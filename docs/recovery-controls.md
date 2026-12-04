@@ -1,0 +1,61 @@
+# What happens when a Spindle task gets stuck?
+
+This is the proposed product policy for the [recovery router](feedback-routing.md). A new installation should recover from ordinary failures without a settings tour. The user gets involved when a decision changes who sees their work, what it costs, or what deliverable they will receive.
+
+## What the user sets
+
+Put one control, **When work gets stuck**, under Preferences → Conversation. Show its current value in Response settings. The existing **Use Enhancement workflows** switch still controls proactive planning and parallel work on a healthy task. Users can get recovery help without turning on prompt expansion.
+
+| Choice | Behavior |
+| --- | --- |
+| **Ask before using another model** (default) | Use the current model and permitted local evidence first. If another model could help, offer one concrete handoff. Name the model, whether it runs locally or with a provider, what it would receive and whether usage may be billed. |
+| **Use current model only** | Keep recovery with the selected model. Show the blocker if it runs out of viable approaches. |
+| **Use approved models automatically** | Route within the user's approved model pool, permitted data destinations and usage limits. On first selection, suggest eligible local models. The user can add specific hosted providers. An empty pool falls back to the current model. |
+
+Keep infrequent choices under **Manage**. Users can select eligible models, restrict them to advice or also allow them to take over a step, adjust the extra-call allowance within existing usage limits, and disable recalled community lessons. Project settings inherit the device preference and can narrow it. A chat can request less help or authorize a specific eligible handoff once. Display the effective choice and where it came from. Changing provider access still goes through the existing project permissions. A fresh install and an upgrade start with the same default.
+
+**Run maintenance while idle** is a separate, default-off setting in Troubleshooting. With it off, users can run or dismiss saved review items themselves. With it on, start with this device and a local model, yield to foreground work and honor background, power and scheduling preferences. A cloud maintenance reviewer requires an explicit model choice and maintenance budget. Turning on automatic foreground help leaves maintenance off.
+
+## What runs every time
+
+The engine enforces permissions and usage limits, honors Stop, associates results with the correct chat and task, and checks relevant evidence when a step fails or repeats. It compares the file revision, tool result and the excerpt still visible to the worker. It uses an available completion check before marking a deliverable verified. If success requires human judgment, label it **Needs review**. These checks run on events and add no model call to a healthy turn.
+
+On a stall, try a permitted local lookup or one matched, enabled lesson if it could change the next action. Put the result in the worker's next budgeted step. Honor disabled memory and search scopes. Extended diagnostic capture, maintenance evaluation and training each have their own consent or existing capture setting. A normal retry never enrolls a chat in a training set.
+
+## How the escalation path is defined
+
+Each route declares the **trigger**, the evidence that distinguishes it from a legitimate retry, prerequisites, destination, information it may send, completion check, and what to do if it fails. Spindle owns permission checks, cancellation, and budgets. The offline trials determine which eligible routes and model versions qualify for automatic use.
+
+| Situation | Action now | If it fails |
+| --- | --- | --- |
+| File changed, context lost, or tool returned an outdated revision | Restore or refresh the relevant evidence and let the worker resume. | Check the sandbox or tool adapter. Flag a confirmed harness fault for maintenance. |
+| A fact or contract is missing | Fetch the smallest permitted, version-matched excerpt. Give it to the worker and repeat the failed check. | Try an independent authoritative source if available. If sources disagree, disclose the uncertainty and request diagnosis. |
+| The worker has the fact but repeats the same mistake | Try a validated model-specific hint. | Ask an eligible read-only reviewer for a different diagnosis, subject to the selected mode. |
+| The worker lacks a capability, or a diagnosis failed despite fresh evidence | Send the bounded step to an eligible specialist if authorized. The lead verifies and integrates the result. | Preserve the checkpoint. Continue independent work or mark the required step blocked. |
+| Access was denied, the user stopped, or an external action's outcome is uncertain | Respect the stop or denial. For an uncertain action such as sending an email, check its receipt before considering a retry. | Ask only if a user decision can unblock the work. Background maintenance cannot replay the action. |
+
+**Pilot budget.** Try a given intervention once per cause and evidence revision. Allow one reviewer diagnosis and one original-worker retry on that diagnosis per incident. The proposed initial task allowance is two auxiliary model calls across all recovery incidents, including any specialist call. Reserve them against the task's remaining steps and provider limits before dispatch. The original worker uses its next ordinary, budgeted step for the retry. Rewording feedback, switching models, restarting, or moving to another device does not refill the allowance. Tune these pilot defaults using the evaluation data. A user can explicitly extend an exhausted allowance for a named step.
+
+## When feedback is bad
+
+For example, a reviewer says an image workflow uses an obsolete input. The installed schema says the input is valid. Discard the advice before editing the graph, record the contradiction, and check what Spindle transmitted. That gives the worker a genuinely different next action. If feedback is relevant but the verifier still fails, record an unsuccessful attempt. If it breaks a previously passing check, restore the isolated recovery edit where possible and flag the lesson for review. Record missing evidence or cancellation as inconclusive.
+
+| What is at stake? | User-visible outcome | Maintenance outcome |
+| --- | --- | --- |
+| Another route completes the requested work | Deliver the verified result. The failed suggestion stays in expandable activity. | A reproducible failure or harmful lesson can become a review item. |
+| One of several independent deliverables is blocked | Finish the others. Name the outstanding deliverable and the reason. | Queue the underlying issue when the evidence and retention settings permit it. |
+| The primary deliverable is blocked and another viable attempt needs authority or budget | Show one **Needs attention** card with the proposed next action and **Allow** or **Stop**. A user may separately choose to skip the deliverable. | Preserve the checkpoint. A queued review does not mark the task complete or resume it later. |
+| There is no viable next action | End this attempt as **Blocked** and explain what evidence or capability would change the outcome. | Offer **Save for review** if an eligible record has not already been queued. |
+
+Suppress a contradicted hint for this incident immediately. Quarantine a shared lesson for the affected model/tool version when an independent check reproduces harm. One inconclusive run stays evidence for review. Maintenance can replay a sanitized fixture in isolation, propose a correction, and test it on held-out tasks. Promotion or re-enabling requires the same checks as a new lesson. Routine background work cannot modify the original project or silently restart the user's chat. If a verified fix becomes available, show **Resume** on an applicable, still-blocked thread.
+
+## Front-end and back-end questions before rollout
+
+| Question | Proposed answer and acceptance test |
+| --- | --- |
+| How much activity does the user see? | One collapsible line per recovery incident. Expand to see who acted, the data source, the check, usage and outcome. Reuse [attention indicators](../src/attention.rs) for actual decisions. Test with two busy chats, a narrow Android screen, keyboard navigation and a screen reader. |
+| How do users understand a handoff or cancel it? | Present the purpose, actual provider, evidence shared, and scope of a one-time approval. Keep Stop visible. A late reviewer result cannot apply after cancellation or steering that supersedes its assignment. |
+| Who owns queued work across a crash or sync? | Persist a chat, task, incident and attempt ID, policy snapshot, checkpoint and budget reservation. Give one device execution ownership. Reconcile indeterminate external actions before resuming. Test crash-after-send, two devices resuming, provider timeout and budget exhaustion. |
+| How does maintenance avoid a backlog? | Group by failure signature, model/tool version and permission scope. Retain frequency and affected chat links without merging private evidence across projects. Prioritize verified harm, recurring required-step blockers, then optional failures. Show review, dismiss and delete controls. Test foreground preemption, disk limits and revoked source access. |
+| What leaves the device or survives deletion? | Keep minimal incident metadata with the chat. Use existing capture controls for detailed traces. Preview and redact exports; community sharing is a separate user action. Recheck source access when queued work starts. Test deletion through the chat, review queue, caches and exports yet to be created. |
+| Which choices require evidence from the pilot? | Before rollout, set acceptable false interruptions, quality gain and extra usage per completed task. Measure prompt fatigue, how often users decline handoffs, queue growth, and regressions on healthy tasks. Usability-test the settings language and handoff preview; keep routes experimental when the evidence is inconclusive. |

@@ -25,4 +25,5 @@ Spindle is a local-first workspace for AI chats and projects. Run models through
 | Building, updating, and installing on Android | [Build and install](docs/build-and-install.md) |
 | Terminal commands and agent integrations | [CLI and MCP](docs/cli-and-mcp.md) |
 | Architecture and roadmap | [Project design](Spindle-Design.md) |
+| Proposed workflow improvements and how to evaluate them | [Community workflow trials](docs/community-workflow-trials.md) |
 | Upstream projects, bundled assets, and licenses | [Credits and licenses](docs/credits.md) · [Third-party notices](THIRD-PARTY-NOTICES.md) |

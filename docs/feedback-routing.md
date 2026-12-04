@@ -4,6 +4,8 @@
 
 Spindle already detects some repeated reads and failed steps, records failures by model and operation, and shows read-only helper activity in the originating chat. The [difficulty study](quality-frontier.md) found that extra calls helped some hard tasks and lost correct answers on others. A router needs evidence about the particular failure and the model experiencing it.
 
+The [recovery controls and maintenance policy](recovery-controls.md) defines the defaults, escalation budget, stopping rules and outstanding product decisions. The [community workflow trials](community-workflow-trials.md) define contribution packs, regression gates and how a general rule can replace model-specific callouts.
+
 ## What happens in a chat
 
 Suppose a model reads an unchanged range twice while fixing a bug. Spindle checks the file revision, range, intervening edits and whether the earlier excerpt survived compaction. If the file changed, or the excerpt disappeared, another read can be appropriate. If the model still has the same evidence and has made no progress, Spindle surfaces a short diagnostic.
@@ -85,4 +87,4 @@ Grade the router on mixed cases whose causes the evaluator knows, including stal
 | 5. Enable routes with measured gains | Ship successful routes behind an opt-in. Reuse [helper activity](../src/engine/helper_activity.rs) to show why work moved and who completed it. Test cancellation, unavailable reviewers and exhausted budgets. | Held-out gains and acceptable interruption rates meet the thresholds recorded before the trial. Users can inspect and disable a route. |
 | 6. Evaluate training candidates | For recurring, reproducible model-side gaps, have a stronger model propose a general lesson and collect approved, independently verified examples. Compare a local adapter with the unchanged model using the best tested retrieval or note, including fresh tasks without injected hints. | An adapter earns consideration when the gain transfers across unseen tasks, ordinary performance holds and training data is permitted. Volatile project facts stay source-backed. |
 
-The first deliverable is a paired report on both pilots. It should answer three questions separately. Did Spindle identify the right problem? Did it supply the right knowledge or choose the right helper? Could the original model then finish independently?
+The first deliverable is a paired report on both pilots. It should answer three questions separately. Did Spindle identify the right problem? Did it supply the right knowledge or choose the right helper? Could the original model then finish independently? Preserve those first recoveries and their counterexamples in the community regression suite before evaluating subsequent changes.
