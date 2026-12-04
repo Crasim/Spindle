@@ -891,7 +891,21 @@ pub fn check(
     if let Some(script) = script.filter(|s| !s.trim().is_empty()) {
         // Keep the check's lexical variables separate from game globals. A block
         // preserves the completion value of the last expression, including promises.
-        let expression = format!("{{\n{script}\n}}");
+        let mut expression = format!("{{\n{script}\n}}");
+        if script.contains("return") {
+            // Models also supply function bodies. Check syntax before running any
+            // input events so a runtime error can never replay a click or keystroke.
+            let syntax = ws.call(
+                "Runtime.compileScript",
+                json!({"expression": expression, "sourceURL": "", "persistScript": false}),
+                &mut |e| c.event(e),
+            )?;
+            if syntax["exceptionDetails"]["exception"]["description"]
+                .as_str().is_some_and(|description| description.starts_with("SyntaxError: Illegal return statement"))
+            {
+                expression = format!("(async () => {{\n{script}\n}})()");
+            }
+        }
         let r = ws.call(
             "Runtime.evaluate",
             json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true}),
@@ -1276,6 +1290,8 @@ mod tests {
         let run = |script| check(&exe, &page, Some(script), Duration::from_millis(80), true).unwrap();
         let launch = run("const board = document.querySelector('#board'); document.querySelector('#start').click(); board.textContent === 'P*...'");
         assert!(launch.ok() && launch.assertion_passed);
+        let body = run("const board = document.querySelector('#board'); document.querySelector('#start').click(); return {ok: board.textContent === 'P*...'};");
+        assert!(body.ok() && body.assertion_passed, "{:?}", body.errors);
         let play = run(include_str!("../tests/pickup-rounds.js"));
         assert!(!play.ok() && play.errors.iter().any(|error| error.contains("score after pickup")));
         assert!(!run("false").ok());
