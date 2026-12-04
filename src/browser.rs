@@ -340,7 +340,7 @@ fn discover() -> Option<PathBuf> {
 /// What the page did.
 #[derive(Debug, Default)]
 pub struct Report {
-    /// A behavior script explicitly returned the JavaScript boolean true.
+    /// A behavior script returned an explicit passing verdict.
     pub assertion_passed: bool,
     pub title: String,
     pub console: Vec<String>,
@@ -407,6 +407,14 @@ impl Report {
         }
         out
     }
+}
+
+/// Support an assertion with accompanying observations as well as a bare boolean.
+fn assertion_verdict(value: &Value) -> Option<bool> {
+    if let Some(verdict) = value.as_bool() { return Some(verdict); }
+    let mut verdicts = ["ok", "passed"].into_iter().filter_map(|key| value.get(key)?.as_bool());
+    let first = verdicts.next()?;
+    Some(first && verdicts.all(|passed| passed))
 }
 
 fn file_url(path: &Path) -> Option<String> {
@@ -899,9 +907,10 @@ pub fn check(
             format!("threw: {error}")
         } else {
             let v = &r["result"]["value"];
-            c.report.assertion_passed = v.as_bool() == Some(true);
-            if v.as_bool() == Some(false) {
-                c.report.errors.push("Test script returned false".into());
+            let verdict = assertion_verdict(v);
+            c.report.assertion_passed = verdict == Some(true);
+            if verdict == Some(false) {
+                c.report.errors.push("Test script reported a failed assertion".into());
             }
             let s = match v {
                 Value::Null => r["result"]["description"]
@@ -1271,6 +1280,10 @@ mod tests {
         assert!(!play.ok() && play.errors.iter().any(|error| error.contains("score after pickup")));
         assert!(!run("false").ok());
         assert!(!run("'true'").assertion_passed);
+        let replay = run("const board = document.querySelector('#board'); document.querySelector('#start').click(); ({board: board.textContent, ok: board.textContent === 'P*...'})");
+        assert!(replay.ok() && replay.assertion_passed);
+        assert!(!run("({ok: true, passed: false})").ok());
+        assert!(!run("({expected: true, score: 0})").assertion_passed);
     }
 
     #[test]

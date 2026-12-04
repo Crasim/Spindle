@@ -14,6 +14,14 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+fn catalog_id(models: &[String], requested: &str) -> Result<String> {
+    if models.iter().any(|id| id == requested) { return Ok(requested.to_owned()); }
+    let mut matching = models.iter().filter(|id| crate::providers::route(id).1 == requested);
+    let id = matching.next().with_context(|| format!("No connected model matches {requested}"))?;
+    anyhow::ensure!(matching.next().is_none(), "Several providers offer {requested}. Use the qualified model ID.");
+    Ok(id.clone())
+}
+
 pub fn main(args: &[String]) -> Result<()> {
     let mut model = None;
     let mut provider_url = None;
@@ -84,8 +92,17 @@ pub fn main(args: &[String]) -> Result<()> {
         let connection = crate::providers::Connection { name: "Evaluation".into(), base, ..Default::default() };
         let profile = runtime.block_on(crate::providers::Provider::connect(connection, "eval".into(), String::new(), &api.0))?;
         anyhow::ensure!(profile.models.contains(&model), "The evaluation provider does not list {model}");
+        if let Some(next) = &mut escalate_to {
+            let tag = next.strip_prefix("@eval/").unwrap_or(next);
+            anyhow::ensure!(profile.models.iter().any(|m| m == tag), "The evaluation provider does not list {tag}");
+            *next = format!("@eval/{tag}");
+        }
         profiles.push(profile);
         format!("@eval/{model}")
+    } else if workspace_only || escalate_to.is_some() {
+        let catalog = runtime.block_on(api.models())?;
+        if let Some(next) = &mut escalate_to { *next = catalog_id(&catalog, next)?; }
+        catalog_id(&catalog, &model)?
     } else { model };
     let mut state = crate::state::State {
         model: model.clone(),
@@ -232,6 +249,9 @@ pub fn main(args: &[String]) -> Result<()> {
         if seen_work && idle_since.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
             if let Some(message) = followups.pop_front() {
                 if followups.is_empty() && let Some(model) = escalate_to.take() {
+                    anyhow::ensure!(last.as_ref().is_some_and(|v| v.models.contains(&model)),
+                        "The escalation model {model} disconnected before the handoff");
+                    println!("Escalating to {model} in the original chat.");
                     send(format!("/model {model}"));
                 }
                 println!("Follow-up in chat #{}", last.as_ref().unwrap().state.chat_id);
@@ -271,6 +291,19 @@ pub fn main(args: &[String]) -> Result<()> {
         println!("Independent browser acceptance check passed in chat #{chat_id} after {user_turns} user requests.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escalation_uses_the_discovered_provider_and_rejects_missing_models() {
+        let models = vec!["mini:latest".into(), "@ollama-cloud/small:cloud".into()];
+        assert_eq!(catalog_id(&models, "mini:latest").unwrap(), "mini:latest");
+        assert_eq!(catalog_id(&models, "small:cloud").unwrap(), "@ollama-cloud/small:cloud");
+        assert!(catalog_id(&models, "missing").is_err());
+    }
 }
 
 fn report(view: &View, dir: &std::path::Path, timed_out: bool) -> String {

@@ -1199,7 +1199,7 @@ impl Engine {
                 } else if asserted {
                     "\nBehavior assertion passed on this revision."
                 } else {
-                    "\nThe page ran. For a behavior check, exercise the input and return boolean true only after checking the expected outcome."
+                    "\nThe page ran. Exercise the input and return a boolean verdict or an object with a boolean ok field calculated from the expected outcome."
                 };
                 crate::engine::continue_with(
                     &mut self.state,
