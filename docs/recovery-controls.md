@@ -18,6 +18,8 @@ Keep infrequent choices under **Manage**. Users can select eligible models, rest
 
 ## What runs every time
 
+A user can trigger recovery even after a successful tool run or completed reply. **Verify and repair** and a clear “still broken” follow-up reopen the affected check in the same chat. Normal implementation steps also get bounded verification without a continuing goal. [User-triggered verification, playtests and platform coverage](verify-and-repair.md)
+
 The engine enforces permissions and usage limits, honors Stop, associates results with the correct chat and task, and checks relevant evidence when a step fails or repeats. It compares the file revision, tool result and the excerpt still visible to the worker. It uses an available completion check before marking a deliverable verified. If success requires human judgment, label it **Needs review**. These checks run on events and add no model call to a healthy turn.
 
 On a stall, try a permitted local lookup or one matched, enabled lesson if it could change the next action. Put the result in the worker's next budgeted step. Honor disabled memory and search scopes. Extended diagnostic capture, maintenance evaluation and training each have their own consent or existing capture setting. A normal retry never enrolls a chat in a training set.

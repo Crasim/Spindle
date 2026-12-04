@@ -6,6 +6,8 @@ Spindle already detects some repeated reads and failed steps, records failures b
 
 The [recovery controls and maintenance policy](recovery-controls.md) defines the defaults, escalation budget, stopping rules and outstanding product decisions. The [community workflow trials](community-workflow-trials.md) define contribution packs, regression gates and how a general rule can replace model-specific callouts.
 
+The [verification and repair plan](verify-and-repair.md) covers user-reported failures after a green run, task decomposition, ordinary per-step checks and the tools needed to test actual deliverables on their targets.
+
 ## What happens in a chat
 
 Suppose a model reads an unchanged range twice while fixing a bug. Spindle checks the file revision, range, intervening edits and whether the earlier excerpt survived compaction. If the file changed, or the excerpt disappeared, another read can be appropriate. If the model still has the same evidence and has made no progress, Spindle surfaces a short diagnostic.
