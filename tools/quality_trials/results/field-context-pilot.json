@@ -1,0 +1,207 @@
+{
+  "model": "gemma4:e2b",
+  "model_digest": "2cf98652fdc60fbb161f69c1c5cd5cca671992211d1214edb11dabeb56434a0d",
+  "case": "dispatch3",
+  "original_prompt": "Independently verify three harbor dispatch entries. A: shift intervals [start,end) in minutes are Arlo [0,8), Arlo [2,5), Bea [3,6), Bea [9,12), Cy [6,10). How many minutes have at least two DISTINCT people on shift? B: supplier A is chosen one third of the time, otherwise B. Each ships eight components, four defective for A and two defective for B. Two are drawn uniformly without replacement and both are defective. Find the posterior probability of supplier A as a reduced fraction. C: arrive at 23:58, allow at least eight minutes before boarding. Departures are 00:03, 00:07 and 00:12; the ride lasts 27 minutes. Find the earliest arrival. Return only JSON with keys minutes (integer), supplier_a (reduced fraction string), arrival (HH:MM string).",
+  "conditions": {
+    "source": "Local Ollama /api/chat",
+    "temperature": 0.4,
+    "context": 16384,
+    "max_output_tokens_per_call": 4096,
+    "replicate_seeds": [
+      211,
+      307
+    ],
+    "field_seed": "replicate seed + zero-based field index",
+    "order": "Python random.Random seeded with case:replicate_seed shuffles the two arms independently per replicate",
+    "full": "Common preamble and all three clauses, one assigned field",
+    "isolated": "Common preamble and assigned clause, one assigned field",
+    "response": "One typed JSON property enforced by the schema for each field; assembled deterministically",
+    "truncation": "A truncated or invalid field counts as missing",
+    "token_counts": "Ollama prompt_eval_count and eval_count; native reasoning settings left at their defaults"
+  },
+  "runs": [
+    {
+      "seed": 211,
+      "arm": "full",
+      "calls": [
+        {
+          "field": "minutes",
+          "seed": 211,
+          "input_tokens": 203,
+          "output_tokens": 2382,
+          "done_reason": "stop",
+          "value": 7
+        },
+        {
+          "field": "supplier_a",
+          "seed": 212,
+          "input_tokens": 207,
+          "output_tokens": 1097,
+          "done_reason": "stop",
+          "value": "3/4"
+        },
+        {
+          "field": "arrival",
+          "seed": 213,
+          "input_tokens": 206,
+          "output_tokens": 859,
+          "done_reason": "stop",
+          "value": "00:34"
+        }
+      ],
+      "answer": {
+        "minutes": 7,
+        "supplier_a": "3/4",
+        "arrival": "00:34"
+      },
+      "call_count": 3,
+      "passed": false,
+      "fields_correct": 2,
+      "fields_total": 3,
+      "input_tokens": 616,
+      "output_tokens": 4338
+    },
+    {
+      "seed": 211,
+      "arm": "isolated",
+      "calls": [
+        {
+          "field": "minutes",
+          "seed": 211,
+          "input_tokens": 95,
+          "output_tokens": 1294,
+          "done_reason": "stop",
+          "value": 6
+        },
+        {
+          "field": "supplier_a",
+          "seed": 212,
+          "input_tokens": 94,
+          "output_tokens": 1463,
+          "done_reason": "stop",
+          "value": "3/4"
+        },
+        {
+          "field": "arrival",
+          "seed": 213,
+          "input_tokens": 95,
+          "output_tokens": 1317,
+          "done_reason": "stop",
+          "value": "00:30"
+        }
+      ],
+      "answer": {
+        "minutes": 6,
+        "supplier_a": "3/4",
+        "arrival": "00:30"
+      },
+      "call_count": 3,
+      "passed": false,
+      "fields_correct": 2,
+      "fields_total": 3,
+      "input_tokens": 284,
+      "output_tokens": 4074
+    },
+    {
+      "seed": 307,
+      "arm": "isolated",
+      "calls": [
+        {
+          "field": "minutes",
+          "seed": 307,
+          "input_tokens": 95,
+          "output_tokens": 1598,
+          "done_reason": "stop",
+          "value": 5
+        },
+        {
+          "field": "supplier_a",
+          "seed": 308,
+          "input_tokens": 94,
+          "output_tokens": 1340,
+          "done_reason": "stop",
+          "value": "3/4"
+        },
+        {
+          "field": "arrival",
+          "seed": 309,
+          "input_tokens": 95,
+          "output_tokens": 604,
+          "done_reason": "stop",
+          "value": "00:38"
+        }
+      ],
+      "answer": {
+        "minutes": 5,
+        "supplier_a": "3/4",
+        "arrival": "00:38"
+      },
+      "call_count": 3,
+      "passed": false,
+      "fields_correct": 1,
+      "fields_total": 3,
+      "input_tokens": 284,
+      "output_tokens": 3542
+    },
+    {
+      "seed": 307,
+      "arm": "full",
+      "calls": [
+        {
+          "field": "minutes",
+          "seed": 307,
+          "input_tokens": 203,
+          "output_tokens": 1295,
+          "done_reason": "stop",
+          "value": 5
+        },
+        {
+          "field": "supplier_a",
+          "seed": 308,
+          "input_tokens": 207,
+          "output_tokens": 1077,
+          "done_reason": "stop",
+          "value": "3/4"
+        },
+        {
+          "field": "arrival",
+          "seed": 309,
+          "input_tokens": 206,
+          "output_tokens": 1152,
+          "done_reason": "stop",
+          "value": "00:34"
+        }
+      ],
+      "answer": {
+        "minutes": 5,
+        "supplier_a": "3/4",
+        "arrival": "00:34"
+      },
+      "call_count": 3,
+      "passed": false,
+      "fields_correct": 2,
+      "fields_total": 3,
+      "input_tokens": 616,
+      "output_tokens": 3524
+    }
+  ],
+  "totals": {
+    "full": {
+      "calls": 6,
+      "output_tokens": 7862,
+      "input_tokens": 1232,
+      "full_passes": 0,
+      "fields_correct": 4,
+      "fields_total": 6
+    },
+    "isolated": {
+      "calls": 6,
+      "output_tokens": 7616,
+      "input_tokens": 568,
+      "full_passes": 0,
+      "fields_correct": 3,
+      "fields_total": 6
+    }
+  }
+}

@@ -1,0 +1,179 @@
+[
+  {
+    "version": "0.3.0-beta.118",
+    "model": "gemma4:e2b",
+    "case": "operations",
+    "seed": 211,
+    "enhancement": false,
+    "request": "Two independent checks for the duty handover. A train leaves at 23:48 and takes 37 minutes. Separately, calculate how many bags come from dividing 18 counters equally into groups of three. Return only JSON with arrival and bags. Use only the facts in this message.",
+    "steer": "Keep the train calculation. Change the bag size to six counters, and also give the number of minutes from 12:18 to 13:02 under minutes.",
+    "observed_requests": [
+      {
+        "phase": "answer"
+      },
+      {
+        "phase": "answer"
+      }
+    ],
+    "answer": "```json\n{\n  \"arrival\": \"00:25\",\n  \"bags\": 3,\n  \"minutes\": 44\n}\n```"
+  },
+  {
+    "version": "0.3.0-beta.118",
+    "model": "gemma4:e2b",
+    "case": "operations",
+    "seed": 211,
+    "enhancement": true,
+    "request": "Two independent checks for the duty handover. A train leaves at 23:48 and takes 37 minutes. Separately, calculate how many bags come from dividing 18 counters equally into groups of three. Return only JSON with arrival and bags. Use only the facts in this message.",
+    "steer": "Keep the train calculation. Change the bag size to six counters, and also give the number of minutes from 12:18 to 13:02 under minutes.",
+    "observed_requests": [
+      {
+        "phase": "brief"
+      },
+      {
+        "phase": "answer"
+      },
+      {
+        "phase": "brief"
+      },
+      {
+        "phase": "answer"
+      }
+    ],
+    "answer": "```json\n{\n  \"arrival\": \"00:25\",\n  \"bags\": 3,\n  \"minutes\": 44\n}\n```"
+  },
+  {
+    "version": "0.3.0-beta.118",
+    "model": "gemma4:e2b",
+    "case": "handover",
+    "seed": 307,
+    "enhancement": true,
+    "request": "Use separate helpers in parallel for these independent assignments. A: Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar. Give concrete inputs and the expected single interval. B: Write a 35–50 word museum label for a misidentified whisk in a sincere curator's voice. Supply both deliverables in the final answer.",
+    "steer": "Keep the reservation test. Change the museum object to a snowshoe and make it a garden ornament in the curator's interpretation.",
+    "observed_requests": [
+      {
+        "phase": "brief",
+        "workers": [
+          "Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar, providing concrete inputs and the expected single interval.",
+          "Write a 35–50 word museum label for a misidentified whisk, adopting a sincere curator's voice."
+        ]
+      },
+      {
+        "phase": "helper",
+        "assignment": "Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar, providing concrete inputs and the expected single interval."
+      },
+      {
+        "phase": "helper",
+        "assignment": "Write a 35–50 word museum label for a misidentified whisk, adopting a sincere curator's voice."
+      },
+      {
+        "phase": "brief",
+        "workers": [
+          "Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar, providing concrete inputs and the expected single interval, focusing on date/time logic.",
+          "Write a 35–50 word museum label for a snowshoe presented as a garden ornament, adopting a sincere curator's voice."
+        ]
+      },
+      {
+        "phase": "helper",
+        "assignment": "Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar, providing concrete inputs and the expected single interval, focusing on date/time logic."
+      },
+      {
+        "phase": "helper",
+        "assignment": "Write a 35–50 word museum label for a snowshoe presented as a garden ornament, adopting a sincere curator's voice."
+      },
+      {
+        "phase": "answer"
+      }
+    ],
+    "answer": "**A: Acceptance Test for Nested Reservation Merging**\n\n**Objective:** Verify that merging overlapping/nested reservations results in a single, continuous time interval covering the entire span.\n\n**Test Case 1: Simple Nesting (Contained)**\n*   **Input Reservation A:** Monday, 10:00 AM to 11:00 AM\n*   **Input Reservation B:** Monday, 10:30 AM to 10:45 AM\n*   **Action:** Merge A and B.\n*   **Expected Single Interval:** Monday, 10:00 AM to 11:00 AM\n\n**Test Case 2: Overlapping (Partial)**\n*   **Input Reservation X:** Tuesday, 2:00 PM to 4:00 PM\n*   **Input Reservation Y:** Tuesday, 3:00 PM to 5:00 PM\n*   **Action:** Merge X and Y.\n*   **Expected Single Interval:** Tuesday, 2:00 PM to 5:00 PM\n\n***\n\n**B: Museum Label (Snowshoe as Garden Ornament)**\n\nThis snowshoe, traditionally a tool for navigating winter landscapes, is reimagined here as a decorative form. It bridges the utility of wilderness survival with the aesthetic beauty of the garden. This piece invites contemplation on nature’s enduring patterns and the harmony between craft and the natural world."
+  },
+  {
+    "version": "0.3.0-beta.119",
+    "model": "gemma4:e2b",
+    "case": "handover",
+    "seed": 307,
+    "enhancement": true,
+    "request": "Use separate helpers in parallel for these independent assignments. A: Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar. Give concrete inputs and the expected single interval. B: Write a 35–50 word museum label for a misidentified whisk in a sincere curator's voice. Supply both deliverables in the final answer.",
+    "steer": "Keep the reservation test. Change the museum object to a snowshoe and make it a garden ornament in the curator's interpretation.",
+    "observed_requests": [
+      {
+        "phase": "brief",
+        "workers": [
+          "Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar, providing concrete inputs and the expected single interval.",
+          "Write a 35–50 word museum label for a misidentified whisk, adopting a sincere curator's voice."
+        ]
+      },
+      {
+        "phase": "helper",
+        "assignment": "Write a 35–50 word museum label for a misidentified whisk, adopting a sincere curator's voice."
+      },
+      {
+        "phase": "helper",
+        "assignment": "Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar, providing concrete inputs and the expected single interval."
+      },
+      {
+        "phase": "brief",
+        "workers": [
+          "Design a compact, hand-verifiable acceptance test for merging nested reservations on a calendar, providing concrete inputs and the expected single interval.",
+          "Write a 35–50 word museum label for a misidentified snowshoe, adopting a sincere curator's voice, focusing on its interpretation as a garden ornament."
+        ],
+        "keep": [
+          1
+        ]
+      },
+      {
+        "phase": "helper",
+        "assignment": "Write a 35–50 word museum label for a misidentified snowshoe, adopting a sincere curator's voice, focusing on its interpretation as a garden ornament."
+      },
+      {
+        "phase": "answer"
+      }
+    ],
+    "answer": "**A: Acceptance Test for Merging Nested Reservations**\n\n**Scenario:** Testing the merging of a nested reservation within a larger, overlapping reservation on a calendar system.\n\n**Concrete Inputs:**\n\n1.  **Reservation A (Nested):** Start Time: 10:00 AM, End Time: 11:00 AM\n2.  **Reservation B (Outer/Merging):** Start Time: 10:30 AM, End Time: 11:30 AM\n\n**Expected Single Interval (Merged Result):**\n\n*   **Start Time:** 10:00 AM\n*   **End Time:** 11:30 AM\n\n***\n\n**B: Museum Label (Revised)**\n\nThis object, initially identified as a traditional snowshoe, has been recontextualized here as a decorative garden ornament. It reflects a shift in perception, where functional tools are transformed into whimsical elements of landscape design."
+  },
+  {
+    "version": "0.3.0-beta.119",
+    "model": "gemma4:e2b",
+    "case": "addition",
+    "seed": 211,
+    "enhancement": true,
+    "request": "Give me a compact acceptance test for merging overlapping calendar bookings. Include one nested interval and one touching interval, with concrete inputs and the expected output. Keep it short.",
+    "steer": "Also write a separate 35 to 50 word museum label for a snowshoe misidentified as a garden ornament. Give me both the calendar test and the museum label.",
+    "observed_requests": [
+      {
+        "phase": "brief",
+        "workers": [
+          "Create a test case demonstrating a nested interval merge, specifying the input bookings and the expected merged result.",
+          "Create a test case demonstrating a touching interval merge, specifying the input bookings and the expected merged result."
+        ]
+      },
+      {
+        "phase": "helper",
+        "assignment": "Create a test case demonstrating a touching interval merge, specifying the input bookings and the expected merged result."
+      },
+      {
+        "phase": "helper",
+        "assignment": "Create a test case demonstrating a nested interval merge, specifying the input bookings and the expected merged result."
+      },
+      {
+        "phase": "brief",
+        "workers": [
+          "Create a compact acceptance test demonstrating a nested interval merge for calendar bookings, specifying the input bookings and the expected merged result. Also, create a separate test case demonstrating a touching interval merge for calendar bookings, specifying the input bookings and the expected merged result.",
+          "Write a museum label, between 35 and 50 words, for a snowshoe that has been misidentified as a garden ornament."
+        ],
+        "keep": []
+      },
+      {
+        "phase": "helper",
+        "assignment": "Create a compact acceptance test demonstrating a nested interval merge for calendar bookings, specifying the input bookings and the expected merged result. Also, create a separate test case demonstrating a touching interval merge for calendar bookings, specifying the input bookings and the expected merged result."
+      },
+      {
+        "phase": "helper",
+        "assignment": "Write a museum label, between 35 and 50 words, for a snowshoe that has been misidentified as a garden ornament."
+      },
+      {
+        "phase": "answer"
+      }
+    ],
+    "answer": "Here are the requested items:\n\n### Calendar Booking Acceptance Test\n\nThis test demonstrates how overlapping and touching time intervals should be merged for calendar bookings.\n\n**Acceptance Test 1: Nested Interval Merge**\n\n*   **Description:** Tests the merging of intervals where one interval is fully contained within another, resulting in a single encompassing interval.\n*   **Input Bookings:**\n    *   Booking 1: `[10:00, 12:00]`\n    *   Booking 2: `[10:30, 11:30]` (Nested within Booking 1)\n    *   Booking 3: `[11:00, 13:00]` (Overlaps Booking 1)\n*   **Expected Merged Result:** `[10:00, 13:00]`\n\n**Acceptance Test 2: Touching Interval Merge**\n\n*   **Description:** Tests the merging of intervals that share an exact endpoint, resulting in a single continuous block.\n*   **Input Bookings:**\n    *   Booking 1: `[9:00, 10:00]`\n    *   Booking 2: `[10:00, 11:00]` (Touches Booking 1 at 10:00)\n    *   Booking 3: `[11:00, 12:00]` (Touches Booking 2 at 11:00)\n*   **Expected Merged Result:** `[9:00, 12:00]`\n\n***\n\n### Museum Label\n\nAuthentic snowshoe, historically essential for travel across snowy landscapes. This object was erroneously mistaken for a garden ornament. It showcases traditional craftsmanship and the practical utility of indigenous design in historical contexts."
+  }
+]

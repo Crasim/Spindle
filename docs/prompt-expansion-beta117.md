@@ -4,6 +4,8 @@ On Spindle beta.117, local Gemma produced different answers with expansion enabl
 
 ## Paired results
 
+The follow-up compared two expansion prompts, skills, planning, executable feedback and delegation across multiple model runs. [Quality workflow study](quality-workflows.md)
+
 | Task | Expansion off | Expansion on |
 | --- | --- | --- |
 | SQLite query | Passed 5/6 checks with seed 41 and 6/6 with seed 73. The first query used a global row limit and lost the second sensor. | Passed 3/6 checks with seed 41. It took the largest value over all readings, which can discard the newest one. Seed 73 used PostgreSQL’s `DISTINCT ON` and failed to run in SQLite. |
