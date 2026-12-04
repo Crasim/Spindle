@@ -1620,8 +1620,9 @@ mod tests {
             pressed,
             modifiers: Default::default(),
         };
-        frame(&mut app, &ctx, vec![Event::PointerMoved(at(220.))]);
-        frame(&mut app, &ctx, vec![press(220., true)]);
+        let grab_x = app_sidebar_right(&ctx) + 7.;
+        frame(&mut app, &ctx, vec![Event::PointerMoved(at(grab_x))]);
+        frame(&mut app, &ctx, vec![press(grab_x, true)]);
         for x in [240., 270., 300.] {
             frame(&mut app, &ctx, vec![Event::PointerMoved(at(x))]);
         }

@@ -37,6 +37,7 @@ mod tasks;
 mod thread_view;
 mod tool_activity;
 mod tool_syntax;
+mod transcript_rail;
 
 pub fn spindle_icon(accent: Accent) -> egui::IconData {
     let png: &[u8] = match accent {
@@ -188,6 +189,7 @@ fn apply_style(ctx: &egui::Context, light: bool, text_size: u8) {
     style.visuals.window_corner_radius = egui::CornerRadius::same(12);
     style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
     style.visuals.window_stroke = egui::Stroke::new(1.0_f32, line());
+    style.interaction.resize_grab_radius_side = 9.;
     ctx.set_style(style);
 }
 
@@ -565,6 +567,7 @@ struct TranscriptRows {
     sent_images: attachments::SentImages,
     file_metadata: Option<Receiver<Vec<ArtifactMetadata>>>,
     context_estimate: Option<crate::compaction::HistoryEstimate>,
+    rail: transcript_rail::Rail,
 }
 
 type ArtifactMetadata = (String, Option<egui::ColorImage>);
@@ -783,6 +786,12 @@ impl TranscriptRows {
         } else {
             before.history.iter().zip(&after.history).take_while(|(a, b)| a == b).count()
         };
+        let tool_results_changed = before.thread.tool_results != after.thread.tool_results;
+        let rail_from = if tool_results_changed {
+            before.thread.tool_results.symmetric_difference(&after.thread.tool_results)
+                .min().copied().map_or(common, |row| row.min(common))
+        } else { common };
+        self.rail.invalidate_from(rail_from);
         self.sent_images.retain_before(common, after.queue.iter().find(|q| q.origin.unwrap_or(after.chat_id) == after.chat_id).map(|q| q.id));
         for name in after.thread.turns.range(common..).flat_map(|(_, turn)| &turn.files) {
             self.file_images.remove(name);
@@ -793,7 +802,7 @@ impl TranscriptRows {
             self.groups.clear();
             self.block_heights.clear();
         }
-        if before.thread.tool_results != after.thread.tool_results
+        if tool_results_changed
             || before.thread.turns.iter().filter(|(_, turn)| tool_activity::is_step(turn)).map(|(index, _)| index)
                 .ne(after.thread.turns.iter().filter(|(_, turn)| tool_activity::is_step(turn)).map(|(index, _)| index)) {
             self.groups.clear();
@@ -836,7 +845,7 @@ impl TranscriptRows {
         }
     }
 
-    fn begin(&mut self, ui: &egui::Ui, state: &crate::state::State) {
+    fn open(&mut self, ui: &egui::Ui, state: &crate::state::State) {
         if self.chat != Some(state.chat_id) {
             *self = Self {
                 chat: Some(state.chat_id),
@@ -844,6 +853,11 @@ impl TranscriptRows {
                 ..Self::default()
             };
         }
+        self.rail.index(state);
+    }
+
+    fn begin(&mut self, ui: &egui::Ui, state: &crate::state::State) {
+        self.open(ui, state);
         let geometry = (ui.available_width(), ui.ctx().pixels_per_point(),
             egui::TextStyle::Body.resolve(ui.style()).size, state.preferences.nerd_stats,
             ui.visuals().dark_mode, accent());
@@ -1646,12 +1660,11 @@ impl Desktop {
                 .exact_width(60.)
                 .resizable(false)
         } else {
-            // Drag the right edge to resize. The width is saved when the drag ends.
             egui::SidePanel::left("workspace")
                 .default_width(saved)
                 .width_range(min..=max)
                 .resizable(true)
-                .show_separator_line(false)
+                .show_separator_line(true)
         };
         let shown = side
             .frame(
@@ -1792,18 +1805,19 @@ impl Desktop {
                 });
             });
         if !compact && !drawer {
-            let width = shown.response.rect.width().round();
-            // egui gives the divider its own drag response. A click in the sidebar
-            // can also change its content width, but should not save a preference.
+            let rect = shown.response.rect;
+            let width = rect.width().round();
             let divider = egui::Id::new("workspace").with("__resize");
-            let settled = ctx.read_response(divider).is_some_and(|r| r.drag_stopped())
-                && self.zoom_changed.is_none();
-            let stored = self.view.state.preferences.sidebar_width.map(f32::from);
-            if settled
-                && (width - saved).abs() >= 1.
-                && stored != Some(width)
-                && self.sidebar_sent != Some(width as u16)
-            {
+            let grip = egui::Rect::from_center_size(egui::pos2(rect.right() - 2., rect.center().y), egui::vec2(3., 28.));
+            let response = ctx.read_response(divider).map(|response| response.on_hover_text("Drag to resize the sidebar"));
+            let color = if response.as_ref().is_some_and(|r| r.hovered() || r.dragged()) { accent() } else { muted() };
+            ctx.layer_painter(shown.response.layer_id).rect_filled(grip, 2., color);
+            if self.sidebar_sent == self.view.state.preferences.sidebar_width {
+                self.sidebar_sent = None;
+            }
+            let desired = self.sidebar_sent.map(f32::from).unwrap_or(saved);
+            let settled = response.is_some_and(|r| r.drag_stopped()) && self.zoom_changed.is_none();
+            if settled && (width - desired).abs() >= 1. {
                 self.sidebar_sent = Some(width as u16);
                 let mut prefs = self.view.state.preferences.clone();
                 prefs.sidebar_width = Some(width as u16);
@@ -2327,14 +2341,20 @@ impl Desktop {
         }).inner);
         let mut chat_text = chat_selection::ChatText::collecting();
         let chat = self.view.state.chat_id;
+        self.transcript.open(ui, &self.view.state);
+        let gutter = self.transcript.rail.gutter(ui);
+        let jump = self.transcript.rail.jump.take();
+        let mut visible_position = None;
         let review_approval = self.review_approval_in == Some(chat);
         if review_approval { self.review_approval_in = None; }
         let scroll_to = self.transcript_scroll_to.take().filter(|(id, _)| *id == chat);
         let mut scroll = egui::ScrollArea::vertical().id_salt(("conversation-history", chat))
-            .stick_to_bottom(scroll_to.is_none() && !self.chat_selection.dragging());
+            .animated(jump.is_none())
+            .stick_to_bottom(scroll_to.is_none() && jump.is_none() && !self.chat_selection.dragging());
         if let Some((_, offset)) = scroll_to { scroll = scroll.vertical_scroll_offset(offset); }
         let mut scrolled_steps = None;
-        let history = scroll.show(ui, |ui| {
+        let history = egui::Frame::new().inner_margin(egui::Margin { left: gutter, ..egui::Margin::ZERO })
+            .show(ui, |ui| scroll.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.view.state.history.is_empty() && self.view.state.queue.is_empty() {
                     if self.browser_access_card(ui) {
@@ -2422,7 +2442,12 @@ impl Desktop {
                         if ui.add_enabled(self.draft.is_empty(),egui::Button::new("Use draft in composer")).clicked(){self.draft=text.to_owned();self.focus=true;}
                     }
                 }
+                if let Some(row) = jump {
+                    self.transcript.prefetch_page = Some(row / TRANSCRIPT_BLOCK);
+                    self.transcript.prefetch_after = ui.input(|input| input.time);
+                }
                 self.transcript.begin(ui, state);
+                let mut jump_position = None;
                 let copy_rows = self.chat_selection.copy_rows(ui, copy_selection.as_ref());
                 let mut missing_thumbnails = std::collections::BTreeSet::new();
                 let mut visible_row = None;
@@ -2447,6 +2472,7 @@ impl Desktop {
                     if index % TRANSCRIPT_BLOCK == 0 && group_box.is_none()
                         && let Some(Some(height)) = self.transcript.block_heights.get(index / TRANSCRIPT_BLOCK)
                         && !editing_row.is_some_and(|row| (index..end).contains(&row))
+                        && !jump.is_some_and(|row| (index..end).contains(&row))
                         && !copy_rows.as_ref().is_some_and(|rows| *rows.start() < end && *rows.end() >= index)
                         && TranscriptRows::skip_rows(ui, *height, TRANSCRIPT_BLOCK)
                     {
@@ -2454,6 +2480,12 @@ impl Desktop {
                         continue;
                     }
                     next_row += 1;
+                    if visible_position.is_none() || ui.cursor().top() <= ui.clip_rect().top() {
+                        visible_position = Some(index);
+                    }
+                    if jump == Some(index) {
+                        jump_position = Some(ui.cursor().min);
+                    }
                     let message = &state.history[index];
                     let copy_row = copy_rows.as_ref().is_some_and(|rows| rows.contains(&index));
                     let mut folded_header_top = None;
@@ -2684,7 +2716,7 @@ impl Desktop {
                 if let Some(index) = visible_row && self.transcript.markdown.len() > 96 {
                     self.transcript.markdown.retain(|row, _| row.abs_diff(index) <= 48);
                 }
-                if let Some(first) = first_visible_row {
+                if jump.is_none() && let Some(first) = first_visible_row {
                     self.transcript.prefetch_near(ui, first);
                 }
                 self.transcript.load_artifact_thumbnails(ui, &self.root, state, missing_thumbnails);
@@ -2848,8 +2880,17 @@ impl Desktop {
                     self.notebook.capture(text);
                     self.page = Page::Notes;
                 }
-            });
+                if let Some(pos) = jump_position {
+                    ui.scroll_to_rect(egui::Rect::from_min_size(pos, egui::vec2(1., 1.)), Some(egui::Align::Min));
+                }
+            })).inner;
         if self.chat_selection.dragging() { return; }
+        let remaining = history.content_size.y - history.inner_rect.height() - history.state.offset.y;
+        if gutter != 0 {
+            let state = &self.view.state;
+            let row = if remaining <= 1. { state.history.len().saturating_sub(1) } else { visible_position.unwrap_or(0) };
+            self.transcript.rail.show(ui, state, history.inner_rect, row);
+        }
         if let Some((start, group_top)) = scrolled_steps {
             let corner = history.inner_rect.right_top() + egui::vec2(-12., 8.);
             if transcript_button(ui, "collapse-history-steps", corner, "Collapse steps", 114.) {
@@ -2859,7 +2900,6 @@ impl Desktop {
                 ui.ctx().request_repaint();
             }
         }
-        let remaining = history.content_size.y - history.inner_rect.height() - history.state.offset.y;
         if remaining > 32. {
             let corner = history.inner_rect.right_bottom() + egui::vec2(-12., -42.);
             if transcript_button(ui, "jump-to-latest", corner, "Scroll to latest", 120.) {
@@ -4380,6 +4420,37 @@ mod transcript_tests {
     }
 
     #[test]
+    fn conversation_marks_jump_to_an_older_prompt_through_virtual_rows() {
+        use egui::{Event, Modifiers, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 150);
+        app.view.state.thread.tool_results.insert(0);
+        let marks = |output: &egui::FullOutput| {
+            output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if shape.rect.center().x < 28. && shape.rect.width() == 6.
+                    && shape.rect.height() == 2. => Some(shape.rect.center()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        draw(&ctx, &mut app, 0, vec![]);
+        let latest = draw(&ctx, &mut app, 1, vec![]);
+        assert!(visible_text(&latest, "Message 149").is_some());
+        assert!(visible_text(&latest, "Message 2").is_none());
+        let pos = marks(&latest).into_iter().min_by(|a, b| a.y.total_cmp(&b.y)).expect("Conversation marks");
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            draw(&ctx, &mut app, 2 + i, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(app.transcript.rail.jump, Some(2), "Tool results are excluded from the rail");
+        draw(&ctx, &mut app, 4, vec![]);
+        let earlier = draw(&ctx, &mut app, 5, vec![]);
+        assert!(visible_text(&earlier, "Message 2").is_some());
+        assert!(visible_text(&earlier, "Message 149").is_none());
+        assert!(marks(&draw_at_width(&ctx, &mut app, 6, vec![], 500.)).is_empty());
+    }
+
+    #[test]
     fn folded_tool_steps_keep_model_progress_messages_visible() {
         use egui::{Event, Modifiers, PointerButton};
         let dir = tempfile::tempdir().unwrap();
@@ -5338,7 +5409,7 @@ pub(super) fn narrow(ctx: &egui::Context) -> bool {
 }
 
 fn sidebar_range(screen: f32) -> (f32, f32) {
-    let max = (screen * 0.4).clamp(200., 440.);
+    let max = (screen * 0.45).clamp(200., 560.);
     (160_f32.min(max), max)
 }
 
