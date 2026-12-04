@@ -709,6 +709,12 @@ pub struct Extend {
 }
 
 impl Extend {
+    pub fn padding(&self) -> Result<[u32; 4]> {
+        let sides = [self.left, self.top, self.right, self.bottom];
+        ensure!(sides.iter().all(|n| *n <= 2048), "Extend each side by up to 2,048 pixels");
+        Ok(sides.map(|n| n.next_multiple_of(8)))
+    }
+
     /// "right=256,top=128", or one number for every side.
     pub fn parse(text: &str) -> Result<Self> {
         let mut e = Extend::default();
@@ -728,6 +734,17 @@ impl Extend {
         }
         Ok(e)
     }
+}
+
+/// Visual editor input, submitted by the same path as an attached image.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct EditorEdit {
+    pub name: String,
+    pub task: Task,
+    pub prompt: String,
+    pub workflow: Option<String>,
+    pub mask: Option<String>,
+    pub extend: Option<Extend>,
 }
 
 impl Options {
@@ -915,8 +932,7 @@ impl Request {
         request.parameters.clone_from(&options.parameters);
         request.task = options.task.unwrap_or_default();
         if let Some(e) = &options.extend {
-            request.pad = [e.left, e.top, e.right, e.bottom].map(|n| n.next_multiple_of(8));
-            ensure!(request.pad.iter().all(|n| *n <= 2048), "Extend each side by up to 2,048 pixels");
+            request.pad = e.padding()?;
         }
         if request.task == Task::Outpaint {
             ensure!(request.pad.iter().any(|n| *n > 0), "Say how far to extend, such as right=256");
@@ -956,6 +972,25 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn read(path: &std::path::Path) -> Result<Self> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        ensure!(file.metadata()?.is_file(), "Select a regular image file");
+        let mut bytes = Vec::new();
+        file.take(MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        Self::new(bytes)
+    }
+
+    pub fn from_base64(encoded: &str) -> Result<Self> {
+        use base64::Engine as _;
+        ensure!(!encoded.is_empty() && encoded.len() <= MAX_SOURCE_BYTES.div_ceil(3) * 4, "Use an image up to 6 MB");
+        Self::new(base64::engine::general_purpose::STANDARD.decode(encoded)?)
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.dimensions
+    }
+
     pub fn new(bytes: Vec<u8>) -> Result<Self> {
         ensure!(bytes.len() <= MAX_SOURCE_BYTES, "Use an image up to 6 MB");
         let format = image::guess_format(&bytes).context("Select a PNG or JPEG to edit")?;

@@ -45,6 +45,8 @@ impl File<'_> {
             ("Download", Download)
         } else if crate::html_preview::is_html(Path::new(name)) {
             ("Preview", Open)
+        } else if super::image_artifact(name) {
+            ("Edit image", reader::FileAction::ImageTask(crate::comfy::Task::Edit))
         } else {
             ("Open", Open)
         }
@@ -148,6 +150,7 @@ pub(super) fn rows(
     let html = crate::html_preview::is_html(Path::new(name));
     let readable = crate::documents::readable(name);
     let editable = crate::editing::editable(Path::new(name));
+    let image = super::image_artifact(name);
     let text_width = |text: egui::WidgetText, style| {
         text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style).size().x
     };
@@ -166,6 +169,7 @@ pub(super) fn rows(
     let compact = width < action_width;
     let primary_text = match (compact, primary) {
         (true, Download) => "↓",
+        (true, ImageTask(_)) => "✎",
         (true, _) => "↗",
         (false, _) => label,
     };
@@ -221,6 +225,7 @@ pub(super) fn rows(
             }
             for (label, action, show) in [
                 ("Download…", Download, primary != Download),
+                ("Open image", Open, image),
                 ("View source", Source, readable || html),
                 ("Edit", Edit, editable),
                 ("File history", History, primary != Download),
@@ -233,13 +238,12 @@ pub(super) fn rows(
                     ui.close_menu();
                 }
             }
-            if super::image_artifact(name) {
+            if image {
                 use crate::comfy::Task;
                 ui.separator();
                 for (label, task) in [
                     ("Remove background", Task::RemoveBackground),
                     ("Upscale 2×", Task::Upscale),
-                    ("Edit with a description…", Task::Edit),
                     ("Extend (outpaint)…", Task::Outpaint),
                     ("Inpaint a painted area…", Task::Inpaint),
                 ] {

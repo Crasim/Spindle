@@ -2007,6 +2007,11 @@ impl Desktop {
                 } else {
                     self.command_index = 0;
                 }
+                if !has_pastes && self.image_drafts.len() == 1
+                    && ui.small_button("Edit image").on_hover_text("Edit, paint a mask, or extend the canvas").clicked()
+                {
+                    self.open_attached_image_editor(ctx);
+                }
                 let active = self.view.can_steer;
                 let prefs = &self.view.state.preferences;
                 let plain = !has_pastes && self.image_drafts.is_empty() && !self.draft.trim_start().starts_with('/');
@@ -2016,14 +2021,6 @@ impl Desktop {
                 let mut steer = key_submission == Some(true);
                 let queue_hint = if prefs.enter_steers { "Queue · Ctrl+Enter" } else { "Queue · Enter" };
                 let steer_hint = if prefs.enter_steers { "Steer · Enter" } else { "Steer · Ctrl+Enter" };
-                if !has_pastes && self.image_drafts.len() == 1
-                    && ui.small_button("Edit image").on_hover_text("Compose an image edit").clicked()
-                {
-                    if !self.draft.trim_start().to_ascii_lowercase().starts_with("/image ") {
-                        self.draft = format!("/image edit {}", self.draft.trim());
-                    }
-                    self.focus = true;
-                }
                 let hint = "Message Spindle…   / for commands";
                 let composer = egui::Frame::new()
                     .fill(raised())
@@ -4038,7 +4035,7 @@ impl Desktop {
                     self.send(command);
                     self.notice = format!("{}…", task.label());
                 }
-                (None, Some(path)) => self.image_task = Some(image_tasks::Dialog::new(ctx, task, name, path)),
+                (None, Some(path)) => self.open_image_editor(ctx, task, name, crate::comfy::Source::read(&path)),
                 (None, None) => self.notice = format!("{name} isn't saved in this chat or workspace"),
             },
             SaveCopy => {
@@ -4582,7 +4579,8 @@ mod transcript_tests {
         }).collect();
         let count = |label: &str| texts.iter().filter(|t| *t == label).count();
         assert_eq!(count("turkey-2.png"), 1, "the image is listed once, under itself: {texts:?}");
-        assert_eq!(count("Open"), 2, "{texts:?}");
+        assert_eq!(count("Edit image"), 1, "{texts:?}");
+        assert_eq!(count("Open"), 1, "{texts:?}");
         assert_eq!(count("Files"), 1, "other files keep their card");
         // The image's actions sit at the right edge of a card as wide as the image, not the pane.
         let more = output.shapes.iter().find_map(|clipped| match &clipped.shape {
@@ -5221,6 +5219,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/run-on", "Choose where this conversation’s tools run"),
     ("/image ", "Generate an image with ComfyUI"),
     ("/image edit ", "Edit an attached image or a workspace file"),
+    ("/image inpaint ", "Regenerate a masked area"),
+    ("/image outpaint ", "Extend the canvas on any side"),
     ("/image server ", "Set the local ComfyUI address"),
     ("/council", "Independent review of the last answer"),
     ("/android-apk ", "Choose an Android APK build workflow"),

@@ -758,6 +758,8 @@ impl Engine {
                 struct Payload {
                     prompt: String,
                     images: Vec<String>,
+                    #[serde(default)]
+                    edit: Option<crate::comfy::EditorEdit>,
                 }
                 let p: Payload =
                     serde_json::from_str(args).context("Use /send-images {prompt, images}")?;
@@ -771,6 +773,11 @@ impl Engine {
                         .all(|i| i.len() <= 8 * 1024 * 1024 && !i.is_empty()),
                     "Each image must be under about 6 MB"
                 );
+                if let Some(edit) = p.edit {
+                    ensure!(p.images.len() == 1, "Choose one source image for the image editor");
+                    let source = crate::comfy::Source::from_base64(&p.images[0])?;
+                    return self.start_editor_image(edit, source);
+                }
                 let (command, args) = split(p.prompt.trim());
                 if command.eq_ignore_ascii_case("/image") {
                     let (action, prompt) = split(args);
@@ -779,10 +786,7 @@ impl Engine {
                         task.is_some() && p.images.len() == 1,
                         "Attach one source image and use /image edit, remove-background, inpaint, outpaint or upscale"
                     );
-                    use base64::Engine as _;
-                    let source = crate::comfy::Source::new(
-                        base64::engine::general_purpose::STANDARD.decode(&p.images[0])?,
-                    )?;
+                    let source = crate::comfy::Source::from_base64(&p.images[0])?;
                     return self.start_image_task(task.unwrap(), prompt, Some(source));
                 }
                 let model = self.state.model.clone();
@@ -6331,6 +6335,81 @@ mod tests {
 
     fn bobbin_action(engine: &mut Engine, value: serde_json::Value) -> Result<String> {
         engine.command(&format!("/bobbin {value}"), false)
+    }
+
+    #[tokio::test]
+    async fn image_editor_runs_all_three_tasks_without_a_vision_model() -> Result<()> {
+        use axum::{Json, Router, body::Bytes, routing::{get, post}};
+        use base64::Engine as _;
+        use crate::comfy::{EditorEdit, Extend, Task, Workflow};
+        use serde_json::{Value, json};
+
+        let dir = tempfile::tempdir()?;
+        let png = |image: image::DynamicImage| -> Result<Vec<u8>> {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png)?;
+            Ok(bytes.into_inner())
+        };
+        let source = png(image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(64, 32, image::Rgba([4, 8, 16, 255]))))?;
+        let mut mask = image::GrayImage::new(64, 32);
+        mask.put_pixel(1, 1, image::Luma([255]));
+        let encode = |bytes| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mask = encode(png(image::DynamicImage::ImageLuma8(mask))?);
+        let encoded_source = encode(source.clone());
+        let (uploaded, mut uploads) = channel::unbounded_channel();
+        let (submitted, mut prompts) = channel::unbounded_channel();
+        let app = Router::new()
+            .route("/prompt", get(|| async { Json(json!({"exec_info": {"queue_remaining": 0}})) }).post(move |Json(body): Json<Value>| {
+                let _ = submitted.send(body);
+                async { Json(json!({"prompt_id": "edit-job"})) }
+            }))
+            .route("/upload/image", post(move |body: Bytes| {
+                let _ = uploaded.send(body);
+                async { Json(json!({"name": "uploaded.png", "subfolder": "spindle"})) }
+            }))
+            .route("/history/edit-job", get(|| async {
+                Json(json!({"edit-job": {"status": {"completed": true}, "outputs": {"2": {"images": [{"filename": "result.png"}]}}}}))
+            }))
+            .route("/view", get(move || async move { source }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut engine = fixture(dir.path());
+        engine.state.preferences.comfyui = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let workflow = dir.path().join("edit.json");
+        std::fs::write(&workflow, json!({
+            "1": {"class_type": "LoadImage", "inputs": {"image": "{{image}}"}},
+            "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "{{prompt}}"}},
+            "3": {"class_type": "ImagePadForOutpaint", "inputs": {"left": "{{pad_left}}", "bottom": "{{pad_bottom}}"}}
+        }).to_string())?;
+        for task in [Task::Edit, Task::Inpaint, Task::Outpaint] {
+            engine.state.preferences.comfy_profiles = vec![Workflow {
+                name: "Test workflow".into(), path: workflow.to_string_lossy().into_owned(), task: Some(task), ..Default::default()
+            }];
+            let edit = EditorEdit {
+                name: "reference.png".into(), task, prompt: format!("{} flowers", task.label()), workflow: Some("Test workflow".into()),
+                mask: (task == Task::Inpaint).then(|| mask.clone()),
+                extend: (task == Task::Outpaint).then_some(Extend { left: 17, bottom: 64, ..Default::default() }),
+            };
+            engine.command(&format!("/send-images {}", json!({"prompt": "", "images": [encoded_source], "edit": edit})), false)?;
+            let job = engine.jobs.started.take().context("The image editor starts a render")?;
+            let done = tokio::time::timeout(std::time::Duration::from_secs(15), job).await??;
+            let status = engine.finish_job(done);
+            assert!(status.starts_with("Image saved:"), "{status}");
+            let body = uploads.try_recv()?;
+            let start = body.windows(8).position(|part| part == b"\x89PNG\r\n\x1a\n").context("Uploaded PNG")?;
+            let uploaded = image::load_from_memory(&body[start..])?.into_rgba8();
+            assert_eq!(uploaded[(0, 0)].0, [4, 8, 16, 255]);
+            assert_eq!(uploaded[(1, 1)].0[3], if task == Task::Inpaint { 0 } else { 255 });
+            let graph = prompts.try_recv()?["prompt"].clone();
+            assert_eq!(graph["1"]["inputs"]["image"], "spindle/uploaded.png");
+            assert_eq!(graph["2"]["inputs"]["filename_prefix"], edit.prompt);
+            if task == Task::Outpaint {
+                assert_eq!(graph["3"]["inputs"]["left"], 24);
+                assert_eq!(graph["3"]["inputs"]["bottom"], 64);
+            }
+        }
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

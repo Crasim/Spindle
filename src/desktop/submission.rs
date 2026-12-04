@@ -12,6 +12,7 @@ pub(super) enum Dispatch {
 
 enum Destination {
     Chat(u64),
+    ImageEditor(u64),
     Project(PathBuf),
 }
 
@@ -124,6 +125,15 @@ impl Desktop {
         );
     }
 
+    pub(super) fn submit_image_edit(&mut self, command: String) {
+        self.start_submission(command, Draft {
+            destination: Destination::ImageEditor(self.view.state.chat_id),
+            text: String::new(),
+            files: vec![],
+            images: vec![],
+        });
+    }
+
     fn start_submission(&mut self, command: String, draft: Draft) {
         self.submissions.next += 1;
         let id = self.submissions.next;
@@ -162,6 +172,7 @@ impl Desktop {
             Destination::Project(path) => {
                 restore_text(self.projects.composers.entry(path).or_default(), draft.text);
             }
+            Destination::ImageEditor(_) => {}
         }
     }
 
@@ -179,14 +190,25 @@ impl Desktop {
         }
         if accepted {
             let (_, draft) = self.submissions.pending.take().unwrap();
-            if let Destination::Project(path) = draft.destination
-                && self.page == Page::Project
-                && self.projects.home.as_ref().is_some_and(|p| p.path == path)
-            {
-                self.page = Page::Chat;
-                self.focus = true;
+            match draft.destination {
+                Destination::Project(path) if self.page == Page::Project
+                    && self.projects.home.as_ref().is_some_and(|p| p.path == path) => {
+                    self.page = Page::Chat;
+                    self.focus = true;
+                }
+                Destination::ImageEditor(chat) if self.image_task.as_ref().is_some_and(|dialog| dialog.chat == chat) => {
+                    self.image_task = None;
+                    self.page = Page::Chat;
+                }
+                _ => {}
             }
         } else {
+            if matches!(self.submissions.pending.as_ref().map(|(_, draft)| &draft.destination),
+                Some(Destination::ImageEditor(chat)) if self.image_task.as_ref().is_some_and(|dialog| dialog.chat == *chat))
+                && let Some(dialog) = &mut self.image_task
+            {
+                dialog.error.clone_from(&view.notice);
+            }
             self.reject_submission();
         }
     }

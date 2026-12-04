@@ -548,11 +548,7 @@ impl Engine {
                 crate::state::project_path(&folder, name)
             })
             .with_context(|| format!("Couldn't find an image in this workspace or chat: {name}"))?;
-        let file = std::fs::File::open(&path)?;
-        ensure!(file.metadata()?.is_file(), "Select a regular image file");
-        let mut bytes = Vec::new();
-        file.take(crate::comfy::MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-        crate::comfy::Source::new(bytes)
+        crate::comfy::Source::read(&path)
     }
 
     /// `/image edit|remove-background|inpaint|outpaint|upscale <file> [options] [-- description]`,
@@ -606,9 +602,38 @@ impl Engine {
         name_hint: Option<String>,
     ) -> Result<String> {
         let (options, prompt) = crate::comfy::Options::command(prompt.trim())?;
+        let mask = options.mask.as_deref().map(|m| self.chat_image(m)).transpose().context("Couldn't read the mask image")?;
+        self.launch_user_image(&options, prompt, command, source, mask, name_hint)
+    }
+
+    pub(crate) fn start_editor_image(&mut self, edit: crate::comfy::EditorEdit, source: crate::comfy::Source) -> Result<String> {
+        use crate::comfy::{Options, Source, Task};
+        ensure!(matches!(edit.task, Task::Edit | Task::Inpaint | Task::Outpaint), "Choose Edit, Inpaint, or Outpaint");
+        ensure!(edit.task != Task::Inpaint || edit.mask.is_some(), "Paint the area you want to change");
+        let mask = edit.mask.as_deref().map(Source::from_base64).transpose().context("Couldn't read the mask image")?;
+        ensure!(mask.is_none() || edit.task == Task::Inpaint, "Use Inpaint for a masked edit");
+        let prompt = edit.prompt.trim();
+        let command = format!("{} · {}\n\n{prompt}", edit.task.label(), edit.name);
+        let options = Options {
+            task: Some(edit.task),
+            workflow: edit.workflow,
+            extend: edit.extend,
+            ..Default::default()
+        };
+        self.launch_user_image(&options, prompt, command, Some(source), mask, None)
+    }
+
+    fn launch_user_image(
+        &mut self,
+        options: &crate::comfy::Options,
+        prompt: &str,
+        command: String,
+        source: Option<crate::comfy::Source>,
+        mask: Option<crate::comfy::Source>,
+        name_hint: Option<String>,
+    ) -> Result<String> {
         let task = options.task.unwrap_or(if source.is_some() { crate::comfy::Task::Edit } else { crate::comfy::Task::New });
         ensure!(!task.prompt() || !prompt.is_empty(), "Describe the image to generate or the change to make");
-        let mask = options.mask.as_deref().map(|m| self.chat_image(m)).transpose().context("Couldn't read the mask image")?;
         ensure!(prompt.len() <= 2000, "Describe the image in fewer words");
         ensure!(
             self.jobs.running.is_none(),
@@ -628,7 +653,7 @@ impl Engine {
             _ => crate::comfy::file_name(prompt),
         };
         let path = unused(&folder.join(&name));
-        let request = crate::comfy::Request::configured(prompt, &options, &settings)?;
+        let request = crate::comfy::Request::configured(prompt, options, &settings)?;
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         let editing = source.is_some();
