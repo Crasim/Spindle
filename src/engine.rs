@@ -40,6 +40,7 @@ pub struct View {
     /// Background work in progress, such as a sandboxed test run.
     pub job: Option<String>,
     pub job_chat: Option<u64>,
+    pub image_progress: Option<tokio::sync::watch::Receiver<crate::comfy::Progress>>,
     pub browser_check: Option<(String, String)>,
     pub browser_pairing: Option<(u64, bool)>,
     pub browser_link_kind: Option<crate::browser::LinkBrowser>,
@@ -10202,6 +10203,7 @@ impl Engine {
                     connecting: connecting.is_some(),
                     job: self.jobs.running.clone(),
                     job_chat: self.jobs.owner(),
+                    image_progress: self.jobs.image_progress.clone(),
                     browser_check: self.jobs.browser_check.clone(),
                     browser_pairing: self.jobs.browser_link.as_ref().map(|link| (link.chat, self.state.browser_session.is_some())),
                     browser_link_kind: self.jobs.browser_client.as_ref().map(|client| client.browser),
@@ -10245,6 +10247,7 @@ impl Engine {
                         Ok(done) => self.finish_job(done),
                         Err(e) => {
                             self.jobs.running = None;
+                            self.jobs.image_progress = None;
                             self.jobs.tool_action = None;
                             if let Some(chat) = self.jobs.catalog_chat.take() {
                                 crate::bobbins::finish(&mut self.state, chat, crate::bobbins::Status::Interrupted, "The tool stopped before recording a result.");

@@ -1276,6 +1276,7 @@ impl Editor {
                             None,
                             None,
                             stop.clone(),
+                            None,
                         ))?;
                         anyhow::ensure!(!stop.load(Ordering::Relaxed), "Generation stopped.");
                         images

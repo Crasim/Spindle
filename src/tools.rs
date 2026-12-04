@@ -699,6 +699,7 @@ pub fn definitions() -> serde_json::Value {
                 "extend": {"type":"object","properties":{"left":{"type":"integer"},"top":{"type":"integer"},"right":{"type":"integer"},"bottom":{"type":"integer"}},"description":"outpaint: pixels to add per side"},
                 "scale": {"type":"number","minimum":1,"maximum":8,"description":"upscale: how many times larger, default 2"},
                 "model": s("Exact model from image_models"), "workflow": s("Registered name or builtin"),
+                "preset": {"type":"string","enum":["preview","final"],"description":"Render preset for a registered ComfyUI workflow"},
                 "parameters":{"type":"object","description":"Named workflow options from image_models"},
                 "aspect_ratio":{"type":"string","enum":crate::comfy::ASPECT_RATIOS},
                 "width":{"type":"integer"},"height":{"type":"integer"},"count":{"type":"integer","minimum":1,"maximum":4},
@@ -1282,7 +1283,7 @@ fn normalize(value: &mut serde_json::Value) {
                 }
                 let mut options = args.remove("options").unwrap_or_else(|| serde_json::json!({}));
                 if let Some(options) = options.as_object_mut() {
-                    for key in ["aspect_ratio", "width", "height", "count", "transparent", "model", "workflow", "parameters", "task", "mask", "extend", "scale"] {
+                    for key in ["aspect_ratio", "width", "height", "count", "transparent", "model", "workflow", "preset", "parameters", "task", "mask", "extend", "scale"] {
                         if let Some(value) = args.remove(key) {
                             options.insert(key.into(), value);
                         }

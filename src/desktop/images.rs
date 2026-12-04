@@ -1,7 +1,7 @@
 //! Settings › Model providers › Image
 
 use super::*;
-use crate::comfy::{ASPECT_RATIOS, Backend, Catalog, Slot, Task, Workflow};
+use crate::comfy::{ASPECT_RATIOS, Backend, Catalog, PresetSettings, Slot, Task, Workflow};
 use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use std::sync::mpsc;
@@ -57,7 +57,7 @@ fn block_on<T>(future: impl std::future::Future<Output = anyhow::Result<T>>) -> 
 }
 
 /// Choose, for each value Spindle fills in, the node input it goes to.
-fn slot_editor(ui: &mut egui::Ui, salt: impl std::hash::Hash + Copy, graph: &serde_json::Value, task: Task, slots: &mut BTreeMap<String, Slot>) {
+fn slot_editor(ui: &mut egui::Ui, salt: impl std::hash::Hash + Copy, graph: &serde_json::Value, task: Task, slots: &mut BTreeMap<String, Slot>, classes: &mut BTreeMap<String, String>) {
     let inputs = crate::comfy::widget_inputs(graph);
     let describe = |slot: &Slot| {
         inputs.iter().find(|(id, _, input, _)| *id == slot.node && *input == slot.input)
@@ -71,6 +71,7 @@ fn slot_editor(ui: &mut egui::Ui, salt: impl std::hash::Hash + Copy, graph: &ser
             crate::widgets::InlineChoice::from_id_salt(("slot", salt, name)).selected_text(current).width(340.).show_ui(ui, |ui| {
                 if ui.selectable_label(!slots.contains_key(name), "Not used").clicked() {
                     slots.remove(name);
+                    classes.remove(name);
                 }
                 for (id, title, input, value) in &inputs {
                     if value.is_string() != text || (!text && !value.is_number()) {
@@ -86,10 +87,62 @@ fn slot_editor(ui: &mut egui::Ui, salt: impl std::hash::Hash + Copy, graph: &ser
                         .clicked()
                     {
                         slots.insert(name.to_owned(), Slot { node: id.clone(), input: input.clone() });
+                        if let Some(class) = graph[id]["class_type"].as_str() {
+                            classes.insert(name.to_owned(), class.to_owned());
+                        }
                     }
                 }
             });
             ui.end_row();
+        }
+    });
+}
+
+fn preset_editor(ui: &mut egui::Ui, label: &str, preset: &mut Option<PresetSettings>) {
+    let mut enabled = preset.is_some();
+    if ui.checkbox(&mut enabled, label).changed() {
+        *preset = enabled.then(PresetSettings::default);
+    }
+    let Some(preset) = preset else { return };
+    ui.horizontal_wrapped(|ui| {
+        let mut custom_steps = preset.steps.is_some();
+        if ui.checkbox(&mut custom_steps, "Set sampling steps").changed() {
+            preset.steps = custom_steps.then_some(4);
+        }
+        if let Some(steps) = &mut preset.steps {
+            ui.add(egui::DragValue::new(steps).range(1..=200));
+        }
+    });
+    let mut size = preset.size.is_some();
+    if ui.checkbox(&mut size, "Set canvas size").changed() {
+        preset.size = size.then_some([512, 512]);
+    }
+    if let Some([width, height]) = &mut preset.size {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::DragValue::new(width).range(256..=2048).speed(8).prefix("Width "));
+            ui.add(egui::DragValue::new(height).range(256..=2048).speed(8).prefix("Height "));
+        });
+    }
+}
+
+fn sampler_picker(ui: &mut egui::Ui, salt: usize, graph: &serde_json::Value, profile: &mut Workflow) {
+    let label = profile.sampler_steps.as_ref().map_or_else(|| "Automatic".into(), |slot| format!("#{} {}", slot.node, slot.input));
+    ui.label("Sampling steps input");
+    crate::widgets::InlineChoice::from_id_salt(("steps-input", salt)).selected_text(label).width(300.).show_ui(ui, |ui| {
+        if ui.selectable_label(profile.sampler_steps.is_none(), "Automatic").clicked() {
+            profile.sampler_steps = None;
+            profile.slot_classes.remove("steps");
+        }
+        for (node, title, input, _) in crate::comfy::widget_inputs(graph).into_iter().filter(|(_, _, input, value)| {
+            input == "steps" && (value.as_u64().is_some() || value == "{{steps}}")
+        }) {
+            let chosen = profile.sampler_steps.as_ref().is_some_and(|slot| slot.node == node && slot.input == input);
+            if ui.selectable_label(chosen, format!("#{node} {title}")).clicked() {
+                if let Some(class) = graph[&node]["class_type"].as_str() {
+                    profile.slot_classes.insert("steps".into(), class.into());
+                }
+                profile.sampler_steps = Some(Slot { node, input });
+            }
         }
     });
 }
@@ -217,7 +270,7 @@ impl ImagesForm {
                     Err(error) => self.status = error.to_string(),
                 }
             }
-            ui.weak("Use /image with options before the prompt, for example /image 4x a turkey, or /image --aspect 16:9 --count 2 clouds above a mountain. Several images show as a gallery to pick from.");
+            ui.weak("Use /image followed by a description. To select a render preset, put --preset preview or --preset final before the description.");
             if !self.status.is_empty() {
                 ui.weak(&self.status);
             }
@@ -388,7 +441,7 @@ impl ImagesForm {
                         if graph.is_object() {
                             ui.label("Fields");
                             let task = form.value.task();
-                            slot_editor(ui, ("profile", index), graph, task, &mut form.value.slots);
+                            slot_editor(ui, ("profile", index), graph, task, &mut form.value.slots, &mut form.value.slot_classes);
                         }
                     }
                     ui.label("Custom option defaults (JSON)");
@@ -397,6 +450,14 @@ impl ImagesForm {
                             .hint_text("{\"steps\": 16}")
                             .desired_rows(3),
                     );
+                    preset_editor(ui, "Preview preset", &mut form.value.preview);
+                    preset_editor(ui, "Final preset overrides", &mut form.value.final_preset);
+                    if let Some(graph) = &form.graph
+                        && graph.is_object()
+                        && (form.value.preview.is_some() || form.value.final_preset.is_some())
+                    {
+                        sampler_picker(ui, index, graph, &mut form.value);
+                    }
                     if ui.small_button("Remove workflow").clicked() {
                         remove = Some(index);
                     }
@@ -518,7 +579,7 @@ impl ImagesForm {
                     crate::comfy::correct_prompt_slot(graph, &mut form.value.slots);
                 }
                 let task = form.value.task();
-                slot_editor(ui, ("selected", index), graph, task, &mut form.value.slots);
+                slot_editor(ui, ("selected", index), graph, task, &mut form.value.slots, &mut form.value.slot_classes);
                 ui.weak("Save image settings to keep changes.");
             }
         });
@@ -603,7 +664,7 @@ impl ImagesForm {
                 }
             });
             ui.weak("Check where Spindle sends the prompt and other values. Unassigned fields keep their saved values.");
-            slot_editor(ui, "import", &import.graph, import.task, &mut import.slots);
+            slot_editor(ui, "import", &import.graph, import.task, &mut import.slots, &mut BTreeMap::new());
             ui.horizontal(|ui| {
                 if ui.button("Use this workflow").clicked() {
                     done = Some(true);
@@ -629,7 +690,11 @@ impl ImagesForm {
                             path: path.to_string_lossy().into_owned(),
                             task: Some(import.task),
                             edit: import.task == Task::Edit,
-                            slots: import.slots,
+                                slot_classes: import.slots.iter().filter_map(|(name, slot)| {
+                                    let class = import.graph[&slot.node]["class_type"].as_str()?;
+                                    Some((name.clone(), class.to_owned()))
+                                }).collect(),
+                                slots: import.slots,
                             source: Some(import.source),
                             ..Default::default()
                         }));

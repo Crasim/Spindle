@@ -2708,7 +2708,9 @@ impl Desktop {
                     || state.browser_reads.contains_key(&state.chat_id)
                     || state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
                 let changes: &[String]=if live {&[]} else {&state.thread.sandbox_changes};
-                if let Some(c)=notes::sandbox_bar(ui,changes,self.view.job_in(state.chat_id),state.chat_id,applying,&mut self.discarding) {decision=Some(c);}
+                let image_progress = self.view.image_progress.as_ref()
+                    .filter(|_| self.view.job_in(state.chat_id).is_some()).map(|progress| progress.borrow().clone());
+                if let Some(c)=notes::sandbox_bar(ui,changes,self.view.job_in(state.chat_id),image_progress.as_ref(),state.chat_id,applying,&mut self.discarding) {decision=Some(c);}
                 self.browser_access_card(ui);
                 if review_approval {
                     ui.scroll_to_rect(egui::Rect::from_min_size(approval_start, egui::vec2(1., 1.)), Some(egui::Align::Min));

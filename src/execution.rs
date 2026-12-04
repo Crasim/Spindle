@@ -102,6 +102,7 @@ pub struct Jobs {
     pub started: Option<tokio::task::JoinHandle<JobDone>>,
     /// What is running, for the window.
     pub running: Option<String>,
+    pub image_progress: Option<tokio::sync::watch::Receiver<crate::comfy::Progress>>,
     pub cancel: Arc<AtomicBool>,
     pub after: Option<After>,
     pub browser_check: Option<(String, String)>,
@@ -127,6 +128,12 @@ impl Jobs {
         self.catalog_chat = Some(pending.chat);
         self.tool_action = Some((pending.chat, pending.id));
         self.running = Some(pending.call.call.summary());
+    }
+
+    fn track_image(&mut self) -> crate::comfy::ProgressTx {
+        let (send, receive) = tokio::sync::watch::channel(crate::comfy::Progress::new("Preparing image"));
+        self.image_progress = Some(receive);
+        send
     }
 }
 
@@ -424,10 +431,11 @@ impl Engine {
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         self.jobs.track_tool(&p);
+        let progress = self.jobs.track_image();
         let pending = Box::new(p);
         self.jobs.started = Some(tokio::spawn(async move {
             JobDone::Image {
-                result: crate::comfy::run(&settings, &request, source, mask, cancel).await,
+                result: crate::comfy::run(&settings, &request, source, mask, cancel, Some(&progress)).await,
                 pending,
             }
         }));
@@ -630,10 +638,11 @@ impl Engine {
             crate::comfy::Task::Edit => "Editing an image".into(),
             other => format!("{}…", other.label()),
         });
+        let progress = self.jobs.track_image();
         self.jobs.started = Some(tokio::spawn(async move {
             JobDone::UserImage {
                 backend: settings.label(),
-                result: crate::comfy::run(&settings, &request, source, mask, cancel).await,
+                result: crate::comfy::run(&settings, &request, source, mask, cancel, Some(&progress)).await,
                 chat,
                 command,
                 path,
@@ -924,6 +933,7 @@ impl Engine {
     /// Handle finished background work. Returns a notice for the window.
     pub(crate) fn finish_job(&mut self, done: JobDone) -> String {
         self.jobs.running = None;
+        self.jobs.image_progress = None;
         self.jobs.catalog_chat = None;
         self.jobs.tool_action = None;
         if self.jobs.cancel.swap(false, Ordering::Relaxed) {

@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod render;
+pub(crate) use render::{Progress, ProgressTx};
+
 /// Give the guided image tool the same per-job wait as the general ComfyUI tool.
 const COMFY_JOB_LIMIT: Duration = Duration::from_secs(60 * crate::comfy_api::DEFAULT_MINUTES);
 pub(crate) const LOCAL_COMFYUI: &str = "http://127.0.0.1:8188";
@@ -208,10 +211,11 @@ impl Settings {
             }));
             lines.extend(self.profiles.iter().map(|p| {
                 format!(
-                    "Workflow {} ({}){} · options: {}",
+                    "Workflow {} ({}){} · presets: {} · options: {}",
                     p.name,
                     p.task().key(),
                     if p.name.eq_ignore_ascii_case(&self.default_profile) { " · selected" } else { "" },
+                    if p.preview.is_some() { "preview, final" } else { "final" },
                     json!(p.parameters)
                 )
             }));
@@ -253,7 +257,37 @@ pub struct Workflow {
     /// Where in ComfyUI's saved workflows this came from, for reloading it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PresetSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_preset: Option<PresetSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler_steps: Option<Slot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_classes: BTreeMap<String, String>,
 }
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PresetSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[u32; 2]>,
+}
+
+impl PresetSettings {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.steps.is_none_or(|n| (1..=200).contains(&n)), "Set sampling steps from 1 to 200");
+        if let Some([width, height]) = self.size {
+            Options { width: Some(width), height: Some(height), ..Default::default() }.dimensions("")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset { Preview, Final }
 
 /// A node's input that takes one of Spindle's values.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -285,14 +319,85 @@ pub fn slot_names(task: Task) -> Vec<(&'static str, &'static str)> {
 
 /// Put each slot's placeholder into the workflow, so the usual filling applies.
 fn apply_slots(graph: &mut Value, slots: &BTreeMap<String, Slot>) -> Result<()> {
+    let mut mapped = std::collections::BTreeSet::new();
     for (name, slot) in slots {
-        let input = graph
-            .get_mut(&slot.node)
-            .and_then(|n| n.get_mut("inputs"))
-            .and_then(|i| i.get_mut(&slot.input))
-            .filter(|input| !input.is_array() && !input.is_object())
-            .with_context(|| format!("Node {} input {} can no longer take the {name}. Reload the saved workflow and check Edit fields in Image settings.", slot.node, slot.input))?;
-        *input = json!(format!("{{{{{name}}}}}"));
+        ensure!(mapped.insert((&slot.node, &slot.input)), "Node {} input {} is mapped more than once. Check Edit fields in Image settings.", slot.node, slot.input);
+        let input = &graph[&slot.node]["inputs"][&slot.input];
+        let matches = match name.as_str() {
+            "width" | "height" | "seed" => input.is_number(),
+            _ => input.is_string(),
+        };
+        ensure!(matches || input.as_str().is_some_and(|value| value.trim() == format!("{{{{{name}}}}}")),
+            "Node {} input {} can no longer take the {name}. Reload the saved workflow and check Edit fields in Image settings.", slot.node, slot.input);
+    }
+    for (name, slot) in slots {
+        graph[&slot.node]["inputs"][&slot.input] = json!(format!("{{{{{name}}}}}"));
+    }
+    Ok(())
+}
+
+fn check_slot_classes(graph: &Value, profile: &Workflow) -> Result<()> {
+    let roles = profile.slots.iter().map(|(name, slot)| (name.as_str(), slot))
+        .chain(profile.sampler_steps.as_ref().map(|slot| ("steps", slot)));
+    for (name, slot) in roles {
+        if let Some(expected) = profile.slot_classes.get(name) {
+            let actual = graph[&slot.node]["class_type"].as_str().unwrap_or("missing");
+            ensure!(actual == expected, "Node {} for {name} changed from {expected} to {actual}. Reload the workflow and choose the field again.", slot.node);
+        }
+    }
+    Ok(())
+}
+
+fn apply_preset(
+    graph: &mut Value, profile: &Workflow, request: &mut Request,
+) -> Result<()> {
+    let preset = match request.preset {
+        Some(Preset::Preview) => Some(profile.preview.as_ref()
+            .with_context(|| format!("Set up a Preview preset for {} in Image settings", profile.name))?),
+        Some(Preset::Final) | None => profile.final_preset.as_ref(),
+    };
+    if let Some(preset) = preset {
+        preset.validate()?;
+        if let Some(steps) = preset.steps {
+            let override_steps = request.parameters.get("steps").and_then(Value::as_u64)
+                .unwrap_or(u64::from(steps));
+            let slot = if let Some(slot) = &profile.sampler_steps {
+                slot.clone()
+            } else {
+                let mut candidates = graph.as_object().into_iter().flat_map(|nodes| nodes.iter())
+                    .filter(|(_, node)| node["inputs"]["steps"].as_u64().is_some() || node["inputs"]["steps"] == "{{steps}}");
+                let (id, _) = candidates.next().context("This workflow has no steps field. Choose a sampling steps input in Image settings.")?;
+                ensure!(candidates.next().is_none(), "This workflow has several steps fields. Choose the sampling steps input in Image settings.");
+                Slot { node: id.clone(), input: "steps".into() }
+            };
+            let input = graph.get_mut(&slot.node).and_then(|n| n["inputs"].get_mut(&slot.input))
+                .filter(|value| value.as_u64().is_some() || **value == "{{steps}}")
+                .with_context(|| format!("Node {} input {} is no longer a steps field. Check Image settings.", slot.node, slot.input))?;
+            ensure!(!profile.slots.values().any(|mapped| mapped == &slot),
+                "Node {} input {} is shared by sampling steps and another mapped field. Check Image settings.", slot.node, slot.input);
+            *input = json!(override_steps);
+        }
+    }
+    if let Some([width, height]) = preset.and_then(|value| value.size) {
+        let saved = graph.to_string();
+        for name in ["width", "height"] {
+            let placeholder = format!("{{{{{name}}}}}");
+            ensure!(
+                profile.slots.contains_key(name) || saved.contains(&placeholder),
+                "This preset needs a mapped {name} field for {}. Open Edit fields in Image settings.", profile.name
+            );
+        }
+        if !request.explicit_size {
+            (request.width, request.height) = (width, height);
+        }
+    } else if !request.explicit_size && (request.preset == Some(Preset::Final) || preset.is_some()) {
+        let dimension = |name: &str| {
+            let slot = profile.slots.get(name)?;
+            u32::try_from(graph[&slot.node]["inputs"][&slot.input].as_u64()?).ok()
+        };
+        if let (Some(width), Some(height)) = (dimension("width"), dimension("height")) {
+            (request.width, request.height) = (width, height);
+        }
     }
     Ok(())
 }
@@ -510,6 +615,9 @@ impl Workflow {
             "Choose an API workflow JSON file"
         );
         ensure!(self.parameters.len() <= 20, "Use up to 20 workflow options");
+        for preset in self.preview.iter().chain(&self.final_preset) {
+            preset.validate()?;
+        }
         for name in self.slots.keys() {
             ensure!(
                 slot_names(self.task()).iter().any(|(n, _)| n == name),
@@ -571,6 +679,8 @@ pub struct Options {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Preset>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -673,7 +783,7 @@ impl Options {
                 "--transparent" => options.transparent = Some(true),
                 "--opaque" => options.transparent = Some(false),
                 "--aspect" | "--size" | "--count" | "--model" | "--workflow" | "--option" | "--task" | "--mask"
-                | "--extend" | "--scale" => {
+                | "--extend" | "--scale" | "--preset" => {
                     let (value, rest) = if let Some(quoted) = text.strip_prefix('"') {
                         quoted
                             .split_once('"')
@@ -690,6 +800,11 @@ impl Options {
                         }
                         "--model" => options.model = Some(value.into()),
                         "--workflow" => options.workflow = Some(value.into()),
+                        "--preset" => options.preset = Some(match value.to_ascii_lowercase().as_str() {
+                            "preview" => Preset::Preview,
+                            "final" => Preset::Final,
+                            _ => bail!("Choose the preview or final image preset"),
+                        }),
                         "--task" => options.task = Some(Task::parse(value).with_context(|| format!("Unknown image task {value}"))?),
                         "--mask" => options.mask = Some(value.into()),
                         "--extend" => options.extend = Some(Extend::parse(value)?),
@@ -730,8 +845,10 @@ pub struct Request {
     pub transparent: bool,
     pub model: Option<String>,
     pub workflow: Option<String>,
+    pub preset: Option<Preset>,
     pub parameters: BTreeMap<String, Value>,
     use_source_dimensions: bool,
+    explicit_size: bool,
     pub task: Task,
     /// Outpaint padding: left, top, right, bottom.
     pub pad: [u32; 4],
@@ -750,8 +867,10 @@ impl Request {
             transparent: false,
             model: None,
             workflow: None,
+            preset: None,
             parameters: BTreeMap::new(),
             use_source_dimensions: true,
+            explicit_size: false,
             task: Task::New,
             pad: [0; 4],
             scale: 2.0,
@@ -762,6 +881,8 @@ impl Request {
         let mut request = Self::new(prompt);
         (request.width, request.height) = options.dimensions(&settings.aspect_ratio)?;
         request.use_source_dimensions = options.aspect_ratio.is_none() && options.width.is_none();
+        request.explicit_size = !request.use_source_dimensions;
+        request.preset = options.preset;
         request.count = options.count.unwrap_or(settings.count.max(1));
         ensure!(
             (1..=MAX_IMAGES as u32).contains(&request.count),
@@ -1536,7 +1657,9 @@ pub async fn run(
     source: Option<Source>,
     mask: Option<Source>,
     cancel: Arc<AtomicBool>,
+    progress: Option<&ProgressTx>,
 ) -> Result<Image> {
+    render::report(progress, Progress::new("Checking image settings"));
     ensure!(
         settings.ready(),
         "Set the image server in Settings › Model providers › Image"
@@ -1567,16 +1690,20 @@ pub async fn run(
     }
     let r = &request;
     if settings.backend == Backend::StableDiffusion {
+        ensure!(r.preset.is_none(), "Render presets belong to registered ComfyUI workflows");
         ensure!(
             matches!(task, Task::New | Task::Edit),
             "Stable Diffusion WebUI makes and edits images here. Choose ComfyUI for {}",
             task.label().to_lowercase()
         );
+        render::report(progress, Progress::new("Waiting for Stable Diffusion"));
         return stable_diffusion(&settings.url, r, source, cancel).await;
     }
     let address = address(&settings.url)?;
     let http = client()?;
     let selected = workflow(settings, r, task)?;
+    ensure!(r.preset.is_none() || selected.is_some_and(|(_, profile)| profile.is_some()),
+        "Select a registered ComfyUI workflow to use a render preset");
     let (url, graph, checkpoint) = if let Some((workflow_path, profile)) = selected {
         let base = prompt_endpoint(&http, &address).await?;
         // Use the current server workflow. A cached import is only needed if an older
@@ -1597,7 +1724,10 @@ pub async fn run(
         };
         let editor = crate::comfy_api::is_ui(&workflow);
         let mut workflow = api_workflow(&http, &base, workflow).await?;
+        let mut request = r.clone();
         if let Some(profile) = profile {
+            check_slot_classes(&workflow, profile)?;
+            apply_preset(&mut workflow, profile, &mut request)?;
             let mut slots = profile.slots.clone();
             correct_prompt_slot(&workflow, &mut slots);
             apply_slots(&mut workflow, &slots)?;
@@ -1630,7 +1760,6 @@ pub async fn run(
                 "The workflow needs {{{{image}}}} in an input, usually Load Image's image field"
             );
         }
-        let mut request = r.clone();
         if let Some(profile) = profile {
             let mut options = profile.parameters.clone();
             for (key, value) in &r.parameters {
@@ -1666,13 +1795,13 @@ pub async fn run(
                 let label = profile.map_or(workflow_path, |p| p.name.as_str());
                 // A workflow picked automatically gives way to the built-in one, which can use
                 // the chosen model; a workflow asked for by name says why it can't.
-                if r.workflow.is_none() && !chosen_default(settings, task) && matches!(task, Task::New | Task::Edit)
+                if r.workflow.is_none() && r.preset.is_none() && !chosen_default(settings, task) && matches!(task, Task::New | Task::Edit)
                     && (models.checkpoints.contains(&name) || Catalog::builtin_diffusion(&name))
                 {
                     let mut builtin = r.clone();
                     builtin.workflow = Some("builtin".into());
                     builtin.model = Some(name);
-                    return Box::pin(run(settings, &builtin, source, None, cancel)).await;
+                    return Box::pin(run(settings, &builtin, source, None, cancel, progress)).await;
                 }
                 bail!(
                     "The workflow {label} has no model loader that can take {name}. Choose another model, or add {{{{model}}}} to its loader in ComfyUI"
@@ -1734,7 +1863,8 @@ pub async fn run(
         if round > 0 {
             reseed(&mut graph, r.seed.wrapping_add(u64::from(round)));
         }
-        images.extend(submit(&http, &url, &graph, r, match_dimensions, &cancel).await?);
+        let submitted = submit(&http, &url, &graph, r, match_dimensions, &cancel, progress).await?;
+        images.extend(submitted);
     }
     images.truncate(MAX_IMAGES);
     Ok(Image {
@@ -1752,6 +1882,7 @@ async fn submit(
     r: &Request,
     match_dimensions: bool,
     cancel: &AtomicBool,
+    progress: Option<&ProgressTx>,
 ) -> Result<Vec<Vec<u8>>> {
     let client_id = format!("spindle-{}", crate::sync::core::hex(&crate::vault::random::<8>()?));
     let mut response = http
@@ -1801,91 +1932,38 @@ async fn submit(
     ensure!(status.is_success(), "ComfyUI couldn't queue the workflow (HTTP {status})");
     let id = queued["prompt_id"]
         .as_str()
+        .filter(|id| (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
         .context("ComfyUI didn't return a prompt id")?
         .to_owned();
-    let mut silent_since: Option<Instant> = None;
-    let started = Instant::now();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = http
-                .post(format!("{url}/queue"))
-                .json(&json!({"delete": [id]}))
-                .send()
-                .await;
-            let _ = http
-                .post(format!("{url}/interrupt"))
-                .json(&json!({"prompt_id": id}))
-                .send()
-                .await;
-            bail!("Stopped");
-        }
-        ensure!(
-            started.elapsed() < COMFY_JOB_LIMIT,
-            "ComfyUI took longer than {} minutes. Check whether job {id} is still running before retrying.",
-            COMFY_JOB_LIMIT.as_secs() / 60
-        );
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        let history: Value = match crate::comfy_api::get_json(http, &format!("{url}/history/{id}"), 64 << 20).await {
-            Ok(history) => {
-                silent_since = None;
-                history
-            }
-            Err(error) => {
-                let since = *silent_since.get_or_insert_with(Instant::now);
-                ensure!(
-                    since.elapsed() < Duration::from_secs(120),
-                    "Couldn't read the status of ComfyUI job {id}: {error:#}"
-                );
-                continue;
-            }
-        };
-        let Some(entry) = history.get(&id) else {
-            continue;
-        };
-        if entry["status"]["status_str"] == "error" {
-            let message = entry["status"]["messages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|m| m[0] == "execution_error")
-                .map(|m| format!("node {} {}: {}",
-                    m[1]["node_id"].as_str().unwrap_or("?"),
-                    m[1]["node_type"].as_str().unwrap_or(""),
-                    m[1]["exception_message"].as_str().unwrap_or("the workflow failed").trim(),
-                ))
-                .next()
-                .unwrap_or_else(|| "the workflow failed".to_owned());
-            bail!("ComfyUI: {message}");
-        }
-        if entry["status"]["completed"] != true {
-            continue;
-        }
-        let files = output_images(&entry["outputs"]);
-        ensure!(
-            !files.is_empty(),
-            "The workflow finished without saving an image"
-        );
-        let mut images = Vec::new();
-        for image in files.into_iter().take(MAX_IMAGES) {
+    let entry = render::Job { http, base: url, graph, id: &id, client_id: &client_id, progress, cancel }.wait().await?;
+    let files = output_images(&entry["outputs"]);
+    ensure!(!files.is_empty(), "ComfyUI job {id} finished without saving an image");
+    render::report(progress, Progress::new("Retrieving images"));
+    let mut images = Vec::new();
+    for image in files.into_iter().take(MAX_IMAGES) {
+        let download = http.get(format!("{url}/view"))
+            .query(&[("filename", &image.0), ("subfolder", &image.1), ("type", &image.2)]);
+        let mut attempts = 0;
+        let bytes = loop {
             ensure!(!cancel.load(Ordering::Relaxed), "Stopped");
-            let mut response = http
-                .get(format!("{url}/view"))
-                .query(&[
-                    ("filename", &image.0),
-                    ("subfolder", &image.1),
-                    ("type", &image.2),
-                ])
-                .send()
-                .await?
-                .error_for_status()?;
-            images.push(png_image(
-                read_response(&mut response, 128 * 1024 * 1024).await?,
-                r,
-                match_dimensions,
-            )?);
-        }
-        return Ok(images);
+            let fetched = async {
+                let mut response = download.try_clone().expect("a GET request can be cloned")
+                    .send().await?.error_for_status()?;
+                read_response(&mut response, 128 << 20).await
+            }.await;
+            match fetched {
+                Ok(bytes) => break bytes,
+                Err(error) if attempts == 2 => return Err(error).with_context(|| format!("Couldn't download output from ComfyUI job {id}")),
+                Err(_) => {
+                    attempts += 1;
+                    render::report(progress, Progress::new("Reconnecting to download images"));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        };
+        images.push(png_image(bytes, r, match_dimensions)?);
     }
+    Ok(images)
 }
 
 /// Set the batch size of a workflow's empty latent images. False when it has none.
@@ -2253,10 +2331,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_progress_reconnects_without_submitting_again() -> Result<()> {
+        use axum::{Json, Router, extract::ws::{Message, WebSocketUpgrade}, response::IntoResponse, routing::{get, post}};
+        use std::sync::atomic::AtomicUsize;
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let sockets = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let resumed = Arc::new(AtomicBool::new(false));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(16, 16).write_to(&mut png, image::ImageFormat::Png)?;
+        let png = png.into_inner();
+        let route = Router::new()
+            .route("/prompt", post({
+                let submissions = submissions.clone();
+                move || async move {
+                    submissions.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({"prompt_id":"fixture"}))
+                }
+            }))
+            .route("/ws", get({
+                let sockets = sockets.clone();
+                move |ws: WebSocketUpgrade| async move {
+                    let attempt = sockets.fetch_add(1, Ordering::Relaxed);
+                    ws.on_upgrade(move |mut ws| async move {
+                        if attempt == 0 {
+                            let _ = ws.send(Message::Text(json!({"type":"progress","data":{"prompt_id":"different","node":"7","value":9,"max":16}}).to_string().into())).await;
+                        }
+                        let value = if attempt == 0 { 1 } else { 14 };
+                        let frame = json!({"type":"progress","data":{"prompt_id":"fixture","node":"7","value":value,"max":16}});
+                        let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if attempt > 0 { tokio::time::sleep(Duration::from_secs(5)).await; }
+                        let _ = ws.send(Message::Close(None)).await;
+                    })
+                }
+            }))
+            .route("/history/fixture", get({
+                let polls = polls.clone();
+                let resumed = resumed.clone();
+                move || async move {
+                    if polls.fetch_add(1, Ordering::Relaxed) == 1 {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(if resumed.load(Ordering::Relaxed) {
+                        json!({"fixture":{"status":{"completed":true},"outputs":{"9":{"images":[{"filename":"mug.png","type":"output"}]}}}})
+                    } else { json!({}) }).into_response()
+                }
+            }))
+            .route("/view", get(move || async move { png }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, route).await });
+        let (send, mut receive) = tokio::sync::watch::channel(Progress::new("Preparing image"));
+        let observer = tokio::spawn(async move {
+            let mut labels = Vec::new();
+            while receive.changed().await.is_ok() {
+                let label = receive.borrow_and_update().label.clone();
+                if label == "Sampling 14 of 16" {
+                    resumed.store(true, Ordering::Relaxed);
+                }
+                labels.push(label);
+            }
+            labels
+        });
+        let graph = json!({"7":{"class_type":"KSampler","inputs":{}}});
+        let client = client()?;
+        let request = Request::new("red mug");
+        let cancel = AtomicBool::new(false);
+        let result = tokio::time::timeout(Duration::from_secs(12),
+            submit(&client, &url, &graph, &request, false, &cancel, Some(&send))).await;
+        drop(send);
+        server.abort();
+        assert_eq!(result??.len(), 1);
+        assert_eq!(submissions.load(Ordering::Relaxed), 1);
+        assert!(sockets.load(Ordering::Relaxed) >= 2);
+        let labels = observer.await?;
+        assert!(labels.iter().any(|s| s == "Sampling 1 of 16"));
+        assert!(labels.iter().any(|s| s == "Reconnecting to ComfyUI"));
+        assert!(labels.iter().any(|s| s == "Sampling 14 of 16"));
+        assert!(!labels.iter().any(|s| s == "Sampling 9 of 16"));
+        Ok(())
+    }
+
+    #[test]
+    fn render_presets_bind_only_configured_fields_and_report_changed_nodes() -> Result<()> {
+        let mut graph = json!({
+            "7":{"class_type":"KSampler","inputs":{"steps":16}},
+            "8":{"class_type":"UNETLoader","inputs":{"unet_name":"saved.safetensors"}},
+            "9":{"class_type":"EmptyFlux2LatentImage","inputs":{"width":768,"height":768}}
+        });
+        let settings = Settings::default();
+        let (options, prompt) = Options::command("--preset preview --size 640x512 A red mug")?;
+        let mut request = Request::configured(prompt, &options, &settings)?;
+        let profile = Workflow {
+            preview: Some(PresetSettings { steps: Some(4), size: Some([512, 512]) }),
+            slots: suggest_slots(&graph, Task::New),
+            slot_classes: BTreeMap::from([("width".into(), "EmptyFlux2LatentImage".into())]),
+            ..Default::default()
+        };
+        check_slot_classes(&graph, &profile)?;
+        apply_preset(&mut graph, &profile, &mut request)?;
+        apply_slots(&mut graph, &profile.slots)?;
+        let filled = fill(&graph, &request, None);
+        assert_eq!(filled["7"]["inputs"]["steps"], 4);
+        assert_eq!(filled["8"]["inputs"]["unet_name"], "saved.safetensors");
+        assert_eq!(filled["9"]["inputs"]["width"], 640);
+        assert_eq!(filled["9"]["inputs"]["height"], 512);
+        graph["9"]["class_type"] = json!("OtherNode");
+        assert!(check_slot_classes(&graph, &profile).unwrap_err().to_string().contains("Node 9 for width changed"));
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires SPINDLE_TEST_COMFY_WORKFLOW and a running local ComfyUI server with its weights"]
     async fn saved_flux_workflow_generates_images() -> Result<()> {
         let source = std::env::var("SPINDLE_TEST_COMFY_WORKFLOW")?;
-        let base = format!("{LOCAL_COMFYUI}/api");
+        let endpoint = std::env::var("SPINDLE_TEST_COMFY_BASE").unwrap_or_else(|_| LOCAL_COMFYUI.into());
+        let base = format!("{endpoint}/api");
+        let size = std::env::var("SPINDLE_TEST_COMFY_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(256);
+        let prompt = std::env::var("SPINDLE_TEST_COMFY_PROMPT").unwrap_or_else(|_| "A small red enamel mug on a white table, product photograph".into());
         assert!(server_workflows(&base).await?.contains(&source));
         let graph = import_server_workflow(&base, &source).await?;
         let mut slots = suggest_slots(&graph, Task::New);
@@ -2279,16 +2472,27 @@ mod tests {
             ..Default::default()
         };
         let request = Request {
-            width: 256,
-            height: 256,
-            ..Request::new("A small red enamel mug on a white table, product photograph")
+            width: size,
+            height: size,
+            seed: 654237,
+            ..Request::new(&prompt)
         };
-        let result = run(&settings, &request, None, None, Arc::new(AtomicBool::new(false))).await?;
+        let (progress, mut updates) = tokio::sync::watch::channel(Progress::new("Preparing image"));
+        let watch = tokio::spawn(async move {
+            let started = Instant::now();
+            while updates.changed().await.is_ok() {
+                println!("{:.1}s {}", started.elapsed().as_secs_f32(), updates.borrow_and_update().label);
+            }
+        });
+        let result = run(&settings, &request, None, None, Arc::new(AtomicBool::new(false)), Some(&progress)).await;
+        drop(progress);
+        watch.await?;
+        let result = result?;
         assert_eq!(result.checkpoint, "FLUX");
         assert_eq!(result.images.len(), 1);
         let decoded = image::load_from_memory_with_format(&result.images[0], image::ImageFormat::Png)?;
-        assert_eq!((decoded.width(), decoded.height()), (256, 256));
-        println!("FLUX image decoded at 256 × 256 in {} s", result.seconds);
+        assert_eq!((decoded.width(), decoded.height()), (size, size));
+        println!("FLUX image decoded at {size} × {size} in {} s", result.seconds);
         Ok(())
     }
 
@@ -2476,6 +2680,7 @@ mod tests {
                 source,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                None,
             )
             .await
             .unwrap();
