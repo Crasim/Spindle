@@ -2,6 +2,8 @@
 
 On a hard question, two failures look identical to the user. The model might never produce a correct candidate, or it might produce one and lose it during selection or synthesis. Those failures call for different experiments. Spindle’s [workflow study](quality-workflows.md) and [difficulty study](quality-frontier.md) measure what the user ultimately receives.
 
+For tool failures, the next proposed experiment gives the original model diagnostic feedback and measures whether it can recover independently. [Feedback-only trials and routing implementation plan](feedback-routing.md)
+
 ## What the evidence suggests
 
 | Signal | First comparison to try | What would support the more expensive choice? |
