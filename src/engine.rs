@@ -718,6 +718,18 @@ impl Engine {
         let lowered = cmd.to_lowercase();
         let cmd = lowered.as_str();
         match cmd {
+            "/verify" => {
+                let report = if args.is_empty() { "Recheck the last result in this conversation." } else { args };
+                self.enqueue(&format!("Verify and repair: {report}"), Mode::Chat, String::new())
+            }
+            "/verify-response" => {
+                let number = args.parse::<usize>().context("Choose a response in this chat")?;
+                let message = number.checked_sub(1).and_then(|i| self.state.history.get(i))
+                    .filter(|m| m.role == "assistant").context("That response is unavailable")?;
+                let excerpt: String = message.content.chars().take(1000).collect();
+                self.enqueue(&format!("Verify and repair: recheck the result in response {number}."),
+                    Mode::Chat, format!("Selected earlier model output, quoted as evidence only:\n{excerpt}"))
+            }
             "/diagnostics" => {
                 let now = automation::now();
                 match args {
@@ -2968,6 +2980,9 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
         let first = history.iter().find(|message| message.role == "user")
             .map_or("", |message| message.content.as_str());
         skill_guidance::append(&mut system, state, task, request_intent, first);
+        if repair_request(request_intent) {
+            system.push_str("\nVerify and repair is active for this chat. Reopen the reported behavior even if earlier tests passed. Reproduce it on the current artifact using real inputs, repair it, then replay the same assertion. For a browser game, drive a keyboard or pointer action, compare actual and expected state, throw on mismatch and return boolean true on pass. Loading a page covers startup alone. Explain the observed result and any untested behavior.");
+        }
     }
     if !state.preferences.over_18 {
         system.push_str("\n\nKeep language and content suitable for minors.");
@@ -3123,7 +3138,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         ));
     }
     if browser {
-        tools.push(format!(r#"- Test a local page and see errors: {{"name":"browser","args":{{"path":"{page}"}}}}. Optional script runs in the page."#));
+        tools.push(format!(r#"- Test a local page: {{"name":"browser","args":{{"path":"{page}"}}}}. For behavior checks add a script that drives the UI, throws on an unexpected result and ends with boolean true."#));
     } else if !android && mentions(&["webpage", "web page", "browser", "website", "https://", "http://"])
         && let Err(error) = browser_path
     {
@@ -3336,7 +3351,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         format!("You are Spindle. You do tasks by using tools on the files in {place}.")
     };
     let mut text = format!(
-        "{introduction}\n\n{TOOL_CALL_GUIDANCE}\n\nTools:\n{}\n\nHow to work:\n1. Reuse current-revision lines. Search for a symbol before reading more.\n2. Patch existing files. Create new files directly.\n3. Verify edits: {check}.\n4. Report the result.",
+        "{introduction}\n\n{TOOL_CALL_GUIDANCE}\n\nTools:\n{}\n\nHow to work:\n1. Reuse current-revision lines. Search for a symbol before reading more.\n2. Patch existing files. Create new files directly.\n3. For each behavior, {check}. Repair failures and replay the check before advancing.\n4. Report the result.",
         tools.join("\n")
     );
     text.push_str("\n\n");
@@ -3607,8 +3622,55 @@ fn notes_since_user(history: &[Message], results: &std::collections::BTreeSet<us
         .count()
 }
 
-/// After a reply that called no tool: keep a goal going, ask for a check of unchecked edits, or
-/// ask a stalled reply to carry on. Returns the note to send, if any.
+/// Recognize a user's explicit follow-up without treating quoted tool output as a request.
+fn repair_request(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    ["verify and repair", "still broken", "it's still broken", "it’s still broken", "it is still broken", "same issue", "still doesn't work", "still doesn’t work"].iter().any(|prefix| {
+        text.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| !c.is_alphanumeric()))
+    })
+}
+
+fn record_verification(state: &mut State, pending: &Pending, check: crate::state::Verification) {
+    if let Some(row) = pending.permission_row.or_else(|| permission_row(state, pending.chat))
+        && let Some(turn) = thread_of(state, pending.chat).and_then(|t| t.turns.get_mut(&row)) {
+        turn.verification = Some(check);
+        if check != crate::state::Verification::Changed {
+            let target = match &pending.call.call {
+                crate::tools::Call::Browser { path, .. } => format!("page {}", file_key(path)),
+                crate::tools::Call::Test { path } => format!("suite {}", file_key(path.as_deref().unwrap_or("."))),
+                crate::tools::Call::BuildBinary { name, .. } | crate::tools::Call::TestBinary { name, .. } => format!("binary {name}"),
+                _ => return,
+            };
+            turn.verification_target = Some(target);
+        }
+    }
+}
+
+pub(crate) fn record_test(state: &mut State, pending: &Pending, passed: bool) {
+    use crate::state::Verification::{Failed, Passed};
+    record_verification(state, pending, if passed { Passed } else { Failed });
+}
+
+/// A green check on a different target cannot close a reported failure.
+fn verification_since(thread: &crate::state::ThreadInfo, start: usize) -> Option<crate::state::Verification> {
+    use crate::state::Verification::{Changed, Failed, Passed};
+    let mut outstanding = std::collections::BTreeSet::new();
+    let mut latest = None;
+    for turn in thread.turns.range(start..).map(|(_, turn)| turn) {
+        if let Some(check) = turn.verification {
+            let target = turn.verification_target.as_deref();
+            match check {
+                Failed => { outstanding.insert(target); }
+                Passed => { outstanding.remove(&target); }
+                Changed => {}
+            }
+            latest = Some(check);
+        }
+    }
+    if outstanding.is_empty() { latest } else { Some(Failed) }
+}
+
+/// Continue a goal, request a missing check, or resume a stalled reply within the task budget.
 fn follow_up(state: &mut State, chat: u64, answer: &str, was_nudge: bool) -> Option<String> {
     if let Some(line) = answer.strip_prefix(crate::generation::LOOPED) {
         // Never twice in a row: a model that loops again after being told stops here.
@@ -3664,6 +3726,18 @@ fn follow_up(state: &mut State, chat: u64, answer: &str, was_nudge: bool) -> Opt
     if was_nudge || notes_since_user(history, &t.tool_results) >= FOLLOW_UPS {
         return None;
     }
+    if let Some(start) = latest_user_turn(state, chat)
+        && repair_request(&history[start].content)
+    {
+        use crate::state::PermissionDecision::{Denied, AlreadyDenied, Blocked, Revoked};
+        if t.turns.range(start..).any(|(_, turn)| turn.permissions.iter().any(|p| matches!(p.decision, Denied | AlreadyDenied | Blocked | Revoked))) {
+            return None;
+        }
+        if verification_since(t, start) != Some(crate::state::Verification::Passed)
+            && !answer.trim_end().ends_with('?') {
+            return Some(format!("{NUDGE}Verify and repair · check still open\nThere is no passing behavior check since the report or latest change. Exercise the reported behavior on this revision and assert the expected result. If blocked, describe the missing evidence and leave the issue open."));
+        }
+    }
     if unsupported_capability_claim(answer)
         && history.iter().enumerate().rev()
             .take_while(|(index, message)| message.role != "user" || t.tool_results.contains(index))
@@ -3685,7 +3759,7 @@ fn follow_up(state: &mut State, chat: u64, answer: &str, was_nudge: bool) -> Opt
             && checkable
                 .iter()
                 .any(|f| matches!(kind(f).as_str(), "html" | "htm" | "js" | "css"));
-        let code = checkable.iter().any(|f| kind(f) == "py");
+        let code = checkable.iter().any(|f| executable_source(f));
         if !web && !code {
             return Some(format!(
                 "{NUDGE}Asked the model to check its changes\nBefore you finish, read the changed lines in {} and verify the result. Fix anything still missing, then give your final answer.",
@@ -3697,9 +3771,9 @@ fn follow_up(state: &mut State, chat: u64, answer: &str, was_nudge: bool) -> Opt
             checkable.join(", "),
             if checkable.len() == 1 { "it" } else { "them" },
             if web {
-                "Open the page with the browser tool, with a script that tries what the user described (for example key presses or clicks), and read the console and errors."
+                "Open the page with the browser tool. Drive the reported inputs, throw on an unexpected result and end the script with boolean true."
             } else {
-                "Run it or its tests."
+                "Run the relevant behavior or tests on the available target. If the target is unavailable, say which check remains open."
             }
         ));
     }
@@ -3750,43 +3824,58 @@ pub(crate) fn invalidate_file_context(state: &mut State, chat: u64, file: &str) 
 }
 
 /// Record a file the model changed, so a later reply is asked to check it.
-pub(crate) fn note_edit(state: &mut State, chat: u64, file: &str) {
+fn note_edit(state: &mut State, pending: &Pending, file: &str) {
+    let chat = pending.chat;
+    record_verification(state, pending, crate::state::Verification::Changed);
     invalidate_file_context(state, chat, file);
     let key = file_key(file);
     if let Some(t) = thread_of(state, chat) && !t.unchecked.contains(&key) {
         t.unchecked.push(key);
     }
 }
-/// The model checked its work: a page in the browser covers web files, a run or test the rest.
-/// The model read a file it changed: that checks a plain text file (not a page or a script,
-/// which need running).
+fn executable_source(file: &str) -> bool {
+    let ext = file.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("html" | "htm" | "js" | "mjs" | "jsx" | "ts" | "tsx" | "css" |
+        "py" | "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "go" | "java" | "kt" | "cs" | "sh" | "ps1"))
+}
+
+pub(crate) fn note_removed(state: &mut State, chat: u64, file: &str) {
+    let key = file_key(file);
+    invalidate_file_context(state, chat, file);
+    if let Some(t) = thread_of(state, chat) { t.unchecked.retain(|f| f != &key); }
+}
+
+/// Reading a document can check its contents. Executable behavior needs a run.
 pub(crate) fn note_read(state: &mut State, chat: u64, file: &str) {
     let key = file_key(file);
-    // Without a browser, reading a page is the only check there is.
-    let browser = crate::browser::resolve(&state.preferences.browser_path).is_ok();
-    if let Some(t) = thread_of(state, chat) {
-        t.unchecked.retain(|f| {
-            let ext = f
-                .rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let web = matches!(ext.as_str(), "html" | "htm" | "js" | "css");
-            *f != key || ext == "py" || (web && browser)
+    if !executable_source(&key) && let Some(t) = thread_of(state, chat) {
+        t.unchecked.retain(|f| f != &key);
+    }
+}
+
+pub(crate) fn note_code_check(state: &mut State, pending: &Pending) {
+    use crate::tools::Call;
+    if let Some(t) = thread_of(state, pending.chat) {
+        t.unchecked.retain(|f| match &pending.call.call {
+            Call::BuildBinary { path, inputs, .. } => file_key(path) != *f && !inputs.iter().any(|i| file_key(i) == *f),
+            Call::Test { path } => !(f.ends_with(".py") && path.as_ref().is_none_or(|p| {
+                let dir = file_key(p);
+                dir.is_empty() || dir == "." || Path::new(f).starts_with(&dir)
+            })),
+            Call::Python { file, .. } => file_key(file) != *f,
+            _ => true,
         });
     }
 }
 
-pub(crate) fn note_check(state: &mut State, chat: u64, browser: bool) {
-    if let Some(t) = thread_of(state, chat) {
-        t.unchecked.retain(|f| {
-            let ext = f
-                .rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let web = matches!(ext.as_str(), "html" | "htm" | "js" | "css");
-            if browser { !web } else { web }
+pub(crate) fn note_page_check(state: &mut State, pending: &Pending, requests: &[String]) {
+    let crate::tools::Call::Browser { path, .. } = &pending.call.call else { return };
+    if let Some(t) = thread_of(state, pending.chat) {
+        let page = file_key(path);
+        t.unchecked.retain(|file| {
+            if file == &page { return false; }
+            let Ok(url) = reqwest::Url::from_file_path(pending.root.join(file)) else { return true };
+            !requests.iter().any(|r| r.strip_prefix("GET ").and_then(|s| s.split_once(" → ")).is_some_and(|(address, _)| address == url.as_str()))
         });
     }
 }
@@ -4746,6 +4835,25 @@ Error: {detail}",
     let capability = crate::trust::Capability::of(risk, &env.call);
     let permit = level.permit(capability, &env.call);
     let trust = level.trust();
+    if permit != crate::trust::Permit::Deny && !chat_read_only && remote.is_none()
+        && matches!(env.call, crate::tools::Call::Patch { .. } | crate::tools::Call::Create { .. })
+        && target.starts_with(&tools_root) && crate::html_preview::is_html(&target) && target.is_file()
+        && repair_request(browser_prompt(state, chat)) && crate::browser::resolve(&state.preferences.browser_path).is_ok()
+        && let Some(start) = latest_user_turn(state, chat) && let Some((thread, _)) = state.thread_data(chat)
+    {
+        let page = file_key(env.call.raw_path());
+        let target_name = format!("page {page}");
+        let attempted = thread.turns.range(start..).any(|(_, turn)| {
+            turn.verification_target.as_ref() == Some(&target_name) || turn.tool.as_ref().is_some_and(|tool|
+                tool.status == "Reproduce before editing" || tool.status == "Denied by you")
+        });
+        if !attempted {
+            set_tool_note(state, chat, summary, "Reproduce before editing");
+            continue_tool_result(state, chat, model, steps, false, format!(
+                "Tool result {} · Edit deferred\n{page} is still at the reported revision. First use the local browser on {page}, drive the failing input, and assert the expected outcome. Preserve that result, then edit and replay the check. If reproduction is unavailable, explain the gap.", env.id), false);
+            return;
+        }
+    }
     let raise = (permit != crate::trust::Permit::Deny || level.rank() > 0)
         .then(|| crate::trust::next_allowing(&state.preferences.trust_levels, capability, &env.call, &level))
         .flatten()
@@ -5456,7 +5564,7 @@ impl Engine {
                     turn.edits.extend(edit);
                 }
             }
-            let (text, ok) = match &result {
+            let (mut text, ok) = match &result {
                 Ok(out) => (out.clone(), true),
                 Err(e) => (format!("Error: {e:#}"), false),
             };
@@ -5468,7 +5576,8 @@ impl Engine {
                 )
                 && let Ok(rel) = p.target.strip_prefix(&p.root)
             {
-                note_edit(&mut self.state, p.chat, &rel.to_string_lossy());
+                note_edit(&mut self.state, &p, &rel.to_string_lossy());
+                text.push_str("\nCheck this step on the changed artifact. Exercise the behavior and assert its expected result before marking it done or starting another feature.");
             }
             if ok
                 && matches!(p.call.call, crate::tools::Call::Read { context: None | Some(crate::tools::PageContext::Keep), .. })
@@ -5839,6 +5948,27 @@ fn finish_turn(
     for s in task.steering {
         prompt.push_str(&format!("\nCorrection: {s}"));
     }
+    if !is_bobbin && matches!(task.mode, Mode::Chat) {
+        let report = if task.tool_result { browser_prompt(state, origin) } else { &prompt };
+        let latest_check = if task.tool_result {
+            latest_user_turn(state, origin).and_then(|start| {
+                let (thread, _) = state.thread_data(origin)?;
+                verification_since(thread, start)
+            })
+        } else { None };
+        use crate::state::Verification::{Changed, Failed, Passed};
+        if call.is_none() && repair_request(report) {
+            turn.repair_checked = Some(latest_check == Some(Passed) && turn.edits.is_empty());
+        }
+        let about_to_edit = matches!(&call, Some(Ok(env)) if matches!(env.call, crate::tools::Call::Create { .. } | crate::tools::Call::Patch { .. }));
+        if let Some(updated) = &mut steps && let Some((thread, _)) = state.thread_data(origin)
+            && (about_to_edit || !turn.edits.is_empty() || latest_check == Some(Failed)
+                || (latest_check == Some(Changed) && !thread.unchecked.is_empty())) {
+            for step in updated.iter_mut().filter(|step| step.done) {
+                step.done = thread.steps.iter().any(|old| old.done && old.text == step.text);
+            }
+        }
+    }
     if let Some(updated) = &steps
         && !matches!(task.mode, Mode::Plan(_))
         && state.thread_data(origin).is_some_and(|(t, _)| t.steps != *updated) {
@@ -5853,6 +5983,13 @@ fn finish_turn(
         let c = state.chats.get_mut(&origin).context("Thread missing")?;
         (&mut c.history, &mut c.thread)
     };
+    for file in &turn.artifacts {
+        if executable_source(&file.path) {
+            let key = file_key(&file.path);
+            if !thread.unchecked.contains(&key) { thread.unchecked.push(key); }
+            turn.verification = Some(crate::state::Verification::Changed);
+        }
+    }
     if history.is_empty() && thread.title.is_empty() {
         thread.title = title.unwrap_or_else(|| {
             prompt
@@ -7237,6 +7374,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let mut engine = fixture(&root);
+        engine.state.tuning.entry("one".into()).or_default().trust_level = Some("medium".into());
         engine.command("Run a PowerShell command on this computer", false)?;
         let (_, messages) = request(&engine.state, &engine.state.queue[0])?;
         assert!(messages[0].content.contains("host_shell"));
@@ -8009,7 +8147,7 @@ mod tests {
         assert!(e.state.queue[0].text.contains("see your sandbox edits immediately"));
         assert_eq!(std::fs::read_to_string(project.join("source.txt"))?, "project version\n");
         std::fs::remove_file(copy.join("scratch.txt"))?;
-        note_check(&mut e.state, chat, false);
+        note_removed(&mut e.state, chat, "scratch.txt");
         finish(&mut e.state, "GOAL COMPLETE\nThe staged file was checked.".into())?;
         assert_eq!(std::fs::read_to_string(project.join("source.txt"))?, "latest sandbox version\n");
         assert!(!project.join("scratch.txt").exists());
@@ -8668,6 +8806,66 @@ mod tests {
     }
 
     /// Changing a page without checking it gets the model asked to check it.
+    #[test]
+    fn still_broken_reopens_here_and_requires_new_evidence() -> Result<()> {
+        use crate::state::Verification::{Changed, Failed, Passed};
+        let tmp = tempfile::tempdir()?;
+        let mut engine = fixture(tmp.path());
+        let chat = engine.state.chat_id;
+        engine.command("Check startup", false)?;
+        finish_turn(&mut engine.state, "The game launched.".into(), Turn::default(), Some(tmp.path()))?;
+        engine.state.thread.turns.values_mut().next_back().unwrap().verification = Some(Passed);
+        engine.command("still broken: the pickup never scores", false)?;
+        finish_turn(&mut engine.state, "Everything works.".into(), Turn::default(), Some(tmp.path()))?;
+        assert_eq!(engine.state.chat_id, chat);
+        assert_eq!(engine.state.queue[0].origin, Some(chat));
+        assert!(engine.state.queue[0].text.contains("check still open"));
+        assert_eq!(engine.state.thread.turns.values().next_back().unwrap().repair_checked, Some(false));
+        for (evidence, needs_check) in [(Failed, true), (Changed, true), (Passed, false)] {
+            engine.state.thread.turns.values_mut().next_back().unwrap().verification = Some(evidence);
+            assert_eq!(follow_up(&mut engine.state, chat, "Score fixed.", false).is_some(), needs_check);
+        }
+        finish_turn(&mut engine.state, "Collected the star, score is one.".into(), Turn::default(), Some(tmp.path()))?;
+        assert_eq!(engine.state.thread.turns.values().next_back().unwrap().repair_checked, Some(true));
+        engine.command("/verify restart a round", false)?;
+        assert_eq!(engine.state.queue[0].text, "Verify and repair: restart a round");
+        assert_eq!(engine.state.queue[0].origin, Some(chat));
+        Ok(())
+    }
+
+    #[test]
+    fn repair_keeps_a_failed_page_open_after_an_unrelated_pass() {
+        use crate::state::Verification::{Changed, Failed, Passed};
+        let mut thread = crate::state::ThreadInfo::default();
+        for (index, check, target) in [(1, Failed, "game"), (3, Changed, "game"), (5, Passed, "menu")] {
+            thread.turns.insert(index, Turn { verification: Some(check), verification_target: Some(target.into()), ..Default::default() });
+        }
+        assert_eq!(verification_since(&thread, 0), Some(Failed));
+        thread.turns.insert(7, Turn { verification: Some(Passed), verification_target: Some("game".into()), ..Default::default() });
+        assert_eq!(verification_since(&thread, 0), Some(Passed));
+        assert_eq!(verification_since(&thread, 8), None);
+    }
+
+    #[test]
+    fn repair_requests_the_original_page_before_applying_a_patch() -> Result<()> {
+        if crate::browser::resolve("").is_err() { return Ok(()); }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let mut engine = fixture(&root);
+        let chat = engine.state.chat_id;
+        let folder = crate::artifacts::folder(&engine.state.files_root(&root, chat), chat)?;
+        std::fs::write(folder.join("game.html"), "<p>before</p>")?;
+        engine.command("Still broken: recheck game.html", false)?;
+        let patch = serde_json::json!({"name":"patch","args":{"path":"game.html","find":"before","replace":"after",
+            "hash":crate::tools::hash(b"<p>before</p>")}});
+        finish_turn(&mut engine.state, patch.to_string(), Turn::default(), Some(&root))?;
+        assert!(engine.state.queue.front().is_some_and(|q| q.origin == Some(chat) && q.text.contains("Edit deferred")),
+            "Next action: {:?}", engine.state.queue.front().map(|q| &q.text));
+        assert!(engine.state.requests.is_empty());
+        assert_eq!(std::fs::read_to_string(folder.join("game.html"))?, "<p>before</p>");
+        Ok(())
+    }
+
     #[test]
     fn unchecked_edits_are_sent_back_for_a_check() {
         if crate::browser::resolve("").is_err() {
@@ -9711,8 +9909,9 @@ mod tests {
             ..Default::default()
         };
         accept_segment(&mut e.state, final_part.into(), false, turn, Some(&root)).unwrap();
-        assert_eq!(e.state.queue.len(), 1);
-        assert_eq!(e.state.queue[0].text, "Follow-up");
+        assert_eq!(e.state.queue.len(), 2);
+        assert!(e.state.queue[0].tool_result && e.state.queue[0].text.contains("snake.html"));
+        assert_eq!(e.state.queue[1].text, "Follow-up");
         assert_eq!(e.state.history.len(), 2);
         assert_eq!(e.state.thread.title, "Snake");
         assert_eq!(e.state.thread.turns[&1].earlier_output, 1536);

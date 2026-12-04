@@ -3351,6 +3351,13 @@ impl Desktop {
                     self.view.state.preferences.enhancement_workflows = enhanced;
                     self.send(format!("/enhancement-workflows {enhanced}"));
                 }
+                if ui.button("Verify and repair").on_hover_text("Describe a failing behavior or send to recheck the last result").clicked() {
+                    if !self.draft.starts_with("/verify ") {
+                        self.draft = format!("/verify {}", self.draft);
+                    }
+                    self.focus = true;
+                    ComposerMenu::dismiss(ui.ctx());
+                }
             });
         });
     }

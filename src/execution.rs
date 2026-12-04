@@ -1142,7 +1142,13 @@ impl Engine {
                 };
                 crate::engine::record_outcome(&mut self.state, p.id, &text, ok);
                 crate::engine::set_tool_note(&mut self.state, p.chat, summary.clone(), if ok { "Passed" } else { "Failed" });
-                if ok { crate::engine::note_check(&mut self.state, p.chat, false); }
+                // A compile and launch alone only establish a startup baseline.
+                let exercised = match &p.call.call {
+                    crate::tools::Call::BuildBinary { args, .. } | crate::tools::Call::TestBinary { args, .. } => !args.is_empty(),
+                    _ => false,
+                };
+                if exercised || !ok { crate::engine::record_test(&mut self.state, &p, ok); }
+                if ok { crate::engine::note_code_check(&mut self.state, &p); }
                 crate::engine::continue_with(&mut self.state, p.chat, &p.model, p.steps + 1,
                     format!("Tool result {} · {summary}\n{text}", p.call.id), false);
                 format!("{summary}: {}", if ok { "passed" } else { "failed" })
@@ -1151,7 +1157,7 @@ impl Engine {
                 let p = *pending;
                 let summary = p.call.call.summary();
                 let mut images = vec![];
-                let (text, note, ok) = match result {
+                let (text, note, ok, asserted) = match result {
                     Ok(report) => {
                         let text = report.text(&p.root);
                         let note = if report.ok() {
@@ -1175,22 +1181,33 @@ impl Engine {
                                 images.push(base64::engine::general_purpose::STANDARD.encode(png));
                             }
                         }
-                        (text, note, true)
+                        let asserted = report.assertion_passed;
+                        if report.ok() && asserted {
+                            crate::engine::note_page_check(&mut self.state, &p, &report.requests);
+                        }
+                        (text, note, report.ok(), asserted)
                     }
-                    Err(e) => (format!("Error: {e:#}"), "Couldn't check".to_owned(), false),
+                    Err(e) => (format!("Error: {e:#}"), "Couldn't check".to_owned(), false, false),
                 };
                 crate::engine::record_outcome(&mut self.state, p.id, &text, ok);
-                if ok {
-                    crate::engine::note_check(&mut self.state, p.chat, true);
+                if !ok || asserted {
+                    crate::engine::record_test(&mut self.state, &p, ok);
                 }
                 crate::engine::set_tool_note(&mut self.state, p.chat, summary.clone(), &note);
+                let guidance = if !ok {
+                    "\nThis check failed. Use the observed failure to repair the current step within the user's scope, then replay it. If the request was only to diagnose, report the failure."
+                } else if asserted {
+                    "\nBehavior assertion passed on this revision."
+                } else {
+                    "\nThe page ran. For a behavior check, exercise the input and return boolean true only after checking the expected outcome."
+                };
                 crate::engine::continue_with(
                     &mut self.state,
                     p.chat,
                     &p.model,
                     p.steps + 1,
                     format!(
-                        "Tool result {} · {summary}\n{text}{}",
+                        "Tool result {} · {summary}\n{text}{guidance}{}",
                         p.call.id,
                         if images.is_empty() {
                             ""
@@ -1220,7 +1237,7 @@ impl Engine {
             } => {
                 let p = *pending;
                 let summary = p.call.call.summary();
-                let (mut text, ok) = match &outcome {
+                let (mut text, mut ok) = match &outcome {
                     Ok(out) => (out.report(&work, 6_000), out.ok()),
                     Err(e) => (format!("Error: {e:#}"), false),
                 };
@@ -1231,9 +1248,10 @@ impl Engine {
                     .collect();
                 let removed: Vec<&str> = before.keys().filter(|name| !after.contains_key(*name))
                     .map(String::as_str).collect();
-                for name in written.iter().map(String::as_str).chain(removed.iter().copied()) {
+                for name in &written {
                     crate::engine::invalidate_file_context(&mut self.state, p.chat, name);
                 }
+                for name in &removed { crate::engine::note_removed(&mut self.state, p.chat, name); }
                 if !removed.is_empty() {
                     text.push_str(&format!("\nFiles removed: {}", removed.join(", ")));
                 }
@@ -1243,7 +1261,14 @@ impl Engine {
                         crate::engine::produced(&mut self.state, p.chat, written);
                     }
                 }
-                crate::engine::note_check(&mut self.state, p.chat, false);
+                if matches!(p.call.call, crate::tools::Call::Test { .. }) {
+                    if ok && text.lines().any(|line| line.trim_start().starts_with("Ran 0 tests in ")) {
+                        ok = false;
+                        text.push_str("\nNo tests discovered. Check the test directory and naming pattern.");
+                    }
+                    crate::engine::record_test(&mut self.state, &p, ok);
+                }
+                if ok { crate::engine::note_code_check(&mut self.state, &p); }
                 // A script the model ran is how it made the files, not something to hand over.
                 if let crate::tools::Call::Python { file, .. } = &p.call.call {
                     crate::engine::ran_script(&mut self.state, p.chat, file);

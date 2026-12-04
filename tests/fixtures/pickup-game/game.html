@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Star Collector</title>
+<h1>Star Collector</h1>
+<p>Start a round and move right to collect the star. Each star scores one point.</p>
+<button id="start">Start round</button>
+<pre id="board" aria-label="Track"></pre>
+<p>Score: <output id="score">0</output></p>
+<script>
+const board = document.querySelector("#board");
+const score = document.querySelector("#score");
+let position = 0;
+let star = 1;
+let points = 0;
+let playing = false;
+function draw() {
+    board.textContent = Array.from({length: 5}, (_, i) =>
+        i === position ? "P" : i === star ? "*" : ".").join("");
+    score.textContent = points;
+}
+document.querySelector("#start").addEventListener("click", () => {
+    playing = true;
+    position = 0;
+    star = 1;
+    draw();
+});
+document.addEventListener("keydown", event => {
+    if (!playing || event.key !== "ArrowRight") return;
+    position = Math.min(position + 1, 4);
+    if (position === star) {
+        points += 0;
+        star = -1;
+    }
+    draw();
+});
+draw();
+</script>
+</html>

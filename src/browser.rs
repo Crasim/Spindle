@@ -340,6 +340,8 @@ fn discover() -> Option<PathBuf> {
 /// What the page did.
 #[derive(Debug, Default)]
 pub struct Report {
+    /// A behavior script explicitly returned the JavaScript boolean true.
+    pub assertion_passed: bool,
     pub title: String,
     pub console: Vec<String>,
     pub errors: Vec<String>,
@@ -879,9 +881,12 @@ pub fn check(
     };
     settle(&mut ws, &mut c, wait)?;
     if let Some(script) = script.filter(|s| !s.trim().is_empty()) {
+        // Keep the check's lexical variables separate from game globals. A block
+        // preserves the completion value of the last expression, including promises.
+        let expression = format!("{{\n{script}\n}}");
         let r = ws.call(
             "Runtime.evaluate",
-            json!({"expression": script, "awaitPromise": true, "returnByValue": true, "userGesture": true}),
+            json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true}),
             &mut |e| c.event(e),
         )?;
         c.report.result = Some(if let Some(d) = r.get("exceptionDetails") {
@@ -894,6 +899,10 @@ pub fn check(
             format!("threw: {error}")
         } else {
             let v = &r["result"]["value"];
+            c.report.assertion_passed = v.as_bool() == Some(true);
+            if v.as_bool() == Some(false) {
+                c.report.errors.push("Test script returned false".into());
+            }
             let s = match v {
                 Value::Null => r["result"]["description"]
                     .as_str()
@@ -1249,6 +1258,19 @@ mod tests {
         assert!(verification_page("Just a moment…", "Hold on"));
         assert!(verification_page("Search", "Unfortunately, bots use DuckDuckGo too."));
         assert!(!verification_page("Radeon RX 6800 XT search results", "Used graphics cards with shipping."));
+    }
+
+    #[test]
+    fn pickup_game_starts_but_fails_the_input_check() {
+        let Ok(exe) = resolve("") else { return };
+        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pickup-game/game.html");
+        let run = |script| check(&exe, &page, Some(script), Duration::from_millis(80), true).unwrap();
+        let launch = run("const board = document.querySelector('#board'); document.querySelector('#start').click(); board.textContent === 'P*...'");
+        assert!(launch.ok() && launch.assertion_passed);
+        let play = run(include_str!("../tests/pickup-rounds.js"));
+        assert!(!play.ok() && play.errors.iter().any(|error| error.contains("score after pickup")));
+        assert!(!run("false").ok());
+        assert!(!run("'true'").assertion_passed);
     }
 
     #[test]

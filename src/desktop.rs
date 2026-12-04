@@ -2655,6 +2655,13 @@ impl Desktop {
                             self.notice = "Message text copied".into();
                         }
                         if !user && !message.content.trim().is_empty() {
+                            if let Some(passed) = turn.and_then(|turn| turn.repair_checked) {
+                                ui.weak(if passed { "Repair check passed" } else { "Repair open · no passing check" });
+                            }
+                            if turn.is_some_and(|t| t.call.is_none()) && ui.small_button("Verify and repair")
+                                .on_hover_text("Reopen this response and test its behavior in this chat").clicked() {
+                                let _ = self.tx.send(format!("/verify-response {}", index + 1));
+                            }
                             let at=(state.chat_id,index);
                             if audio::listen_button(ui,self.voice.playing==Some(at),self.voice.busy_with(at)) {
                                 listen=Some((at,message.content.clone()));

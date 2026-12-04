@@ -1,5 +1,8 @@
 //! Headless test runs: `spindle --eval --model M [--ollama URL] [--dir DIR] [--minutes N]
-//! [--goal] [--enhance] [--allow-setup] [--seed DIR] PROMPT`. Setup and package installs
+//! [--goal] [--enhance] [--allow-setup] [--seed DIR] PROMPT`. Repeat --follow-up to send
+//! additional messages to the same chat. --escalate-to switches models for the final one.
+//! --workspace-only restricts approvals to fixture files and local browser checks.
+//! --assert-browser PAGE SCRIPT independently checks the final artifact. Setup and package installs
 //! are denied unless --allow-setup. Runs one chat end to end with no window, approving every request once
 //! (it's meant for a throwaway folder), then writes a report of every reply, tool call and
 //! result. Used to see how a model gets on with Spindle without anyone at the keyboard.
@@ -20,6 +23,10 @@ pub fn main(args: &[String]) -> Result<()> {
     let mut goal = false;
     let mut enhance = false;
     let mut allow_setup = false;
+    let mut workspace_only = false;
+    let mut followups = std::collections::VecDeque::new();
+    let mut escalate_to = None;
+    let mut browser_assertion = None;
     let mut seed: Option<PathBuf> = None;
     let mut prompt = vec![];
     let mut it = args.iter();
@@ -42,10 +49,19 @@ pub fn main(args: &[String]) -> Result<()> {
             "--enhance" => enhance = true,
             "--allow-setup" => allow_setup = true,
             "--seed" => seed = it.next().map(PathBuf::from),
+            "--workspace-only" => workspace_only = true,
+            "--follow-up" => followups.push_back(it.next().context("--follow-up needs a message")?.clone()),
+            "--escalate-to" => escalate_to = Some(it.next().context("--escalate-to needs the model for the final follow-up")?.clone()),
+            "--assert-browser" => {
+                let page = it.next().context("--assert-browser needs a workspace page and an assertion script")?.clone();
+                let script = std::fs::read_to_string(it.next().context("Missing assertion script path")?)?;
+                browser_assertion = Some((page, script));
+            }
             other => prompt.push(other.to_owned()),
         }
     }
     let model = model.context("Give --model, for example --model lfm3-omni:latest")?;
+    anyhow::ensure!(escalate_to.is_none() || !followups.is_empty(), "--escalate-to requires a final --follow-up");
     let prompt = prompt.join(" ");
     if prompt.trim().is_empty() {
         bail!("Give the prompt after the options");
@@ -77,6 +93,21 @@ pub fn main(args: &[String]) -> Result<()> {
         ..Default::default()
     };
     state.tuning.entry(model.clone()).or_default().thinking = thinking;
+    if workspace_only {
+        use crate::trust::{Capability, Permit};
+        let mut level = crate::trust::find(&[], "low");
+        level.id = "eval-workspace".into();
+        level.name = "Evaluation workspace".into();
+        level.permits.clear();
+        for capability in [Capability::ReadProject, Capability::Sandbox, Capability::ChangeProject, Capability::Browser] {
+            level.permits.insert(capability, Permit::Ask);
+        }
+        for name in std::iter::once(&model).chain(escalate_to.iter()) {
+            state.tuning.entry(name.clone()).or_default().trust_level = Some(level.id.clone());
+        }
+        state.preferences.trust_levels.push(level);
+        state.preferences.block_web = true;
+    }
     state.preferences.enhancement_workflows = enhance;
     // Running code works when Spindle's Python is here and the sandbox check passes.
     if let Some(rt) = crate::runtime::installed() {
@@ -109,6 +140,10 @@ pub fn main(args: &[String]) -> Result<()> {
             }
         }
     }
+    let chat_id = state.chat_id;
+    let expected_turns = followups.len() + 1;
+    let verify_chain = expected_turns > 1 || browser_assertion.is_some();
+    let final_model = escalate_to.clone().unwrap_or_else(|| model.clone());
     let engine = Engine {
         root: dir.clone(),
         state,
@@ -137,6 +172,7 @@ pub fn main(args: &[String]) -> Result<()> {
     let mut seen_work = false;
     let mut notes = 0usize;
     let mut timed_out = false;
+    let mut next_progress = Instant::now() + Duration::from_secs(60);
     loop {
         if Instant::now() > deadline {
             timed_out = true;
@@ -151,7 +187,10 @@ pub fn main(args: &[String]) -> Result<()> {
                             r.call.call,
                             crate::tools::Call::Setup {} | crate::tools::Call::Install { .. } | crate::tools::Call::LoadTool { .. }
                         );
-                        if setup && !allow_setup {
+                        use crate::tools::Call;
+                        let workspace_action = matches!(r.call.call, Call::List { .. } | Call::Read { .. } | Call::Search { .. }
+                            | Call::Patch { .. } | Call::Create { .. } | Call::Browser { .. });
+                        if (workspace_only && !workspace_action) || (setup && !allow_setup) {
                             println!("  deny · {}", r.call.call.summary());
                             send(format!("/deny {}", r.id));
                         } else {
@@ -184,7 +223,23 @@ pub fn main(args: &[String]) -> Result<()> {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
         }
+        if verify_chain && Instant::now() >= next_progress && let Some(v) = &last {
+            next_progress = Instant::now() + Duration::from_secs(60);
+            println!("Chat #{} · {} · generating={} · tool running={} · queued={} · waiting approvals={} · held={}",
+                v.state.chat_id, v.state.model, v.busy, v.job.is_some(), v.state.queue.len(),
+                v.state.requests.iter().filter(|r| !r.approved).count(), v.state.held);
+        }
         if seen_work && idle_since.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
+            if let Some(message) = followups.pop_front() {
+                if followups.is_empty() && let Some(model) = escalate_to.take() {
+                    send(format!("/model {model}"));
+                }
+                println!("Follow-up in chat #{}", last.as_ref().unwrap().state.chat_id);
+                send(message);
+                idle_since = None;
+                seen_work = false;
+                continue;
+            }
             break;
         }
     }
@@ -200,6 +255,21 @@ pub fn main(args: &[String]) -> Result<()> {
     println!("{report}");
     println!("Report: {}", file.display());
     drop(runner);
+    if !verify_chain { return Ok(()); }
+    anyhow::ensure!(!timed_out, "Evaluation exceeded its time limit");
+    let (thread, history) = view.state.thread_data(chat_id).context("Evaluation chat disappeared")?;
+    let user_turns = history.iter().enumerate().filter(|(i, m)| m.role == "user" && !thread.tool_results.contains(i)).count();
+    anyhow::ensure!(view.state.chat_id == chat_id && user_turns == expected_turns, "The evaluation did not complete all user requests in the original chat");
+    anyhow::ensure!(thread.turns.values().next_back().is_some_and(|t| t.model == final_model && !t.failed), "The requested final model did not complete its response");
+    if let Some((page, script)) = browser_assertion {
+        let folder = crate::artifacts::folder(&view.state.files_root(&dir, chat_id), chat_id)?;
+        let (path, inside) = crate::tools::resolve(&folder, &page)?;
+        anyhow::ensure!(inside, "The acceptance page must be in the evaluation workspace");
+        let browser = crate::browser::resolve(&view.state.preferences.browser_path)?;
+        let result = crate::browser::check(&browser, &path, Some(&script), Duration::from_millis(200), true)?;
+        anyhow::ensure!(result.ok() && result.assertion_passed, "Browser acceptance check failed: {}", result.text(&folder));
+        println!("Independent browser acceptance check passed in chat #{chat_id} after {user_turns} user requests.");
+    }
     Ok(())
 }
 

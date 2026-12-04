@@ -933,8 +933,23 @@ pub struct ModelChange {
     pub to: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verification {
+    Changed,
+    Failed,
+    Passed,
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    /// Verification evidence from the tool dispatched by this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_target: Option<String>,
+    /// End-of-response evidence for a user-requested repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_checked: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,6 +1,16 @@
 # User-triggered verification and repair
 
-**Proposed behavior.** A user report can reopen a completed step even when every tool exited successfully. “It still freezes after I restart” is evidence that the prior checks missed an outcome. Ordinary implementation tasks should already run a check at each meaningful step. A user can request more thorough verification at any point.
+## Using Verify and repair
+
+Choose **Verify and repair** beside an assistant response to recheck that result in the same chat. In **Response settings**, the same action prepares a request you can edit before sending. You can also type `/verify` followed by the failing behavior, or reply **“still broken”**. Describe the action you took and what you saw when you have those details.
+
+Spindle uses the chat’s selected model, workspace, tool approvals and step budget. To escalate, select another model in that chat and send the remaining failure. Ordinary implementation requests also ask the model to test each changed behavior. In a repair, expand the work steps to inspect the actual calls and results. **Repair open** means Spindle has no passing check for the current attempt. A browser check can cover clicking, typing or moving a game character. A clean page load covers startup.
+
+The [game acceptance test](../tests/verify-pickup.ps1) runs three messages in one chat with a synthetic game. It defaults to local Inkling 2 Mini and escalates the final message to Inkling 2 Small through Ollama Cloud. The independent assertion script stays outside the game's workspace.
+
+## Design and remaining coverage
+
+A user report can reopen a completed step even when every tool exited successfully. “It still freezes after I restart” is evidence that the prior checks missed an outcome. The following design includes platform adapters and recovery work beyond the initial implementation.
 
 ## How the user triggers it
 
