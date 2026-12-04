@@ -79,6 +79,8 @@ pub struct Meter {
 }
 #[derive(Default)]
 pub struct Observation {
+    /// Only the preparatory call requests a structured task brief on supporting providers.
+    pub preparing_brief: bool,
     pub output_budget: Option<u64>,
     pub output_limited: bool,
     pub rate: Option<f64>,

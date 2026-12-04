@@ -667,6 +667,12 @@ impl Ollama {
             "model": model, "messages": messages, "stream": true,
             "options": options
         });
+        if obs.preparing_brief && !remote {
+            body["format"] = json!({
+                "type": "object", "properties": {"brief": {"type": "string"}},
+                "required": ["brief"], "additionalProperties": false
+            });
+        }
         // Models with built-in tool calling get real tool definitions, so they call tools by
         // name instead of imitating the written format.
         let native_tools = self

@@ -10437,7 +10437,7 @@ impl Engine {
                                     api.1 = (!preparing).then_some(sender);
                                     let threshold = self.state.automation.reported_percent;
                                     let handle = inference.spawn(async move {
-                                        let mut obs = Observation { tuning, window: request_window, ..Default::default() };
+                                        let mut obs = Observation { tuning, window: request_window, preparing_brief: preparing, ..Default::default() };
                                         let started = std::time::Instant::now();
                                         let (id, tag) = route(&model);
                                         let result = if matches!(id, "ollama" | "ollama-cloud") {
