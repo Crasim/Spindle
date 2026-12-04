@@ -647,7 +647,7 @@ impl Ollama {
         let window = Self::planned_window(remote, limits.context, obs.tuning.context);
         let local_context = if remote { None } else { window };
         obs.window = crate::generation::effective_window(window, obs.window);
-        let allowance = limits.allowance(obs.window, messages);
+        let allowance = limits.allowance(obs.window, messages).min(obs.output_cap.unwrap_or(u64::MAX));
         obs.output_budget = Some(allowance);
         let mut options = json!({"num_predict": allowance});
         if let Some(n) = local_context {

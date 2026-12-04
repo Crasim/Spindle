@@ -639,7 +639,7 @@ impl Provider {
         };
         let available = crate::generation::effective_window(limits.context, obs.window);
         obs.window = crate::generation::effective_window(available, obs.tuning.context);
-        let allowance = limits.allowance(obs.window, messages);
+        let allowance = limits.allowance(obs.window, messages).min(obs.output_cap.unwrap_or(u64::MAX));
         let (path, mut body) = match self.protocol {
             Protocol::Responses | Protocol::ChatGpt => (
                 "responses",
@@ -658,11 +658,11 @@ impl Provider {
         if matches!(self.protocol, Protocol::Messages | Protocol::ClaudeConsole) {
             obs.output_budget = Some(allowance);
         }
-        if self.protocol == Protocol::Responses && limits.output.is_some() {
+        if self.protocol == Protocol::Responses && (limits.output.is_some() || obs.output_cap.is_some()) {
             obs.output_budget = Some(allowance);
             body["max_output_tokens"] = json!(allowance);
         }
-        if self.protocol == Protocol::ChatCompletions && (local || limits.output.is_some()) {
+        if self.protocol == Protocol::ChatCompletions && (local || limits.output.is_some() || obs.output_cap.is_some()) {
             obs.output_budget = Some(allowance);
             if local {
                 body["max_tokens"] = json!(allowance);

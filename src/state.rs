@@ -575,6 +575,9 @@ pub struct Preferences {
     pub enter_sends: bool,
     #[serde(default = "crate::memory::enabled")]
     pub enter_steers: bool,
+    /// Opt in to a separate prompt preparation request on this device.
+    #[serde(default)]
+    pub enhancement_workflows: bool,
     #[serde(default)]
     pub tool_steps: ToolStepLimits,
     /// Approval thresholds are local to this device and workspace.
@@ -743,6 +746,7 @@ impl Default for Preferences {
             sidebar_width: None,
             enter_sends: true,
             enter_steers: true,
+            enhancement_workflows: false,
             tool_steps: ToolStepLimits::default(),
             approvals: Default::default(),
             trust_levels: Vec::new(),
@@ -920,6 +924,9 @@ pub struct Turn {
     pub request_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_at: Option<i64>,
+    /// The optional task brief sent with the first request, retained for tool follow-ups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enhancement_brief: Option<String>,
     /// A status from Spindle after a run failed, rather than text from the model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,

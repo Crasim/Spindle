@@ -1118,6 +1118,9 @@ impl Desktop {
                     ui.label("While the current conversation is working");
                     changed |= ui.radio_value(&mut prefs.enter_steers, true, "Enter steers · Ctrl+Enter queues").changed();
                     changed |= ui.radio_value(&mut prefs.enter_steers, false, "Enter queues · Ctrl+Enter steers").changed();
+                    ui.add_space(8.);
+                    changed |= ui.checkbox(&mut prefs.enhancement_workflows, "Use Enhancement workflows").changed();
+                    ui.weak("Prepare a clearer task brief before replying. This uses more tokens and takes an extra model call.");
                 });
             ui.add_space(14.);
             ui.heading("Tool step limits");

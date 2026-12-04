@@ -11,6 +11,7 @@ use std::{
 };
 use tokio::{sync::mpsc as channel, task::JoinHandle};
 
+mod enhancement;
 mod skill_guidance;
 
 pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
@@ -116,6 +117,8 @@ pub struct Engine {
 
 struct RunningReply {
     task: u64,
+    preparing: bool,
+    enhancement_brief: Option<String>,
     handle: tokio::task::AbortHandle,
     preview: tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>,
 }
@@ -6549,6 +6552,119 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn enhancement_prepares_new_requests_once_and_preserves_the_original() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use serde_json::{Value, json};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let mut engine = fixture(dir.path());
+        let (requests, mut received) = channel::unbounded_channel();
+        let router = Router::new()
+            .route("/models", get(|| async { Json(json!({"data":[{"id":"fixture"}]})) }))
+            .route("/chat/completions", post(move |Json(body): Json<Value>| {
+                let requests = requests.clone();
+                async move {
+                    let (respond, wait) = tokio::sync::oneshot::channel::<String>();
+                    requests.send((body, respond)).unwrap();
+                    let answer = wait.await.unwrap_or_default();
+                    let chunk = json!({
+                        "choices":[{"delta":{"content":answer},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":120,"completion_tokens":30}
+                    });
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let model = "@mock/fixture";
+        engine.state.preferences.ollama_on = false;
+        engine.state.preferences.enhancement_workflows = true;
+        engine.state.providers.push(serde_json::from_value(json!({
+            "id":"mock","name":"Fixture","base":base,"protocol":"ChatCompletions","models":["fixture"]
+        }))?);
+        engine.models = vec![model.into()];
+        engine.state.model = model.into();
+        engine.state.tuning.entry(model.into()).or_default().context = Some(8192);
+        engine.state.automation.rules.push(automation::Rule {
+            scope: model.into(), period: 3600, cap: 6, percent: 100, used: 0,
+            reset: automation::now() + 3600, pause: true,
+        });
+        engine.state.thread.steps.push(crate::plan::Step {
+            text: "Keep the controls keyboard-friendly".into(), done: false,
+        });
+        engine.state.history = vec![
+            Message::new("user", "Use large high-contrast controls"),
+            Message::new("assistant", "We can make the controls easy to see."),
+        ].into();
+        let original = "Make a Snake-style game for my browser";
+        let second = "Write a short release note";
+        let third = "Explain the score counter";
+        engine.command(original, false)?;
+        engine.command(second, false)?;
+        engine.command(third, false)?;
+
+        let (input, commands) = channel::unbounded_channel();
+        let (output, views) = mpsc::channel();
+        let scenario = async {
+            let (prep, respond) = received.recv().await.unwrap();
+            let system = prep["messages"][0]["content"].as_str().unwrap();
+            let user = prep["messages"][1]["content"].as_str().unwrap();
+            assert!(system.contains("core rules, controls, scoring"));
+            assert!(prep.get("tools").is_none());
+            assert_eq!(prep["max_tokens"], enhancement::OUTPUT_CAP);
+            assert!(user.contains(original) && user.contains("Keep the controls keyboard-friendly")
+                && user.contains("Use large high-contrast controls"));
+            respond.send(r#"{"brief":"Use arrow keys to steer, grow on food, and check collisions."}"#.into()).unwrap();
+
+            let (main, respond) = received.recv().await.unwrap();
+            let main = main["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(main.contains(original) && main.contains("Optional task brief")
+                && main.contains("check collisions"));
+            respond.send(r#"{"name":"list","args":{"path":"."}}"#.into()).unwrap();
+
+            let (continuation, respond) = received.recv().await.unwrap();
+            assert!(!continuation["messages"][0]["content"].as_str().unwrap().contains("You prepare a short task brief"));
+            let continuation = continuation["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(continuation.contains("Tool result") && continuation.contains("check collisions"));
+            respond.send("The game request is complete.".into()).unwrap();
+
+            let (prep, respond) = received.recv().await.unwrap();
+            assert_eq!(prep["max_tokens"], enhancement::OUTPUT_CAP);
+            respond.send(r#"{"name":"create","args":{"path":"unapproved.txt","content":"Discard this"}}"#.into()).unwrap();
+            let (main, respond) = received.recv().await.unwrap();
+            let main = main["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(main.contains(second) && !main.contains("Optional task brief")
+                && !main.contains("unapproved.txt"));
+            respond.send("The release note is ready.".into()).unwrap();
+
+            let (main, respond) = received.recv().await.unwrap();
+            assert_ne!(main["max_tokens"], enhancement::OUTPUT_CAP, "Save the last request for the answer");
+            assert!(main["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains(third));
+            respond.send("The counter gives one point per pickup.".into()).unwrap();
+
+            loop {
+                if let Some(view) = views.try_iter().find(|v: &View| v.state.queue.is_empty()) {
+                    let usage = &view.state.automation.meters[model];
+                    assert_eq!((usage.attempts, usage.input, usage.output), (6, 720, 180));
+                    assert!(view.state.history.iter().any(|m| m.role == "user" && m.content == original));
+                    assert!(view.state.history.iter().all(|m| !m.content.contains("Optional task brief")
+                        && !m.content.contains("unapproved.txt")));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            input.send("/exit".into()).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(engine.run(commands, output, false), scenario)
+        }).await?;
+        server.abort();
+        result
+    }
+
     #[test]
     fn configured_tool_limits_stop_conversations_and_bobbins_independently() -> Result<()> {
         let mut serialized = serde_json::to_value(crate::state::Preferences::default())?;
@@ -9841,6 +9957,7 @@ impl Engine {
         crate::bobbins::recover(&mut self.state);
         let mut inference = tokio::task::JoinSet::new();
         let mut active = std::collections::BTreeMap::<u64, RunningReply>::new();
+        let mut prepared = std::collections::BTreeMap::<u64, Option<String>>::new();
         let mut prompts = std::collections::BTreeMap::<u64, std::sync::Arc<crate::compaction::PromptSnapshot>>::new();
         // Resolve legacy unbound tasks once, before the user navigates elsewhere.
         for task in &mut self.state.queue { task.origin.get_or_insert(self.state.chat_id); }
@@ -10053,6 +10170,7 @@ impl Engine {
                 if !queued { reply.handle.abort(); }
                 queued
             });
+            prepared.retain(|id, _| self.state.queue.iter().any(|task| task.id == *id));
             if let Some(link) = &self.jobs.browser_link {
                 while let Some(edit) = link.take_edit() {
                     match edit {
@@ -10209,7 +10327,28 @@ impl Engine {
                                                     .find_map(|t| t.window)
                                             });
                                         request_window = known_window.or(previous);
-                                        let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
+                                    }
+                                    let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
+                                    let preparation = (!prepared.contains_key(&id) && model == primary
+                                        && self.state.automation.can_prepare_prompt(&model))
+                                        .then(|| enhancement::request(&self.state, task, window)).flatten();
+                                    let preparing = preparation.is_some();
+                                    let mut enhancement_brief = None;
+                                    if let Some(preparation) = preparation {
+                                        msgs = preparation;
+                                        prepared.insert(id, None);
+                                        notice_chat = Some(origin);
+                                        notice = "Enhancing the request…".into();
+                                    } else if model == primary
+                                        && self.state.preferences.enhancement_workflows
+                                        && let Some(brief) = prepared.get(&id).and_then(|brief| brief.as_deref())
+                                            .or_else(|| enhancement::retained(&self.state, task, &model))
+                                    {
+                                        if enhancement::apply(brief, &mut msgs, window) && !task.tool_result {
+                                            enhancement_brief = Some(brief.to_owned());
+                                        }
+                                    }
+                                    if use_history && !preparing {
                                         let task = self.state.queue.front().unwrap();
                                         let tool_chain = task.tool_result;
                                         if matches!(task.mode, Mode::Chat) {
@@ -10238,7 +10377,7 @@ impl Engine {
                                         s.save(&self.state)?;
                                     }
                                     let task = self.state.queue.front().unwrap();
-                                    if !background {
+                                    if !background && !preparing {
                                         if prompts.len() >= 4 && !prompts.contains_key(&origin)
                                             && let Some(chat) = prompts.iter().filter(|(c, _)| !active.contains_key(c))
                                                 .min_by_key(|(_, s)| s.task).map(|(c, _)| *c) {
@@ -10255,30 +10394,37 @@ impl Engine {
                                         owner: Some((origin, id)), text: task.continuation.text.clone(),
                                     });
                                     let mut api = self.api.clone();
-                                    api.1 = Some(sender);
+                                    api.1 = (!preparing).then_some(sender);
                                     let threshold = self.state.automation.reported_percent;
                                     let handle = inference.spawn(async move {
                                         let mut obs = Observation {
                                             tuning,
+                                            output_cap: preparing.then_some(enhancement::OUTPUT_CAP),
                                             ..Default::default()
                                         };
+                                        if preparing {
+                                            obs.tuning.thinking = Thinking::Default;
+                                            obs.tuning.think_value = None;
+                                        }
                                         obs.window = request_window;
                                         let started = std::time::Instant::now();
                                         let (id, tag) = route(&model);
-                                        let result = if matches!(id, "ollama" | "ollama-cloud") {
-                                            api.chat_metered(&model, &msgs, threshold, &mut obs)
+                                        let call = async {
+                                            if matches!(id, "ollama" | "ollama-cloud") {
+                                                api.chat_metered(&model, &msgs, threshold, &mut obs).await
+                                            } else if let Some(p) = provider {
+                                                p.chat(&api, tag, &msgs, threshold, &mut obs).await
+                                            } else {
+                                                Err(anyhow::anyhow!("Provider disconnected"))
+                                            }
+                                        };
+                                        let result = if preparing {
+                                            tokio::time::timeout(enhancement::TIMEOUT, call)
                                                 .await
-                                        } else if let Some(p) = provider {
-                                            p.chat(
-                                                &api,
-                                                tag,
-                                                &msgs,
-                                                threshold,
-                                                &mut obs,
-                                            )
-                                            .await
+                                                .context("Prompt preparation timed out")
+                                                .and_then(|answer| answer)
                                         } else {
-                                            Err(anyhow::anyhow!("Provider disconnected"))
+                                            call.await
                                         };
                                         if obs.rate.is_none() && obs.output > 0 {
                                             obs.rate = Some(
@@ -10288,7 +10434,7 @@ impl Engine {
                                         }
                                         (model, obs, result)
                                     });
-                                    active.insert(origin, RunningReply { task: id, preview, handle });
+                                    active.insert(origin, RunningReply { task: id, preparing, enhancement_brief, preview, handle });
                                 }
                             }
                         }
@@ -10571,6 +10717,8 @@ impl Engine {
                     let worker = match &done { Ok((id, _)) => *id, Err(error) => error.id() };
                     let Some((&chat, reply)) = active.iter().find(|(_, r)| r.handle.id() == worker) else { continue };
                     let task = reply.task;
+                    let preparing = reply.preparing;
+                    let enhancement_brief = reply.enhancement_brief.clone();
                     active.remove(&chat);
                     if !keep_active_first(&mut self.state, Some(task)) { continue; }
                     let result = done.map(|(_, reply)| reply);
@@ -10605,6 +10753,17 @@ impl Engine {
                             self.state.automation.record(format!("{} · {}",route(&model).0,limit.reason));
                             self.state.automation.limits.insert(route(&model).0.into(),limit);
                         }
+                        if preparing {
+                            let brief = if !obs.rejected && !obs.output_limited {
+                                answer.ok().and_then(|text| enhancement::Brief::parse(&text))
+                            } else {
+                                None
+                            };
+                            let ready = brief.is_some();
+                            prepared.insert(task, brief);
+                            return Ok(if ready { "Request prepared".into() }
+                                else { "Using the original request".into() });
+                        }
                         if obs.rejected{return Ok(format!("{model} reached a provider limit. Checking the fallback order."));}
                         if let Err(err) = &answer
                             && let Some(message) = fallback_after_disconnect(&mut self.state, &model, err)
@@ -10614,10 +10773,12 @@ impl Engine {
                         if model == window_for && obs.tuning.context == window_override && obs.window.is_some() {
                             current_window = obs.window;
                         }
-                        let turn = Turn {model,input:obs.input,output:obs.output,tokens_per_second:obs.rate,window:obs.window,window_override:obs.tuning.context,output_budget:obs.output_budget,..Default::default()};
+                        let turn = Turn {model,input:obs.input,output:obs.output,tokens_per_second:obs.rate,window:obs.window,window_override:obs.tuning.context,output_budget:obs.output_budget,enhancement_brief,..Default::default()};
                         accept_segment(&mut self.state, answer?, obs.output_limited, turn, Some(&self.root))
                     });
                     match outcome {
+                        Ok(msg) if preparing => notice = msg,
+                        Err(_) if preparing => notice = "Using the original request".into(),
                         Ok(msg) => {
                             #[cfg(any(windows, target_os = "android"))]
                             if let Some((chat, len)) = reply

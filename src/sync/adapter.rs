@@ -561,6 +561,7 @@ const LOCAL_PREFS: &[&str] = &[
     "text_size",
     "nerd_stats",
     "over_18",
+    "enhancement_workflows",
     "background",
     "start_on_sign_in",
     // Addresses and folders: "localhost" or C:\ on one device means something else on another.

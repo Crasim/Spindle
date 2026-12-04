@@ -57,8 +57,13 @@ pub struct Rule {
 }
 impl Rule {
     fn hit(&self, model: &str) -> bool {
+        self.hits_after(model, 0)
+    }
+
+    fn hits_after(&self, model: &str, additional: u32) -> bool {
         (self.scope == model || self.scope == route(model).0)
-            && u64::from(self.used) * 100 >= u64::from(self.cap) * u64::from(self.percent)
+            && u64::from(self.used.saturating_add(additional)) * 100
+                >= u64::from(self.cap) * u64::from(self.percent)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +79,8 @@ pub struct Meter {
 }
 #[derive(Default)]
 pub struct Observation {
+    /// Optional limit for short auxiliary requests, independent of the model's normal settings.
+    pub output_cap: Option<u64>,
     pub output_budget: Option<u64>,
     pub output_limited: bool,
     pub rate: Option<f64>,
@@ -229,6 +236,11 @@ impl Automation {
                 r.used = r.used.saturating_add(1);
             }
         }
+    }
+
+    /// Leave at least one request available for the user's actual reply.
+    pub(crate) fn can_prepare_prompt(&self, model: &str) -> bool {
+        !self.rules.iter().any(|rule| rule.hits_after(model, 1))
     }
     pub fn recover(&mut self, t: i64) {
         self.roll(t);
