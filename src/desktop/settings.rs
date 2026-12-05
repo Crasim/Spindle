@@ -1425,7 +1425,7 @@ impl Desktop {
         }
         connections.sort_by_cached_key(|(name, id, ..)| (name.to_lowercase(), *id));
         for (name, id, base, models, profile) in connections {
-            self.provider_row(ui, id, name, base, models);
+            ui.push_id(("provider", id), |ui| self.provider_row(ui, id, name, base, models));
             if id == "ollama" {
                 // Where Ollama runs: this computer by default, or another one on the network.
                 let saved = self.view.state.preferences.ollama.clone();
@@ -2709,9 +2709,21 @@ impl Desktop {
                         }
                 });
                 if self.remove_provider.as_deref() == Some(id) {
+                    let busy_chat = if id == "ollama" { None } else { self.view.state.provider_work_chat(id) };
+                    if let Some(chat) = busy_chat {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("Finish or stop work in chat #{chat} to remove this connection."));
+                            if ui.small_button("Open chat").clicked() {
+                                self.send(format!("/open {chat}"));
+                                self.page = Page::Chat;
+                            }
+                        });
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Remove this provider connection?");
-                        if ui.button("Remove connection").clicked() {
+                        if busy_chat.is_none() {
+                            ui.label("Remove this connection from this device?");
+                        }
+                        if ui.add_enabled(busy_chat.is_none(), egui::Button::new("Remove connection")).clicked() {
                             if id == "ollama" {
                                 let address = self.view.state.preferences.ollama.clone();
                                 self.set_ollama(false, address);

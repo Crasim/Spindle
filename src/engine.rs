@@ -1851,20 +1851,8 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 Ok("Favorites updated".into())
             }
             "/disconnect" => {
-                ensure!(
-                    self.state.queue.is_empty(),
-                    "Finish or remove pending work before disconnecting"
-                );
-                let index = self
-                    .state
-                    .providers
-                    .iter()
-                    .position(|p| p.id == args)
-                    .context("Unknown provider")?;
-                self.state.providers[index].forget_key()?;
-                self.state.providers.remove(index);
+                self.state.remove_provider(args)?;
                 self.models.retain(|m| route(m).0 != args);
-                self.state.favorites.retain(|m| route(m).0 != args);
                 if route(&self.state.model).0 == args {
                     self.state.model.clear();
                     self.default_model();
@@ -6721,6 +6709,78 @@ mod tests {
         engine.command(&format!("/bobbin {value}"), false)
     }
 
+    #[test]
+    fn provider_removal_only_blocks_work_using_that_connection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = fixture(dir.path());
+        for id in ["p1", "p2"] {
+            engine.state.providers.push(serde_json::from_value(serde_json::json!({
+                "id": id, "name": "LM Studio", "base": "http://localhost:1234/v1",
+                "protocol": "ChatCompletions", "models": ["mini"]
+            }))?);
+            engine.models.push(format!("@{id}/mini"));
+        }
+        engine.command("/model @p2/mini", false)?;
+        engine.command("Keep this task queued", false)?;
+        engine.state.favorites = vec!["@p1/mini".into(), "@p2/mini".into()];
+        let task = engine.state.queue[0].id;
+        let chat = engine.state.chat_id;
+        let blocked = engine.command("/disconnect p2", false).unwrap_err();
+        assert!(blocked.to_string().contains(&format!("chat #{chat}")));
+        assert_eq!(engine.state.providers.len(), 2);
+        engine.command("/disconnect p1", false)?;
+        assert_eq!(engine.state.queue[0].id, task);
+        assert_eq!(engine.state.providers.len(), 1);
+        assert_eq!(engine.state.providers[0].id, "p2");
+        assert_eq!(engine.state.favorites, ["@p2/mini"]);
+        assert!(!engine.models.iter().any(|m| route(m).0 == "p1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_removal_during_an_unresponsive_catalog_check() -> Result<()> {
+        use axum::{Router, routing::get};
+        use std::time::Duration;
+        let dir = tempfile::tempdir()?;
+        let mut engine = fixture(dir.path());
+        engine.state.preferences.ollama_on = false;
+        let listening = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}/v1", listening.local_addr()?);
+        let (started, mut requests) = channel::unbounded_channel();
+        let router = Router::new().route("/v1/models", get(move || {
+            let _ = started.send(());
+            std::future::pending::<String>()
+        }));
+        let server = tokio::spawn(async move { axum::serve(listening, router).await.unwrap() });
+        for id in ["p1", "p2"] {
+            engine.state.providers.push(serde_json::from_value(serde_json::json!({
+                "id": id, "name": "LM Studio", "base": base, "protocol": "ChatCompletions", "models": []
+            }))?);
+        }
+        let (tx, input) = channel::unbounded_channel();
+        let (output, views) = mpsc::channel::<View>();
+        let scenario = async {
+            tx.send("/refresh p1".into())?;
+            requests.recv().await.context("Catalog check did not start")?;
+            for (id, remaining) in [("p2", 1), ("p1", 0)] {
+                tx.send(format!("/disconnect {id}"))?;
+                loop {
+                    if views.try_iter().any(|v| v.state.providers.len() == remaining && v.connecting == (remaining == 1)) { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            tx.send("/exit".into())?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(engine.run(input, output, SessionMode::Window), scenario)
+        }).await;
+        server.abort();
+        crate::ollama::configure(true, "");
+        result??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn model_called_helper_obeys_trust_and_returns_source_to_original_chat() -> Result<()> {
         use axum::{Json, Router, routing::{get, post}};
@@ -10627,7 +10687,7 @@ impl Engine {
         for task in &mut self.state.queue { task.origin.get_or_insert(self.state.chat_id); }
         let mut notice_chat = None;
         let mut job: Option<tokio::task::JoinHandle<crate::execution::JobDone>> = None;
-        let mut connecting: Option<JoinHandle<Result<Provider>>> = None;
+        let mut connecting: Option<(String, JoinHandle<Result<Provider>>)> = None;
         let mut composer_receipt = None;
         crate::ollama::configure(
             self.state.preferences.ollama_on,
@@ -11360,7 +11420,7 @@ impl Engine {
                             return Ok("Refreshing Ollama Cloud usage".into());
                         }
                         let (cmd,args)=split(line);
-                        ensure!(!matches!(cmd,"/connect"|"/ollama-connect"|"/refresh"|"/disconnect") || connecting.is_none(), "Another provider connection is in progress");
+                        ensure!(!matches!(cmd,"/connect"|"/ollama-connect"|"/refresh") || connecting.is_none(), "Another provider connection is in progress");
                         if matches!(cmd, "/connect" | "/ollama-connect") {
                             let mut form: Connection = if cmd == "/ollama-connect" {
                                 let (base, key) = serde_json::from_str(args).context("Invalid Ollama configuration")?;
@@ -11376,7 +11436,7 @@ impl Engine {
                             let vault=format!("{:x}-{id}",hash.finish());
                             let client=self.api.0.clone();
                             let warning = form.uses_remote_http();
-                            connecting=Some(tokio::spawn(async move{Provider::connect(form,id,vault,&client).await}));
+                            connecting=Some((id.clone(), tokio::spawn(async move{Provider::connect(form,id,vault,&client).await})));
                             return Ok(if warning {
                                 format!("Connecting to provider… {}", crate::providers::PLAIN_HTTP_WARNING)
                             } else { "Connecting to provider…".into() });
@@ -11384,7 +11444,7 @@ impl Engine {
                         if cmd=="/refresh" && args!="ollama" {
                             let mut p = self.state.providers.iter().find(|p|p.id==args).cloned().context("Unknown provider")?;
                             let client=self.api.0.clone();
-                            connecting=Some(tokio::spawn(async move{p.refresh_catalog(&client,&p.access(&client).await?).await?;Ok(p)}));
+                            connecting=Some((p.id.clone(), tokio::spawn(async move{p.refresh_catalog(&client,&p.access(&client).await?).await?;Ok(p)})));
                             return Ok("Refreshing provider models…".into());
                         }
                         if line=="/model" || line=="/refresh ollama" {
@@ -11402,11 +11462,20 @@ impl Engine {
                             let http=self.api.0.clone();
                             let mut hash=DefaultHasher::new();self.root.hash(&mut hash);
                             let vault=format!("{:x}-{}",hash.finish(),p.id);
-                            connecting=Some(tokio::spawn(async move{p.sign_in_again(&http,vault).await}));
+                            connecting=Some((p.id.clone(), tokio::spawn(async move{p.sign_in_again(&http,vault).await})));
                             return Ok("Signing in…".into());
                         }
-                        if cmd=="/disconnect" && self.state.queue.is_empty(){
+                        if cmd.eq_ignore_ascii_case("/disconnect") {
+                            self.state.ensure_provider_idle(args)?;
                             if let Some(p)=self.state.providers.iter().find(|p|p.id==args){
+                                if connecting.as_ref().is_some_and(|(id, _)| id == args) {
+                                    // A local catalog request can hang when an endpoint has gone offline.
+                                    ensure!(!p.protocol.oauth(), "Wait for this account's sign-in or refresh to finish, then remove it.");
+                                    if let Some((_, check)) = connecting.take() {
+                                        check.abort();
+                                        let _ = check.await;
+                                    }
+                                }
                                 p.sign_out(&self.api.0).await.context("Sign-out failed. The connection is retained for retry")?;
                             }
                         }
@@ -11474,7 +11543,7 @@ impl Engine {
                     notice = result.unwrap_or_else(|err| format!("Error: {err:#}"));
                 }
 
-                result=async{connecting.as_mut().unwrap().await},if connecting.is_some()=>{
+                result=async{(&mut connecting.as_mut().unwrap().1).await},if connecting.is_some()=>{
                     connecting=None;
                     notice_chat = None;
                     match result.context("Provider check interrupted").and_then(|v|v){
@@ -11596,7 +11665,7 @@ impl Engine {
         if let Some(fetch) = startup_catalog { fetch.abort(); }
         self.jobs.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.close_browser_link();
-        if let Some(handle) = connecting {
+        if let Some((_, handle)) = connecting {
             handle.abort();
         }
         if self.state.sync.as_ref().is_some_and(|p| p.enabled) {

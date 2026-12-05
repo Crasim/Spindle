@@ -384,6 +384,9 @@ pub struct State {
     pub council: Vec<String>,
     #[serde(default)]
     pub providers: Vec<crate::providers::Provider>,
+    /// Connections explicitly removed on this device. Never exported to peers.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) dismissed_providers: std::collections::BTreeSet<String>,
     /// The last successful Ollama catalog for this device's configured endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ollama_catalog: Option<(String, Vec<String>)>,
@@ -1104,6 +1107,54 @@ pub(crate) fn skill_description(definition: &str) -> &str {
 }
 
 impl State {
+    pub(crate) fn provider_work_chat(&self, id: &str) -> Option<u64> {
+        let uses = |model: &str| crate::providers::route(model).0 == id;
+        for task in &self.queue {
+            let worker_uses = match &task.mode {
+                Mode::Council(workers) | Mode::Swarm(workers) => workers.iter()
+                    .any(|w| w.answer.is_none() && uses(&w.model)),
+                _ => false,
+            };
+            if uses(&task.model) || task.actual.as_deref().is_some_and(uses) || worker_uses {
+                return Some(task.origin.unwrap_or(self.chat_id));
+            }
+        }
+        for pending in &self.requests {
+            if uses(&pending.model) || matches!(&pending.call.call,
+                crate::tools::Call::CallModel { model, .. } if uses(model)) {
+                return Some(pending.chat);
+            }
+        }
+        if let Some((&chat, _)) = self.browser_reads.iter().find(|(_, read)| uses(&read.model)) {
+            return Some(chat);
+        }
+        self.local_helper_runs.iter().find_map(|(run, &chat)| {
+            self.thread_data(chat)?.0.helper_runs.iter()
+                .any(|r| r.id == *run && uses(&r.model)).then_some(chat)
+        })
+    }
+
+    pub(crate) fn ensure_provider_idle(&self, id: &str) -> Result<()> {
+        if let Some(chat) = self.provider_work_chat(id) {
+            anyhow::bail!("Finish or stop work in chat #{chat} before removing this connection.");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_provider(&mut self, id: &str) -> Result<()> {
+        self.ensure_provider_idle(id)?;
+        let index = self.providers.iter().position(|p| p.id == id).context("Unknown provider")?;
+        self.providers[index].forget_key()?;
+        let profile = self.providers.remove(index);
+        self.dismissed_providers.insert(crate::sync::adapter::dismissal_key(&profile));
+        for task in &mut self.queue {
+            task.chain.retain(|m| crate::providers::route(m).0 != id);
+        }
+        self.automation.chain.retain(|m| crate::providers::route(m).0 != id);
+        self.favorites.retain(|m| crate::providers::route(m).0 != id);
+        Ok(())
+    }
+
     pub(crate) fn available_provider_name(&self, label: &str) -> String {
         let occupied = |candidate: &str| {
             let folded = candidate.to_lowercase();

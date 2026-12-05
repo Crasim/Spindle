@@ -164,11 +164,11 @@ pub(super) fn import(state: &mut State, sync: &mut SyncState, space: &Space) -> 
             };
             p.base = base;
             let owner = (source.to_owned(), original.to_owned());
-            if let Some(existing) = state
-                .providers
-                .iter_mut()
-                .find(|p| sync.imported_providers.get(&p.id) == Some(&owner))
-            {
+            if let Some((local_id, _)) = sync.imported_providers.iter().find(|(_, value)| **value == owner) {
+                // An existing binding with no local profile means the user removed it.
+                let Some(existing) = state.providers.iter_mut().find(|p| p.id == *local_id) else {
+                    continue;
+                };
                 if !existing.needs_auth && !existing.has_saved_key() && !existing.protocol.oauth() {
                     if !existing.same_connection(&p) {
                         p.id = existing.id.clone();
@@ -180,7 +180,10 @@ pub(super) fn import(state: &mut State, sync: &mut SyncState, space: &Space) -> 
                 }
                 continue;
             }
-            if state.providers.iter().any(|local| local.id == original) {
+            if state.dismissed_providers.contains(&super::adapter::dismissal_key(&p)) {
+                continue;
+            }
+            if state.providers.iter().any(|local| local.id == original) || sync.imported_providers.contains_key(original) {
                 if state
                     .providers
                     .iter()
@@ -192,7 +195,7 @@ pub(super) fn import(state: &mut State, sync: &mut SyncState, space: &Space) -> 
                     "p-{}",
                     hex(&sha256(format!("{source}:{original}").as_bytes())[..16])
                 );
-                if state.providers.iter().any(|local| local.id == p.id) {
+                if state.providers.iter().any(|local| local.id == p.id) || state.dismissed_providers.contains(&p.id) {
                     continue;
                 }
             }

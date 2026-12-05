@@ -644,6 +644,13 @@ fn provider_alias(id: &str, provider: &crate::providers::Provider) -> String {
     format!("{id}-legacy-{}", provider_fingerprint(provider))
 }
 
+pub(crate) fn dismissal_key(provider: &crate::providers::Provider) -> String {
+    match legacy_provider_id(&provider.id) {
+        Some(original) => provider_alias(original, provider),
+        None => provider.id.clone(),
+    }
+}
+
 fn provider_record_id(space: &Space, p: &crate::providers::Provider) -> String {
     if legacy_provider_id(&p.id) == Some(p.id.as_str()) {
         let alias = provider_alias(&p.id, p);
@@ -1434,6 +1441,9 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         let Some(mut profile) = provider_from_wire(&pid, &v) else {
             continue;
         };
+        if state.dismissed_providers.contains(&dismissal_key(&profile)) {
+            continue;
+        }
         if !profile.protocol.oauth()
             && !profile.needs_auth
             && latest_snapshot(space, Kind::Secret, &pid).is_none()
@@ -2920,6 +2930,47 @@ mod tests {
         b.unread.remove(&id);
         round(&mut b, &mut b_space, &ts, false).await.unwrap();
         assert!(!b.unread.contains(&id), "replay does not mark it unread again");
+    }
+
+    #[tokio::test]
+    async fn provider_removal_survives_restart_and_updated_peer_catalogs() {
+        let mut desktop = Space::create("Desktop", None).unwrap();
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        let transports = [(0, Transport::Memory(Hub::default()))];
+        for state in [&mut a, &mut b] {
+            let sync = state.space.as_mut().unwrap();
+            sync.switches.local_providers = true;
+            sync.identity.secrets = false;
+            sync.provider_host = "model-host".into();
+        }
+        for (id, keyed) in [("p1", false), ("p2", true)] {
+            a.providers.push(serde_json::from_value(json!({
+                "id": id, "name": "LM Studio", "base": "http://localhost:1234/v1",
+                "protocol": "ChatCompletions", "models": ["mini"], "needs_auth": keyed
+            })).unwrap());
+        }
+        round(&mut a, &mut desktop, &transports, false).await.unwrap();
+        round(&mut b, &mut phone, &transports, false).await.unwrap();
+        assert_eq!(b.providers.len(), 2);
+        for id in ["p1", "p2"] {
+            b.remove_provider(id).unwrap();
+        }
+        b = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+        for profile in &mut a.providers { profile.models.push("another".into()); }
+        // Re-adding the same endpoint creates a distinct connection with a fresh ID.
+        let mut new_profile = a.providers[0].clone();
+        new_profile.id = crate::providers::Provider::new_id().unwrap();
+        let new_id = new_profile.id.clone();
+        a.providers.push(new_profile);
+        for _ in 0..2 {
+            round(&mut a, &mut desktop, &transports, false).await.unwrap();
+            round(&mut b, &mut phone, &transports, false).await.unwrap();
+        }
+        assert_eq!(a.providers.len(), 3);
+        assert_eq!(b.providers.len(), 1);
+        assert_eq!(b.providers[0].id, new_id);
     }
 
     #[tokio::test]

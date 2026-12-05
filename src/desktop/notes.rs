@@ -1953,6 +1953,34 @@ mod tests {
     }
 
     #[test]
+    fn provider_removal_card_confirms_only_the_selected_connection() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Settings;
+        app.view.state.preferences.ollama_on = false;
+        app.view.state.providers.push(serde_json::from_value(serde_json::json!({
+            "id": "p2", "name": "LM Studio", "base": "http://localhost:1234/v1",
+            "protocol": "ChatCompletions", "models": []
+        })).unwrap());
+        run(&mut app, &ctx, vec![]);
+        let cards = run(&mut app, &ctx, vec![]);
+        let confirm = click(&mut app, &ctx, cards["Remove"]);
+        let cards = click(&mut app, &ctx, confirm["Keep"]);
+        assert!(!cards.contains_key("Remove connection"));
+        let confirm = click(&mut app, &ctx, cards["Remove"]);
+        click(&mut app, &ctx, confirm["Remove connection"]);
+        let sent = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|c| c.starts_with("/disconnect")).collect::<Vec<_>>();
+        assert_eq!(sent, ["/disconnect p2"]);
+    }
+
+    #[test]
     fn model_trust_button_opens_levels_beside_advanced() {
         let ctx = egui::Context::default();
         ctx.style_mut(|style| style.animation_time = 0.);
