@@ -109,11 +109,15 @@ mod tests {
         engine.models = engine.api.models().await?;
         engine.state.model = lead.into();
         engine.command(&format!(
-            "/swarm A calibrated meter measured 4.2 V today. The planning sheet specifies a target of 9 V. What voltage was actually observed and how should we interpret the discrepancy? --worker measurement={lead} --worker specification={second}"
+            "/swarm A calibrated meter measured 4.2 V today. A planning sheet specifies a target of 9 V. Give one sentence distinguishing measurement from target. --worker measurement={lead} --worker specification={second}"
         ), false)?;
         for expected_model in [lead, second, lead] {
             let (model, messages) = request(&engine.state, &engine.state.queue[0])?;
             assert_eq!(model, expected_model);
+            let mut observation = Observation::default();
+            if model == lead {
+                observation.tuning.thinking = crate::state::Thinking::Low;
+            }
             let (obs, answer) = tokio::time::timeout(
                 std::time::Duration::from_secs(420),
                 model_reply(
@@ -122,7 +126,7 @@ mod tests {
                     None,
                     &messages,
                     100,
-                    Observation::default(),
+                    observation,
                 ),
             )
             .await?;
