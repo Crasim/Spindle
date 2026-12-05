@@ -2496,6 +2496,8 @@ mod tests {
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Chat;
         let chat = app.view.state.chat_id;
+        app.view.state.history = vec![crate::ollama::Message::new("user", "Ask a helper"),
+            crate::ollama::Message::new("assistant", "Which model should I use?")].into();
         app.view.state.thread.questions.push(crate::state::ChatQuestion { id: 19, row: 1,
             prompt: "Which model?".into(), choices: vec!["Sol".into(),"2) Luna".into()], model: "lead".into() });
         run(&mut app, &ctx, vec![]);
@@ -2525,6 +2527,7 @@ mod tests {
         let drawn = draw_at(&mut app, &ctx, vec![], phone);
         let labels: BTreeMap<_, _> = label_positions(&drawn).into_iter().collect();
         let last = format!("4. {long}");
+        assert!(labels.contains_key("1. Sol") && labels.contains_key(&last), "Phone chat labels: {:?}", labels.keys());
         assert!(labels["1. Sol"].y < labels["2. Luna"].y && labels["2. Luna"].y < labels["3. Both"].y
             && labels["3. Both"].y < labels[&last].y);
         assert!(drawn.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
