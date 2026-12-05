@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub enum JobDone {
+    ModelCall { pending: Box<Pending>, completion: Box<crate::engine::model_calls::Completion> },
     Catalog{pending:Box<Pending>,result:Result<String>},
     Remote {space:String,id:String,result:crate::sync::remote::Receipt},
     Tool {
@@ -62,7 +63,7 @@ pub enum JobDone {
 impl JobDone {
     fn pending(&self) -> Option<&Pending> {
         match self {
-            Self::Catalog { pending, .. }
+            Self::ModelCall { pending, .. } | Self::Catalog { pending, .. }
             | Self::Tool { pending, .. }
             | Self::Native { pending, .. }
             | Self::Browser { pending, .. }
@@ -122,7 +123,7 @@ impl Jobs {
         self.catalog_chat.or_else(|| self.after.as_ref().map(|after| after.chat))
     }
 
-    fn track_tool(&mut self, pending: &Pending) {
+    pub(crate) fn track_tool(&mut self, pending: &Pending) {
         self.catalog_chat = Some(pending.chat);
         self.tool_action = Some((pending.chat, pending.id));
         self.running = Some(pending.call.call.summary());
@@ -982,6 +983,13 @@ impl Engine {
 
     /// Handle finished background work. Returns a notice for the window.
     pub(crate) fn finish_job(&mut self, done: JobDone) -> String {
+        let done = match done {
+            JobDone::ModelCall { pending, completion } => {
+                let result = completion.finish(self);
+                JobDone::Catalog { pending, result }
+            }
+            other => other,
+        };
         self.jobs.running = None;
         self.jobs.image_progress = None;
         self.jobs.catalog_chat = None;
@@ -1008,6 +1016,7 @@ impl Engine {
             }
         }
         match done {
+            JobDone::ModelCall { .. } => unreachable!("converted to a tool result before dispatch"),
             JobDone::Catalog{pending:p,result}=>{
                 #[cfg(windows)]
                 let panel_read = self.jobs.panel_read.as_ref().is_some_and(|(id, ..)| *id == p.id);

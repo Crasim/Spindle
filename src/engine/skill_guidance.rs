@@ -13,10 +13,12 @@ pub(super) fn append(system: &mut String, state: &State, task: &Task, request: &
     }
     let name = relevant_skill(state, request)
         .or_else(|| android_apk_request(first).then_some(state::APK_SKILL_NAME));
-    if let Some(definition) = name.and_then(state::builtin_skill)
+    if let Some(name) = name
+        && let Some(definition) = state::builtin_skill(name)
         && !task.context.contains(definition)
     {
         system.push_str("\n\nTask guide (use offered tools and actual paths):\n");
+        system.push_str(&format!("Spindle skill: {name}\n"));
         system.push_str(definition);
     }
 }

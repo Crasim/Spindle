@@ -62,10 +62,12 @@ pub enum Capability {
     Shell,
     /// Click and type in apps on this device.
     Desktop,
+    /// Send a bounded assignment to another connected model.
+    CallModel,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 12] = [
+    pub const ALL: [Capability; 13] = [
         Capability::ReadProject,
         Capability::Sandbox,
         Capability::ChangeProject,
@@ -78,6 +80,7 @@ impl Capability {
         Capability::Native,
         Capability::Shell,
         Capability::Desktop,
+        Capability::CallModel,
     ];
 
     pub fn label(self) -> &'static str {
@@ -94,6 +97,7 @@ impl Capability {
             Capability::Native => "Build or run executable tools",
             Capability::Shell => "Shell commands (PowerShell, cmd, bash)",
             Capability::Desktop => "Control the mouse and keyboard",
+            Capability::CallModel => "Call other models",
         }
     }
 
@@ -109,6 +113,7 @@ impl Capability {
         match call {
             Call::HostShell { .. } => return Capability::Shell,
             Call::DesktopControl(_) => return Capability::Desktop,
+            Call::CallModel { .. } => return Capability::CallModel,
             _ => {}
         }
         match risk {
@@ -153,7 +158,10 @@ fn built(id: &str, name: &str, permits: [Permit; 12]) -> Level {
         id: id.into(),
         name: name.into(),
         based_on: id.into(),
-        permits: Capability::ALL.into_iter().zip(permits).collect(),
+        permits: Capability::ALL.into_iter().zip(permits.into_iter().chain([match id {
+            "medium" | "high" | "full" => Permit::Allow,
+            _ => Permit::Deny,
+        }])).collect(),
         shell_allow: vec![],
         shell_deny: vec![],
     }
@@ -185,6 +193,10 @@ const READ_ONLY_COMMANDS: [&str; 14] = [
 
 impl Level {
     pub fn get(&self, capability: Capability) -> Permit {
+        if capability == Capability::CallModel {
+            if self.rank() < 2 { return Permit::Deny; }
+            return self.permits.get(&capability).copied().unwrap_or(Permit::Allow);
+        }
         if capability.unavailable().is_some() {
             return Permit::Deny;
         }

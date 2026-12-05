@@ -79,6 +79,7 @@ pub struct Meter {
 }
 #[derive(Default)]
 pub struct Observation {
+    pub prompt_resources: Vec<String>,
     /// Only the preparatory call requests a structured task brief on supporting providers.
     pub preparing_brief: bool,
     pub routing_follow_up: bool,

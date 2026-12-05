@@ -3056,81 +3056,55 @@ impl Desktop {
                     .show_rows(ui, row_height, shown.len(), |ui, range| {
                         for m in &shown[range] {
                             let (p, name) = route(m);
-                            ui.horizontal(|ui| {
-                                let mut visible = !self.view.state.hidden_models.contains(m);
-                                if ui
-                                    .checkbox(&mut visible, "")
-                                    .on_hover_text(if visible {
-                                        "Shown in the model picker"
-                                    } else {
-                                        "Hidden from the model picker"
-                                    })
-                                    .changed()
-                                {
-                                    change = Some((visible, vec![m.clone()]));
-                                }
-                                let text = Text::new(name);
-                                ui.label(if visible { text } else { text.color(muted()) });
-                                ui.weak(self.provider_name(p));
-                                self.capability_icons(ui, m, 14., true);
-                                if *m == self.view.state.model {
-                                    ui.weak("· Selected");
-                                }
-                                if self.view.state.tuning.get(m).is_some_and(|t| {
-                                    crate::state::Tuning { trust_level: None, ..t.clone() } != crate::state::Tuning::default()
-                                }) {
-                                    ui.label(Text::new("· Custom settings").color(accent()).size(12.));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .small_button("Advanced…")
-                                            .on_hover_text("Compaction, thinking, temperature and context window for this model")
-                                            .clicked()
-                                        {
-                                            self.tuning_editor = Some((
-                                                m.clone(),
-                                                self.view
-                                                    .state
-                                                    .tuning
-                                                    .get(m)
-                                                    .cloned()
-                                                    .unwrap_or_default(),
-                                            ));
+                            ui.push_id(m, |ui| ui.horizontal(|ui| {
+                                let width = ui.available_width();
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Advanced").on_hover_text("Model settings").clicked() {
+                                        self.tuning_editor = Some((m.clone(), self.view.state.tuning.get(m).cloned().unwrap_or_default()));
+                                    }
+                                    let current = crate::trust::model_level(&self.view.state, m);
+                                    let level = crate::trust::find(&self.view.state.preferences.trust_levels, &current);
+                                    if ui.small_button("Trust").on_hover_text(format!("Trust level: {}", level.name)).clicked() {
+                                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("model-trust-picker"), m.clone()));
+                                    }
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        let mut visible = !self.view.state.hidden_models.contains(m);
+                                        if ui.checkbox(&mut visible, "").on_hover_text("Show in the model picker").changed() {
+                                            change = Some((visible, vec![m.clone()]));
                                         }
-                                        // The model's trust level, right in the list.
-                                        let state = &self.view.state;
-                                        let custom = &state.preferences.trust_levels;
-                                        let current = crate::trust::model_level(state, m);
-                                        crate::widgets::InlineChoice::from_id_salt(("model-row-trust", m))
-                                            .selected_text(format!("Trust: {}", crate::trust::find(custom, &current).name))
-                                            .show_ui(ui, |ui| {
-                                                for level in crate::trust::all(custom) {
-                                                    if ui.selectable_label(level.id == current, &level.name).on_hover_text(level.describe()).clicked() {
-                                                        trust_open = Some((m.clone(), level.id));
-                                                    }
-                                                }
-                                            })
-                                            .response
-                                            .on_hover_text(format!(
-                                                "What this model may do without asking. Suggested for its size: {}. Edit levels in Settings › Sandbox.",
-                                                match crate::policy::default_trust(m, None, crate::automation::now()) {
-                                                    crate::policy::Trust::Restricted => "Low",
-                                                    crate::policy::Trust::Standard => "Medium",
-                                                    crate::policy::Trust::Trusted => "High",
-                                                }
-                                            ));
-                                        let blocked = state.actions.iter().filter(|a| a.model == *m && a.decision.starts_with("Blocked")).count();
-                                        if blocked > 0 {
-                                            ui.label(Text::new(format!("{blocked} blocked")).color(accent()).size(12.))
-                                                .on_hover_text("Attempts its trust level blocked. See Settings › Sandbox › What blocked models tried.");
-                                        }
-                                    },
-                                );
-                            });
+                                        let label = format!("{name} · {}", self.provider_name(p));
+                                        let color = if *m == self.view.state.model { accent() } else if visible { ink() } else { muted() };
+                                        if width > 520. { self.capability_icons(ui, m, 14., true); }
+                                        let custom = self.view.state.tuning.get(m).is_some_and(|t|
+                                            crate::state::Tuning { trust_level: None, ..t.clone() } != crate::state::Tuning::default());
+                                        let blocked = self.view.state.actions.iter().filter(|a| a.model == *m && a.decision.starts_with("Blocked")).count();
+                                        ui.add(egui::Label::new(Text::new(&label).color(color)).truncate())
+                                            .on_hover_text(format!("{label}\nTrust: {} · {blocked} blocked attempts{}", level.name, if custom { " · Custom settings" } else { "" }));
+                                    });
+                                });
+                            }));
                         }
                     });
+                let picker = egui::Id::new("model-trust-picker");
+                if let Some(model) = ui.ctx().data(|d| d.get_temp::<String>(picker)) {
+                    let current = crate::trust::model_level(&self.view.state, &model);
+                    let mut open = true;
+                    egui::Window::new("Model trust").id(picker.with("window")).open(&mut open)
+                        .collapsible(false).resizable(false).default_width(340.)
+                        .show(ui.ctx(), |ui| {
+                            ui.strong(route(&model).1);
+                            egui::ScrollArea::vertical().max_height(360.).show(ui, |ui| {
+                                for level in crate::trust::all(&self.view.state.preferences.trust_levels) {
+                                    if ui.radio(level.id == current, &level.name).clicked() {
+                                        trust_open = Some((model.clone(), level.id.clone()));
+                                    }
+                                    ui.add(egui::Label::new(Text::new(level.describe()).small().color(muted())).wrap());
+                                    ui.add_space(4.);
+                                }
+                            });
+                        });
+                    if !open || trust_open.is_some() { ui.ctx().data_mut(|d| d.remove::<String>(picker)); }
+                }
                 if let Some((model, level)) = trust_open {
                     let _ = self.tx.send(format!("/trust model {model} {level}"));
                 }

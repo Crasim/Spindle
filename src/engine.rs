@@ -16,6 +16,7 @@ mod enhancement;
 mod follow_up;
 mod helper_activity;
 mod skill_guidance;
+pub(crate) mod model_calls;
 
 pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
 
@@ -2980,6 +2981,16 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
         let first = history.iter().find(|message| message.role == "user")
             .map_or("", |message| message.content.as_str());
         skill_guidance::append(&mut system, state, task, request_intent, first);
+        if !state.bobbins.runs.contains_key(&origin) {
+            let project = state.thread_data(origin).and_then(|(thread, _)| thread.project.as_deref());
+            let (level, _) = crate::trust::effective(state, task.actual.as_ref().unwrap_or(&task.model), origin, project);
+            if level.get(crate::trust::Capability::CallModel) != crate::trust::Permit::Deny {
+                system.push_str(r#"
+- Delegate with {"name":"call_model","args":{}} to discover connected model IDs, then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. If the user requests a named subagent, use this tool first. The helper can write source. Save, build and test its returned work with your own tools. If the requested model is ambiguous or missing, tell the user the matching choices."#);
+            } else if request_intent.to_ascii_lowercase().contains("subagent") || request_intent.to_ascii_lowercase().contains("sub-agent") {
+                system.push_str("\nModel delegation is disabled at this model’s effective trust level. Explain that Settings → Models → Trust must allow Call other models at Medium or higher before delegating.");
+            }
+        }
         if repair_request(request_intent) {
             system.push_str("\nVerify and repair is active for this chat. Reopen the reported behavior even if earlier tests passed. Reproduce it on the current artifact using real inputs, repair it, then replay the same assertion. For a browser game, drive a keyboard or pointer action, compare actual and expected state, throw on mismatch and return boolean true on pass. Loading a page covers startup alone. Explain the observed result and any untested behavior.");
         }
@@ -3350,6 +3361,18 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     } else {
         format!("You are Spindle. You do tasks by using tools on the files in {place}.")
     };
+    // Keep unrelated build and discovery examples out of the first model handoff.
+    // The normal tools return as soon as the helper supplies its result.
+    let handoff = if followup { original } else { request }.to_ascii_lowercase();
+    let directive = handoff.trim_start();
+    let directive = ["can you ", "could you ", "would you ", "i want you to "].iter()
+        .find_map(|prefix| directive.strip_prefix(prefix)).unwrap_or(directive);
+    let directive = directive.strip_prefix("please ").unwrap_or(directive);
+    if ["spawn ", "ask ", "call ", "use ", "delegate ", "have ", "launch "].iter().any(|verb| directive.starts_with(verb))
+        && ["subagent", "sub-agent", "sub agent"].iter().any(|word| handoff.contains(word))
+        && (!followup || request.contains("Connected helper IDs:") || request.contains("Unknown or unavailable helper model")) {
+        tools.clear();
+    }
     let mut text = format!(
         "{introduction}\n\n{TOOL_CALL_GUIDANCE}\n\nTools:\n{}\n\nHow to work:\n1. Reuse current-revision lines. Search for a symbol before reading more.\n2. Patch existing files. Create new files directly.\n3. For each behavior, {check}. Repair failures and replay the check before advancing.\n4. Report the result.",
         tools.join("\n")
@@ -4500,6 +4523,7 @@ fn route_resolved_call(
     let catalog_lookup = matches!(
         env.call,
         crate::tools::Call::WebSearch { .. }
+            | crate::tools::Call::CallModel { .. }
             | crate::tools::Call::WebOpen { .. }
             | crate::tools::Call::FindTools { .. }
             | crate::tools::Call::ReadSkill { .. }
@@ -4557,6 +4581,9 @@ fn route_resolved_call(
         crate::bobbins::validate_path(&root, &env.call, access).and_then(|target| {
             crate::tools::classify_resolved(&root, &env.call, access == crate::bobbins::Access::Output, target, true)
         })
+    } else if let crate::tools::Call::CallModel { model: worker, assignment } = &env.call {
+        preview = format!("Helper: {worker}\n\n{assignment}");
+        Ok((crate::policy::Risk::Read, root.clone()))
     } else if host_access && !local_host_access(state, chat) {
         Err(anyhow::anyhow!("Select This device as the default in Run on to use its shell or desktop apps."))
     } else if let crate::tools::Call::HostShell { shell, command } = &env.call {
@@ -4900,6 +4927,12 @@ Error: {detail}",
     let automatic;
     let in_chat = crate::trust::allowed_in_chat(state, chat, model, capability);
     (decision, automatic) = crate::trust::apply(&level, &why, capability, &pending.call.call, risk, decision, protected, in_chat);
+    if let crate::tools::Call::CallModel { model: worker, assignment } = &pending.call.call
+        && !assignment.trim().is_empty() && model_calls::changes_destination(model, worker)
+        && matches!(decision, crate::policy::Decision::Allow(_))
+    {
+        decision = crate::policy::Decision::Ask;
+    }
     if state.preferences.approvals.manual(risk) && matches!(decision, crate::policy::Decision::Allow(_)) && !catalog_lookup {
         decision = crate::policy::Decision::Ask;
     }
@@ -4921,6 +4954,7 @@ Error: {detail}",
             pending.approved = true;
             pending.reason = match grant {
                 Some(g) => format!("Allowed by permission #{g}"),
+                None if matches!(pending.call.call, crate::tools::Call::CallModel { .. }) => format!("Allowed by {} model trust", level.name),
                 None if catalog_lookup => "Allowed: read-only tool discovery".into(),
                 None if reversible_patch => "Allowed: validated patch with file history".into(),
                 None if pending.rewrite_base.is_some() => "Allowed: reversible text rewrite with file history".into(),
@@ -5301,6 +5335,15 @@ impl Engine {
                 }
                 refresh_changes(&mut self.state, p.chat);
                 self.state.note_thread_update(p.chat);
+                continue;
+            }
+            if matches!(p.call.call, crate::tools::Call::CallModel { .. }) {
+                if let Err(error) = self.start_model_call(&p) {
+                    let reason = error.to_string();
+                    record_outcome(&mut self.state, p.id, &reason, false);
+                    set_tool_note(&mut self.state, p.chat, summary, "Unavailable");
+                    continue_tool(&mut self.state, &p, format!("Tool result {}\n{reason}", p.call.id), busy);
+                }
                 continue;
             }
             if let crate::tools::Call::ReadSkill { name } = &p.call.call {
@@ -5977,6 +6020,17 @@ fn finish_turn(
         if origin == state.chat_id { state.plan = snapshot; }
         else if let Some(chat) = state.chats.get_mut(&origin) { chat.plan = snapshot; }
     }
+    // A change in effective trust is new evidence. Let the broker evaluate the
+    // same action again instead of stopping the model before it reaches the broker.
+    let permission_changed = call.as_ref().and_then(|c| c.as_ref().ok()).is_some_and(|env| {
+        let summary = env.call.summary();
+        let previous = state.actions.iter().rev().find(|a| a.chat == origin && a.model == turn.model && a.summary == summary);
+        previous.filter(|a| a.decision.starts_with("Blocked:")).is_some_and(|a| {
+            let project = state.thread_data(origin).and_then(|(t, _)| t.project.as_deref());
+            let (level, _) = crate::trust::effective(state, &turn.model, origin, project);
+            level.permit(crate::trust::Capability::of(a.risk, &env.call), &env.call) != crate::trust::Permit::Deny
+        })
+    });
     let (history, thread) = if origin == state.chat_id {
         (&mut state.history, &mut state.thread)
     } else {
@@ -6038,7 +6092,7 @@ fn finish_turn(
     // model in a loop.
     // Only within one run of steps: a fresh message from the user starts over (re-reading a
     // file to answer it is normal, and so is trying again when asked to).
-    let repeated = task.tool_result && {
+    let repeated = task.tool_result && !permission_changed && {
         let now = match &call {
             Some(Ok(env)) => Some(env.call.summary()),
             Some(Err(_)) => Some(String::new()),
@@ -6665,6 +6719,70 @@ mod tests {
 
     fn bobbin_action(engine: &mut Engine, value: serde_json::Value) -> Result<String> {
         engine.command(&format!("/bobbin {value}"), false)
+    }
+
+    #[tokio::test]
+    async fn model_called_helper_obeys_trust_and_returns_source_to_original_chat() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir()?;
+        let mut engine = fixture(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        engine.api = engine.api.scoped("ollama", &format!("http://{}", listener.local_addr()?), String::new());
+        engine.models = vec!["one".into(), "@ollama/two".into()];
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/api/tags", get(|| async { Json(json!({"models":[{"name":"two"}]})) }))
+                .route("/api/show", post(|| async { Json(json!({})) }))
+                .route("/api/chat", post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "two");
+                assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+                assert_eq!(body["messages"][1]["content"], "Write hello world source");
+                assert!(body.get("tools").is_none());
+                Json(json!({"message":{"role":"assistant","content":"int main(void) { return 0; }"},"done":true}))
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let request = json!({"name":"call_model","args":{"model":"@ollama/two","assignment":"Write hello world source"}}).to_string();
+        engine.command("/trust model one low", false)?;
+        engine.command("Ask two to write source", false)?;
+        finish_turn(&mut engine.state, request.clone(), Turn::default(), Some(dir.path()))?;
+        engine.dispatch_ready(false)?;
+        assert!(engine.jobs.started.is_none() && engine.state.thread.helper_runs.is_empty());
+        engine.command("/trust model one medium", false)?;
+        finish_turn(&mut engine.state, request, Turn::default(), Some(dir.path()))?;
+        engine.dispatch_ready(false)?;
+        assert!(engine.state.thread.helper_runs.last().is_some_and(|r| r.status == HelperStatus::Running),
+            "requests {:?}, actions {:?}, next {:?}", engine.state.requests.iter().map(|p| (&p.model,&p.reason,p.approved)).collect::<Vec<_>>(),
+            engine.state.actions.iter().map(|a| (&a.model,&a.decision,&a.outcome)).collect::<Vec<_>>(), engine.state.queue.front().map(|q| (&q.model,&q.text)));
+        let done = engine.jobs.started.take().context("helper job")?.await?;
+        let chat = engine.state.chat_id;
+        engine.state.switch_chat(None)?;
+        engine.finish_job(done);
+        let (thread, _) = engine.state.thread_data(chat).unwrap();
+        let helper = thread.helper_runs.last().unwrap();
+        assert_eq!((helper.model.as_str(), helper.status), ("@ollama/two", HelperStatus::Completed));
+        assert!(engine.state.thread.helper_runs.is_empty());
+        assert!(engine.state.queue.iter().any(|t| t.origin == Some(chat) && t.model == "one" && t.text.contains("int main")));
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn helper_catalog_and_cross_provider_consent_respect_effective_trust() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        e.models.push("@work/gpt-6-luna".into());
+        e.command("/trust model one medium", false)?;
+        e.command("Ask the Luna helper to write source", false)?;
+        finish_turn(&mut e.state, r#"{"name":"call_model","args":{}}"#.into(), Turn::default(), Some(dir.path()))?;
+        e.dispatch_ready(false)?;
+        assert!(e.state.queue.back().unwrap().text.contains("@work/gpt-6-luna"));
+        finish_turn(&mut e.state, r#"{"name":"call_model","args":{"model":"@work/gpt-6-luna","assignment":"Write C source"}}"#.into(), Turn::default(), Some(dir.path()))?;
+        let p = e.state.requests.iter().find(|p| !p.approved).context("cross-provider approval")?;
+        assert!(p.preview.contains("@work/gpt-6-luna") && p.preview.contains("Write C source"));
+        assert!(e.jobs.started.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -11024,6 +11142,15 @@ impl Engine {
                                         _ if task.subagent => Some(task.text.clone()),
                                         _ => None,
                                     }).flatten();
+                                    let mut prompt_resources = Vec::new();
+                                    if let Some(system) = msgs.first().filter(|m| m.role == "system") {
+                                        if system.content.contains("\n\nRemembered from earlier conversations (") {
+                                            prompt_resources.push("Memory".into());
+                                        }
+                                        let skill = task.skill.as_ref().map(|s| s.0.as_str()).or_else(||
+                                            system.content.split_once("\nSpindle skill: ").and_then(|(_, rest)| rest.lines().next()));
+                                        if let Some(skill) = skill { prompt_resources.push(format!("Skill · {skill}")); }
+                                    }
                                     let single_call = single_assignment.as_deref().map(|assignment|
                                         follow_ups.activity.start(&mut self.state, origin, id, &model, assignment)).transpose()?;
                                     let helper_calls = workers.into_iter().filter(|_| consulting).map(|assignment| {
@@ -11031,7 +11158,7 @@ impl Engine {
                                         Ok((assignment, call))
                                     }).collect::<Result<Vec<_>>>()?;
                                     let handle = inference.spawn(async move {
-                                        let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting, helper_references, ..Default::default() };
+                                        let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting, helper_references, prompt_resources: prompt_resources.clone(), ..Default::default() };
                                         let result = if consulting {
                                             let run = |(assignment, receipt): (String, helper_activity::Call)| {
                                                 let (api, model, provider, obs) = (&api, &model, provider.as_ref(), observation());
@@ -11429,7 +11556,7 @@ impl Engine {
                         if model == window_for && obs.tuning.context == window_override && obs.window.is_some() {
                             current_window = obs.window;
                         }
-                        let turn = Turn {model,input:obs.input,output:obs.output,tokens_per_second:obs.rate,window:obs.window,window_override:obs.tuning.context,output_budget:obs.output_budget,enhancement_brief,..Default::default()};
+                        let turn = Turn {model,input:obs.input,output:obs.output,tokens_per_second:obs.rate,window:obs.window,window_override:obs.tuning.context,output_budget:obs.output_budget,enhancement_brief,prompt_resources:obs.prompt_resources,..Default::default()};
                         accept_segment(&mut self.state, answer?, obs.output_limited, turn, Some(&self.root))
                     });
                     match outcome {

@@ -1,0 +1,330 @@
+use super::{View, accent, egui, muted};
+use crate::state::{HelperStatus, ThreadInfo, Turn};
+use std::collections::{BTreeMap, BTreeSet};
+
+const IDLE_SECONDS: i64 = 60 * 60;
+
+#[derive(Default)]
+pub(super) struct Session {
+    pub selected: String,
+    since: Option<i64>,
+    models: BTreeSet<String>,
+    active: BTreeSet<String>,
+    tools: BTreeMap<String, usize>,
+    files: BTreeMap<String, Vec<(usize, bool, usize)>>,
+}
+
+fn latest_block(mut spans: Vec<(i64, i64)>) -> Option<i64> {
+    spans.sort_unstable();
+    let (mut start, mut end) = *spans.first()?;
+    for (from, to) in spans.into_iter().skip(1) {
+        if from.saturating_sub(end) >= IDLE_SECONDS {
+            start = from;
+        }
+        end = end.max(to);
+    }
+    Some(start)
+}
+
+fn times(turn: &Turn) -> Option<(i64, i64)> {
+    let end = turn.reply_at.or(turn.request_at)?;
+    Some((turn.request_at.unwrap_or(end).min(end), end))
+}
+
+#[derive(serde::Deserialize)]
+struct Tool<'a> {
+    name: &'a str,
+    #[serde(default, borrow)]
+    args: ToolArgs<'a>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ToolArgs<'a> {
+    #[serde(default)]
+    name: Option<&'a str>,
+    #[serde(default)]
+    device: Option<&'a str>,
+}
+
+impl Session {
+    pub fn capture(view: &View) -> Self {
+        let state = &view.state;
+        let thread = &state.thread;
+        let now = crate::automation::now();
+        let mut spans: Vec<_> = thread.turns.values().filter_map(times).collect();
+        let mut active = BTreeSet::new();
+        for h in &thread.helper_runs {
+            spans.push((h.started, h.finished.unwrap_or(now)));
+            if h.status == HelperStatus::Running {
+                active.insert(h.model.clone());
+            }
+        }
+        let reply = view.reply_in(state.chat_id);
+        if view.job_in(state.chat_id).is_some()
+            && let Some(action) = state
+                .actions
+                .iter()
+                .rev()
+                .find(|a| a.chat == state.chat_id && a.outcome.is_empty())
+        {
+            spans.push((action.time, now));
+            active.insert(action.model.clone());
+        }
+        for task in &state.queue {
+            if task.origin.unwrap_or(state.chat_id) == state.chat_id && reply == Some(task.id) {
+                spans.push((task.queued_at.unwrap_or(now), now));
+                active.insert(task.actual.as_ref().unwrap_or(&task.model).clone());
+            }
+        }
+        let since = latest_block(spans);
+        let mut session = Self {
+            selected: state.model.clone(),
+            since,
+            active,
+            ..Default::default()
+        };
+        let Some(start) = since else { return session };
+        for (row, t) in &thread.turns {
+            if !times(t).is_some_and(|(_, end)| end >= start) {
+                continue;
+            }
+            if !t.model.is_empty() {
+                session.models.insert(t.model.clone());
+            }
+            let previous = row.checked_sub(1).and_then(|i| state.history.get(i));
+            if let Some(message) = previous.filter(|m| m.role == "user")
+                && !thread.tool_results.contains(&row.saturating_sub(1))
+                && !message.images.is_empty()
+            {
+                *session.tools.entry("Image uploads".into()).or_default() += message.images.len();
+            }
+            for file in &t.pastes {
+                *session
+                    .tools
+                    .entry(format!("Attachment · {}", file.path))
+                    .or_default() += 1;
+            }
+            for resource in &t.prompt_resources {
+                *session.tools.entry(resource.clone()).or_default() += 1;
+            }
+            if !t.remembered.is_empty() {
+                *session.tools.entry("Saved memories".into()).or_default() += t.remembered.len();
+            }
+            if let Some(status) = t.tool.as_ref().map(|note| note.status.to_lowercase())
+                && ![
+                    "pending",
+                    "waiting",
+                    "denied",
+                    "blocked",
+                    "not allowed",
+                    "unavailable",
+                    "queued",
+                ]
+                .iter()
+                .any(|s| status.contains(s))
+                && let Some(tool) = t
+                    .call
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Tool>(s).ok())
+            {
+                let label = match (tool.name, tool.args.name) {
+                    ("read_skill", Some(name)) if !name.is_empty() => format!("Skill · {name}"),
+                    ("web_search", _) => "Web search".into(),
+                    ("web_open", _) => "Built-in browser".into(),
+                    ("browser_tab", _) => "Browser Link".into(),
+                    ("remote_job", _) => tool
+                        .args
+                        .device
+                        .map_or_else(|| "Remote device".into(), |d| format!("Device · {d}")),
+                    ("host_shell", _) => "Local shell".into(),
+                    ("desktop_control", _) => "Desktop control".into(),
+                    (other, _) => other.replace('_', " "),
+                };
+                *session.tools.entry(label).or_default() += 1;
+            }
+            for (i, edit) in t.edits.iter().enumerate() {
+                session
+                    .files
+                    .entry(edit.path.clone())
+                    .or_default()
+                    .push((*row, false, i));
+            }
+            if let Some(batch) = &t.applied {
+                for (i, edit) in batch.edits.iter().enumerate() {
+                    if !t.edits.contains(edit) {
+                        session
+                            .files
+                            .entry(edit.path.clone())
+                            .or_default()
+                            .push((*row, true, i));
+                    }
+                }
+            }
+        }
+        for h in &thread.helper_runs {
+            if h.finished.unwrap_or(now) >= start {
+                session.models.insert(h.model.clone());
+            }
+        }
+        session.models.extend(session.active.iter().cloned());
+        session
+    }
+
+    pub fn show(&self, ui: &mut egui::Ui, thread: &ThreadInfo) {
+        let selected = self.selected.as_str();
+        ui.strong("Models");
+        let mut models = self.models.iter().map(String::as_str).collect::<Vec<_>>();
+        if !selected.is_empty() && !models.contains(&selected) {
+            models.push(selected);
+        }
+        for model in models {
+            let running = self.active.contains(model);
+            let label = if running {
+                format!("● {model} · Active")
+            } else if model == selected {
+                format!("{model} · Selected")
+            } else {
+                model.into()
+            };
+            ui.label(egui::RichText::new(label).color(
+                if running || self.active.is_empty() && model == selected {
+                    accent()
+                } else {
+                    muted()
+                },
+            ));
+        }
+        let start = self.since.unwrap_or(i64::MAX);
+        let helpers: Vec<_> = thread
+            .helper_runs
+            .iter()
+            .filter(|h| h.finished.unwrap_or(i64::MAX) >= start)
+            .collect();
+        if !helpers.is_empty() {
+            ui.separator();
+            ui.strong("Subagents");
+            for h in helpers {
+                egui::CollapsingHeader::new(format!("{} · {}", h.model, h.status.label()))
+                    .id_salt(&h.id)
+                    .show(ui, |ui| {
+                        ui.label(&h.assignment);
+                        if !h.result.is_empty() {
+                            ui.label(&h.result);
+                        }
+                    });
+            }
+        }
+        if !self.tools.is_empty() {
+            ui.separator();
+            ui.strong("Used in this session");
+            for (label, count) in &self.tools {
+                ui.label(if *count > 1 {
+                    format!("{label} ×{count}")
+                } else {
+                    label.clone()
+                });
+            }
+        }
+        if !self.files.is_empty() {
+            ui.separator();
+            ui.strong("File changes");
+            for (path, entries) in &self.files {
+                let edits = || {
+                    entries.iter().filter_map(|(row, applied, i)| {
+                        let t = thread.turns.get(row)?;
+                        if *applied {
+                            t.applied.as_ref()?.edits.get(*i)
+                        } else {
+                            t.edits.get(*i)
+                        }
+                    })
+                };
+                let counts = edits()
+                    .filter_map(|e| e.lines)
+                    .reduce(|a, b| (a.0 + b.0, a.1 + b.1));
+                let title = counts.map_or_else(
+                    || path.clone(),
+                    |(plus, minus)| format!("{path}   +{plus} −{minus}"),
+                );
+                egui::CollapsingHeader::new(title)
+                    .id_salt(path)
+                    .show(ui, |ui| {
+                        for edit in edits() {
+                            ui.monospace(edit.patch.as_deref().unwrap_or("Line diff unavailable"));
+                        }
+                    });
+            }
+        }
+        if let Some(start) = self.since {
+            ui.separator();
+            ui.weak(format!("Started {}", crate::automation::local_time(start)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_boundary_uses_idle_time_between_work_intervals() {
+        assert_eq!(latest_block(vec![(100, 200), (3799, 3800)]), Some(100));
+        assert_eq!(latest_block(vec![(3800, 3850), (100, 200)]), Some(3800));
+        assert_eq!(
+            latest_block(vec![(1, 10), (9, 7200), (7100, 7201)]),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn summary_uses_the_latest_work_in_this_chat_after_switching_away() {
+        let mut view = View::default();
+        let chat = view.state.chat_id;
+        view.state.thread.started = true;
+        let now = crate::automation::now();
+        view.state.thread.turns.insert(
+            1,
+            Turn {
+                request_at: Some(now - 8000),
+                reply_at: Some(now - 7900),
+                model: "older".into(),
+                ..Default::default()
+            },
+        );
+        view.state.thread.turns.insert(
+            3,
+            Turn {
+                request_at: Some(now - 30),
+                reply_at: Some(now - 10),
+                model: "lead".into(),
+                prompt_resources: vec!["Memory".into()],
+                call: Some(r#"{"name":"read_skill","args":{"name":"workspace-files"}}"#.into()),
+                tool: Some(crate::state::ToolNote {
+                    summary: "Read skill".into(),
+                    status: "Done".into(),
+                }),
+                edits: vec![crate::edit_summary::Edit::between(
+                    "main.c",
+                    b"",
+                    b"int main() {}\n",
+                )],
+                ..Default::default()
+            },
+        );
+        view.state
+            .start_helper(chat, 9, "worker", "Check the source")
+            .unwrap();
+        view.state.switch_chat(None).unwrap();
+        assert!(Session::capture(&view).models.is_empty());
+        view.state.switch_chat(Some(chat)).unwrap();
+        let session = Session::capture(&view);
+        assert_eq!(session.since, Some(now - 30));
+        assert_eq!(
+            session.models,
+            BTreeSet::from(["lead".into(), "worker".into()])
+        );
+        assert!(session.active.contains("worker"));
+        assert_eq!(session.tools["Skill · workspace-files"], 1);
+        assert_eq!(session.tools["Memory"], 1);
+        assert_eq!(session.files["main.c"].len(), 1);
+    }
+}

@@ -7,6 +7,7 @@ use crate::plan::{Step, Update};
 
 #[derive(Default)]
 pub(super) struct PlanPane {
+    pub(super) session: super::session_summary::Session,
     /// Steps to highlight, from the plan note the user clicked.
     pub(super) highlight: Vec<usize>,
     revision: String,
@@ -20,6 +21,14 @@ pub(super) struct PlanPane {
 
 impl PlanPane {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, thread: &crate::state::ThreadInfo, goal: &str, ime: &mut android_ime::ComposerIme) -> Option<side_tabs::Pick> {
+        let plan = egui::CollapsingHeader::new("Plan").default_open(true)
+            .show(ui, |ui| self.show_plan(ui, thread, goal, ime)).body_returned.flatten();
+        ui.separator();
+        self.session.show(ui, thread);
+        plan
+    }
+
+    fn show_plan(&mut self, ui: &mut egui::Ui, thread: &crate::state::ThreadInfo, goal: &str, ime: &mut android_ime::ComposerIme) -> Option<side_tabs::Pick> {
         let steps = &thread.steps;
         if !goal.is_empty() {
             ui.add(egui::Label::new(Text::new(goal).strong()).truncate()).on_hover_text(goal);
@@ -1943,6 +1952,33 @@ mod tests {
         run(app, ctx, vec![])
     }
 
+    #[test]
+    fn model_trust_button_opens_levels_beside_advanced() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Settings;
+        app.models_tab = true;
+        app.view.models = vec!["example-model".into()];
+        for width in [360., 1280.] {
+            let size = egui::vec2(width, 1200.);
+            run_at(&mut app, &ctx, vec![], size);
+            let labels = run_at(&mut app, &ctx, vec![], size);
+            let (trust, advanced) = (labels["Trust"], labels["Advanced"]);
+            assert!(trust.x < advanced.x && advanced.x < width);
+            assert!((trust.y - advanced.y).abs() < 2.);
+        }
+        let trust = run(&mut app, &ctx, vec![])["Trust"];
+        let levels = click(&mut app, &ctx, trust);
+        let _ = click(&mut app, &ctx, levels["Medium"]);
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|c| c == "/trust model example-model medium"));
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn computer_use_browser_card_manages_the_connected_browser() {
@@ -3304,9 +3340,9 @@ mod tests {
         run_at(&mut app, &ctx, vec![], narrow);
         let labels = run_at(&mut app, &ctx, vec![], narrow);
         assert!(labels.contains_key("Review the build output") && labels.contains_key("Add a step"));
-        assert!(!labels.contains_key("Plan"), "The plan stays in the side panel at this width");
+        assert!(!labels.contains_key("Summary") && labels.contains_key("Models"), "The summary stays in the side panel at this width");
         let labels = run_at(&mut app, &ctx, vec![], wide);
-        assert!(labels.contains_key("Plan") && labels.contains_key("Review the build output"));
+        assert!(labels.contains_key("Summary") && labels.contains_key("Review the build output"));
         assert_eq!(app.draft, "Keep this draft");
     }
 }

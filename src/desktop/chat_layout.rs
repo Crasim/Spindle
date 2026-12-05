@@ -105,21 +105,21 @@ impl Desktop {
                     ui.set_max_height(rect.height() - margin.y);
                     ui.horizontal(|ui| {
                         symbol(ui, crate::widgets::Icon::Plan, accent());
-                        ui.strong("Plan");
+                        ui.strong("Summary");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            close = crate::widgets::close_button(ui, "Close plan").clicked();
+                            close = crate::widgets::close_button(ui, "Close summary").clicked();
                         });
                     });
                     ui.separator();
                     if close {
                         return None;
                     }
-                    self.plan.show(
+                    egui::ScrollArea::vertical().id_salt(("session-summary", chat)).auto_shrink([false,true]).show(ui, |ui| self.plan.show(
                         ui,
                         &self.view.state.thread,
                         &self.view.state.goal,
                         &mut self.android_ime,
-                    )
+                    )).inner
                 })
                 .inner
             })

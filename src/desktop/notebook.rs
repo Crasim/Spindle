@@ -941,7 +941,7 @@ impl super::Desktop {
         egui::TopBottomPanel::bottom("note-chat-composer").frame(egui::Frame::NONE).show_inside(ui, |ui| {
             self.composer_contents(ui);
         });
-        self.conversation(ui);
+        self.conversation(ui, ui.max_rect().left());
     }
 
     pub(super) fn note_evidence(&self) -> Vec<super::paste::Draft> {

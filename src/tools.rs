@@ -134,6 +134,13 @@ pub enum Call {
         #[serde(default)]
         name: String,
     },
+    #[serde(rename = "call_model", alias = "spawn_agent")]
+    CallModel {
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        assignment: String,
+    },
     #[serde(rename = "find_tools")]
     FindTools{source:String, #[serde(default)] query:String},
     #[serde(rename = "load_tool")]
@@ -244,6 +251,7 @@ impl Call {
             Call::HostShell { .. } => "host_shell",
             Call::DesktopControl(_) => "desktop_control",
             Call::ReadSkill { .. } => "read_skill",
+            Call::CallModel { .. } => "call_model",
             Call::BuildBinary { .. } => "build_binary",
             Call::TestBinary { .. } => "test_binary",
             Call::SaveBuild { .. } => "save_build",
@@ -276,7 +284,7 @@ impl Call {
             Call::Python { file, .. } => file,
             Call::RemoteJob{path,..} | Call::BuildBinary { path, .. } => path,
             Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
-            Call::HostShell { .. } | Call::DesktopControl(_) => ".",
+            Call::HostShell { .. } | Call::DesktopControl(_) | Call::CallModel { .. } => ".",
             Call::Browser { path, .. } | Call::PreviewHtml { path } => path,
             Call::Image { path, .. } => path.as_deref().unwrap_or("image.png"),
             Call::Speak { path, .. } => path.as_deref().unwrap_or("speech.wav"),
@@ -305,6 +313,7 @@ impl Call {
         self.runs()
             || matches!(
                 self,
+                Call::CallModel { .. } |
                 Call::Setup {} | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
                     | Call::BuildApk { .. }
                     | Call::HostShell { .. } | Call::DesktopControl(_)
@@ -348,6 +357,8 @@ impl Call {
             Call::PatchNote { path, .. } => format!("Edit note {path}"),
             Call::ReadSkill { name } if name.trim().is_empty() => "List installed skills".into(),
             Call::ReadSkill { name } => format!("Read skill {}", short(name, 60)),
+            Call::CallModel { assignment, .. } if assignment.trim().is_empty() => "List available helper models".into(),
+            Call::CallModel { model, assignment } => format!("Ask {model} · {}", short(assignment, 90)),
             Call::FindTools{source,query}=>format!("Find tools in {source} · {}",short(query,90)),
             Call::LoadTool{package,version,..}=>format!("Load {package}@{version}"),
             Call::RunTool{command,..}=>format!("Run {command} in the sandbox"),
@@ -646,6 +657,7 @@ pub fn definitions() -> serde_json::Value {
             serde_json::json!({"name": s("Installed skill name; omit to list available skills")}),
             &[]
         ),
+        f("call_model", "List connected helper models with empty arguments, then delegate a text or source-writing assignment to an exact model ID. The lead saves, builds and tests returned code.", serde_json::json!({"model":s("Exact connected model ID"),"assignment":s("Self-contained assignment for the helper")}), &[]),
         f("find_tools","Inspect local capabilities or search npm, PyPI and GitHub releases.",serde_json::json!({"source":s("local, npm, pypi, github"),"query":s("Search terms; exact name for PyPI; owner/repo for GitHub release assets")}), &["source"]),
         f("load_tool","Request approval to install an exact npm CLI package or GitHub release asset into Spindle.",serde_json::json!({"source":s("npm or github"),"package":s("Package name or owner/repo"),"version":s("Exact npm version or GitHub asset ID"),"sha256":s("GitHub asset digest without sha256: prefix"),"reason":s("Why this helps the user's task")}), &["source","package","version","reason"]),
         f("run_tool","Run an installed command in the workspace sandbox.",serde_json::json!({"id":s("Installed tool ID"),"command":s("One of its command names"),"args":{"type":"array","items":{"type":"string"}}}), &["id","command"]),
@@ -1377,6 +1389,7 @@ fn normalize(value: &mut serde_json::Value) {
             "write_note" => &["library", "title", "content"],
             "patch_note" => &["library", "path", "find", "replace", "hash"],
             "read_skill" => &["name"],
+            "call_model" | "spawn_agent" => &["model", "assignment"],
             "image" => &["prompt", "path", "source", "options"],
             "image_models" => &[],
             "comfyui" => &["action", "server", "search", "names", "folder", "workflow", "inputs", "save", "timeout_minutes"],
@@ -2134,7 +2147,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
         }
         Call::Test { .. }
         | Call::Python { .. }
-        | Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::ReadSkill{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
+        | Call::CallModel{..}|Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::ReadSkill{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
         | Call::RemoteJob { .. } | Call::HostShell { .. } | Call::DesktopControl(_)
         | Call::BuildBinary { .. }
         | Call::TestBinary { .. }

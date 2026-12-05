@@ -43,7 +43,7 @@ impl Tab {
             "Every file in this chat's project or workspace",
         ),
         (Tab::Browser, "Browser", "Browse the web and preview HTML"),
-        (Tab::Plan, "Plan", "View and edit this conversation’s plan"),
+        (Tab::Plan, "Summary", "Plan, helpers, models, tools and file changes"),
         (Tab::Context, "Context", "Inspect the latest model request for this chat"),
     ];
 }

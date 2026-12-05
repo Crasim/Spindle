@@ -942,6 +942,8 @@ pub enum Verification {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_resources: Vec<String>,
     /// Verification evidence from the tool dispatched by this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,

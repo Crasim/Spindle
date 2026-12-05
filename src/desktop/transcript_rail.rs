@@ -54,7 +54,7 @@ impl Rail {
         }
         let track = Rect::from_center_size(
             pos2(
-                viewport.left() - f32::from(GUTTER) * 0.5,
+                viewport.center().x,
                 viewport.center().y,
             ),
             vec2(f32::from(GUTTER), marks as f32 * MARK_PITCH),

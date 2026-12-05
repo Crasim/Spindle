@@ -867,7 +867,7 @@ impl ReaderPane {
                     }
                     side_tabs::Tab::Plan => {
                         if let Some((pane, thread, goal, ime)) = plan {
-                            self.picked = pane.show(ui, thread, goal, ime);
+                            self.picked = egui::ScrollArea::vertical().id_salt("session-panel").show(ui, |ui| pane.show(ui, thread, goal, ime)).inner;
                         }
                         return;
                     }

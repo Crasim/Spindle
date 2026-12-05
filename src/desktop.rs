@@ -41,6 +41,7 @@ mod tool_activity;
 mod helper_activity;
 mod tool_syntax;
 mod transcript_rail;
+mod session_summary;
 
 pub fn spindle_icon(accent: Accent) -> egui::IconData {
     let png: &[u8] = match accent {
@@ -2361,9 +2362,20 @@ impl Desktop {
             else { "The new model was selected for this conversation." });
     }
 
-    fn conversation(&mut self, ui: &mut egui::Ui) {
+    fn conversation(&mut self, ui: &mut egui::Ui, left_edge: f32) {
         // Branches from other devices, above the conversation.
         self.branch_bar(ui);
+        if !chat_layout::Layout::room_for_plan(ui.ctx()) && !self.reader.open && self.view.state.thread.started {
+            ui.horizontal(|ui| {
+                if ui.small_button("Summary").on_hover_text("Show this session’s plan and activity").clicked() {
+                    self.reader.open = true;
+                    self.reader.tab = side_tabs::Tab::Plan;
+                }
+                if let Some(step) = self.view.state.thread.steps.iter().find(|s| !s.done) {
+                    ui.add(egui::Label::new(&step.text).truncate()).on_hover_text(&step.text);
+                }
+            });
+        }
         self.build_outputs(ui);
         helper_activity::show(ui, self.view.state.chat_id, &self.view.state.thread.helper_runs);
         let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
@@ -2930,7 +2942,13 @@ impl Desktop {
         if gutter != 0 {
             let state = &self.view.state;
             let row = if remaining <= 1. { state.history.len().saturating_sub(1) } else { visible_position.unwrap_or(0) };
-            self.transcript.rail.show(ui, state, history.inner_rect, row);
+            let mut rail = ui.new_child(egui::UiBuilder::new().id_salt("prompt-navigation"));
+            let edge = left_edge.min(history.inner_rect.left() - f32::from(gutter));
+            let mut track = history.inner_rect;
+            track.set_left(edge);
+            track.set_right(edge + f32::from(gutter));
+            rail.set_clip_rect(track);
+            self.transcript.rail.show(&rail, state, track, row);
         }
         if let Some((start, group_top)) = scrolled_steps {
             let corner = history.inner_rect.right_top() + egui::vec2(-12., 8.);
@@ -3612,6 +3630,7 @@ impl eframe::App for Desktop {
             }
             self.drafts_by_thread
                 .retain(|id, _| v.state.thread_data(*id).is_some());
+            self.plan.session = session_summary::Session::capture(&v);
             self.view = v;
         }
         let light = match self.view.state.preferences.theme {
@@ -3823,11 +3842,11 @@ impl eframe::App for Desktop {
                 prefs, browser_chat,
                 self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && self.view.state.requests.is_empty());
         }
-        let active_plan = !self.view.state.thread.steps.is_empty()
-            || !self.view.state.goal.trim().is_empty();
+        let active_plan = self.view.state.thread.started || !self.view.state.thread.steps.is_empty()
+            || !self.view.state.goal.trim().is_empty() || !self.view.state.thread.turns.is_empty();
         let show_plan = chat_visible
             && (detach_plan
-                || active_plan && !self.reader.showing_plan()
+                || active_plan && !self.reader.open
                     && !chat_layout::plan_dismissed(ctx, self.view.state.chat_id));
         let layout = chat_layout::Layout::new(ctx, show_plan);
         let plan_pick = layout.plan.and_then(|rect| self.floating_plan(ctx, rect, detach_plan));
@@ -3930,7 +3949,10 @@ impl eframe::App for Desktop {
                     return;
                 }
                 match self.page {
-                    Page::Chat => chat_layout::column(ui, layout.column, |ui| self.conversation(ui)),
+                    Page::Chat => {
+                        let left = ui.available_rect_before_wrap().left();
+                        chat_layout::column(ui, layout.column, |ui| self.conversation(ui, left));
+                    }
                     Page::Notes => self.notes_page(ui),
                     Page::Bobbins => egui::ScrollArea::vertical().id_salt("bobbins").show(ui, |ui| self.bobbins_page(ui)).inner,
                     Page::ChatSearch => self.search_chats(ui),
@@ -4370,7 +4392,7 @@ mod transcript_tests {
             events,
             ..Default::default()
         }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.conversation(ui));
+            egui::CentralPanel::default().show(ctx, |ui| app.conversation(ui, ui.max_rect().left()));
         })
     }
 
@@ -4836,7 +4858,7 @@ mod transcript_tests {
                             app.usage_rings(ui);
                         });
                     });
-                    egui::CentralPanel::default().show(ctx, |ui| app.conversation(ui));
+                    egui::CentralPanel::default().show(ctx, |ui| app.conversation(ui, ui.max_rect().left()));
                 });
                 (output, anchors)
             };

@@ -105,13 +105,13 @@ impl Desktop {
                             row.on_hover_text(note);
                         }
                         for level in &levels {
-                            let permit = level.permits.get(&capability).copied().unwrap_or(Permit::Deny);
+                            let permit = level.get(capability);
                             let text = Text::new(mark(permit)).color(match permit {
                                 Permit::Allow => accent(),
                                 Permit::Deny => muted(),
                                 _ => ink(),
                             });
-                            if unavailable.is_some() {
+                            if unavailable.is_some() || capability == Capability::CallModel && level.rank() < 2 {
                                 ui.add_enabled(false, egui::Label::new(text));
                             } else if ui.add(egui::Button::new(text).small()).on_hover_text(format!("{} · click to change", permit.label())).clicked() {
                                 if !prefs.trust_levels.iter().any(|l| l.id == level.id) {
