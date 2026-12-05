@@ -1,4 +1,4 @@
-use super::{View, accent, egui, muted};
+use super::{View, accent, egui};
 use crate::state::{HelperStatus, ThreadInfo, Turn};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,7 +6,6 @@ const IDLE_SECONDS: i64 = 60 * 60;
 
 #[derive(Default)]
 pub(super) struct Session {
-    pub selected: String,
     since: Option<i64>,
     models: BTreeSet<String>,
     active: BTreeSet<String>,
@@ -78,11 +77,13 @@ impl Session {
         }
         let since = latest_block(spans);
         let mut session = Self {
-            selected: state.model.clone(),
             since,
             active,
             ..Default::default()
         };
+        if !state.model.is_empty() {
+            session.models.insert(state.model.clone());
+        }
         let Some(start) = since else { return session };
         for (row, t) in &thread.turns {
             if !times(t).is_some_and(|(_, end)| end >= start) {
@@ -171,28 +172,11 @@ impl Session {
     }
 
     pub fn show(&self, ui: &mut egui::Ui, thread: &ThreadInfo) {
-        let selected = self.selected.as_str();
         ui.strong("Models");
-        let mut models = self.models.iter().map(String::as_str).collect::<Vec<_>>();
-        if !selected.is_empty() && !models.contains(&selected) {
-            models.push(selected);
-        }
-        for model in models {
-            let running = self.active.contains(model);
-            let label = if running {
-                format!("● {model} · Active")
-            } else if model == selected {
-                format!("{model} · Selected")
-            } else {
-                model.into()
-            };
-            ui.label(egui::RichText::new(label).color(
-                if running || self.active.is_empty() && model == selected {
-                    accent()
-                } else {
-                    muted()
-                },
-            ));
+        let idle_color = if ui.visuals().dark_mode { egui::Color32::WHITE } else { ui.visuals().text_color() };
+        for model in &self.models {
+            let color = if self.active.contains(model) { accent() } else { idle_color };
+            ui.colored_label(color, model);
         }
         let start = self.since.unwrap_or(i64::MAX);
         let helpers: Vec<_> = thread
@@ -265,6 +249,36 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_names_are_plain_and_only_running_models_use_the_accent() {
+        let ctx = egui::Context::default();
+        let mut view = View::default();
+        view.state.model = "lead".into();
+        let helper = view.state.start_helper(view.state.chat_id, 1, "helper", "Review").unwrap();
+        let colors = |view: &View| {
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    Session::capture(view).show(ui, &view.state.thread);
+                });
+            });
+            output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.galley.job.sections.first()?.format.color)),
+                _ => None,
+            }).collect::<BTreeMap<_, _>>()
+        };
+        ctx.set_visuals(egui::Visuals::dark());
+        let running = colors(&view);
+        assert_eq!(running["lead"], egui::Color32::WHITE);
+        assert_eq!(running["helper"], accent());
+        view.state.finish_helper(&helper, HelperStatus::Completed, String::new(), crate::automation::now());
+        assert_eq!(colors(&view)["helper"], egui::Color32::WHITE);
+        let light = egui::Visuals::light();
+        let ink = light.text_color();
+        ctx.set_visuals(light);
+        assert_eq!(colors(&view)["lead"], ink);
+    }
+
     #[test]
     fn session_boundary_uses_idle_time_between_work_intervals() {
         assert_eq!(latest_block(vec![(100, 200), (3799, 3800)]), Some(100));
