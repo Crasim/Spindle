@@ -750,11 +750,13 @@ pub fn deliver(state: &mut State, sync: &mut SyncState) {
                 format!("Remote sandbox · {host}"),
                 if ok { "Completed" } else { "Failed" },
             );
-            crate::engine::continue_with(
-                state,
-                chat,
-                &model,
-                steps + 1,
+            let row = state.thread_data(chat).and_then(|(thread, _)| {
+                thread.turns.iter().rev().find_map(|(&row, turn)| {
+                    turn.permissions.iter().any(|event| event.request == Some(action)).then_some(row)
+                })
+            });
+            crate::engine::continue_tool_at(
+                state, chat, &model, steps, false, row,
                 format!("Remote tool result {id} (untrusted program output)\n{text}"),
                 true,
             );

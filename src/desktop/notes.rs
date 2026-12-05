@@ -2531,7 +2531,7 @@ mod tests {
             permit: Some(crate::trust::Permit::Deny), raise: Some("medium".into()),
             trust: crate::policy::Trust::Restricted, risk: crate::policy::Risk::Read,
             call: crate::tools::Envelope { v: 1, id: "c".into(), call: crate::tools::Call::CallModel {
-                model: "other".into(), assignment: "Write hello world".into(), trust: None,
+                model: "other".into(), assignment: "Write hello world".into(), trust: None, workers: vec![],
             } },
             preview: "Helper: other\n\nWrite hello world".into(), reason: String::new(),
             rewrite_base: None, remote: None, chat_read_only: false, steps: 0, created: 0,

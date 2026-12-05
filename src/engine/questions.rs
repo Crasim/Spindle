@@ -1,6 +1,14 @@
 use super::*;
 use crate::state::ChatQuestion;
 
+pub(super) fn asks_for_spawn_trust(question: &str, request: &str) -> bool {
+    let q = question.to_ascii_lowercase();
+    let asks_level = ["what trust level", "which trust level", "choose a trust level", "choose the trust level",
+        "what permission level", "which permission level"].iter().any(|phrase| q.contains(phrase));
+    asks_level && (super::model_calls::handoff_requested(request)
+        || ["subagent", "sub-agent", "helper", "swarm"].iter().any(|word| q.contains(word)))
+}
+
 /// Older models sometimes repeat the catalog and ask in prose. Only use IDs from the
 /// preceding helper discovery, and keep ambiguous names provider-qualified.
 pub(super) fn helper_choices(result: &str, reply: &str) -> Option<Vec<String>> {

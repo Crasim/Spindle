@@ -1,6 +1,17 @@
 use crate::ollama::Message;
 mod helpers;
-pub use helpers::{HelperRun, HelperStatus};
+pub use helpers::{HelperBadge, HelperRun, HelperStatus};
+
+pub const MAX_SWARM_MEMBERS: usize = 8;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberSpec {
+    pub role: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<HelperBadge>,
+}
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +78,10 @@ pub struct Worker {
     pub answer: Option<String>,
     #[serde(default)]
     pub corrections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<HelperBadge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -85,6 +100,8 @@ pub struct Task {
     /// A user explicitly assigned this turn to a subagent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_model: Option<String>,
     /// This turn was explicitly queued behind work in the same chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued_follow_up: bool,
@@ -983,6 +1000,8 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_at: Option<i64>,
@@ -1146,7 +1165,7 @@ impl State {
         }
         for pending in &self.requests {
             if uses(&pending.model) || matches!(&pending.call.call,
-                crate::tools::Call::CallModel { model, .. } if uses(model)) {
+                crate::tools::Call::CallModel { model, workers, .. } if uses(model) || workers.iter().any(|w| uses(&w.model))) {
                 return Some(pending.chat);
             }
         }

@@ -39,6 +39,7 @@ mod tasks;
 mod thread_view;
 mod tool_activity;
 mod helper_activity;
+mod helper_badges;
 mod tool_syntax;
 mod transcript_rail;
 mod session_summary;
@@ -360,8 +361,7 @@ pub struct Desktop {
     command_index: usize,
     commands_dismissed: String,
     swarm: bool,
-    worker_models: [String; 2],
-    worker_roles: [String; 2],
+    swarm_members: Vec<crate::state::MemberSpec>,
     assignment: String,
     heading_font: egui::FontFamily,
     logo: SpindleLogo,
@@ -1361,8 +1361,9 @@ impl Desktop {
             command_index: 0,
             commands_dismissed: String::new(),
             swarm: false,
-            worker_models: Default::default(),
-            worker_roles: ["analyst".into(), "reviewer".into()],
+            swarm_members: ["Analyst", "Reviewer"].into_iter().enumerate().map(|(i, role)| crate::state::MemberSpec {
+                role: role.into(), model: String::new(), badge: Some(crate::state::HelperBadge::numbered(i))
+            }).collect(),
             assignment: String::new(),
             heading_font,
             logo: SpindleLogo::new(&cc.egui_ctx, initial_accent),
@@ -2372,7 +2373,9 @@ impl Desktop {
             });
         }
         self.build_outputs(ui);
-        helper_activity::show(ui, self.view.state.chat_id, &self.view.state.thread.helper_runs);
+        if let Some(command) = helper_activity::show(ui, self.view.state.chat_id, &self.view.state.thread.helper_runs) {
+            self.send(command);
+        }
         let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
             let copy = ui.small_button("Copy selection");
             let add = ui.small_button("Add to Note");
@@ -3197,9 +3200,9 @@ impl Desktop {
     }
 
     fn show_swarm(&mut self) {
-        for m in &mut self.worker_models {
-            if !self.view.models.contains(m) {
-                m.clone_from(&self.view.state.model);
+        for member in &mut self.swarm_members {
+            if !self.view.models.contains(&member.model) {
+                member.model.clone_from(&self.view.state.model);
             }
         }
         self.swarm = true;
@@ -3244,56 +3247,50 @@ impl Desktop {
     }
 
     fn swarm_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::state::{HelperBadge, MAX_SWARM_MEMBERS, MemberSpec};
         let mut run = false;
-        detail_panel(ui, "Ask two models", "Back", &mut self.swarm, |ui| {
-            ui.label("Assignment");
-            ui.add(
-                egui::TextEdit::multiline(&mut self.assignment)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.weak(format!("Coordinator · {}", route(&self.view.state.model).1));
-            for i in 0..2 {
-                ui.group(|ui| {
-                    ui.label(format!("Worker {}", i + 1));
+        detail_panel(ui, "Ask a swarm", "Back", &mut self.swarm, |ui| {
+            ui.label("Shared assignment");
+            self.android_ime.multiline(ui, "swarm-brief", &mut self.assignment, |field|
+                field.desired_rows(3).desired_width(f32::INFINITY));
+            ui.weak(format!("Coordinator · {}", self.view.state.model));
+            let mut remove = None;
+            let count = self.swarm_members.len();
+            for (i, member) in self.swarm_members.iter_mut().enumerate() {
+                ui.push_id(("swarm-member", i), |ui| ui.group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.worker_roles[i])
-                                .desired_width(120.)
-                                .hint_text("Role"),
-                        );
-                        crate::widgets::InlineChoice::from_id_salt(("worker-model", i))
-                            .selected_text(&self.worker_models[i])
-                            .show_ui(ui, |ui| {
-                                for m in &self.view.models {
-                                    ui.selectable_value(&mut self.worker_models[i], m.clone(), m);
-                                }
-                            });
+                        helper_badges::picker(ui, member.badge.get_or_insert_with(|| HelperBadge::numbered(i)));
+                        let width = (ui.available_width() - 37.).clamp(42., 350.);
+                        self.android_ime.field(ui, ("swarm-role", i), &mut member.role, Default::default(),
+                            |f| f.desired_width(width).hint_text("Role"));
+                        if count > 1 && small(ui, Icon::Trash, "Remove helper") { remove = Some(i); }
                     });
-                });
+                    let width = ui.available_width().min(480.);
+                    crate::widgets::InlineChoice::from_id_salt("worker-model").width(width)
+                        .selected_text(&member.model).show_ui(ui, |ui| {
+                            for model in &self.view.models {
+                                if !self.view.state.hidden_models.contains(model) {
+                                    ui.selectable_value(&mut member.model, model.clone(), model);
+                                }
+                            }
+                        });
+                }));
             }
-            run = ui
-                .add_enabled(
-                    !self.assignment.trim().is_empty()
-                        && self.worker_roles[0] != self.worker_roles[1]
-                        && self
-                            .worker_roles
-                            .iter()
-                            .all(|s| !s.is_empty() && s.chars().all(|c| !c.is_whitespace() && c != '='))
-                        && self.worker_models.iter().all(|model| self.view.models.contains(model)),
-                    egui::Button::new("Run swarm"),
-                )
-                .clicked();
+            if let Some(i) = remove { self.swarm_members.remove(i); }
+            if self.swarm_members.len() < MAX_SWARM_MEMBERS && ui.button("+ Add helper").clicked() {
+                let i = (1..).find(|i| !self.swarm_members.iter().any(|m| m.role == format!("Helper {i}"))).unwrap();
+                let badge = (0..).map(HelperBadge::numbered).find(|b| !self.swarm_members.iter().any(|m| m.badge == Some(*b))).unwrap();
+                self.swarm_members.push(MemberSpec { role: format!("Helper {i}"), model: self.view.state.model.clone(), badge: Some(badge) });
+            }
+            let mut roles = std::collections::HashSet::new();
+            let ready = self.swarm_members.iter().all(|m| !m.role.trim().is_empty() && m.role.trim().len() <= 96
+                && roles.insert(m.role.trim().to_lowercase()) && self.view.models.contains(&m.model));
+            if !ready { ui.weak("Choose a connected model and a distinct role for each helper."); }
+            run = ui.add_enabled(ready && !self.assignment.trim().is_empty(), egui::Button::new("Run swarm")).clicked();
         });
         if run {
-            self.send(format!(
-                "/swarm {} --worker {}={} --worker {}={}",
-                self.assignment,
-                self.worker_roles[0],
-                self.worker_models[0],
-                self.worker_roles[1],
-                self.worker_models[1]
-            ));
+            let spec = serde_json::json!({"brief":self.assignment,"workers":self.swarm_members});
+            self.send(format!("/swarm --roster {spec}"));
             self.swarm = false;
             self.page = Page::Chat;
         }
@@ -5025,6 +5022,7 @@ mod transcript_tests {
             history_row: app.view.state.history.len(),
             model: "fixture".into(),
             trust: None,
+            badge: None, badge_revision: 0, swarm: None,
             assignment: assignment.into(),
             started: 1_700_000_000,
             finished: None,

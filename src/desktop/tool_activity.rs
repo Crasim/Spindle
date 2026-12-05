@@ -282,6 +282,10 @@ fn response_failed(text: &str) -> bool {
 }
 
 pub(super) fn row(ui: &mut egui::Ui, icon: Icon, label: &str, error: bool, show: impl FnOnce(&mut egui::Ui)) {
+    row_with(ui, label, error, |ui, color| symbol(ui, icon, color), show);
+}
+
+pub(super) fn row_with(ui: &mut egui::Ui, label: &str, error: bool, mark: impl FnOnce(&mut egui::Ui, Color), show: impl FnOnce(&mut egui::Ui)) {
     let id = ui.make_persistent_id("activity-details");
     let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or_default());
     if !open && TranscriptRows::skip(ui, ROW_HEIGHT) {
@@ -309,7 +313,7 @@ pub(super) fn row(ui: &mut egui::Ui, icon: Icon, label: &str, error: bool, show:
             .max_rect(rect.shrink2(egui::vec2(9., 0.)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    symbol(&mut header, icon, color);
+    mark(&mut header, color);
     disclosure(&mut header, open, color);
     header.add(
         egui::Label::new(

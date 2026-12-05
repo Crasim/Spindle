@@ -91,6 +91,8 @@ pub struct After {
     pub steps: u32,
     pub call_id: String,
     pub summary: String,
+    pub row: Option<usize>,
+    pub read_only: bool,
 }
 
 #[derive(Default)]
@@ -935,6 +937,8 @@ impl Engine {
             chat: p.chat,
             model: p.model.clone(),
             steps: p.steps,
+            row: p.permission_row,
+            read_only: p.chat_read_only,
             call_id: p.call.id.clone(),
             summary: p.call.call.summary(),
         });
@@ -964,11 +968,8 @@ impl Engine {
                     "Failed · see Settings › Sandbox"
                 },
             );
-            crate::engine::continue_with(
-                &mut self.state,
-                a.chat,
-                &a.model,
-                a.steps + 1,
+            crate::engine::continue_tool_at(
+                &mut self.state, a.chat, &a.model, a.steps, a.read_only, a.row,
                 format!("Tool result {} · {}\n{text}", a.call_id, a.summary),
                 false,
             );
@@ -1109,8 +1110,8 @@ impl Engine {
                 crate::engine::record_outcome(&mut self.state, p.id, &text, ok);
                 crate::engine::set_tool_note(&mut self.state, p.chat, summary.clone(),
                     if ok { "APK built and verified" } else { "Build failed" });
-                crate::engine::continue_with(
-                    &mut self.state, p.chat, &p.model, p.steps + 1,
+                crate::engine::continue_tool(
+                    &mut self.state, &p,
                     format!("Tool result {} · {summary}\n{text}", p.call.id),
                     false,
                 );
@@ -1158,7 +1159,8 @@ impl Engine {
                 };
                 if exercised || !ok { crate::engine::record_test(&mut self.state, &p, ok); }
                 if ok { crate::engine::note_code_check(&mut self.state, &p); }
-                crate::engine::continue_with(&mut self.state, p.chat, &p.model, p.steps + 1,
+                crate::engine::continue_tool(
+                    &mut self.state, &p,
                     format!("Tool result {} · {summary}\n{text}", p.call.id), false);
                 format!("{summary}: {}", if ok { "passed" } else { "failed" })
             }
@@ -1210,11 +1212,8 @@ impl Engine {
                 } else {
                     "\nThe page ran. Exercise the input and return a boolean verdict or an object with a boolean ok field calculated from the expected outcome."
                 };
-                crate::engine::continue_with(
-                    &mut self.state,
-                    p.chat,
-                    &p.model,
-                    p.steps + 1,
+                crate::engine::continue_tool(
+                    &mut self.state, &p,
                     format!(
                         "Tool result {} · {summary}\n{text}{guidance}{}",
                         p.call.id,
@@ -1290,11 +1289,8 @@ impl Engine {
                     if ok { "Passed" } else { "Failed" },
                 );
                 crate::engine::refresh_changes(&mut self.state, p.chat);
-                crate::engine::continue_with(
-                    &mut self.state,
-                    p.chat,
-                    &p.model,
-                    p.steps + 1,
+                crate::engine::continue_tool(
+                    &mut self.state, &p,
                     format!("Tool result {} · {summary}\n{text}", p.call.id),
                     false,
                 );
@@ -1443,11 +1439,8 @@ impl Engine {
                 };
                 crate::engine::record_outcome(&mut self.state, p.id, &text, ok);
                 crate::engine::set_tool_note(&mut self.state, p.chat, summary.clone(), &note);
-                crate::engine::continue_with(
-                    &mut self.state,
-                    p.chat,
-                    &p.model,
-                    p.steps + 1,
+                crate::engine::continue_tool(
+                    &mut self.state, &p,
                     format!("Tool result {} · {summary}\n{text}", p.call.id),
                     false,
                 );

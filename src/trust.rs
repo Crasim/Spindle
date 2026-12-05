@@ -439,6 +439,25 @@ pub fn effective(state: &crate::state::State, model: &str, chat: u64, project: O
     (level, why)
 }
 
+/// A tool-enabled helper is constrained by both its own permissions and its caller's.
+pub(crate) fn for_actor(state: &crate::state::State, model: &str, chat: u64, project: Option<&std::path::Path>, parent: Option<&str>) -> (Level, String) {
+    let (worker, why) = effective(state, model, chat, project);
+    let Some(parent) = parent else { return (worker, why) };
+    let (caller, _) = effective(state, parent, chat, project);
+    let mut level = if caller.rank() <= worker.rank() { caller.clone() } else { worker.clone() };
+    for c in Capability::ALL {
+        level.permits.insert(c, caller.get(c).min(worker.get(c)));
+    }
+    level.shell_allow.retain(|p| caller.shell_allow.contains(p) && worker.shell_allow.contains(p));
+    level.shell_deny = caller.shell_deny;
+    level.shell_deny.extend(worker.shell_deny);
+    (level, format!("delegated by {parent}"))
+}
+
+pub(crate) fn parent_at(state: &crate::state::State, chat: u64, row: Option<usize>) -> Option<&str> {
+    state.thread_data(chat)?.0.turns.get(&row?)?.parent_model.as_deref()
+}
+
 /// The lowest built-in level that would allow this without asking, for "trust more for this chat".
 pub fn next_allowing(custom: &[Level], capability: Capability, call: &crate::tools::Call, current: &Level) -> Option<Level> {
     all(custom)

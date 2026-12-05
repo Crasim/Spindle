@@ -1,5 +1,36 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct HelperBadge {
+    pub shape: u8,
+    pub color: u8,
+}
+
+impl HelperBadge {
+    pub const SHAPES: usize = 24;
+    pub const COLORS: usize = 12;
+
+    pub fn numbered(n: usize) -> Self {
+        Self { shape: (n % Self::SHAPES) as u8, color: ((n % Self::COLORS + n / Self::SHAPES % Self::COLORS) % Self::COLORS) as u8 }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        let hash = id.bytes().fold(2166136261_u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+        Self::numbered(hash as usize)
+    }
+
+    pub fn valid(self) -> bool {
+        (self.shape as usize) < Self::SHAPES && (self.color as usize) < Self::COLORS
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmMember {
+    pub id: String,
+    pub role: String,
+    pub coordinator: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HelperStatus {
@@ -33,6 +64,12 @@ pub struct HelperRun {
     /// Snapshot of the effective ceiling for this invocation, independent of later settings changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<HelperTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<HelperBadge>,
+    #[serde(default)]
+    pub badge_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmMember>,
     pub assignment: String,
     pub started: i64,
     pub finished: Option<i64>,
@@ -47,6 +84,10 @@ pub struct HelperTrust {
 }
 
 impl HelperRun {
+    pub fn glyph(&self) -> HelperBadge {
+        self.badge.filter(|b| b.valid()).unwrap_or_else(|| HelperBadge::from_id(&self.id))
+    }
+
     pub fn merge(existing: &mut Vec<Self>, incoming: impl IntoIterator<Item = Self>) {
         let mut positions: BTreeMap<String, usize> = existing
             .iter()
@@ -55,10 +96,13 @@ impl HelperRun {
             .collect();
         for item in incoming {
             if let Some(&i) = positions.get(&item.id) {
+                let current = &mut existing[i];
+                let badge = (current.badge_revision, current.badge).max((item.badge_revision, item.badge));
                 let rank = |r: &Self| (r.status != HelperStatus::Running, r.finished, r.status);
-                if rank(&item) > rank(&existing[i]) {
-                    existing[i] = item;
+                if rank(&item) > rank(current) {
+                    *current = item;
                 }
+                (current.badge_revision, current.badge) = badge;
             } else {
                 positions.insert(item.id.clone(), existing.len());
                 existing.push(item);
@@ -76,10 +120,24 @@ impl State {
         model: &str,
         assignment: &str,
     ) -> Result<String> {
-        let caller = self.queue.iter().find(|q| q.id == task && q.origin.unwrap_or(self.chat_id) == chat)
-            .map(|q| q.actual.as_ref().unwrap_or(&q.model)).unwrap_or(&self.model).clone();
-        let (level, _) = crate::engine::model_calls::run_level(self, chat, &caller, model, None)?;
-        self.start_helper_from(chat, task, &caller, model, assignment, level)
+        let source = self.queue.iter().find(|q| q.id == task && q.origin.unwrap_or(self.chat_id) == chat);
+        let member = source.and_then(|q| match &q.mode {
+            Mode::Swarm(workers) => workers.iter().find(|w| w.answer.is_none()).map(|w| {
+                let id = w.swarm_id.clone().unwrap_or_else(|| format!("legacy-{chat}-{task}"));
+                (SwarmMember { id, role: w.role.clone(), coordinator: q.model.clone() }, w.badge)
+            }),
+            _ => None,
+        });
+        let caller = source.map(|q| if member.is_some() { &q.model } else { q.parent_model.as_ref().or(q.actual.as_ref()).unwrap_or(&q.model) })
+            .unwrap_or(&self.model).clone();
+        let (level, _) = crate::engine::model_calls::run_level(self, chat, &caller, model, None, source.and_then(|t| t.parent_model.as_deref()))?;
+        let id = self.start_helper_from(chat, task, &caller, model, assignment, level)?;
+        if let Some((swarm, badge)) = member
+            && let Some(run) = self.thread_mut(chat)?.helper_runs.last_mut() {
+            run.swarm = Some(swarm);
+            run.badge = badge;
+        }
+        Ok(id)
     }
 
     pub(crate) fn start_helper_from(&mut self, chat: u64, task: u64, caller: &str, model: &str, assignment: &str, level: String) -> Result<String> {
@@ -94,6 +152,9 @@ impl State {
             .len();
         self.thread_mut(chat)?.helper_runs.push(HelperRun {
             id: id.clone(),
+            badge: None,
+            badge_revision: 0,
+            swarm: None,
             task,
             history_row,
             model: model.into(),

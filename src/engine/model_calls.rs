@@ -19,7 +19,7 @@ pub(super) fn handoff_requested(text: &str) -> bool {
         .find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(&text);
     let directive = directive.strip_prefix("please ").unwrap_or(directive);
     ["spawn ", "ask ", "call ", "use ", "delegate ", "have ", "launch "].iter().any(|v| directive.starts_with(v))
-        && ["subagent", "sub-agent", "sub agent"].iter().any(|word| directive.contains(word))
+        && ["subagent", "sub-agent", "sub agent", "swarm"].iter().any(|word| directive.contains(word))
 }
 
 fn ceiling(state: &State, chat: u64) -> Option<crate::trust::Level> {
@@ -32,9 +32,9 @@ pub(super) fn project_allows(state: &State, chat: u64) -> bool {
     ceiling(state, chat).is_none_or(|cap| cap.get(Capability::CallModel) != Permit::Deny)
 }
 
-pub(crate) fn run_level(state: &State, chat: u64, caller: &str, helper: &str, requested: Option<&str>) -> Result<(String, bool)> {
+pub(crate) fn run_level(state: &State, chat: u64, caller: &str, helper: &str, requested: Option<&str>, parent_model: Option<&str>) -> Result<(String, bool)> {
     let project = state.thread_data(chat).and_then(|(thread, _)| thread.project.as_deref());
-    let (parent, _) = crate::trust::effective(state, caller, chat, project);
+    let (parent, _) = crate::trust::for_actor(state, caller, chat, project, parent_model);
     let (worker, _) = crate::trust::effective(state, helper, chat, project);
     let Some(id) = requested else {
         return Ok((if parent.rank() <= worker.rank() { parent.name } else { worker.name }, false));
@@ -93,14 +93,15 @@ impl Completion {
 
 impl Engine {
     pub(super) fn start_model_call(&mut self, p: &Pending) -> Result<()> {
-        let Call::CallModel { model, assignment, trust } = &p.call.call else {
+        let Call::CallModel { model, assignment, trust, workers } = &p.call.call else {
             unreachable!()
         };
         let project = self
             .state
             .thread_data(p.chat)
             .and_then(|(t, _)| t.project.as_deref());
-        let (level, _) = crate::trust::effective(&self.state, &p.model, p.chat, project);
+        let parent = crate::trust::parent_at(&self.state, p.chat, p.permission_row);
+        let (level, _) = crate::trust::for_actor(&self.state, &p.model, p.chat, project, parent);
         ensure!(
             project_allows(&self.state, p.chat)
                 && (level.get(Capability::CallModel) != Permit::Deny
@@ -111,7 +112,20 @@ impl Engine {
             !self.state.bobbins.runs.contains_key(&p.chat),
             "This Bobbin has its own model scope"
         );
-        let available = |id: &String| !self.state.hidden_models.contains(id) && id != &p.model;
+        let available = |id: &String| !self.state.hidden_models.contains(id);
+        if !workers.is_empty() {
+            ensure!(trust.is_none() && model.is_empty(), "A swarm starts with inherited access. Request elevation separately for a specific helper and assignment.");
+            ensure!(!assignment.trim().is_empty() && assignment.len() <= 9000, "Give the swarm a brief of up to 9000 bytes");
+            ensure!(workers.iter().all(|w| available(&w.model)), "A swarm member is hidden");
+            let roster = swarm::members(workers, &self.models)?;
+            continue_tool(&mut self.state, p, assignment.clone(), false);
+            let id = self.state.serial;
+            let task = self.state.queue.iter_mut().find(|q| q.id == id).context("Could not queue the swarm")?;
+            task.mode = Mode::Swarm(roster);
+            record_outcome(&mut self.state, p.id, "Queued swarm", true);
+            set_tool_note(&mut self.state, p.chat, p.call.call.summary(), "Queued swarm");
+            return Ok(());
+        }
         let listing = || {
             let filter = model.to_lowercase();
             let words = filter
@@ -155,11 +169,11 @@ impl Engine {
             assignment.len() <= 9000,
             "Keep the helper assignment under 9000 bytes."
         );
+        let (run_level, elevation) = run_level(&self.state, p.chat, &p.model, model, trust.as_deref(), parent)?;
         self.state
             .automation
             .select(model, &[], &[], automation::now())
             .map_err(|limit| anyhow::anyhow!(limit.reason))?;
-        let (run_level, elevation) = run_level(&self.state, p.chat, &p.model, model, trust.as_deref())?;
         ensure!(!elevation || p.allowed_once_by_user(), "Elevating helper trust requires your approval for this run");
         let mut messages = enhancement::worker_messages(assignment, self.state.preferences.over_18);
         let quoted_level = serde_json::to_string(&run_level)?;

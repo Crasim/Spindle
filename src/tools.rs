@@ -136,6 +136,8 @@ pub enum Call {
     },
     #[serde(rename = "call_model", alias = "spawn_agent")]
     CallModel {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        workers: Vec<crate::state::MemberSpec>,
         #[serde(default)]
         model: String,
         #[serde(default)]
@@ -370,6 +372,7 @@ impl Call {
             Call::PatchNote { path, .. } => format!("Edit note {path}"),
             Call::ReadSkill { name } if name.trim().is_empty() => "List installed skills".into(),
             Call::ReadSkill { name } => format!("Read skill {}", short(name, 60)),
+            Call::CallModel { workers, assignment, .. } if !workers.is_empty() => format!("Ask {} helpers · {}", workers.len(), short(assignment, 90)),
             Call::CallModel { assignment, .. } if assignment.trim().is_empty() => "List available helper models".into(),
             Call::AskUser { question, .. } => format!("Ask you · {}", short(question, 100)),
             Call::RequestPermission { action, .. } => format!("Request permission · {action}"),
@@ -672,7 +675,10 @@ pub fn definitions() -> serde_json::Value {
             serde_json::json!({"name": s("Installed skill name; omit to list available skills")}),
             &[]
         ),
-        f("call_model", "List connected helpers or delegate a text or source-writing assignment. Omit trust to inherit the caller's ceiling. Explicit elevation prompts the user.", serde_json::json!({"model":s("Exact connected model ID"),"assignment":s("Self-contained assignment for the helper"),"trust":s("Optional requested trust level ID for this run")}), &[]),
+        f("call_model", "List helpers, assign one model, or form a swarm with workers sharing an assignment. Start with inherited access. If a particular helper needs more access, use request_permission for call_model with its model, assignment and required trust.", serde_json::json!({
+            "model":s("Connected model ID for one helper"), "assignment":s("Self-contained brief"),
+            "workers":{"type":"array","maxItems":crate::state::MAX_SWARM_MEMBERS,"items":{"type":"object","properties":{"role":s("Distinct role"),"model":s("Connected model ID")},"required":["role","model"]}}
+        }), &[]),
         f("ask_user", "Post a question in chat. Offer up to four short choices or omit choices for free text. Continue independent work while the answer is pending.", serde_json::json!({"question":s("Question for the user"),"choices":{"type":"array","maxItems":4,"items":{"type":"string"}}}), &["question"]),
         f("request_permission", "Ask the user to approve an exact tool action. Spindle previews and runs the action after approval, subject to policy.", serde_json::json!({"action":s("Spindle tool name"),"arguments":{"type":"object","additionalProperties":true}}), &["action","arguments"]),
         f("find_tools","Inspect local capabilities or search npm, PyPI and GitHub releases.",serde_json::json!({"source":s("local, npm, pypi, github"),"query":s("Search terms; exact name for PyPI; owner/repo for GitHub release assets")}), &["source"]),
@@ -1408,7 +1414,7 @@ fn normalize(value: &mut serde_json::Value) {
             "write_note" => &["library", "title", "content"],
             "patch_note" => &["library", "path", "find", "replace", "hash"],
             "read_skill" => &["name"],
-            "call_model" | "spawn_agent" => &["model", "assignment", "trust"],
+            "call_model" | "spawn_agent" => &["model", "assignment", "trust", "workers"],
             "ask_user" => &["question", "choices"],
             "request_permission" => &["action", "arguments"],
             "image" => &["prompt", "path", "source", "options"],

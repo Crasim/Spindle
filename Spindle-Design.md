@@ -172,7 +172,7 @@ Registry entries have name/version, argument schema, help, local deterministic h
 | --- | --- |
 | `/goal <text>` | Persist a goal with success criteria and scope; propose missing criteria. Run only within existing grants. `/goal show` inspects it; `/goal replace <text>` checkpoints and replaces it at a safe boundary. Neither expands permissions. |
 | `/plan [show\|revise <text>\|accept <revision>]` | With an active goal, enter planning at a safe boundary and draft the steps, dependencies and verification criteria. Show displays the current revision. Revise records an amended draft. Accept schedules the named revision under the current grant. |
-| `/swarm <task>` | M5 delegation command for one or two non-recursive workers. Repeat `--worker <role>=<model-profile>` to choose each worker's role and model. The existing `--workers 2` form uses the coordinator's model for both. Preview assignments and budgets before dispatch. |
+| `/swarm <task>` | Delegate to one to eight workers. Repeat `--worker <role>=<model-profile>` to choose each worker’s role and model. A count such as `--workers 2` uses the coordinator’s model for each assignment. |
 | `/model [profile]` | List configured model profiles and their endpoints, or switch the coordinator at a checkpoint. Running workers keep their assigned profiles. |
 | `/queue [add <text>]` | Show waiting follow-ups in order or append one. `/queue remove <id>` removes a waiting item. `/queue steer <id>` redirects a waiting item into the active run. |
 | `/steer [--worker <id>] <text>` | Give the active coordinator a correction or new constraint. At M5 the user can target a worker by assignment ID. Show whether the instruction is pending or applied. |
@@ -218,7 +218,9 @@ Use one command for individual subagents and mixed-model swarms. For example, wi
 /swarm "Fix the parser and identify missing edge cases" --worker implementer=local-code --worker analyst=local-reason
 ```
 
-Each explicit worker entry creates one assignment. Role labels identify the brief in the preview and results. The coordinator sets file scope, permitted actions and a completion condition separately for each assignment. With no worker options, default to one worker using the coordinator's profile. Count-only requests support one or two workers. If a count and explicit entries are supplied together, their counts must agree. Reject duplicate role labels, unknown profiles and excess workers before starting any assignment.
+Each explicit worker entry creates one assignment. Role labels identify each worker in the roster and the results. With no worker options, one worker uses the coordinator’s profile. Count-only requests support one to eight workers. If a count and explicit entries are supplied together, their counts must agree. Reject duplicate role labels, unknown profiles and excess workers before starting any assignment.
+
+Individual helpers and swarm members inherit the spawning model’s effective trust, capped by their own permissions and the project policy. The spawning model can request approval for a specific assignment that needs more access. Workers run one at a time so a shared local model can serve each role. The coordinator receives the available reports, compares their evidence and identifies unresolved disagreements and missing results.
 
 Resolve each profile to a model ID, adapter and endpoint. Preview the role-to-model mapping, destination, evidence scope and per-worker budget. Check transfer authority separately for each destination before sending project data. Build each prompt against its own context window and tool-call format. Record the resolved profiles with the assignment IDs and expose them in `/status` and result evidence. If a selected model becomes unavailable, show the affected assignment as blocked and preserve completed sibling results. Changing its model requires an explicit selection and a fresh destination check.
 

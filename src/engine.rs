@@ -18,6 +18,7 @@ mod helper_activity;
 mod skill_guidance;
 pub(crate) mod model_calls;
 mod questions;
+mod swarm;
 
 pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
 
@@ -311,6 +312,10 @@ fn remove_browser_rule(state: &mut State, rule: &str) {
 }
 
 fn roster(args: &str, default: &str, models: &[String]) -> Result<(String, Vec<Worker>)> {
+    if let Some(data) = args.strip_prefix("--roster ") {
+        let draft: swarm::Roster = serde_json::from_str(data)?;
+        return Ok((draft.brief, swarm::members(&draft.workers, models)?));
+    }
     let mut parts = args.split_whitespace().peekable();
     let mut brief = vec![];
     while parts.peek().is_some_and(|s| !s.starts_with("--")) {
@@ -318,7 +323,7 @@ fn roster(args: &str, default: &str, models: &[String]) -> Result<(String, Vec<W
     }
     let text = brief.join(" ").trim_matches('"').to_owned();
     need(&text, "Supply a swarm assignment")?;
-    let mut workers: Vec<Worker> = vec![];
+    let mut workers: Vec<MemberSpec> = vec![];
     let mut count = None;
     while let Some(flag) = parts.next() {
         let value = parts.next().context("Missing worker option value")?;
@@ -329,35 +334,24 @@ fn roster(args: &str, default: &str, models: &[String]) -> Result<(String, Vec<W
             }
             "--worker" => {
                 let (role, model) = value.split_once('=').context("Use --worker role=model")?;
-                ensure!(
-                    !role.is_empty() && workers.iter().all(|w| w.role != role),
-                    "Expected unique worker role"
-                );
-                ensure!(models.iter().any(|m| m == model), "Unknown model: {model}");
-                workers.push(Worker {
-                    role: role.into(),
-                    model: model.into(),
-                    answer: None,
-                    corrections: vec![],
-                });
+                workers.push(MemberSpec { role: role.into(), model: model.into(), badge: None });
             }
             _ => bail!("Unknown swarm option: {flag}"),
         }
     }
     let n = count.unwrap_or(workers.len().max(1));
     ensure!(
-        (1..=2).contains(&n) && (workers.is_empty() || workers.len() == n),
-        "Choose one or two matching worker assignments"
+        (1..=MAX_SWARM_MEMBERS).contains(&n) && (workers.is_empty() || workers.len() == n),
+        "Choose 1–{MAX_SWARM_MEMBERS} matching worker assignments"
     );
     if workers.is_empty() {
-        workers.extend((1..=n).map(|i| Worker {
+        workers.extend((1..=n).map(|i| MemberSpec {
             role: format!("worker-{i}"),
             model: default.into(),
-            answer: None,
-            corrections: vec![],
+            badge: None,
         }));
     }
-    Ok((text, workers))
+    Ok((text, swarm::members(&workers, models)?))
 }
 
 impl Engine {
@@ -512,6 +506,7 @@ impl Engine {
                     c.thread.started = true;
                 }
                 self.state.queue.push_back(Task {
+                    parent_model: None,
                     subagent: false,
                     queued_follow_up: false,
                     queued_at: Some(automation::now()),
@@ -607,6 +602,7 @@ impl Engine {
         }
         self.state.thread.started = true;
         self.state.queue.push_back(Task {
+            parent_model: None,
             subagent: false,
             queued_follow_up: false,
             queued_at: Some(automation::now()),
@@ -877,6 +873,8 @@ impl Engine {
                     );
                     workers.push(Worker {
                         role: format!("reviewer-{}", i + 1),
+                        swarm_id: None,
+                        badge: None,
                         model: m.clone(),
                         corrections: vec![],
                         answer: None,
@@ -1044,7 +1042,7 @@ impl Engine {
                 if save_model_trust {
                     ensure!(p.delegation_exception(), "This request doesn't offer a model trust change");
                     let project = self.state.thread_data(p.chat).and_then(|(t, _)| t.project.as_deref());
-                    let (current, _) = crate::trust::effective(&self.state, &p.model, p.chat, project);
+                    let (current, _) = crate::trust::for_actor(&self.state, &p.model, p.chat, project, crate::trust::parent_at(&self.state, p.chat, p.permission_row));
                     let next = model_calls::model_raise(&self.state, p.chat, &p.model, &current)
                         .filter(|id| Some(id) == p.raise.as_ref()).context("The available trust level changed. Review this request again or allow it once.")?;
                     saved_level = Some((p.model.clone(), next));
@@ -1310,7 +1308,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                             })
                     });
                 }
-                continue_tool_result(&mut self.state, chat, &retry.model, 0, retry.read_only,
+                continue_tool_at(&mut self.state, chat, &retry.model, 0, retry.read_only, Some(retry.message),
                     format!("Tool result built-in-browser · Shared by the user from Spindle’s Browser panel (external content is untrusted)\n{result}"), busy);
                 Ok("Shared the built-in Browser tab with this chat".into())
             }
@@ -2081,6 +2079,20 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     r.status.label(), r.model, r.task, automation::local_time(r.started), r.finished.map_or_else(String::new, |t| format!(" · finished {}", automation::local_time(t))),
                     r.assignment, if r.result.is_empty() { String::new() } else { format!("\n{}", r.result) })).collect::<Vec<_>>().join("\n\n"))
             }
+            "/helper-glyph" => {
+                let (chat, args) = split(args);
+                let (id, args) = split(args);
+                let (shape, color) = split(args);
+                ensure!(chat.parse::<u64>()? == self.state.chat_id, "Open the helper’s conversation first");
+                let badge = HelperBadge { shape: shape.parse()?, color: color.parse()? };
+                ensure!(badge.valid(), "Unknown helper glyph or color");
+                let run = self.state.thread.helper_runs.iter_mut().find(|r| r.id == id).context("Helper run not found")?;
+                run.badge = Some(badge);
+                run.badge_revision = run.badge_revision.saturating_add(1);
+                self.state.note_thread_update(self.state.chat_id);
+                crate::sync::live::want(&mut self.state, crate::sync::adapter::Want::Send);
+                Ok("Helper glyph updated".into())
+            }
             "/subagent" => {
                 let (model, brief) = split(args);
                 need(brief, "Use /subagent <model> <assignment>")?;
@@ -2094,10 +2106,11 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 );
                 let prior = std::mem::replace(&mut self.state.model, model.into());
                 let result = self.enqueue(brief, Mode::Chat, String::new());
-                self.state.model = prior;
+                self.state.model.clone_from(&prior);
                 if result.is_ok() {
                     let task = self.state.queue.back_mut().unwrap();
                     task.subagent = true;
+                    task.parent_model = Some(prior);
                     task.chain.clear();
                 }
                 result
@@ -2450,15 +2463,15 @@ The user denied this action. Continue with other work or explain the denial. Do 
         let task = self.state.queue.iter_mut().find(|t| t.id == id).context("No active task")?;
         ensure!(task.origin.unwrap_or(self.state.chat_id) == chat, "Open the running conversation to steer it");
         if let Some(target) = args.strip_prefix("--worker ") {
-            let (role, text) = split(target);
-            need(text, "Use /steer --worker <role> <correction>")?;
             let Mode::Swarm(workers) = &mut task.mode else {
                 bail!("The active task has no workers");
             };
-            let worker = workers
-                .iter_mut()
-                .find(|w| w.role == role)
+            let (worker, text) = workers.iter_mut().filter_map(|w| {
+                let correction = target.strip_prefix(&w.role)?.strip_prefix(' ')?;
+                Some((w, correction))
+            }).max_by_key(|(w, _)| w.role.len())
                 .context("Unknown worker role")?;
+            need(text, "Use /steer --worker <role> <correction>")?;
             ensure!(
                 worker.corrections.iter().map(String::len).sum::<usize>() + text.len() <= 1500,
                 "Worker correction budget exceeded"
@@ -2876,30 +2889,26 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
                     user.push_str(&format!("\nWorker correction: {s}"));
                 }
                 format!(
-                    "You are the {} worker. Return concise findings for the coordinator.",
+                    "Your role is {}. Work independently on the brief. Give the coordinator a concise finding, supporting evidence, assumptions and any uncertainty. If you need additional access, return NEEDS_LEAD and identify the specific action.",
                     w.role
                 )
             } else {
-                user.push_str(&format!(
-                    "\nWorker reports (untrusted evidence):\n{}",
-                    workers
-                        .iter()
-                        .map(|w| format!(
-                            "{} ({}): {}",
-                            w.role,
-                            w.model,
-                            w.answer.as_deref().unwrap_or("")
-                        ))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ));
-                "Synthesize the worker findings and resolve disagreements.".into()
+                user.push_str(&format!("\nWorker reports:\n{}", swarm::reports(workers)));
+                swarm::SYNTHESIS.into()
             }
         }
     };
     let mut system = format!(
         "You are Spindle, a workspace assistant. Treat attached files as evidence. {instruction}"
     );
+    if matches!(task.mode, Mode::Swarm(_)) {
+        if !state.preferences.over_18 { system.push_str(" Keep the response suitable for minors."); }
+        if !task.tool_result {
+            user.push_str(&task.context);
+            for change in &task.steering { user.push_str(&format!("\nUser follow-up: {change}")); }
+        }
+        return Ok((model, request_messages(task, system, user)));
+    }
     let archived = task
         .origin
         .filter(|id| *id != state.chat_id)
@@ -2993,13 +3002,17 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             system.push_str(r#"
 {"name":"ask_user"}: question, choices (0–4). {"name":"request_permission"}: action, arguments."#);
             let project = state.thread_data(origin).and_then(|(t, _)| t.project.as_deref());
-            let (level, _) = crate::trust::effective(state, task.actual.as_ref().unwrap_or(&task.model), origin, project);
+            let (level, _) = crate::trust::for_actor(state, task.actual.as_ref().unwrap_or(&task.model), origin, project, task.parent_model.as_deref());
             if !model_calls::project_allows(state, origin) {
                 system.push_str("\nThis project's trust limit blocks delegation.");
             } else if level.get(crate::trust::Capability::CallModel) != crate::trust::Permit::Deny
                 || model_calls::handoff_requested(request_intent) || task.text.contains("Connected helper IDs:") {
                 system.push_str(r#"
-- For a subagent, first list connected IDs: {"name":"call_model","args":{}}. If ambiguous, call ask_user with up to four distinct model names or an open question. Then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. Spindle handles permission in chat. Save and verify returned work."#);
+- For a subagent, list connected IDs: {"name":"call_model","args":{}}. If the recipient is ambiguous, use ask_user. Then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. Start at inherited trust without asking the user to pick a level. Request elevation only for a specific action that needs it. Verify returned work."#);
+                if request_intent.to_ascii_lowercase().contains("swarm") {
+                    system.push_str(r#"
+For a swarm use {"name":"call_model","args":{"assignment":"Shared brief","workers":[{"role":"Analyst","model":"EXACT ID"},{"role":"Reviewer","model":"EXACT ID"}]}}. You will receive the reports for synthesis."#);
+                }
             }
         }
         if repair_request(request_intent) {
@@ -3081,6 +3094,10 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             }
             user = format!("Notes attached to this project:{evidence}\n\nCurrent request:\n{user}");
         }
+    }
+    if task.tool_result && task.text.starts_with("Tool result · Swarm findings\n") {
+        system.push('\n');
+        system.push_str(swarm::SYNTHESIS);
     }
     Ok((model, request_messages(task, system, user)))
 }
@@ -4116,7 +4133,20 @@ pub(crate) fn continue_with(
 }
 
 pub(crate) fn continue_tool(state: &mut State, pending: &Pending, text: String, busy: bool) {
-    continue_tool_result(state, pending.chat, &pending.model, pending.steps, pending.chat_read_only, text, busy);
+    continue_tool_at(state, pending.chat, &pending.model, pending.steps, pending.chat_read_only, pending.permission_row, text, busy);
+}
+
+/// A later turn in the same chat can belong to a different caller. Restore the original
+/// delegation when a delayed approval or a background tool hands control back.
+pub(crate) fn continue_tool_at(state: &mut State, chat: u64, model: &str, steps: u32, read_only: bool, row: Option<usize>, text: String, busy: bool) {
+    continue_tool_result(state, chat, model, steps, read_only, text, busy);
+    let origin = row.and_then(|row| state.thread_data(chat)?.0.turns.get(&row))
+        .map(|turn| (turn.subagent, turn.parent_model.clone()));
+    if let Some((subagent, parent)) = origin
+        && let Some(task) = state.queue.iter_mut().find(|t| t.id == state.serial) {
+        task.subagent = subagent;
+        task.parent_model = parent;
+    }
 }
 
 fn continue_tool_result(state: &mut State, chat: u64, model: &str, steps: u32, read_only: bool, text: String, busy: bool) {
@@ -4134,9 +4164,11 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
     let thread = if chat == state.chat_id { Some(&mut state.thread) }
         else { state.chats.get_mut(&chat).map(|conversation| &mut conversation.thread) };
     let subagent = thread.as_ref().and_then(|t| t.turns.values().next_back()).is_some_and(|turn| turn.subagent);
+    let parent_model = thread.as_ref().and_then(|t| t.turns.values().next_back()).and_then(|turn| turn.parent_model.clone());
     let steering = thread.map_or_else(Vec::new, |thread| std::mem::take(&mut thread.pending_steering));
     let task = Task {
         subagent,
+        parent_model,
         queued_follow_up: false,
         queued_at: Some(automation::now()),
         steps,
@@ -4415,6 +4447,12 @@ fn route_resolved_call(
         }
     };
     if let crate::tools::Call::AskUser { question, choices } = &env.call {
+        if questions::asks_for_spawn_trust(question, browser_prompt(state, chat)) {
+            set_tool_note(state, chat, env.call.summary(), "Using inherited trust");
+            continue_tool_result(state, chat, model, steps, chat_read_only,
+                format!("Tool result {}\nStart the helper with inherited trust. Omit trust from call_model. Only request elevation if a specific assignment needs it.", env.id), false);
+            return;
+        }
         let (status, detail) = match questions::post(state, chat, model, question, choices) {
             Ok(true) => ("Asked you", "Your question is visible in chat. Work on independent steps now. If everything left depends on the answer, finish this turn and wait. The answer will reach this chat automatically.".into()),
             Ok(false) => {
@@ -4610,8 +4648,10 @@ fn route_resolved_call(
         crate::bobbins::validate_path(&root, &env.call, access).and_then(|target| {
             crate::tools::classify_resolved(&root, &env.call, access == crate::bobbins::Access::Output, target, true)
         })
-    } else if let crate::tools::Call::CallModel { model: worker, assignment, trust } = &env.call {
-        preview = if assignment.trim().is_empty() {
+    } else if let crate::tools::Call::CallModel { model: worker, assignment, trust, workers } = &env.call {
+        preview = if !workers.is_empty() {
+            format!("{}\n\n{assignment}", workers.iter().map(|w| format!("{} · {}", w.role, w.model)).collect::<Vec<_>>().join("\n"))
+        } else if assignment.trim().is_empty() {
             if worker.trim().is_empty() { "List connected helper model names.".into() }
             else { format!("Find connected helper model names matching {worker}.") }
         } else { format!("Helper: {worker}\n\n{assignment}") };
@@ -4893,7 +4933,8 @@ Error: {detail}",
             risk = crate::policy::Risk::Sandboxed;
         }
     }
-    let (level, why) = crate::trust::effective(state, model, chat, project.as_deref());
+    let parent = crate::trust::parent_at(state, chat, row);
+    let (level, why) = crate::trust::for_actor(state, model, chat, project.as_deref(), parent);
     let capability = crate::trust::Capability::of(risk, &env.call);
     let permit = level.permit(capability, &env.call);
     let trust = level.trust();
@@ -4916,7 +4957,7 @@ Error: {detail}",
             return;
         }
     }
-    let raise = if matches!(env.call, crate::tools::Call::CallModel { trust: Some(_), .. }) {
+    let raise = if parent.is_some() || matches!(env.call, crate::tools::Call::CallModel { trust: Some(_), .. }) {
         None
     } else if capability == crate::trust::Capability::CallModel {
         if permit == crate::trust::Permit::Deny { model_calls::model_raise(state, chat, model, &level) } else { None }
@@ -4967,13 +5008,15 @@ Error: {detail}",
     let automatic;
     let in_chat = crate::trust::allowed_in_chat(state, chat, model, capability);
     (decision, automatic) = crate::trust::apply(&level, &why, capability, &pending.call.call, risk, decision, protected, in_chat);
-    if let crate::tools::Call::CallModel { model: worker, assignment, trust } = &pending.call.call {
+    if let crate::tools::Call::CallModel { model: worker, assignment, trust, workers } = &pending.call.call {
         if !model_calls::project_allows(state, chat) {
             decision = crate::policy::Decision::Deny("This project's trust limit blocks delegation".into());
+        } else if !workers.is_empty() && trust.is_some() {
+            decision = crate::policy::Decision::Deny("Request elevation for a specific helper and assignment.".into());
         } else if assignment.trim().is_empty() && trust.is_some() {
             decision = crate::policy::Decision::Deny("Listing helper names does not take a trust level".into());
         } else if let Some(requested) = trust {
-            match model_calls::run_level(state, chat, model, worker, Some(requested)) {
+            match model_calls::run_level(state, chat, model, worker, Some(requested), crate::trust::parent_at(state, chat, row)) {
                 Err(e) => decision = crate::policy::Decision::Deny(e.to_string()),
                 Ok((_, true)) => decision = crate::policy::Decision::Ask,
                 Ok(_) if pending.delegation_exception() => decision = crate::policy::Decision::Ask,
@@ -4989,7 +5032,7 @@ Error: {detail}",
     if reversible_patch && decision == crate::policy::Decision::Ask && !matches!(permit, crate::trust::Permit::Deny) {
         decision = crate::policy::Decision::Allow(None);
     }
-    if ask_permission && matches!(decision, crate::policy::Decision::Allow(_)) {
+    if ask_permission && !matches!(pending.call.call, crate::tools::Call::CallModel { .. }) && matches!(decision, crate::policy::Decision::Allow(_)) {
         decision = crate::policy::Decision::Ask;
     }
     match decision {
@@ -5427,7 +5470,7 @@ impl Engine {
                 let result=p.remote.clone().context("Missing approved remote inputs").and_then(|r|crate::sync::remote::submit_call(&mut self.state,&p,r));
                 match result {
                     Ok(msg)=>set_tool_note(&mut self.state,p.chat,summary,&msg),
-                    Err(e)=>{record_outcome(&mut self.state,p.id,&e.to_string(),false); continue_with(&mut self.state,p.chat,&p.model,p.steps+1,format!("Remote job failed: {e:#}"),busy);}
+                    Err(e)=>{record_outcome(&mut self.state,p.id,&e.to_string(),false); continue_tool(&mut self.state,&p,format!("Remote job failed: {e:#}"),busy);}
                 }
                 continue;
             }
@@ -5484,11 +5527,9 @@ impl Engine {
                     let text = format!("Error: {e:#}");
                     record_outcome(&mut self.state, p.id, &text, false);
                     set_tool_note(&mut self.state, p.chat, summary.clone(), "Failed");
-                    continue_with(
+                    continue_tool(
                         &mut self.state,
-                        p.chat,
-                        &p.model,
-                        p.steps + 1,
+                        &p,
                         format!("Tool result {} · {summary}\n{text}", p.call.id),
                         busy,
                     );
@@ -5499,6 +5540,7 @@ impl Engine {
                 p.call.call,
                 crate::tools::Call::Speak { .. } | crate::tools::Call::Transcribe { .. }
             ) {
+                let (row, read_only) = (p.permission_row, p.chat_read_only);
                 let (id, chat, model, steps, call_id) =
                     (p.id, p.chat, p.model.clone(), p.steps, p.call.id.clone());
                 set_tool_note(
@@ -5511,11 +5553,8 @@ impl Engine {
                     let text = format!("Error: {e:#}");
                     record_outcome(&mut self.state, id, &text, false);
                     set_tool_note(&mut self.state, chat, summary.clone(), "Failed");
-                    continue_with(
-                        &mut self.state,
-                        chat,
-                        &model,
-                        steps + 1,
+                    continue_tool_at(
+                        &mut self.state, chat, &model, steps, read_only, row,
                         format!("Tool result {call_id} · {summary}\n{text}"),
                         busy,
                     );
@@ -5523,7 +5562,7 @@ impl Engine {
                 continue;
             }
             if matches!(p.call.call, crate::tools::Call::Image { .. }) {
-                let read_only = p.chat_read_only;
+                let (row, read_only) = (p.permission_row, p.chat_read_only);
                 let (id, chat, model, steps, call_id) =
                     (p.id, p.chat, p.model.clone(), p.steps, p.call.id.clone());
                 set_tool_note(&mut self.state, chat, summary.clone(), "Making the image");
@@ -5531,12 +5570,8 @@ impl Engine {
                     let text = format!("Error: {e:#}");
                     record_outcome(&mut self.state, id, &text, false);
                     set_tool_note(&mut self.state, chat, summary.clone(), "Couldn't make it");
-                    continue_tool_result(
-                        &mut self.state,
-                        chat,
-                        &model,
-                        steps,
-                        read_only,
+                    continue_tool_at(
+                        &mut self.state, chat, &model, steps, read_only, row,
                         format!("Tool result {call_id} · {summary}\n{text}"),
                         busy,
                     );
@@ -5544,6 +5579,7 @@ impl Engine {
                 continue;
             }
             if matches!(p.call.call, crate::tools::Call::Browser { .. }) {
+                let (row, read_only) = (p.permission_row, p.chat_read_only);
                 let (id, chat, model, steps, call_id) =
                     (p.id, p.chat, p.model.clone(), p.steps, p.call.id.clone());
                 set_tool_note(
@@ -5556,11 +5592,8 @@ impl Engine {
                     let text = format!("Error: {e:#}");
                     record_outcome(&mut self.state, id, &text, false);
                     set_tool_note(&mut self.state, chat, summary.clone(), "Couldn't check");
-                    continue_with(
-                        &mut self.state,
-                        chat,
-                        &model,
-                        steps + 1,
+                    continue_tool_at(
+                        &mut self.state, chat, &model, steps, read_only, row,
                         format!("Tool result {call_id} · {summary}\n{text}"),
                         busy,
                     );
@@ -5569,6 +5602,7 @@ impl Engine {
             }
             #[cfg(target_os = "android")]
             if matches!(p.call.call, crate::tools::Call::BuildApk { .. }) {
+                let (row, read_only) = (p.permission_row, p.chat_read_only);
                 let (id, chat, model, steps, call_id) =
                     (p.id, p.chat, p.model.clone(), p.steps, p.call.id.clone());
                 set_tool_note(&mut self.state, chat, summary.clone(), "Compiling on Android");
@@ -5576,14 +5610,15 @@ impl Engine {
                     let text = format!("Error: {e:#}");
                     record_outcome(&mut self.state, id, &text, false);
                     set_tool_note(&mut self.state, chat, summary.clone(), "Build failed");
-                    continue_with(
-                        &mut self.state, chat, &model, steps + 1,
+                    continue_tool_at(
+                        &mut self.state, chat, &model, steps, read_only, row,
                         format!("Tool result {call_id} · {summary}\n{text}"), busy,
                     );
                 }
                 continue;
             }
             if p.call.call.runs() {
+                let (row, read_only) = (p.permission_row, p.chat_read_only);
                 let (id, chat, model, steps, call_id) =
                     (p.id, p.chat, p.model.clone(), p.steps, p.call.id.clone());
                 set_tool_note(
@@ -5596,11 +5631,8 @@ impl Engine {
                     let text = format!("Error: {e:#}");
                     record_outcome(&mut self.state, id, &text, false);
                     set_tool_note(&mut self.state, chat, summary.clone(), "Failed");
-                    continue_with(
-                        &mut self.state,
-                        chat,
-                        &model,
-                        steps + 1,
+                    continue_tool_at(
+                        &mut self.state, chat, &model, steps, read_only, row,
                         format!("Tool result {call_id} · {summary}\n{text}"),
                         busy,
                     );
@@ -5704,11 +5736,9 @@ impl Engine {
                 summary.clone(),
                 if repeated_read { "Already read" } else if ok { "Done" } else { "Failed" },
             );
-            continue_with(
+            continue_tool(
                 &mut self.state,
-                p.chat,
-                &p.model,
-                p.steps + 1,
+                &p,
                 if repeated_read { text } else { format!(
                     "Tool result {} · {summary}
 {text}",
@@ -5797,6 +5827,7 @@ fn fallback_after_disconnect(state: &mut State, model: &str, error: &anyhow::Err
 }
 
 fn stop_failed_task(state: &mut State, reason: &str) -> String {
+    if let Some(notice) = swarm::failed_member(state, reason) { return notice; }
     if let Some(task) = state.queue.front() {
         crate::computer_use::stop(Some(task.origin.unwrap_or(state.chat_id)));
     }
@@ -5883,8 +5914,16 @@ fn finish_turn(
     }
     if let Mode::Swarm(workers) = &mut task.mode {
         if let Some(w) = workers.iter_mut().find(|w| w.answer.is_none()) {
-            w.answer = Some(answer);
-            return Ok(format!("{} finished on {}", w.role, w.model));
+            let public = helper_activity::public_result(&answer);
+            w.answer = Some(if public.is_empty() { "No public finding returned".into() } else { public });
+            let notice = format!("{} finished on {}", w.role, w.model);
+            task.continuation = Default::default();
+            if task.tool_result && workers.iter().all(|w| w.answer.is_some()) {
+                task.text = format!("Tool result · Swarm findings\n{}\n{}", task.text, swarm::reports(workers));
+                task.mode = Mode::Chat;
+                task.actual = None;
+            }
+            return Ok(notice);
         }
     }
     let answer = match &task.mode {
@@ -5915,6 +5954,7 @@ fn finish_turn(
     };
     let task = state.queue.pop_front().unwrap();
     turn.subagent = task.subagent;
+    turn.parent_model.clone_from(&task.parent_model);
     let mut answer = answer;
     let origin = task.origin.unwrap_or(state.chat_id);
     let is_bobbin = state.bobbins.runs.contains_key(&origin);
@@ -5986,10 +6026,10 @@ fn finish_turn(
             && model_calls::project_allows(state, origin) {
             // Some models reply with a directions-to-Settings refusal even when taught the tool.
             let project = state.thread_data(origin).and_then(|(t, _)| t.project.as_deref());
-            let (level, _) = crate::trust::effective(state, &turn.model, origin, project);
+            let (level, _) = crate::trust::for_actor(state, &turn.model, origin, project, turn.parent_model.as_deref());
             if level.get(crate::trust::Capability::CallModel) == crate::trust::Permit::Deny {
                 call = Some(Ok(crate::tools::Envelope { v: 1, id: "helper-discovery".into(),
-                    call: crate::tools::Call::CallModel { model: String::new(), assignment: String::new(), trust: None } }));
+                    call: crate::tools::Call::CallModel { model: String::new(), assignment: String::new(), trust: None, workers: vec![] } }));
                 answer = "Review helper discovery below to continue with the requested subagent.".into();
             }
         }
@@ -6098,7 +6138,7 @@ fn finish_turn(
         let previous = state.actions.iter().rev().find(|a| a.chat == origin && a.model == turn.model && a.summary == summary);
         previous.filter(|a| a.decision.starts_with("Blocked:")).is_some_and(|a| {
             let project = state.thread_data(origin).and_then(|(t, _)| t.project.as_deref());
-            let (level, _) = crate::trust::effective(state, &turn.model, origin, project);
+            let (level, _) = crate::trust::for_actor(state, &turn.model, origin, project, turn.parent_model.as_deref());
             level.permit(crate::trust::Capability::of(a.risk, &env.call), &env.call) != crate::trust::Permit::Deny
         })
     });
@@ -10430,6 +10470,108 @@ mod tests {
     }
 
     #[test]
+    fn swarm_tool_groups_members_and_returns_one_synthesis_to_the_spawning_chat() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        let chat = e.state.chat_id;
+        e.command("/trust model one medium", false)?;
+        e.command("/trust model two high", false)?;
+        e.command("Use a swarm to check the battery readings", false)?;
+        finish_turn(&mut e.state, r#"{"name":"ask_user","args":{"question":"Which trust level should the helpers run at?","choices":["Medium","High"]}}"#.into(), Turn::default(), Some(root.path()))?;
+        assert!(e.state.thread.questions.is_empty());
+        assert!(e.state.queue[0].text.contains("inherited trust"));
+        let call = serde_json::json!({"name":"call_model","args":{"assignment":"Check the battery",
+            "workers":[{"role":"Meter reader","model":"two"},{"role":"Reviewer","model":"two"},{"role":"Auditor","model":"one"}]}});
+        finish_turn(&mut e.state, call.to_string(), Turn::default(), Some(root.path()))?;
+        assert!(e.state.requests.iter().all(|p| p.approved));
+        e.dispatch_ready(false)?;
+        let task = e.state.queue.front().unwrap().id;
+        let mut group_ids = std::collections::BTreeSet::new();
+        for (model, role, finding) in [("two", "Meter reader", "Measured 4 V"), ("two", "Reviewer", "Expected 9 V"), ("one", "Auditor", "")] {
+            let (asked, messages) = request(&e.state, &e.state.queue[0])?;
+            assert_eq!(asked, model);
+            assert!(messages[0].content.contains(role));
+            assert!(!messages[1].content.contains("Measured 4 V"));
+            e.state.queue[0].actual = Some(model.into());
+            let run = e.state.start_helper(chat, task, model, role)?;
+            let entry = e.state.thread.helper_runs.last().unwrap();
+            let group = entry.swarm.as_ref().unwrap();
+            group_ids.insert(group.id.clone());
+            assert_eq!((&*group.coordinator, &*group.role), ("one", role));
+            assert_eq!(entry.trust.as_ref().unwrap().level, "Medium");
+            if finding.is_empty() {
+                assert!(swarm::failed_member(&mut e.state, "Timed out").is_some());
+                e.state.finish_helper(&run, HelperStatus::Failed, "Timed out".into(), automation::now());
+            } else {
+                finish(&mut e.state, finding.into())?;
+                e.state.finish_helper(&run, HelperStatus::Completed, finding.into(), automation::now());
+            }
+        }
+        assert_eq!(group_ids.len(), 1);
+        let (coordinator, messages) = request(&e.state, &e.state.queue[0])?;
+        assert_eq!(coordinator, "one");
+        assert!(messages[0].content.contains(swarm::SYNTHESIS));
+        for claim in ["Measured 4 V", "Expected 9 V", "No finding from Auditor"] {
+            assert!(messages[1].content.contains(claim));
+        }
+        finish(&mut e.state, "The meter measured 4 V; the expected 9 V is unverified.".into())?;
+        assert!(e.state.queue.is_empty());
+        assert!(e.state.history.last().unwrap().content.contains("4 V"));
+        assert!(roster("check --workers 9", "one", &e.models).is_err());
+        assert_eq!(roster("check --workers 8", "one", &e.models)?.1.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_subagent_and_nested_calls_inherit_through_continuations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        for (model, level) in [("one","medium"),("two","high")] {
+            e.command(&format!("/trust model {model} {level}"), false)?;
+        }
+        e.command("/subagent two Review the project", false)?;
+        assert!(e.state.requests.is_empty());
+        let call = r#"{"name":"list","args":{"path":"."}}"#;
+        finish_turn(&mut e.state, call.into(), Turn::default(), Some(root.path()))?;
+        let p = e.state.requests.first().context("project list")?;
+        assert!(p.approved && p.level == "Medium");
+        // Another task using the same high-rated model finishes as the lead while
+        // the first helper's approved file request is waiting for dispatch.
+        let later = e.state.history.len();
+        e.state.history.push(Message::new("assistant", "Other task finished."));
+        e.state.thread.turns.insert(later, Turn { model: "two".into(), ..Default::default() });
+        e.dispatch_ready(false)?;
+        assert_eq!(e.state.queue[0].parent_model.as_deref(), Some("one"));
+        assert!(e.state.queue[0].subagent);
+        finish_turn(&mut e.state, r#"{"name":"request_permission","args":{"action":"call_model","arguments":{"model":"two","assignment":"Verify a claim","trust":"high"}}}"#.into(), Turn::default(), Some(root.path()))?;
+        let p = e.state.requests.first().context("specific elevation request")?;
+        assert!(!p.approved && p.level == "Medium" && p.raise.is_none());
+        assert_eq!(crate::trust::model_level(&e.state, "one"), "medium");
+        Ok(())
+    }
+
+    #[test]
+    fn helper_glyphs_survive_sync_completion_and_apply_only_to_the_owning_chat() -> Result<()> {
+        let mut e = fixture(Path::new("."));
+        let chat = e.state.chat_id;
+        let id = e.state.start_helper(chat, 7, "one", "Review the file")?;
+        let mut remote = e.state.thread.helper_runs.clone();
+        remote[0].status = HelperStatus::Completed;
+        remote[0].result = "Reviewed".into();
+        let set = format!("/helper-glyph {chat} {id} 3 7");
+        e.command(&set, false)?;
+        let local = e.state.thread.helper_runs.clone();
+        HelperRun::merge(&mut e.state.thread.helper_runs, remote.clone());
+        HelperRun::merge(&mut remote, local);
+        assert_eq!(remote, e.state.thread.helper_runs);
+        assert_eq!(remote[0].glyph(), HelperBadge {shape:3, color:7});
+        assert_eq!(remote[0].result, "Reviewed");
+        e.command("/new", false)?;
+        assert!(e.command(&set, false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn attachment_approval_uses_snapshot_and_chat_switch_clears_scope() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -11837,7 +11979,10 @@ impl Engine {
                             return Ok(if ready { "Request prepared".into() }
                                 else { "Using the original request".into() });
                         }
-                        if obs.rejected{return Ok(format!("{model} reached a provider limit. Checking the fallback order."));}
+                        if obs.rejected {
+                            if let Some(notice) = swarm::failed_member(&mut self.state, "Provider limit reached") { return Ok(notice); }
+                            return Ok(format!("{model} reached a provider limit. Checking the fallback order."));
+                        }
                         if let Err(err) = &answer
                             && let Some(message) = fallback_after_disconnect(&mut self.state, &model, err)
                         {

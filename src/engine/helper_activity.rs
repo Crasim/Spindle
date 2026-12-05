@@ -101,7 +101,7 @@ impl Call {
                 if text.starts_with("NEEDS_LEAD") {
                     (
                         HelperStatus::NeedsLead,
-                        "The helper needs information or tools available to the lead.".into(),
+                        text,
                     )
                 } else if text.is_empty() {
                     (

@@ -188,17 +188,20 @@ impl Session {
             ui.separator();
             ui.strong("Subagents");
             for h in helpers {
-                egui::CollapsingHeader::new(format!("{} · {}", h.model, h.status.label()))
-                    .id_salt(&h.id)
-                    .show(ui, |ui| {
-                        ui.label(&h.assignment);
-                        if let Some(trust) = &h.trust {
-                            ui.weak(format!("Trust ceiling · {} · Called by {}", trust.level, trust.caller));
-                        }
-                        if !h.result.is_empty() {
-                            ui.label(&h.result);
-                        }
-                    });
+                ui.horizontal_top(|ui| {
+                    super::helper_badges::symbol(ui, h.glyph());
+                    let name = h.swarm.as_ref().map_or(h.model.as_str(), |s| s.role.as_str());
+                    egui::CollapsingHeader::new(format!("{name} · {}", h.status.label()))
+                        .id_salt(&h.id)
+                        .show(ui, |ui| {
+                            ui.label(&h.assignment);
+                            if let Some(swarm) = &h.swarm { ui.weak(format!("{} · Coordinator {}", h.model, swarm.coordinator)); }
+                            if let Some(trust) = &h.trust {
+                                ui.weak(format!("Trust ceiling · {} · Called by {}", trust.level, trust.caller));
+                            }
+                            if !h.result.is_empty() { ui.label(&h.result); }
+                        });
+                });
             }
         }
         if !self.tools.is_empty() {
