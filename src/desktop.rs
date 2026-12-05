@@ -1880,11 +1880,6 @@ impl Desktop {
                             if self.reader.showing_plan() {
                                 chat_layout::dismiss_plan(ctx, self.view.state.chat_id);
                             }
-                            if !self.reader.open && self.reader.tab == side_tabs::Tab::Plan
-                                && chat_layout::Layout::room_for_plan(ctx)
-                            {
-                                self.reader.tab = side_tabs::Tab::Viewer;
-                            }
                             self.reader.open = !self.reader.open;
                         }
                         if self.page == Page::Chat && small(ui, Icon::More, "Conversation settings")
@@ -3809,12 +3804,9 @@ impl eframe::App for Desktop {
             self.reader.browser.hide();
         }
         let chat_visible = self.page == Page::Chat && !detail;
-        let detach_plan = chat_visible
-            && self.reader.showing_plan()
-            && chat_layout::Layout::room_for_plan(ctx);
         let mut attachment = None;
         self.reader.prompt_context = self.view.prompt_context.clone();
-        if self.reader.open && !detail && !detach_plan {
+        if self.reader.open && !detail {
             let state = &self.view.state;
             if let Some(files) = self.reader_scan.poll(ctx, || Self::chat_file_scan(state, &self.root)) {
                 self.reader.chat_files = files;
@@ -3827,7 +3819,7 @@ impl eframe::App for Desktop {
                 (p, name)
             });
         }
-        if detach_plan || self.reader.preview.active() && (self.page != Page::Chat || detail) {
+        if self.reader.preview.active() && (self.page != Page::Chat || detail) {
             self.reader.preview.hide();
             self.reader.browser.hide();
         } else if !detail {
@@ -3838,18 +3830,20 @@ impl eframe::App for Desktop {
             } else { &[] };
             let browser_chat = (self.view.state.chat_id, fallbacks,
                 self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !prefs.block_web);
+            let was_showing_plan = self.reader.showing_plan();
             self.reader.show(ctx, frame, &self.root, &mut attachment, plan,
                 prefs, browser_chat,
                 self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && self.view.state.requests.is_empty());
+            if was_showing_plan && !self.reader.open {
+                chat_layout::dismiss_plan(ctx, self.view.state.chat_id);
+            }
         }
         let active_plan = self.view.state.thread.started || !self.view.state.thread.steps.is_empty()
             || !self.view.state.goal.trim().is_empty() || !self.view.state.thread.turns.is_empty();
-        let show_plan = chat_visible
-            && (detach_plan
-                || active_plan && !self.reader.open
-                    && !chat_layout::plan_dismissed(ctx, self.view.state.chat_id));
+        let show_plan = chat_visible && active_plan && !self.reader.showing_plan()
+            && !chat_layout::plan_dismissed(ctx, self.view.state.chat_id);
         let layout = chat_layout::Layout::new(ctx, show_plan);
-        let plan_pick = layout.plan.and_then(|rect| self.floating_plan(ctx, rect, detach_plan));
+        let plan_pick = layout.plan.and_then(|rect| self.floating_plan(ctx, rect));
         let picks = self.reader.picked.take().into_iter().chain(plan_pick);
         picks.for_each(|picked| match picked {
             #[cfg(windows)]

@@ -3302,7 +3302,15 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_chat_caps_its_composer_and_keeps_the_plan_beside_it() {
+    fn chat_summary_tracks_the_window_and_resizable_right_panel() {
+        fn summary_rect(output: &egui::FullOutput) -> Option<egui::Rect> {
+            let title = label_positions(output).into_iter().find(|(s, _)| s == "Summary")?.1;
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::same(12)
+                    && r.rect.contains(title) => Some(r.rect),
+                _ => None,
+            })
+        }
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let dir = tempfile::tempdir().unwrap();
@@ -3341,7 +3349,36 @@ mod tests {
         assert!(labels["Review the build output"].x > composer.right());
         assert!(labels["Checking the project"].x >= composer.left());
         assert!(!app.reader.open, "An active plan floats without opening the reader");
+        let inset = f32::from(super::super::chat_layout::margin(&ctx));
+        let docked = summary_rect(&output).unwrap();
+        assert!((wide.x - docked.right() - inset).abs() <= 1., "{docked:?}");
 
+        app.reader.open = true;
+        app.reader.tab = side_tabs::Tab::Files;
+        let reader_edge = || egui::containers::panel::PanelState::load(
+            &ctx, egui::Id::new("document-reader")).unwrap().rect.left();
+        draw_at(&mut app, &ctx, vec![], wide);
+        let open = draw_at(&mut app, &ctx, vec![], wide);
+        assert!((reader_edge() - summary_rect(&open).unwrap().right() - inset).abs() <= 1.);
+        let drag = |app: &mut Desktop, to: f32| {
+            let from = Pos2::new(reader_edge(), wide.y / 2.);
+            let to = Pos2::new(to, from.y);
+            let button = |pos, pressed| Event::PointerButton { pos, pressed,
+                button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            draw_at(app, &ctx, vec![button(from, true), Event::PointerMoved(to), button(to, false)], wide)
+        };
+        let destination = reader_edge() - 85.;
+        let dragged = drag(&mut app, destination);
+        assert!((reader_edge() - destination).abs() <= 1.);
+        assert!((reader_edge() - summary_rect(&dragged).unwrap().right() - inset).abs() <= 1.);
+        let small = drag(&mut app, wide.x * 0.5);
+        assert!(summary_rect(&small).is_none(), "Give the chat space when the reader grows");
+        assert!(summary_rect(&drag(&mut app, destination)).is_some());
+
+        app.reader.open = false;
+        let closed = draw_at(&mut app, &ctx, vec![], wide);
+        assert_eq!(summary_rect(&closed).unwrap().right(), docked.right());
+        let labels: BTreeMap<_, _> = label_positions(&closed).into_iter().collect();
         let close = labels["×"];
         for pressed in [true, false] {
             draw_at(
@@ -3369,8 +3406,10 @@ mod tests {
         let labels = run_at(&mut app, &ctx, vec![], narrow);
         assert!(labels.contains_key("Review the build output") && labels.contains_key("Add a step"));
         assert!(!labels.contains_key("Summary") && labels.contains_key("Models"), "The summary stays in the side panel at this width");
-        let labels = run_at(&mut app, &ctx, vec![], wide);
-        assert!(labels.contains_key("Summary") && labels.contains_key("Review the build output"));
+        let reopened = draw_at(&mut app, &ctx, vec![], wide);
+        assert!(summary_rect(&reopened).is_none());
+        let step = label_positions(&reopened).into_iter().find(|(s, _)| s == "Review the build output").unwrap();
+        assert!(step.1.x > reader_edge(), "An explicitly opened Summary stays inside the reader");
         assert_eq!(app.draft, "Keep this draft");
     }
 }

@@ -34,7 +34,7 @@ impl Layout {
         let column = Rangef::new(left, left + width);
         let plan = show_plan.then(|| {
             Rect::from_min_size(
-                pos2(column.max + GAP, bounds.top() + inset),
+                pos2(bounds.right() - inset - PLAN_WIDTH, bounds.top() + inset),
                 vec2(
                     PLAN_WIDTH,
                     (bounds.height() - 2. * inset).min(PLAN_MAX_HEIGHT),
@@ -84,13 +84,13 @@ impl Desktop {
         &mut self,
         ctx: &egui::Context,
         rect: Rect,
-        from_side_panel: bool,
     ) -> Option<side_tabs::Pick> {
         let chat = self.view.state.chat_id;
         let mut close = false;
         let pick = egui::Area::new(egui::Id::new(("floating-plan", chat)))
             .order(egui::Order::Middle)
-            .fixed_pos(rect.min)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(rect.right_top())
             .default_width(rect.width())
             .movable(false)
             .show(ctx, |ui| {
@@ -126,9 +126,6 @@ impl Desktop {
             .inner;
         if close {
             dismiss_plan(ctx, chat);
-            if from_side_panel {
-                self.close_reader();
-            }
         }
         pick
     }
