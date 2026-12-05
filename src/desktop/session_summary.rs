@@ -192,6 +192,9 @@ impl Session {
                     .id_salt(&h.id)
                     .show(ui, |ui| {
                         ui.label(&h.assignment);
+                        if let Some(trust) = &h.trust {
+                            ui.weak(format!("Trust ceiling · {} · Called by {}", trust.level, trust.caller));
+                        }
                         if !h.result.is_empty() {
                             ui.label(&h.result);
                         }

@@ -7,6 +7,7 @@ use crate::engine::View;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Decision {
     Tool(u64),
+    Question(u64),
     Browser(u64),
     Website,
     Location(u64),
@@ -16,6 +17,7 @@ impl Decision {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Tool(_) => "Tool approval",
+            Self::Question(_) => "Question for you",
             Self::Browser(_) | Self::Website => "Browser access",
             Self::Location(_) => "Location choice",
         }
@@ -33,6 +35,14 @@ pub(crate) fn waiting(view: &View) -> BTreeMap<u64, Vec<Decision>> {
     for request in &state.requests {
         if !request.approved {
             add(request.chat, Decision::Tool(request.id));
+        }
+    }
+    for q in &state.thread.questions {
+        add(state.chat_id, Decision::Question(q.id));
+    }
+    for (&chat, conversation) in &state.chats {
+        for q in &conversation.thread.questions {
+            add(chat, Decision::Question(q.id));
         }
     }
     if let Some((id, stage)) = view.web_region_prompt

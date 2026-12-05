@@ -250,10 +250,29 @@ impl PermissionEvent {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ChatQuestion {
+    pub id: u64,
+    pub row: usize,
+    pub prompt: String,
+    pub choices: Vec<String>,
+    pub model: String,
+}
+
 impl Pending {
+    pub(crate) fn delegation_exception(&self) -> bool {
+        matches!(self.call.call, crate::tools::Call::CallModel { .. })
+            && self.permit == Some(crate::trust::Permit::Deny)
+    }
+
     /// The approvals offered for this request: what its trust level allows asking for.
     pub fn offered(&self, preferences: &crate::policy::ApprovalPreferences) -> Vec<crate::policy::Level> {
         use crate::{policy::Level, trust::Permit};
+        if let crate::tools::Call::CallModel { trust, .. } = &self.call.call {
+            return if self.permit == Some(Permit::Chat) && trust.is_none() {
+                vec![Level::Once, Level::Conversation]
+            } else { vec![Level::Once] };
+        }
         match self.permit {
             Some(Permit::Chat) => {
                 let mut offered = vec![Level::Once, Level::Conversation];
@@ -283,8 +302,12 @@ impl Pending {
         }
     }
 
+    pub(crate) fn allowed_once_by_user(&self) -> bool {
+        self.approved && self.reason == "Allowed once by you"
+    }
+
     pub(crate) fn confirmed_change(&self) -> bool {
-        self.risk == crate::policy::Risk::Destructive && self.approved && self.reason == "Allowed once by you"
+        self.risk == crate::policy::Risk::Destructive && self.allowed_once_by_user()
     }
 
     pub(crate) fn permission_event(&self, decision: PermissionDecision) -> PermissionEvent {
@@ -843,6 +866,8 @@ pub struct PromptVersion {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) questions: Vec<ChatQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helper_runs: Vec<HelperRun>,
     /// The chat trusts its model more than usual, for this chat only.

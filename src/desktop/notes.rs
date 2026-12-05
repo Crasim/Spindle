@@ -448,6 +448,31 @@ fn preview(call: &crate::tools::Call) -> Option<String> {
     }
 }
 
+pub(super) fn question_card(ui: &mut egui::Ui, chat: u64, q: &crate::state::ChatQuestion) -> Option<String> {
+    let mut reply = None;
+    let id = egui::Id::new(("question-draft", chat, q.id));
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong(&q.prompt);
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in q.choices.iter().take(4).enumerate() {
+                if ui.button(label).clicked() { reply = Some(serde_json::json!(index)); }
+            }
+        });
+        let mut draft = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+        let edited = ui.add(egui::TextEdit::singleline(&mut draft).id(id.with("input"))
+            .desired_width(ui.available_width()).hint_text("Your answer"));
+        let enter = edited.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            if !draft.trim().is_empty() && (ui.button("Send answer").clicked() || enter) {
+                reply = Some(serde_json::json!(draft.trim()));
+            }
+            if ui.button("Skip").clicked() { reply = Some(serde_json::Value::Null); }
+        });
+        if edited.changed() { ui.data_mut(|d| d.insert_temp(id, draft)); }
+    });
+    reply.map(|value| format!("/answer-question {chat} {} {value}", q.id))
+}
+
 /// The approval card for a tool call waiting on the user. Returns the command for the choice.
 pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, preferences: &crate::policy::ApprovalPreferences, trust_levels: &[crate::trust::Level]) -> Option<String> {
     use crate::policy::{Level, warning};
@@ -478,7 +503,9 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                 crate::tools::Call::DesktopControl(_) => "App control",
                 _ => req.risk.label(),
             };
-            ui.label(
+            if matches!(req.call.call, crate::tools::Call::CallModel { .. }) {
+                ui.weak(format!("Requested by {} · {} trust", route(&req.model).1, req.level));
+            } else { ui.label(
                 Text::new(format!(
                     "{} · {} · {} ({})",
                     permission, scope,
@@ -487,7 +514,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                 ))
                 .size(12.)
                 .color(muted()),
-            );
+            ); }
             if let Some(text) = (!req.preview.is_empty()).then(|| req.preview.clone()).or_else(|| preview(&req.call.call)) {
                 egui::Frame::new()
                     .fill(surface())
@@ -508,6 +535,12 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                     }
                     let installing = req.risk == crate::policy::Risk::Install;
                     let text = match (&req.call.call, level, installing) {
+                        (crate::tools::Call::CallModel { trust: Some(id), .. }, Level::Once, _) => {
+                            let name = crate::trust::all(trust_levels).into_iter()
+                                .find(|level| level.id.eq_ignore_ascii_case(id))
+                                .map(|level| level.name).unwrap_or_else(|| id.clone());
+                            format!("Allow {name} once")
+                        }
                         (crate::tools::Call::LoadTool{..}, Level::Once, _) => "Load this tool".to_owned(),
                         (crate::tools::Call::Setup {}, Level::Once, _) => "Set up the sandbox".to_owned(),
                         (crate::tools::Call::BuildApk { .. }, Level::Once, _) => "Build APK".to_owned(),
@@ -539,7 +572,12 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                 }
                 if let Some(raise) = req.raise.as_deref().filter(|_| !crate::trust::always_asks(&req.call.call)) {
                     let name = crate::trust::find(trust_levels, raise).name;
-                    if ui.button(format!("Trust as {name} for this chat"))
+                    if req.delegation_exception() {
+                        if ui.button(format!("Set model trust to {name}"))
+                            .on_hover_text(crate::trust::find(trust_levels, raise).describe()).clicked() {
+                            choice = Some(format!("/approve {} model-trust", req.id));
+                        }
+                    } else if ui.button(format!("Trust as {name} for this chat"))
                         .on_hover_text(format!("Allow this, and treat {} as {name} for the rest of this chat. Its own level doesn't change.", route(&req.model).1))
                         .clicked()
                     {
@@ -551,7 +589,15 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                     choice = Some(format!("/deny {}", req.id));
                 }
             });
-            if matches!(req.call.call, crate::tools::Call::HostShell { .. }) && per_chat {
+            if matches!(req.call.call, crate::tools::Call::CallModel { trust: Some(_), .. }) {
+                ui.weak("This trust level applies to the displayed helper assignment only.");
+            } else if matches!(req.call.call, crate::tools::Call::CallModel { .. }) {
+                if req.delegation_exception() && req.raise.is_some() {
+                    ui.weak("Allow once covers only this request. Setting model trust also grants that level’s other permissions in future chats on this device.");
+                } else {
+                    ui.weak("Allow once covers only this request.");
+                }
+            } else if matches!(req.call.call, crate::tools::Call::HostShell { .. }) && per_chat {
                 ui.weak("Allow for this chat lets this model run shell commands without asking until the chat ends.");
             } else if matches!(req.call.call, crate::tools::Call::HostShell { .. }) {
                 ui.weak("Approval applies only to the command shown above.");
@@ -2436,6 +2482,68 @@ mod tests {
         click(&mut app, &ctx, labels["Allow for this conversation"]);
         let sent: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
         assert_eq!(sent, vec!["/approve 4 conversation".to_owned()]);
+    }
+
+    #[test]
+    fn chat_question_buttons_send_data_and_accept_a_typed_answer() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Chat;
+        let chat = app.view.state.chat_id;
+        app.view.state.thread.questions.push(crate::state::ChatQuestion { id: 19, row: 1,
+            prompt: "Which model?".into(), choices: vec!["Sol".into(),"Luna".into()], model: "lead".into() });
+        run(&mut app, &ctx, vec![]);
+        let labels = run(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, labels["Luna"]);
+        assert_eq!(commands.try_recv().unwrap(), format!("/answer-question {chat} 19 1"));
+        app.view.state.thread.questions[0].choices.clear();
+        let labels = run(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, labels["Your answer"]);
+        run(&mut app, &ctx, vec![Event::Text("Another model".into())]);
+        let labels = run(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, labels["Send answer"]);
+        assert_eq!(commands.try_recv().unwrap(), format!(r#"/answer-question {chat} 19 "Another model""#));
+    }
+
+    #[test]
+    fn delegation_offers_one_time_or_saved_trust_in_chat() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        app.page = Page::Chat;
+        let state = &mut app.view.state;
+        state.history = vec![crate::ollama::Message::new("user", "Ask a subagent"),
+            crate::ollama::Message::new("assistant", "")].into();
+        state.requests.push(crate::state::Pending {
+            id: 42, chat: state.chat_id, model: "lead".into(), project: None,
+            root: dir.path().into(), target: dir.path().into(), level: "Low".into(),
+            permit: Some(crate::trust::Permit::Deny), raise: Some("medium".into()),
+            trust: crate::policy::Trust::Restricted, risk: crate::policy::Risk::Read,
+            call: crate::tools::Envelope { v: 1, id: "c".into(), call: crate::tools::Call::CallModel {
+                model: "other".into(), assignment: "Write hello world".into(), trust: None,
+            } },
+            preview: "Helper: other\n\nWrite hello world".into(), reason: String::new(),
+            rewrite_base: None, remote: None, chat_read_only: false, steps: 0, created: 0,
+            permission_row: None, sandbox_prerequisite: None, approved: false,
+        });
+        run(&mut app, &ctx, vec![]);
+        for (label, command) in [("Allow once", "/approve 42 once"), ("Set model trust to Medium", "/approve 42 model-trust"), ("Deny", "/deny 42")] {
+            let labels = run(&mut app, &ctx, vec![]);
+            assert!(!labels.contains_key("Allow for this project"));
+            click(&mut app, &ctx, labels[label]);
+            assert_eq!(commands.try_recv().unwrap(), command);
+        }
     }
 
     #[test]

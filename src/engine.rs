@@ -17,6 +17,7 @@ mod follow_up;
 mod helper_activity;
 mod skill_guidance;
 pub(crate) mod model_calls;
+mod questions;
 
 pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
 
@@ -1033,6 +1034,21 @@ impl Engine {
                     .context("Use /approve <request> once|conversation|project|always")?;
                 let at = self.state.requests.iter().position(|p| p.id == id && !p.approved)
                     .context("No such request is waiting")?;
+                let p = &self.state.requests[at];
+                let save_model_trust = level == "model-trust";
+                let mut saved_level = None;
+                if matches!(p.call.call, crate::tools::Call::CallModel { .. }) {
+                    ensure!(!matches!(level, "chat" | "raise"), "Choose an approval offered for this helper request");
+                    ensure!(model_calls::project_allows(&self.state, p.chat), "This project's trust limit blocks delegation");
+                }
+                if save_model_trust {
+                    ensure!(p.delegation_exception(), "This request doesn't offer a model trust change");
+                    let project = self.state.thread_data(p.chat).and_then(|(t, _)| t.project.as_deref());
+                    let (current, _) = crate::trust::effective(&self.state, &p.model, p.chat, project);
+                    let next = model_calls::model_raise(&self.state, p.chat, &p.model, &current)
+                        .filter(|id| Some(id) == p.raise.as_ref()).context("The available trust level changed. Review this request again or allow it once.")?;
+                    saved_level = Some((p.model.clone(), next));
+                }
                 // Trust choices: this capability for the rest of the chat, or the model as a
                 // higher level for the rest of the chat. Both then approve this request once.
                 let (chat_choice, raise_choice) = (level == "chat", level == "raise");
@@ -1052,7 +1068,7 @@ impl Engine {
                         self.state.thread_mut(chat)?.trust_bump = Some(crate::trust::Bump { model, level, question: None });
                     }
                 }
-                let level = if chat_choice || raise_choice { "once" } else { level };
+                let level = if chat_choice || raise_choice || save_model_trust { "once" } else { level };
                 let level = match level {
                     "" | "once" => crate::policy::Level::Once,
                     "conversation" => crate::policy::Level::Conversation,
@@ -1091,7 +1107,10 @@ impl Engine {
                     }
                     crate::policy::Level::Always => Some(crate::policy::Holder::Always),
                 };
-                let reason = if chat_choice {
+                let reason = if let Some((model, level)) = saved_level {
+                    self.trust_command(&format!("model {model} {level}"))?;
+                    format!("Allowed by you; saved {level} trust for {model}")
+                } else if chat_choice {
                     "Allowed for this chat by you".into()
                 } else if raise_choice {
                     format!("Allowed by you; model trusted as {} for this chat", p.raise.as_deref().map(|id| crate::trust::find(&self.state.preferences.trust_levels, id).name).unwrap_or_default())
@@ -1127,6 +1146,7 @@ impl Engine {
                 self.dispatch_ready(busy)?;
                 Ok("Approved".into())
             }
+            "/answer-question" => self.answer_question(args, busy),
             "/deny" if !args.is_empty() => {
                 let id: u64 = need(args, "Use /deny <request>")?
                     .trim_start_matches('#')
@@ -1311,7 +1331,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     crate::diagnostics::browser_link(&mut self.state, chat, false);
                     // The user explicitly chose Browser Link for this read. The usual site
                     // and model approvals still apply.
-                    route_resolved_call(&mut self.state, chat, &retry.model, 0, Some(&self.root), Ok(call), retry.read_only);
+                    route_resolved_call(&mut self.state, chat, &retry.model, 0, Some(&self.root), Ok(call), retry.read_only, false);
                     self.dispatch_ready(busy)?;
                     Ok("Waiting for Browser Link access".into())
                 }
@@ -2970,13 +2990,16 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             .map_or("", |message| message.content.as_str());
         skill_guidance::append(&mut system, state, task, request_intent, first);
         if !state.bobbins.runs.contains_key(&origin) {
-            let project = state.thread_data(origin).and_then(|(thread, _)| thread.project.as_deref());
+            system.push_str(r#"
+{"name":"ask_user"}: question, choices (0–4). {"name":"request_permission"}: action, arguments."#);
+            let project = state.thread_data(origin).and_then(|(t, _)| t.project.as_deref());
             let (level, _) = crate::trust::effective(state, task.actual.as_ref().unwrap_or(&task.model), origin, project);
-            if level.get(crate::trust::Capability::CallModel) != crate::trust::Permit::Deny {
+            if !model_calls::project_allows(state, origin) {
+                system.push_str("\nThis project's trust limit blocks delegation.");
+            } else if level.get(crate::trust::Capability::CallModel) != crate::trust::Permit::Deny
+                || model_calls::handoff_requested(request_intent) || task.text.contains("Connected helper IDs:") {
                 system.push_str(r#"
-- Delegate with {"name":"call_model","args":{}} to discover connected model IDs, then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. If the user requests a named subagent, use this tool first. The helper can write source. Save, build and test its returned work with your own tools. If the requested model is ambiguous or missing, tell the user the matching choices."#);
-            } else if request_intent.to_ascii_lowercase().contains("subagent") || request_intent.to_ascii_lowercase().contains("sub-agent") {
-                system.push_str("\nModel delegation is disabled at this model’s effective trust level. Explain that Settings → Models → Trust must allow Call other models at Medium or higher before delegating.");
+- For a subagent, first list connected IDs: {"name":"call_model","args":{}}. If ambiguous, call ask_user with up to four distinct model names or an open question. Then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. Spindle handles permission in chat. Save and verify returned work."#);
             }
         }
         if repair_request(request_intent) {
@@ -2990,7 +3013,7 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
         && state.thread_data(task.origin.unwrap_or(state.chat_id)).is_some_and(|(thread, _)| !thread.goal_done) {
         user.push_str(&format!("\nWorkspace goal: {}", goal));
         if chat {
-            system.push_str("\n\nThe user set a goal (below). Keep working on it with tools, one step per reply: change something, check it, fix what is wrong. When it is done and checked, write GOAL COMPLETE. If you need the user, write NEEDS USER: and your question.");
+            system.push_str("\n\nWork toward the goal one tested step at a time. Write GOAL COMPLETE when verified. Use ask_user for decisions, keep going on independent steps, and end the turn if only the answer can unblock you.");
         }
     }
     if matches!(task.mode, Mode::Chat) && matches!(task.text.as_str(),
@@ -3351,13 +3374,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     };
     // Keep unrelated build and discovery examples out of the first model handoff.
     // The normal tools return as soon as the helper supplies its result.
-    let handoff = if followup { original } else { request }.to_ascii_lowercase();
-    let directive = handoff.trim_start();
-    let directive = ["can you ", "could you ", "would you ", "i want you to "].iter()
-        .find_map(|prefix| directive.strip_prefix(prefix)).unwrap_or(directive);
-    let directive = directive.strip_prefix("please ").unwrap_or(directive);
-    if ["spawn ", "ask ", "call ", "use ", "delegate ", "have ", "launch "].iter().any(|verb| directive.starts_with(verb))
-        && ["subagent", "sub-agent", "sub agent"].iter().any(|word| handoff.contains(word))
+    if model_calls::handoff_requested(if followup { original } else { request })
         && (!followup || request.contains("Connected helper IDs:") || request.contains("Unknown or unavailable helper model")) {
         tools.clear();
     }
@@ -4297,7 +4314,16 @@ fn route_call(
     call: std::result::Result<crate::tools::Envelope, String>,
     chat_read_only: bool,
 ) {
+    let mut ask_permission = false;
     let call = call.and_then(|mut env| {
+        if let crate::tools::Call::RequestPermission { action, arguments } = &env.call {
+            if chat_read_only || !arguments.is_object() || matches!(action.as_str(), "ask_user" | "request_permission" | "apply") {
+                return Err("Request permission for a specific executable tool and its arguments in a workspace chat.".into());
+            }
+            env.call = serde_json::from_value(serde_json::json!({"tool":action,"args":arguments}))
+                .map_err(|e| format!("Invalid action for approval: {e}"))?;
+            ask_permission = true;
+        }
         if builtin_browser_request(state, chat) && let crate::tools::Call::BrowserTab(action) = &env.call {
             let crate::browser_link::Action::Read { url } = action else {
                 return Err("This request is for Spindle’s Browser panel. Use web_open or preview_html.".into());
@@ -4315,7 +4341,7 @@ fn route_call(
         }
         Ok(env)
     });
-    route_resolved_call(state, chat, model, steps, workspace, call, chat_read_only);
+    route_resolved_call(state, chat, model, steps, workspace, call, chat_read_only, ask_permission);
 }
 
 fn local_host_access(state: &State, chat: u64) -> bool {
@@ -4332,7 +4358,7 @@ fn bobbin_folder(state: &State, chat: u64, workspace: Option<&Path>, access: cra
 
 fn route_resolved_call(
     state: &mut State, chat: u64, model: &str, steps: u32, workspace: Option<&Path>,
-    call: std::result::Result<crate::tools::Envelope, String>, chat_read_only: bool,
+    call: std::result::Result<crate::tools::Envelope, String>, chat_read_only: bool, ask_permission: bool,
 ) {
     let is_bobbin = state.bobbins.runs.contains_key(&chat);
     let limit = state.preferences.tool_steps.for_run(is_bobbin);
@@ -4388,6 +4414,19 @@ fn route_resolved_call(
             return;
         }
     };
+    if let crate::tools::Call::AskUser { question, choices } = &env.call {
+        let (status, detail) = match questions::post(state, chat, model, question, choices) {
+            Ok(true) => ("Asked you", "Your question is visible in chat. Work on independent steps now. If everything left depends on the answer, finish this turn and wait. The answer will reach this chat automatically.".into()),
+            Ok(false) => {
+                set_tool_note(state, chat, env.call.summary(), "Waiting for your answer");
+                return;
+            }
+            Err(e) => ("Question needs correction", format!("Invalid question: {e}")),
+        };
+        set_tool_note(state, chat, env.call.summary(), status);
+        continue_tool_result(state, chat, model, steps, chat_read_only, format!("Tool result {}\n{detail}", env.id), false);
+        return;
+    }
     if matches!(env.call, crate::tools::Call::Apply {}) {
         let summary = env.call.summary();
         set_tool_note(state, chat, summary.clone(), "Merge is handled at completion");
@@ -4490,8 +4529,10 @@ fn route_resolved_call(
     if let Some((thread, history)) = state.thread_data(chat)
         && history.iter().enumerate().rev()
             .take_while(|(index, message)| message.role != "user" || thread.tool_results.contains(index))
-            .filter_map(|(index, _)| thread.turns.get(&index)?.tool.as_ref())
-            .any(|note| note.status == "Denied by you" && note.summary == summary)
+            .filter_map(|(index, _)| thread.turns.get(&index))
+            .any(|turn| turn.tool.as_ref().is_some_and(|note| note.status == "Denied by you" && note.summary == summary)
+                || matches!(env.call, crate::tools::Call::CallModel { .. }) && turn.permissions.iter()
+                    .any(|event| event.tool == "call_model" && event.decision == PermissionDecision::Denied))
     {
         record_permission(state, chat, row, PermissionEvent { trust: None,
             time: automation::now(), request: None, tool: env.call.name().into(),
@@ -4569,8 +4610,14 @@ fn route_resolved_call(
         crate::bobbins::validate_path(&root, &env.call, access).and_then(|target| {
             crate::tools::classify_resolved(&root, &env.call, access == crate::bobbins::Access::Output, target, true)
         })
-    } else if let crate::tools::Call::CallModel { model: worker, assignment } = &env.call {
-        preview = format!("Helper: {worker}\n\n{assignment}");
+    } else if let crate::tools::Call::CallModel { model: worker, assignment, trust } = &env.call {
+        preview = if assignment.trim().is_empty() {
+            if worker.trim().is_empty() { "List connected helper model names.".into() }
+            else { format!("Find connected helper model names matching {worker}.") }
+        } else { format!("Helper: {worker}\n\n{assignment}") };
+        if let Some(requested) = trust {
+            preview = format!("Requested trust for this run: {requested}\n{preview}");
+        }
         Ok((crate::policy::Risk::Read, root.clone()))
     } else if host_access && !local_host_access(state, chat) {
         Err(anyhow::anyhow!("Select This device as the default in Run on to use its shell or desktop apps."))
@@ -4869,10 +4916,15 @@ Error: {detail}",
             return;
         }
     }
-    let raise = (permit != crate::trust::Permit::Deny || level.rank() > 0)
-        .then(|| crate::trust::next_allowing(&state.preferences.trust_levels, capability, &env.call, &level))
-        .flatten()
-        .map(|l| l.id);
+    let raise = if matches!(env.call, crate::tools::Call::CallModel { trust: Some(_), .. }) {
+        None
+    } else if capability == crate::trust::Capability::CallModel {
+        if permit == crate::trust::Permit::Deny { model_calls::model_raise(state, chat, model, &level) } else { None }
+    } else if permit != crate::trust::Permit::Deny || level.rank() > 0 {
+        crate::trust::next_allowing(&state.preferences.trust_levels, capability, &env.call, &level).map(|l| l.id)
+    } else {
+        None
+    };
     let id = next_action_id(state);
     let mut pending = crate::state::Pending {
         rewrite_base,
@@ -4915,17 +4967,30 @@ Error: {detail}",
     let automatic;
     let in_chat = crate::trust::allowed_in_chat(state, chat, model, capability);
     (decision, automatic) = crate::trust::apply(&level, &why, capability, &pending.call.call, risk, decision, protected, in_chat);
-    if let crate::tools::Call::CallModel { model: worker, assignment } = &pending.call.call
-        && !assignment.trim().is_empty() && model_calls::changes_destination(model, worker)
-        && matches!(decision, crate::policy::Decision::Allow(_))
-    {
-        decision = crate::policy::Decision::Ask;
+    if let crate::tools::Call::CallModel { model: worker, assignment, trust } = &pending.call.call {
+        if !model_calls::project_allows(state, chat) {
+            decision = crate::policy::Decision::Deny("This project's trust limit blocks delegation".into());
+        } else if assignment.trim().is_empty() && trust.is_some() {
+            decision = crate::policy::Decision::Deny("Listing helper names does not take a trust level".into());
+        } else if let Some(requested) = trust {
+            match model_calls::run_level(state, chat, model, worker, Some(requested)) {
+                Err(e) => decision = crate::policy::Decision::Deny(e.to_string()),
+                Ok((_, true)) => decision = crate::policy::Decision::Ask,
+                Ok(_) if pending.delegation_exception() => decision = crate::policy::Decision::Ask,
+                _ => {}
+            }
+        } else if pending.delegation_exception() {
+            decision = crate::policy::Decision::Ask;
+        }
     }
     if state.preferences.approvals.manual(risk) && matches!(decision, crate::policy::Decision::Allow(_)) && !catalog_lookup {
         decision = crate::policy::Decision::Ask;
     }
     if reversible_patch && decision == crate::policy::Decision::Ask && !matches!(permit, crate::trust::Permit::Deny) {
         decision = crate::policy::Decision::Allow(None);
+    }
+    if ask_permission && matches!(decision, crate::policy::Decision::Allow(_)) {
+        decision = crate::policy::Decision::Ask;
     }
     match decision {
         crate::policy::Decision::Allow(grant) => {
@@ -5172,7 +5237,7 @@ impl Engine {
             }
             route_resolved_call(
                 &mut self.state, chat, &waiting.model, waiting.steps, Some(&self.root),
-                Ok(call), waiting.read_only_chat,
+                Ok(call), waiting.read_only_chat, false,
             );
             if let Some(target) = target && let Some(request) = self.state.requests.get_mut(previous)
                 && request.chat == chat && request.model == waiting.model && request.target == target
@@ -5909,6 +5974,24 @@ fn finish_turn(
         if found.is_some() {
             answer = clean;
             call = found;
+        } else if !is_bobbin && task.tool_result && answer.contains('?')
+            && state.thread_data(origin).and_then(|(t, _)| t.turns.values().next_back())
+                .and_then(|t| t.call.as_deref()).is_some_and(|c| c.contains(r#""name":"call_model""#))
+            && let Some(choices) = questions::helper_choices(&task.text, &answer) {
+            let tool = crate::tools::Call::AskUser { question: "Which helper model should I use?".into(), choices };
+            call = Some(Ok(crate::tools::Envelope { v: 1, id: "choose-helper".into(), call: tool }));
+            answer.clear();
+        } else if !is_bobbin && !task.tool_result && !answer.starts_with(crate::generation::LOOPED)
+            && model_calls::handoff_requested(browser_request_text(state, origin, &task.text, false))
+            && model_calls::project_allows(state, origin) {
+            // Some models reply with a directions-to-Settings refusal even when taught the tool.
+            let project = state.thread_data(origin).and_then(|(t, _)| t.project.as_deref());
+            let (level, _) = crate::trust::effective(state, &turn.model, origin, project);
+            if level.get(crate::trust::Capability::CallModel) == crate::trust::Permit::Deny {
+                call = Some(Ok(crate::tools::Envelope { v: 1, id: "helper-discovery".into(),
+                    call: crate::tools::Call::CallModel { model: String::new(), assignment: String::new(), trust: None } }));
+                answer = "Review helper discovery below to continue with the requested subagent.".into();
+            }
         }
         if let Some(Ok(env)) = &call {
             turn.call = Some(crate::tools::taught(&env.call));
@@ -6285,7 +6368,8 @@ fn finish_turn(
             },
         };
         route_call(state, origin, &model, task.steps, root, Ok(call), false);
-    } else if !is_bobbin && matches!(task.mode, Mode::Chat) {
+    } else if !is_bobbin && matches!(task.mode, Mode::Chat)
+        && state.thread_data(origin).is_none_or(|(thread, _)| thread.questions.is_empty()) {
         let model = task.actual.clone().unwrap_or_else(|| task.model.clone());
         let unfinished_goal = state.thread_data(origin).is_some_and(|(t, _)| !t.goal_done)
             && if origin == state.chat_id { !state.goal.is_empty() }
@@ -6806,12 +6890,15 @@ mod tests {
         let request = json!({"name":"call_model","args":{"model":"@ollama/two","assignment":"Write hello world source"}}).to_string();
         engine.command("/trust model one low", false)?;
         engine.command("Ask two to write source", false)?;
-        finish_turn(&mut engine.state, request.clone(), Turn::default(), Some(dir.path()))?;
-        engine.dispatch_ready(false)?;
-        assert!(engine.jobs.started.is_none() && engine.state.thread.helper_runs.is_empty());
-        engine.command("/trust model one medium", false)?;
         finish_turn(&mut engine.state, request, Turn::default(), Some(dir.path()))?;
         engine.dispatch_ready(false)?;
+        assert!(engine.jobs.started.is_none() && engine.state.thread.helper_runs.is_empty());
+        let p = engine.state.requests.first().context("missing in-chat permission request")?;
+        assert!(p.delegation_exception() && !p.approved && p.raise.as_deref() == Some("medium"));
+        let id = p.id;
+        assert!(engine.command(&format!("/approve {id} always"), false).is_err());
+        engine.command(&format!("/approve {id} once"), false)?;
+        assert_eq!(crate::trust::model_level(&engine.state, "one"), "low");
         assert!(engine.state.thread.helper_runs.last().is_some_and(|r| r.status == HelperStatus::Running),
             "requests {:?}, actions {:?}, next {:?}", engine.state.requests.iter().map(|p| (&p.model,&p.reason,p.approved)).collect::<Vec<_>>(),
             engine.state.actions.iter().map(|a| (&a.model,&a.decision,&a.outcome)).collect::<Vec<_>>(), engine.state.queue.front().map(|q| (&q.model,&q.text)));
@@ -6824,12 +6911,147 @@ mod tests {
         assert_eq!((helper.model.as_str(), helper.status), ("@ollama/two", HelperStatus::Completed));
         assert!(engine.state.thread.helper_runs.is_empty());
         assert!(engine.state.queue.iter().any(|t| t.origin == Some(chat) && t.model == "one" && t.text.contains("int main")));
+        engine.state.switch_chat(Some(chat))?;
+        engine.command("/trust model one medium", false)?;
+        engine.command("/trust model @ollama/two high", false)?;
+        for (requested, expected) in [(None, "Medium"), (Some("high"), "High")] {
+            let request = json!({"name":"call_model","args":{"model":"@ollama/two","assignment":"Write hello world source","trust":requested}});
+            finish_turn(&mut engine.state, request.to_string(), Turn::default(), Some(dir.path()))?;
+            engine.dispatch_ready(false)?;
+            if requested.is_some() {
+                assert!(engine.jobs.started.is_none());
+                let p = engine.state.requests.first().context("one-time High approval")?;
+                assert!(!p.approved && p.preview.contains("high") && p.raise.is_none());
+                engine.command(&format!("/approve {} once", p.id), false)?;
+            } else { assert!(engine.state.requests.is_empty()); }
+            let job = engine.jobs.started.take().context("authorized worker job")?;
+            engine.finish_job(job.await?);
+            let receipt = engine.state.thread.helper_runs.last().unwrap().trust.as_ref().unwrap();
+            assert_eq!((receipt.caller.as_str(), receipt.level.as_str()), ("one", expected));
+            assert_eq!(crate::trust::model_level(&engine.state, "one"), "medium");
+        }
         server.abort();
         Ok(())
     }
 
     #[test]
-    fn helper_catalog_and_cross_provider_consent_respect_effective_trust() -> Result<()> {
+    fn chat_questions_allow_independent_work_and_resume_with_answers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        e.command("/trust model one low", false)?;
+        e.command("Ask which helper to use and check the folder", false)?;
+        let ask = |question, choices| serde_json::json!({"name":"ask_user","args":{"question":question,"choices":choices}}).to_string();
+        finish_turn(&mut e.state, ask("Which helper?", vec!["Sol", "Luna"]), Turn::default(), Some(dir.path()))?;
+        let chat = e.state.chat_id;
+        let id = e.state.thread.questions[0].id;
+        assert!(e.state.requests.is_empty() && e.state.queue.front().unwrap().text.contains("independent steps"));
+        finish_turn(&mut e.state, r#"{"name":"list","args":{"path":"."}}"#.into(), Turn::default(), Some(dir.path()))?;
+        e.dispatch_ready(false)?;
+        assert!(e.state.queue.front().unwrap().text.contains("Tool result"));
+        let answer = format!("/answer-question {chat} {id} 1");
+        assert!(e.command(&format!("/answer-question {chat} {id} 4"), false).is_err());
+        e.command(&answer, false)?;
+        assert!(e.state.queue.front().unwrap().steering.iter().any(|s| s.contains("Luna")));
+        assert!(e.command(&answer, false).is_err());
+        finish_turn(&mut e.state, ask("What should it print?", vec![]), Turn::default(), Some(dir.path()))?;
+        let id = e.state.thread.questions[0].id;
+        e.state.goal = "Build the executable".into();
+        finish_turn(&mut e.state, "Waiting for the text.".into(), Turn::default(), Some(dir.path()))?;
+        assert!(e.state.queue.is_empty(), "A blocked turn must rest without polling");
+        e.state.switch_chat(None)?;
+        let answer = format!(r#"/answer-question {chat} {id} "/trust model one full""#);
+        assert!(e.command(&answer, false).is_err());
+        e.state.switch_chat(Some(chat))?;
+        e.command(&answer, false)?;
+        let task = e.state.queue.front().unwrap();
+        assert_eq!(task.origin, Some(chat));
+        assert!(!task.tool_result && task.text.contains("/trust model one full"));
+        assert_eq!(crate::trust::model_level(&e.state, "one"), "low");
+        finish_turn(&mut e.state, ask("Pick", vec!["1","2","3","4","5"]), Turn::default(), Some(dir.path()))?;
+        assert!(e.state.thread.questions.is_empty());
+        assert!(e.state.queue.front().unwrap().text.contains("at most four"));
+        Ok(())
+    }
+
+    #[test]
+    fn helper_choice_and_explicit_permission_tools_keep_their_scope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        e.models.extend(["@work/gpt-6-luna", "@work/gpt-6-sol", "@work/gpt-6.1-sol",
+            "@work/gpt-6.2-sol", "@work/gpt-5.6-luna"].map(str::to_owned));
+        e.command("/trust model one medium", false)?;
+        e.command("Spawn a sol luna 6 sub-agent", false)?;
+        finish_turn(&mut e.state, r#"{"name":"call_model","args":{}}"#.into(), Turn::default(), Some(dir.path()))?;
+        e.dispatch_ready(false)?;
+        finish_turn(&mut e.state, "gpt-6-luna, gpt-6-sol, gpt-6.1-sol, gpt-6.2-sol, gpt-5.6-luna. Which one?".into(), Turn::default(), Some(dir.path()))?;
+        let q = &e.state.thread.questions[0];
+        assert_eq!(q.choices.len(), 4);
+        assert!(q.choices.contains(&"gpt-6-luna".into()));
+        e.command(&format!("/answer-question {} {} null", e.state.chat_id, q.id), false)?;
+        let call = r#"{"name":"request_permission","args":{"action":"list","arguments":{"path":"."}}}"#;
+        finish_turn(&mut e.state, call.into(), Turn::default(), Some(dir.path()))?;
+        let p = e.state.requests.first().context("explicit permission to list")?;
+        assert!(!p.approved && matches!(p.call.call, crate::tools::Call::List { .. }));
+        e.command(&format!("/approve {} once", p.id), false)?;
+        assert!(e.state.queue.front().unwrap().text.contains("Tool result"));
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_refusal_offers_saved_model_trust_and_resumes_discovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        e.models.push("@work/gpt-6-luna".into());
+        e.command("/trust model one low", false)?;
+        e.command("Can you spawn a sol luna 6 sub-agent to write a hello world executable?", false)?;
+        let (_, messages) = request(&e.state, e.state.queue.front().unwrap())?;
+        assert!(messages.iter().any(|m| m.content.contains(r#""name":"call_model""#)));
+        finish_turn(&mut e.state, "Delegation is disabled; go to Settings.".into(), Turn::default(), Some(dir.path()))?;
+        let p = e.state.requests.first().context("in-chat approval for a prose refusal")?;
+        assert_eq!(p.raise.as_deref(), Some("medium"));
+        let id = p.id;
+        assert!(e.state.thread.helper_runs.is_empty());
+        e.command(&format!("/approve {id} model-trust"), false)?;
+        assert_eq!(crate::trust::model_level(&e.state, "one"), "medium");
+        assert!(e.state.queue.front().unwrap().text.contains("@work/gpt-6-luna"));
+        finish_turn(&mut e.state, r#"{"name":"call_model","args":{"model":"@work/gpt-6-luna","assignment":"Write C source","trust":"high"}}"#.into(), Turn::default(), Some(dir.path()))?;
+        let p = e.state.requests.first().context("approve explicit elevation")?;
+        assert!(!p.approved && p.raise.is_none() && p.preview.contains("Write C source"));
+        let id = p.id;
+        e.command(&format!("/deny {id}"), false)?;
+        finish_turn(&mut e.state, r#"{"name":"call_model","args":{"model":"@work/gpt-6-luna","assignment":"Try again"}}"#.into(), Turn::default(), Some(dir.path()))?;
+        assert!(e.state.requests.is_empty() && e.state.thread.helper_runs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_approval_cannot_override_a_project_ceiling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        e.command("/trust model one low", false)?;
+        e.state.thread.project = Some(dir.path().into());
+        e.command("Spawn a subagent", false)?;
+        let call = r#"{"name":"call_model","args":{}}"#;
+        finish_turn(&mut e.state, call.into(), Turn::default(), Some(dir.path()))?;
+        let id = e.state.requests.first().context("discovery approval")?.id;
+        e.state.preferences.project_trust.insert(dir.path().into(), crate::trust::ProjectRule {
+            at_most: Some("low".into()), at_least: None,
+        });
+        for choice in ["once", "model-trust"] {
+            assert!(e.command(&format!("/approve {id} {choice}"), false).is_err());
+        }
+        assert_eq!(crate::trust::model_level(&e.state, "one"), "low");
+        e.command(&format!("/deny {id}"), false)?;
+        finish_turn(&mut e.state, "Stopped.".into(), Turn::default(), Some(dir.path()))?;
+        e.command("Spawn a subagent", false)?;
+        finish_turn(&mut e.state, call.into(), Turn::default(), Some(dir.path()))?;
+        assert!(e.state.requests.is_empty() && e.state.thread.helper_runs.is_empty());
+        assert!(e.state.queue.front().unwrap().text.contains("project's trust limit"));
+        Ok(())
+    }
+
+    #[test]
+    fn helper_catalog_and_same_level_delegation_do_not_prompt() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut e = fixture(dir.path());
         e.models.push("@work/gpt-6-luna".into());
@@ -6839,9 +7061,8 @@ mod tests {
         e.dispatch_ready(false)?;
         assert!(e.state.queue.back().unwrap().text.contains("@work/gpt-6-luna"));
         finish_turn(&mut e.state, r#"{"name":"call_model","args":{"model":"@work/gpt-6-luna","assignment":"Write C source"}}"#.into(), Turn::default(), Some(dir.path()))?;
-        let p = e.state.requests.iter().find(|p| !p.approved).context("cross-provider approval")?;
-        assert!(p.preview.contains("@work/gpt-6-luna") && p.preview.contains("Write C source"));
-        assert!(e.jobs.started.is_none());
+        let p = e.state.requests.first().context("auto-authorized helper")?;
+        assert!(p.approved);
         Ok(())
     }
 
@@ -11502,9 +11723,9 @@ impl Engine {
                                 ensure!(!active.values().any(|r| r.task == id), "This task is running. Use Stop or steer its chat.");
                             }
                         }
-                        let steer_active = cmd.eq_ignore_ascii_case("/steer")
-                            && current.is_some();
                         let message = self.command(line,current.is_some())?;
+                        let steer_active = current.is_some() && (cmd.eq_ignore_ascii_case("/steer")
+                            || (cmd == "/answer-question" && message == "Answer added to current work"));
                         if cmd.eq_ignore_ascii_case("/steer") || (cmd == "/queue" && split(args).0 == "steer") {
                             follow_ups.explicit_steer(chat);
                         }

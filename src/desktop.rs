@@ -2774,6 +2774,9 @@ impl Desktop {
                 let mut decision=None;
                 if let Some(c)=trust_settings::switch_bar(ui,state) {decision=Some(c);}
                 let approval_start = ui.cursor().min;
+                for q in &state.thread.questions {
+                    if let Some(c) = notes::question_card(ui, state.chat_id, q) { decision = Some(c); }
+                }
                 for req in state.requests.iter().filter(|r|r.chat==state.chat_id && !r.approved) {
                     ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req,&state.preferences.approvals,&state.preferences.trust_levels) {decision=Some(c);});
                 }
@@ -5021,6 +5024,7 @@ mod transcript_tests {
             task: 42,
             history_row: app.view.state.history.len(),
             model: "fixture".into(),
+            trust: None,
             assignment: assignment.into(),
             started: 1_700_000_000,
             finished: None,

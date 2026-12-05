@@ -13,9 +13,53 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn changes_destination(caller: &str, worker: &str) -> bool {
-    let cloud_tag = |id: &str| id.ends_with(":cloud") || id.ends_with("-cloud");
-    route(caller).0 != route(worker).0 || cloud_tag(caller) != cloud_tag(worker)
+pub(super) fn handoff_requested(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    let directive = ["can you ", "could you ", "would you ", "i want you to "].iter()
+        .find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(&text);
+    let directive = directive.strip_prefix("please ").unwrap_or(directive);
+    ["spawn ", "ask ", "call ", "use ", "delegate ", "have ", "launch "].iter().any(|v| directive.starts_with(v))
+        && ["subagent", "sub-agent", "sub agent"].iter().any(|word| directive.contains(word))
+}
+
+fn ceiling(state: &State, chat: u64) -> Option<crate::trust::Level> {
+    let project = state.thread_data(chat)?.0.project.as_deref()?;
+    let id = state.preferences.project_trust.get(project)?.at_most.as_deref()?;
+    Some(crate::trust::find(&state.preferences.trust_levels, id))
+}
+
+pub(super) fn project_allows(state: &State, chat: u64) -> bool {
+    ceiling(state, chat).is_none_or(|cap| cap.get(Capability::CallModel) != Permit::Deny)
+}
+
+pub(crate) fn run_level(state: &State, chat: u64, caller: &str, helper: &str, requested: Option<&str>) -> Result<(String, bool)> {
+    let project = state.thread_data(chat).and_then(|(thread, _)| thread.project.as_deref());
+    let (parent, _) = crate::trust::effective(state, caller, chat, project);
+    let (worker, _) = crate::trust::effective(state, helper, chat, project);
+    let Some(id) = requested else {
+        return Ok((if parent.rank() <= worker.rank() { parent.name } else { worker.name }, false));
+    };
+    let level = crate::trust::all(&state.preferences.trust_levels).into_iter()
+        .find(|l| l.id.eq_ignore_ascii_case(id)).context("Unknown requested helper trust level")?;
+    let exceeds = |other: &crate::trust::Level| level.rank() > other.rank()
+        || Capability::ALL.iter().any(|&c| level.get(c) > other.get(c));
+    ensure!(!ceiling(state, chat).is_some_and(|cap| exceeds(&cap)), "The requested helper trust exceeds this project's limit");
+    let elevation = exceeds(&parent) || exceeds(&worker);
+    Ok((level.name, elevation))
+}
+
+/// Only offer a saved model setting when changing it can actually unblock this chat.
+pub(super) fn model_raise(state: &State, chat: u64, model: &str, current: &crate::trust::Level) -> Option<String> {
+    let (thread, _) = state.thread_data(chat)?;
+    if thread.trust_bump.as_ref().is_some_and(|b| b.model == model && b.question.is_none()) {
+        return None;
+    }
+    let levels = &state.preferences.trust_levels;
+    let own = crate::trust::find(levels, &crate::trust::model_level(state, model));
+    let medium = crate::trust::find(levels, "medium");
+    (current.rank().max(own.rank()) < medium.rank()
+        && medium.get(Capability::CallModel) != Permit::Deny && project_allows(state, chat))
+        .then_some(medium.id)
 }
 
 pub(crate) struct Completion {
@@ -49,7 +93,7 @@ impl Completion {
 
 impl Engine {
     pub(super) fn start_model_call(&mut self, p: &Pending) -> Result<()> {
-        let Call::CallModel { model, assignment } = &p.call.call else {
+        let Call::CallModel { model, assignment, trust } = &p.call.call else {
             unreachable!()
         };
         let project = self
@@ -58,8 +102,10 @@ impl Engine {
             .and_then(|(t, _)| t.project.as_deref());
         let (level, _) = crate::trust::effective(&self.state, &p.model, p.chat, project);
         ensure!(
-            level.get(Capability::CallModel) != Permit::Deny,
-            "Calling other models requires Medium trust or higher and the Call other models permission."
+            project_allows(&self.state, p.chat)
+                && (level.get(Capability::CallModel) != Permit::Deny
+                    || (p.delegation_exception() && p.allowed_once_by_user())),
+            "Delegation is no longer authorized for this chat."
         );
         ensure!(
             !self.state.bobbins.runs.contains_key(&p.chat),
@@ -113,7 +159,12 @@ impl Engine {
             .automation
             .select(model, &[], &[], automation::now())
             .map_err(|limit| anyhow::anyhow!(limit.reason))?;
-        let id = self.state.start_helper(p.chat, p.id, model, assignment)?;
+        let (run_level, elevation) = run_level(&self.state, p.chat, &p.model, model, trust.as_deref())?;
+        ensure!(!elevation || p.allowed_once_by_user(), "Elevating helper trust requires your approval for this run");
+        let mut messages = enhancement::worker_messages(assignment, self.state.preferences.over_18);
+        let quoted_level = serde_json::to_string(&run_level)?;
+        messages[0].content.push_str(&format!(" Your trust ceiling for this assignment is {quoted_level}. Return any action needing more access to the lead for user approval."));
+        let id = self.state.start_helper_from(p.chat, p.id, &p.model, model, assignment, run_level)?;
         self.state.automation.debit(model);
         let mut api = self.api.clone();
         api.1 = None;
@@ -129,7 +180,6 @@ impl Engine {
             tuning: self.state.tuning.get(&model).cloned().unwrap_or_default(),
             ..Default::default()
         };
-        let messages = enhancement::worker_messages(assignment, self.state.preferences.over_18);
         self.jobs.track_tool(p);
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
@@ -189,7 +239,7 @@ mod tests {
         );
         e.models = vec![lead.into(), worker.into()];
         e.state.model = lead.into();
-        e.command(&format!("/trust model {lead} medium"), false)?;
+        e.command(&format!("/trust model {lead} low"), false)?;
         e.command("Can you ask an Inkling 2 Small cloud sub-agent to write the C source for a hello world executable? Have the helper send you the source.", false)?;
         let mut approved = false;
         for _ in 0..4 {
@@ -215,12 +265,17 @@ mod tests {
             );
             finish_turn(&mut e.state, answer, Turn::default(), Some(dir.path()))?;
             if let Some(p) = e.state.requests.iter().find(|p| !p.approved) {
-                ensure!(matches!(&p.call.call, Call::CallModel { model, assignment }
-                    if model == worker && !assignment.trim().is_empty()) && p.preview.contains(worker),
-                    "Expected a one-time approval for the named cloud helper");
+                ensure!(p.delegation_exception() && p.raise.as_deref() == Some("medium"),
+                    "Expected in-chat permission choices at Low trust");
+                if let Call::CallModel { model, assignment, .. } = &p.call.call
+                    && !assignment.trim().is_empty() {
+                    ensure!(model == worker && p.preview.contains(worker),
+                        "Expected approval for the named cloud helper");
+                    approved = true;
+                }
                 ensure!(e.state.thread.helper_runs.is_empty(), "Cloud helper started before approval");
                 e.command(&format!("/approve {} once", p.id), false)?;
-                approved = true;
+                ensure!(crate::trust::model_level(&e.state, lead) == "low", "One-time approval changed model trust");
             }
             e.dispatch_ready(false)?;
             if let Some(job) = e.jobs.started.take() {

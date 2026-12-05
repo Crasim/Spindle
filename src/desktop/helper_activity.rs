@@ -47,6 +47,9 @@ fn entry(ui: &mut egui::Ui, run: &HelperRun) {
         |ui| {
             ui.add(egui::Label::new(Text::new(&run.assignment).strong()).wrap());
             ui.add(egui::Label::new(format!("{} · Task #{}", run.model, run.task)).wrap());
+            if let Some(trust) = &run.trust {
+                ui.weak(format!("Trust ceiling · {} · Called by {}", trust.level, trust.caller));
+            }
             for (label, stamp) in [("Started", Some(run.started)), ("Finished", run.finished)] {
                 if let Some(time) =
                     stamp.and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))

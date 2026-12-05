@@ -30,11 +30,20 @@ pub struct HelperRun {
     #[serde(default)]
     pub history_row: usize,
     pub model: String,
+    /// Snapshot of the effective ceiling for this invocation, independent of later settings changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<HelperTrust>,
     pub assignment: String,
     pub started: i64,
     pub finished: Option<i64>,
     pub status: HelperStatus,
     pub result: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperTrust {
+    pub caller: String,
+    pub level: String,
 }
 
 impl HelperRun {
@@ -67,7 +76,17 @@ impl State {
         model: &str,
         assignment: &str,
     ) -> Result<String> {
+        let caller = self.queue.iter().find(|q| q.id == task && q.origin.unwrap_or(self.chat_id) == chat)
+            .map(|q| q.actual.as_ref().unwrap_or(&q.model)).unwrap_or(&self.model).clone();
+        let (level, _) = crate::engine::model_calls::run_level(self, chat, &caller, model, None)?;
+        self.start_helper_from(chat, task, &caller, model, assignment, level)
+    }
+
+    pub(crate) fn start_helper_from(&mut self, chat: u64, task: u64, caller: &str, model: &str, assignment: &str, level: String) -> Result<String> {
         let id = crate::sync::core::hex(&crate::vault::random::<16>()?);
+        // Helper responses are text-only. Only the parent can submit a returned action to the
+        // broker, where the parent's current permissions and project rules apply.
+        let trust = Some(HelperTrust { caller: caller.into(), level });
         let history_row = self
             .thread_data(chat)
             .context("Conversation no longer exists")?
@@ -78,6 +97,7 @@ impl State {
             task,
             history_row,
             model: model.into(),
+            trust,
             assignment: assignment.into(),
             started: crate::automation::now(),
             finished: None,
