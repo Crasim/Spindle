@@ -105,7 +105,9 @@ In a project chat, ask about a previous discussion or name a distinctive topic f
 
 ## Providers and settings
 
-Use **Settings → Model providers → Add provider** to test and save an LM Studio, OpenAI, OpenRouter, Anthropic, or custom Chat Completions connection. Enter the provider's API base URL, including its API version path, and supply a key if required. Spindle fetches the model list. Windows Credential Manager stores keys. Selecting a hosted model sends its request context to that provider. Accounts and billing are managed with the provider.
+Use **Settings → Model providers → Add provider** to test and save a PolyStrata, LM Studio, OpenAI, OpenRouter, Anthropic, or custom Chat Completions connection. Enter the provider's API base URL, including its API version path, and supply a key if required. Spindle fetches the model list. Windows Credential Manager stores keys. Selecting a hosted model sends its request context to that provider. Accounts and billing are managed with the provider.
+
+For **PolyStrata**, start the server, select its provider preset, and choose **Test & connect**. The default is `http://127.0.0.1:8080/v1`. On another device, enter the host computer’s address and the port PolyStrata listens on. Leave the API key blank unless the server requires one. The composer lists the chat models the server advertises. To offer several installed models, enable `switch_on_request` in PolyStrata and refresh the provider in Spindle. [PolyStrata server settings](https://github.com/simplexai-labs/PolyStrata/blob/main/docs/DETAILS.md#using-it)
 
 Model servers accept HTTP and HTTPS addresses. Spindle warns when a remote HTTP connection carries prompts, replies, and any API key in plain text. Use HTTPS when the server supports it.
 

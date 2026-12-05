@@ -15,6 +15,7 @@ pub enum Protocol {
     ChatGpt,
     ClaudeConsole,
     Ollama,
+    PolyStrata,
 }
 
 impl Protocol {
@@ -30,6 +31,7 @@ impl Protocol {
             Self::ChatGpt => "OpenAI · Sign in with ChatGPT",
             Self::ClaudeConsole => "Claude · Console OAuth",
             Self::Ollama => "Ollama",
+            Self::PolyStrata => "PolyStrata",
         }
     }
 }
@@ -203,6 +205,11 @@ pub fn route(model: &str) -> (&str, &str) {
 pub(crate) const PLAIN_HTTP_WARNING: &str =
     "Unencrypted HTTP. Prompts, replies, and any API key travel in plain text.";
 
+pub(crate) fn polystrata_chat_model(entry: &Value) -> bool {
+    entry.pointer("/architecture/output_modalities").and_then(Value::as_array)
+        .is_none_or(|outputs| outputs.iter().any(|mode| mode == "text"))
+}
+
 pub(crate) fn uses_remote_http(input: &str) -> bool {
     Url::parse(input.trim()).is_ok_and(|url| {
         url.scheme() == "http"
@@ -315,7 +322,7 @@ impl Provider {
         }
         provider.refresh_catalog(client, &form.key).await?;
         if !form.key.is_empty() {
-            if form.protocol == Protocol::Ollama {
+            if matches!(form.protocol, Protocol::Ollama | Protocol::PolyStrata) {
                 crate::ollama::save_credential(&vault, &form.key)?;
                 provider.credential = Some(vault);
                 return Ok(provider);
@@ -339,8 +346,8 @@ impl Provider {
     }
 
     pub fn key(&self) -> Result<String> {
-        if self.protocol == Protocol::Ollama && let Some(target) = &self.credential {
-            return crate::ollama::load_key(target)?.context("Save the API key for this Ollama connection");
+        if matches!(self.protocol, Protocol::Ollama | Protocol::PolyStrata) && let Some(target) = &self.credential {
+            return crate::ollama::load_key(target)?.context("Save the API key for this connection");
         }
         if let Some(_target) = &self.credential {
             #[cfg(windows)]
@@ -378,7 +385,7 @@ impl Provider {
     /// Store an API key that arrived by sync, the way keys typed here are stored.
     pub fn store_key(&mut self, key: &str) -> Result<()> {
         ensure!(!self.protocol.oauth(), "This provider uses browser sign-in");
-        if self.protocol == Protocol::Ollama {
+        if matches!(self.protocol, Protocol::Ollama | Protocol::PolyStrata) {
             let target = self.credential.clone().unwrap_or_else(|| format!("provider-{}", self.id));
             crate::ollama::save_credential(&target, key)?;
             self.credential = Some(target);
@@ -414,7 +421,7 @@ impl Provider {
     }
 
     pub fn forget_key(&self) -> Result<()> {
-        if self.protocol == Protocol::Ollama && let Some(target) = &self.credential {
+        if matches!(self.protocol, Protocol::Ollama | Protocol::PolyStrata) && let Some(target) = &self.credential {
             return crate::ollama::save_credential(target, "");
         }
         #[cfg(windows)]
@@ -437,7 +444,7 @@ impl Provider {
 
     fn authorize(&self, req: RequestBuilder, key: &str) -> RequestBuilder {
         match self.protocol {
-            Protocol::ChatCompletions | Protocol::Responses | Protocol::ChatGpt
+            Protocol::ChatCompletions | Protocol::PolyStrata | Protocol::Responses | Protocol::ChatGpt
                 if !key.is_empty() =>
             {
                 req.bearer_auth(key)
@@ -462,7 +469,7 @@ impl Provider {
 
     /// Billed per use: a hosted API rather than a plan sign-in or a local server.
     pub fn metered(&self) -> bool {
-        if self.protocol == Protocol::Ollama { return false; }
+        if matches!(self.protocol, Protocol::Ollama | Protocol::PolyStrata) { return false; }
         let local = Url::parse(&self.base)
             .ok()
             .is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
@@ -582,6 +589,7 @@ impl Provider {
         let names: BTreeMap<_, _> = entries
             .iter()
             .filter(|v| !plan || v["visibility"] == "list")
+            .filter(|v| self.protocol != Protocol::PolyStrata || polystrata_chat_model(v))
             .filter_map(|v| {
                 let id = v[if plan { "slug" } else { "id" }].as_str()?;
                 if id.is_empty() || id.len() >= 256 || id.contains(char::is_whitespace) {
@@ -617,11 +625,12 @@ impl Provider {
             return api.scoped(&self.id, &base, key)
                 .chat_metered(&format!("@{}/{model}", self.id), messages, threshold, obs).await;
         }
-        let local = matches!(
+        let local = self.protocol == Protocol::PolyStrata || matches!(
             Url::parse(&self.base)?.host_str(),
             Some("127.0.0.1" | "localhost" | "[::1]")
         );
-        let limits = if local && self.protocol == Protocol::ChatCompletions {
+        let chat_completions = matches!(self.protocol, Protocol::ChatCompletions | Protocol::PolyStrata);
+        let limits = if local && chat_completions {
             *self
                 .catalog(client, &key)
                 .await.with_context(|| format!("Could not read the model catalog from {} at {}. Check that the local model server is running", self.name, self.base))?
@@ -645,7 +654,7 @@ impl Provider {
                 "responses",
                 json!({"model":model,"instructions":messages.iter().filter(|m|m.role=="system").map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n"),"input":wire_messages(self.protocol,messages.iter().filter(|m|m.role!="system")),"stream":true,"store":false}),
             ),
-            Protocol::ChatCompletions => (
+            Protocol::ChatCompletions | Protocol::PolyStrata => (
                 "chat/completions",
                 json!({"model":model,"messages":wire_messages(self.protocol,messages.iter()),"stream":true,"stream_options":{"include_usage":true}}),
             ),
@@ -662,7 +671,7 @@ impl Provider {
             obs.output_budget = Some(allowance);
             body["max_output_tokens"] = json!(allowance);
         }
-        if self.protocol == Protocol::ChatCompletions && (local || limits.output.is_some()) {
+        if chat_completions && (local || limits.output.is_some()) {
             obs.output_budget = Some(allowance);
             if local {
                 body["max_tokens"] = json!(allowance);
@@ -671,6 +680,13 @@ impl Provider {
             }
         }
         apply_tuning(self.protocol, &obs.tuning, &mut body, allowance);
+        if self.protocol == Protocol::PolyStrata && let Some(system) = messages.first().filter(|m| m.role == "system") {
+            let offered = crate::tools::offered(&system.content);
+            if !offered.is_empty() {
+                body["tools"] = json!(offered);
+                body["parallel_tool_calls"] = json!(false);
+            }
+        }
         let inkling = (local || self.name.eq_ignore_ascii_case("Maya")) && self.protocol == Protocol::ChatCompletions
             && model.to_ascii_lowercase().contains("inkling");
         if inkling && obs.tuning.thinking == crate::state::Thinking::Off {
@@ -703,10 +719,7 @@ impl Provider {
         let mut request = self
             .authorize(client.post(format!("{}/{path}", self.base)), &key)
             .json(&body);
-        if Url::parse(&self.base)?
-            .host_str()
-            .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"))
-        {
+        if local {
             request = request.timeout(Duration::from_secs(3600));
         }
         let mut response = request.send().await?;
@@ -735,7 +748,7 @@ impl Provider {
                     continue;
                 };
                 let data = data.trim();
-                if data == "[DONE]" && self.protocol == Protocol::ChatCompletions {
+                if data == "[DONE]" && chat_completions {
                     if browser_tool && !obs.output_limited && tool_name == "browser_tab"
                         && let Ok(action) = serde_json::from_str::<crate::browser_link::Action>(&tool_arguments)
                         && crate::tools::extract(&answer).1.is_none()
@@ -836,7 +849,7 @@ impl Provider {
                         Some("response.output_text.delta") => event["delta"].as_str(),
                         _ => None,
                     },
-                    Protocol::ChatCompletions => {
+                    Protocol::ChatCompletions | Protocol::PolyStrata => {
                         let choice = &event["choices"][0];
                         if let Some(reason) = choice["finish_reason"].as_str() {
                             finish_reason = reason.to_owned();
@@ -970,7 +983,7 @@ fn wire_messages<'a>(
                 Protocol::Responses | Protocol::ChatGpt => std::iter::once(json!({"type": "input_text", "text": m.content}))
                     .chain(m.images.iter().map(|d| json!({"type": "input_image", "image_url": url(d)})))
                     .collect(),
-                Protocol::ChatCompletions => std::iter::once(json!({"type": "text", "text": m.content}))
+                Protocol::ChatCompletions | Protocol::PolyStrata => std::iter::once(json!({"type": "text", "text": m.content}))
                     .chain(m.images.iter().map(|d| json!({"type": "image_url", "image_url": {"url": url(d)}})))
                     .collect(),
                 Protocol::Ollama => unreachable!("native Ollama messages are sent directly"),
@@ -1038,8 +1051,10 @@ fn apply_tuning(
                 body["temperature"] = json!(t);
             }
         }
-        Protocol::ChatCompletions => {
-            if let Some(effort) = thinking.effort() {
+        Protocol::ChatCompletions | Protocol::PolyStrata => {
+            if protocol == Protocol::PolyStrata && thinking == Thinking::Off {
+                body["reasoning_effort"] = json!("none");
+            } else if let Some(effort) = thinking.effort() {
                 body["reasoning_effort"] = json!(effort);
             }
             if let Some(t) = tuning.temperature {
@@ -1053,6 +1068,10 @@ fn apply_tuning(
 pub async fn context_window(client: &Client, id: &str, provider: Option<&Provider>) -> Option<u64> {
     let (_, tag) = route(id);
     let provider = provider?;
+    if provider.protocol == Protocol::PolyStrata {
+        // /props describes the currently loaded model, which can differ from the selected model.
+        return provider.catalog_window(tag);
+    }
     let url = Url::parse(&provider.base).ok()?;
     // Ask servers on this computer or the local network what they are running with now
     // (their context can change after Spindle first read their catalog). Hosted APIs are
@@ -1205,6 +1224,55 @@ mod tests {
         assert_eq!(provider.base, base);
         assert_eq!(provider.models, ["fixture-model"]);
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn polystrata_connects_and_streams_with_an_optional_key() -> Result<()> {
+        use axum::{Json, Router, http::HeaderMap, routing::{get, post}};
+        for key in ["", "fixture-key"] {
+            let auth = move |headers: &HeaderMap| {
+                assert_eq!(headers.get("authorization").and_then(|h| h.to_str().ok()),
+                    (!key.is_empty()).then_some("Bearer fixture-key"));
+            };
+            let app = Router::new()
+                .route("/v1/models", get(move |headers: HeaderMap| async move {
+                    auth(&headers);
+                    Json(json!({"object":"list","data":[
+                        {"id":"inkling-mini","context_length":32768,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}},
+                        {"id":"second","context_length":8192,"status":{"value":"unloaded"}},
+                        {"id":"image-generator","architecture":{"output_modalities":["image"]}}
+                    ]}))
+                }))
+                .route("/v1/chat/completions", post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    auth(&headers);
+                    assert_eq!(body["model"], "second");
+                    assert_eq!(body["reasoning_effort"], "none");
+                    assert_eq!(body["stream"], true);
+                    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+                    assert_eq!(body["tools"][0]["function"]["name"], "read");
+                    let text = json!({"choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}]});
+                    let usage = json!({"choices":[], "usage":{"prompt_tokens":10,"completion_tokens":2}});
+                    format!("data: {text}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+                }));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let base = format!("http://{}/v1", listener.local_addr()?);
+            let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+            let api = Ollama::with_client(crate::local_servers::client(Duration::from_secs(5))?);
+            let id = Provider::new_id()?;
+            let provider = Provider::connect(Connection { name:"My GPU".into(), base,
+                protocol:Protocol::PolyStrata, key:key.into() }, id.clone(), id, &api.0).await?;
+            assert_eq!(provider.models, ["inkling-mini", "second"]);
+            assert!(provider.sees("inkling-mini") && !provider.metered());
+            let mut obs = crate::automation::Observation::default();
+            obs.tuning.thinking = crate::state::Thinking::Off;
+            let messages = [Message::new("system", r#"{"name":"read","args":{"path":"main.rs"}}"#), Message::new("user","Hello")];
+            let result = provider.chat(&api, "second", &messages, 100, &mut obs).await;
+            provider.forget_key()?;
+            server.abort();
+            assert_eq!(result?, "Ready.");
+            assert_eq!((obs.input, obs.output, obs.window), (10, 2, Some(8192)));
+        }
         Ok(())
     }
 

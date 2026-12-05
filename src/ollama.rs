@@ -77,7 +77,7 @@ pub(crate) fn load_key(target: &str) -> Result<Option<String>> {
     return match keyring::Entry::new("Spindle", target)?.get_password() {
         Ok(key) => Ok(Some(key)),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("Read Ollama key in Windows Credential Manager"),
+        Err(error) => Err(error).context("Read provider key in Windows Credential Manager"),
     };
     #[cfg(not(windows))]
     {
@@ -110,7 +110,7 @@ pub(crate) fn store_key(address: &str, key: &str) -> Result<()> {
 }
 
 pub(crate) fn save_credential(target: &str, key: &str) -> Result<()> {
-    ensure!(key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic()), "Invalid Ollama API key");
+    ensure!(key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic()), "Invalid provider API key");
     #[cfg(windows)]
     {
         let entry = keyring::Entry::new("Spindle", target)?;
@@ -120,7 +120,7 @@ pub(crate) fn save_credential(target: &str, key: &str) -> Result<()> {
                 Err(error) => return Err(error.into()),
             }
         } else {
-            entry.set_password(key).context("Save Ollama key in Windows Credential Manager")?;
+            entry.set_password(key).context("Save provider key in Windows Credential Manager")?;
         }
     }
     #[cfg(not(windows))]

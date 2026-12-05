@@ -757,7 +757,7 @@ fn main() -> Result<()> {
                 println!("No model or image servers answered on the standard ports at {host}");
             }
             for server in servers {
-                println!("{}  {}  · {} models", server.name, server.url, server.models);
+                println!("{}  {}  · {}", server.name, server.url, server.catalog_label());
             }
             return Ok(());
         }

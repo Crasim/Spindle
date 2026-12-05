@@ -8,6 +8,7 @@ use std::time::Duration;
 pub enum Kind {
     Ollama,
     Compatible,
+    PolyStrata,
     ComfyUi,
     StableDiffusion,
 }
@@ -17,7 +18,17 @@ pub struct Server {
     pub name: &'static str,
     pub url: String,
     pub kind: Kind,
-    pub models: usize,
+    pub models: Option<usize>,
+}
+
+impl Server {
+    pub fn catalog_label(&self) -> String {
+        match self.models {
+            Some(1) => "1 model".into(),
+            Some(count) => format!("{count} models"),
+            None => "API key required".into(),
+        }
+    }
 }
 
 pub fn address(value: &str) -> Result<String> {
@@ -67,7 +78,7 @@ pub async fn discover(host: &str) -> Result<Vec<Server>> {
         ("Ollama", Ollama, 11434, "/api/tags"),
         ("LM Studio", Compatible, 1234, "/models"),
         ("Maya", Compatible, 18081, "/models"),
-        ("OpenAI-compatible · port 8080", Compatible, 8080, "/models"),
+        ("PolyStrata", PolyStrata, 8080, "/models"),
         ("OpenAI-compatible · port 8000", Compatible, 8000, "/models"),
         (
             "ComfyUI",
@@ -87,41 +98,13 @@ pub async fn discover(host: &str) -> Result<Vec<Server>> {
     {
         let mut url = base.clone();
         url.set_port(Some(port)).ok();
-        if kind == Compatible {
+        if matches!(kind, Compatible | PolyStrata) {
             url.set_path("/v1");
         }
         let url = url.as_str().trim_end_matches('/').to_owned();
         let http = http.clone();
         tasks.spawn(async move {
-            if kind == ComfyUi {
-                let catalog = crate::comfy::catalog(&url).await.ok()?;
-                return Some((order, Server { name, kind, url, models: catalog.model_count() }));
-            }
-            let mut response = http
-                .get(format!("{url}{catalog}"))
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.ok()? {
-                if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-                    return None;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            let value: Value = serde_json::from_slice(&bytes).ok()?;
-            let models = count(kind, &value)?;
-            Some((
-                order,
-                Server {
-                    name,
-                    kind,
-                    url,
-                    models,
-                },
-            ))
+            probe(&http, name, kind, url, catalog).await.map(|server| (order, server))
         });
     }
     let mut servers = Vec::new();
@@ -132,10 +115,43 @@ pub async fn discover(host: &str) -> Result<Vec<Server>> {
     Ok(servers.into_iter().map(|(_, server)| server).collect())
 }
 
+async fn json(http: &Client, url: String) -> Option<Value> {
+    let mut response = http.get(url).send().await.ok()?.error_for_status().ok()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > 2 * 1024 * 1024 { return None; }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn probe(http: &Client, mut name: &'static str, mut kind: Kind, url: String, catalog: &str) -> Option<Server> {
+    if kind == Kind::PolyStrata {
+        // Several compatible servers use 8080. PolyStrata identifies itself even when its catalog requires a key.
+        let health = json(http, format!("{}/health", url.strip_suffix("/v1")?)).await;
+        if let Some(health) = health.filter(|h| h["service"] == "strata") {
+            if health["api_key"] == true {
+                return Some(Server { name, kind, url, models: None });
+            }
+        } else {
+            name = "OpenAI-compatible · port 8080";
+            kind = Kind::Compatible;
+        }
+    }
+    let models = if kind == Kind::ComfyUi {
+        crate::comfy::catalog(&url).await.ok()?.model_count()
+    } else {
+        count(kind, &json(http, format!("{url}{catalog}")).await?)?
+    };
+    Some(Server { name, kind, url, models: Some(models) })
+}
+
 fn count(kind: Kind, value: &Value) -> Option<usize> {
     match kind {
         Kind::Ollama => count_named(&value["models"], "name"),
         Kind::Compatible => count_named(&value["data"], "id"),
+        Kind::PolyStrata => Some(value["data"].as_array()?.iter()
+            .filter(|entry| entry["id"].is_string() && crate::providers::polystrata_chat_model(entry)).count()),
         Kind::ComfyUi => unreachable!("ComfyUI uses both model lists"),
         Kind::StableDiffusion => count_named(value, "model_name"),
     }
@@ -153,6 +169,29 @@ fn count_named(value: &Value, key: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn polystrata_discovery_distinguishes_open_protected_and_generic_servers() -> Result<()> {
+        use axum::{Json, Router, routing::get};
+        let client = client(Duration::from_secs(3))?;
+        for (service, key) in [("strata", false), ("strata", true), ("other", false)] {
+            let app = Router::new()
+                .route("/health", get(move || async move { Json(json!({"service":service, "api_key":key})) }))
+                .route("/v1/models", get(move || async move {
+                    assert!(!key, "Discovery must leave a protected catalog for the credential form");
+                    Json(json!({"data":[{"id":"chat"},{"id":"picture","architecture":{"output_modalities":["image"]}}]}))
+                }));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("http://{}/v1", listener.local_addr()?);
+            let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+            let found = probe(&client, "PolyStrata", Kind::PolyStrata, url.clone(), "/models").await.unwrap();
+            assert_eq!(found.url, url);
+            assert_eq!(found.kind == Kind::PolyStrata, service == "strata");
+            assert_eq!(found.models, if key { None } else if service == "strata" { Some(1) } else { Some(2) });
+            server.abort();
+        }
+        Ok(())
+    }
 
     #[test]
     fn discovery_requires_the_expected_catalog_shape() {

@@ -88,6 +88,7 @@ const TEMPLATES: &[(&str, &str, Protocol)] = &[
         "https://openrouter.ai/api/v1",
         Protocol::ChatCompletions,
     ),
+    ("PolyStrata", "http://127.0.0.1:8080/v1", Protocol::PolyStrata),
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1409,7 +1410,7 @@ impl Desktop {
             }
         }
         if connections.is_empty() {
-            ui.weak("No providers yet. Add one: Ollama, LM Studio, OpenAI, Anthropic, OpenRouter or any OpenAI-compatible server.");
+            ui.weak("Add a provider to connect your first model.");
         }
         connections.sort_by_cached_key(|(name, id, ..)| (name.to_lowercase(), *id));
         for (name, id, base, models, profile) in connections {
@@ -2626,13 +2627,13 @@ impl Desktop {
                 let active = match server.kind {
                     Kind::Ollama => (prefs.ollama_on && crate::ollama::endpoint().trim_end_matches('/') == server.url)
                         || self.view.state.providers.iter().any(|p| p.protocol == Protocol::Ollama && p.base == server.url),
-                    Kind::Compatible => self.view.state.providers.iter().any(|p| p.base.trim_end_matches('/') == server.url),
+                    Kind::Compatible | Kind::PolyStrata => self.view.state.providers.iter().any(|p| p.base.trim_end_matches('/') == server.url),
                     Kind::ComfyUi => prefs.comfyui == server.url && prefs.image_backend == crate::comfy::Backend::ComfyUi,
                     Kind::StableDiffusion => prefs.sd_webui == server.url && prefs.image_backend == crate::comfy::Backend::StableDiffusion,
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(Text::new(server.name).strong());
-                    ui.weak(format!("{} · {} models", server.url, server.models));
+                    ui.weak(format!("{} · {}", server.url, server.catalog_label()));
                     if active {
                         ui.weak("Connected");
                     } else if ui.add_enabled(!self.view.connecting, egui::Button::new(match server.kind {
@@ -2642,7 +2643,7 @@ impl Desktop {
                         connect = Some(server.clone());
                     }
                 });
-                if !active && matches!(server.kind, Kind::Ollama | Kind::Compatible)
+                if !active && matches!(server.kind, Kind::Ollama | Kind::Compatible | Kind::PolyStrata)
                     && crate::providers::uses_remote_http(&server.url)
                 {
                     warn_unencrypted_http(ui);
@@ -2651,8 +2652,17 @@ impl Desktop {
         });
         if let Some(server) = connect {
             match server.kind {
-                Kind::Ollama | Kind::Compatible => {
-                    let protocol = if server.kind == Kind::Ollama { Protocol::Ollama } else { Protocol::ChatCompletions };
+                Kind::PolyStrata if server.models.is_none() => {
+                    self.connection = Connection { base: server.url, protocol: Protocol::PolyStrata, ..Default::default() };
+                    self.provider_setup = ProviderSetup::Configure(server.name);
+                    self.settings_feedback.clear();
+                }
+                Kind::Ollama | Kind::Compatible | Kind::PolyStrata => {
+                    let protocol = match server.kind {
+                        Kind::PolyStrata => Protocol::PolyStrata,
+                        Kind::Ollama => Protocol::Ollama,
+                        _ => Protocol::ChatCompletions,
+                    };
                     let form = Connection { name: server.name.into(), base: server.url, protocol, ..Default::default() };
                     self.send(format!("/connect {}", serde_json::json!(form)));
                 }
@@ -2849,6 +2859,9 @@ impl Desktop {
                 "Continue with Claude Console"
             }
             protocol => {
+                if protocol == Protocol::PolyStrata {
+                    ui.weak("Start PolyStrata on the host computer. For another device, replace 127.0.0.1 with the host’s address.");
+                }
                 ui.label("API base URL");
                 self.android_ime.field(
                     ui,
