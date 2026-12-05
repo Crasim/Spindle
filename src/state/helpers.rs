@@ -45,6 +45,8 @@ pub struct SwarmMember {
     pub id: String,
     pub role: String,
     pub coordinator: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -210,7 +212,7 @@ impl State {
         let member = source.and_then(|q| match &q.mode {
             Mode::Swarm(workers) => workers.iter().find(|w| w.answer.is_none()).map(|w| {
                 let id = w.swarm_id.clone().unwrap_or_else(|| format!("legacy-{chat}-{task}"));
-                (SwarmMember { id, role: w.role.clone(), coordinator: q.model.clone() }, w.badge)
+                (SwarmMember { id, role: w.role.clone(), coordinator: q.model.clone(), files: w.files.clone() }, w.badge)
             }),
             _ => None,
         });

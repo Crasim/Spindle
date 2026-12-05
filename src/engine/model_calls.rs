@@ -22,6 +22,43 @@ pub(super) fn handoff_requested(text: &str) -> bool {
         && ["subagent", "sub-agent", "sub agent", "swarm"].iter().any(|word| directive.contains(word))
 }
 
+/// Bind friendly names before trust evaluation and approval. Dispatch still verifies each
+/// bound ID against the live catalog, so a removed or hidden route cannot be substituted.
+pub(super) fn bind_names(state: &State, call: &mut Call) -> Result<()> {
+    let Call::CallModel { model, assignment, workers, .. } = call else { return Ok(()) };
+    if assignment.trim().is_empty() { return Ok(()) }
+    if workers.len() > 1 && let Some((_, target)) = assignment.to_ascii_lowercase().split_once("your role:")
+        && workers.iter().any(|w| target.trim_start().starts_with(&w.role.trim().to_ascii_lowercase())) {
+        bail!("The shared brief assigns one worker's role to the entire swarm. Put the overall user request in assignment, and put each worker's instructions, files and prerequisites on its own workers entry.");
+    }
+    let mut catalog: Vec<_> = state.providers.iter().flat_map(|provider|
+        provider.models.iter().map(|tag| format!("@{}/{tag}", provider.id))).collect();
+    if state.preferences.ollama_on && let Some((base, models)) = &state.ollama_catalog
+        && base == &crate::ollama::endpoint() {
+        catalog.extend_from_slice(models);
+    }
+    catalog.retain(|id| !state.hidden_models.contains(id));
+    catalog.sort_unstable();
+    catalog.dedup();
+    let bind = |name: &mut String| -> Result<()> {
+        if name.is_empty() || name.starts_with('@') || catalog.contains(name) || state.hidden_models.contains(name) { return Ok(()) }
+        let mut matches = catalog.iter().filter(|id| route(id).1.eq_ignore_ascii_case(name)
+            || state.model_label(id).eq_ignore_ascii_case(name));
+        if let Some(id) = matches.next() {
+            ensure!(matches.next().is_none(), "Several connections offer {name}. Use call_model discovery and choose by provider.");
+            *name = id.clone();
+        }
+        Ok(())
+    };
+    bind(model)?;
+    for worker in workers {
+        if worker.model.is_empty() { worker.model.clone_from(model); }
+        else { bind(&mut worker.model)?; }
+        ensure!(!worker.model.is_empty(), "Set a shared model or give each role a connected model.");
+    }
+    Ok(())
+}
+
 fn ceiling(state: &State, chat: u64) -> Option<crate::trust::Level> {
     let project = state.thread_data(chat)?.0.project.as_deref()?;
     let id = state.preferences.project_trust.get(project)?.at_most.as_deref()?;
@@ -115,7 +152,7 @@ impl Engine {
         );
         let available = |id: &String| !self.state.hidden_models.contains(id);
         if !workers.is_empty() {
-            ensure!(trust.is_none() && model.is_empty(), "A swarm starts with inherited access. Request elevation separately for a specific helper and assignment.");
+            ensure!(trust.is_none(), "A swarm starts with inherited access. Request elevation separately for a specific helper and assignment.");
             ensure!(!assignment.trim().is_empty() && assignment.len() <= 9000, "Give the swarm a brief of up to 9000 bytes");
             ensure!(workers.iter().all(|w| available(&w.model)), "A swarm member is hidden");
             let roster = swarm::members(workers, &self.models)?;
@@ -133,21 +170,33 @@ impl Engine {
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>();
-            let names = self
+            let connected: Vec<_> = self
                 .models
                 .iter()
                 .filter(|id| available(id))
-                .filter(|id| {
-                    let name = id.to_lowercase();
-                    words.iter().all(|w| name.contains(w))
-                })
                 .map(String::as_str)
-                .collect::<Vec<_>>();
-            if names.is_empty() {
-                "No matching connected helpers. List all available IDs using call_model with empty arguments.".into()
-            } else {
-                format!("Connected helper IDs:\n{}", names.join("\n"))
+                .collect();
+            if connected.is_empty() {
+                return "There are no visible connected helper models. A provider with a visible model is needed to delegate.".into();
             }
+            let names: Vec<_> = connected.iter().copied().filter(|id| {
+                let label = self.state.model_label(id).to_lowercase();
+                id.eq_ignore_ascii_case(model) || words.iter().all(|word| label.contains(word))
+            }).collect();
+            let (notice, names) = if names.is_empty() {
+                let alternatives: Vec<_> = connected.into_iter().filter(|id| {
+                    let label = self.state.model_label(id).to_lowercase();
+                    words.iter().any(|word| word.chars().any(char::is_alphabetic)
+                        && label.split(|c: char| !c.is_alphanumeric()).any(|part| part == *word))
+                }).collect();
+                if alternatives.is_empty() {
+                    return "No matching helper models. Use call_model with empty arguments to see connected alternatives.".into();
+                }
+                ("No exact filter match. Offer the user matching alternatives by name.", alternatives)
+            } else {
+                ("Use the model name or route below. Reuse one model for multiple roles. Spindle assigns agent IDs on launch.", names)
+            };
+            format!("{notice}\nConnected helper IDs:\n{}", names.join("\n"))
         };
         if assignment.trim().is_empty() {
             let text = listing();

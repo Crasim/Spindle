@@ -71,6 +71,8 @@ pub enum Call {
     },
     /// Create a new file. Fails if the file exists.
     Create { path: String, content: String },
+    #[serde(rename = "save_helper_file")]
+    SaveHelperFile { role: String, path: String },
     /// Run the unittest suite in the sandbox.
     Test {
         #[serde(default)]
@@ -256,6 +258,7 @@ impl Call {
             Call::Search { .. } => "search",
             Call::Patch { .. } => "patch",
             Call::Create { .. } => "create",
+            Call::SaveHelperFile { .. } => "save_helper_file",
             Call::Test { .. } => "test",
             Call::Python { .. } => "python",
             Call::WebSearch{..}=>"web_search", Call::WebOpen{..}=>"web_open", Call::BrowserTab(_)=>"browser_tab", Call::ConnectorRead{..}=>"connector_read", Call::GitHubProject(_)=>"github_project", Call::AccountAction(_)=> "account_action", Call::FindTools{..}=>"find_tools", Call::LoadTool{..}=>"load_tool", Call::RunTool{..}=>"run_tool",
@@ -294,7 +297,7 @@ impl Call {
             Call::List { path } | Call::Search { path, .. } | Call::Test { path } => {
                 path.as_deref().unwrap_or(".")
             }
-            Call::Read { path, .. } | Call::FileHistory { path, .. } | Call::Patch { path, .. } | Call::Create { path, .. } => path,
+            Call::Read { path, .. } | Call::FileHistory { path, .. } | Call::Patch { path, .. } | Call::Create { path, .. } | Call::SaveHelperFile { path, .. } => path,
             Call::Python { file, .. } => file,
             Call::RemoteJob{path,..} | Call::BuildBinary { path, .. } => path,
             Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
@@ -311,7 +314,7 @@ impl Call {
     fn writes(&self) -> bool {
         matches!(
             self,
-            Call::Patch { .. } | Call::Create { .. } | Call::Image { .. } | Call::Speak { .. }
+            Call::Patch { .. } | Call::Create { .. } | Call::SaveHelperFile { .. } | Call::Image { .. } | Call::Speak { .. }
         )
     }
 
@@ -356,6 +359,7 @@ impl Call {
             Call::Create { content, .. } => {
                 format!("Create {p} ({} lines)", content.lines().count())
             }
+            Call::SaveHelperFile { role, .. } => format!("Save {p} from {role}"),
             Call::Test { path: None } => "Run the tests".into(),
             Call::Test { .. } => format!("Run the tests in {p}"),
             Call::Python { args, .. } => match args.as_deref() {
@@ -675,10 +679,11 @@ pub fn definitions() -> serde_json::Value {
             serde_json::json!({"name": s("Installed skill name; omit to list available skills")}),
             &[]
         ),
-        f("call_model", "List helpers, assign one model, or form a swarm with workers sharing an assignment. Start with inherited access. If a particular helper needs more access, use request_permission for call_model with its model, assignment and required trust.", serde_json::json!({
-            "model":s("Connected model ID for one helper"), "assignment":s("Self-contained brief"),
-            "workers":{"type":"array","maxItems":crate::state::MAX_SWARM_MEMBERS,"items":{"type":"object","properties":{"role":s("Distinct role"),"model":s("Connected model ID")},"required":["role","model"]}}
+        f("call_model", "Discover connected models, assign a helper, or form a swarm. Read model names from discovery. Each worker gets a new identity at launch and can use the same model. Start with inherited access. Request elevation separately for a specific helper.", serde_json::json!({
+            "model":s("Connected model name or routing ID. Shared default for workers. Omit the assignment to search."), "assignment":s("Self-contained brief"),
+            "workers":{"type":"array","maxItems":crate::state::MAX_SWARM_MEMBERS,"items":{"type":"object","properties":{"role":s("Distinct role"),"model":s("Override the shared model for this role"),"assignment":s("Concrete work this helper owns"),"after":{"type":"array","items":{"type":"string"},"description":"Earlier roles whose output this role needs"},"files":{"type":"array","items":{"type":"string"},"description":"Relative filenames this helper must deliver in full"}},"required":["role"]}}
         }), &[]),
+        f("save_helper_file", "Stage the named file authored by a member of the current swarm, using standard workspace write permissions.", serde_json::json!({"role":s("Author's role"),"path":s("Exact relative filename in the helper's reply")}), &["role","path"]),
         f("ask_user", "Post a question in chat. Supply up to four short choice labels in display order. Spindle numbers them. Omit choices for free text. Continue independent work while the answer is pending.", serde_json::json!({"question":s("Question for the user"),"choices":{"type":"array","maxItems":4,"items":{"type":"string"}}}), &["question"]),
         f("request_permission", "Ask the user to approve an exact tool action. Spindle previews and runs the action after approval, subject to policy.", serde_json::json!({"action":s("Spindle tool name"),"arguments":{"type":"object","additionalProperties":true}}), &["action","arguments"]),
         f("find_tools","Inspect local capabilities or search npm, PyPI and GitHub releases.",serde_json::json!({"source":s("local, npm, pypi, github"),"query":s("Search terms; exact name for PyPI; owner/repo for GitHub release assets")}), &["source"]),
@@ -1400,6 +1405,7 @@ fn normalize(value: &mut serde_json::Value) {
             "search" => &["query", "path"],
             "patch" => &["path", "find", "replace", "hash"],
             "create" => &["path", "content"],
+            "save_helper_file" => &["role", "path"],
             "test" => &["path"],
             "python" => &["file", "args", "code"],
             "browser" => &["path", "script", "wait_ms"],
@@ -2172,7 +2178,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
                 if saved { " · previous version saved (file_history)" } else { "" },
             )
         }
-        Call::AskUser { .. } | Call::RequestPermission { .. } | Call::Test { .. }
+        Call::SaveHelperFile { .. } | Call::AskUser { .. } | Call::RequestPermission { .. } | Call::Test { .. }
         | Call::Python { .. }
         | Call::CallModel{..}|Call::WebSearch{..}|Call::WebOpen{..}|Call::BrowserTab(_)|Call::ConnectorRead{..}|Call::GitHubProject(_)|Call::AccountAction(_)|Call::SearchNotes{..}|Call::ReadNote{..}|Call::WriteNote{..}|Call::PatchNote{..}|Call::ReadSkill{..}|Call::FindTools{..}|Call::LoadTool{..}|Call::RunTool{..}
         | Call::RemoteJob { .. } | Call::HostShell { .. } | Call::DesktopControl(_)

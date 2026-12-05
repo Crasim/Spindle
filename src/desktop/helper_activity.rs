@@ -55,10 +55,12 @@ impl Conversation<'_> {
         let status = self.latest.status.label();
         let title = self.title();
         let label = format!("{} · {status} · {title}", self.name);
+        let preview = self.latest.result.lines().map(str::trim).find(|line| !line.is_empty())
+            .map(|line| format!("Reply · {}", line.trim_start_matches('#').trim_start().chars().take(160).collect::<String>()));
         let response = ui
             .push_id(self.first.conversation_id(), |ui| {
                 let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 30.), egui::Sense::click(),
+                    egui::vec2(ui.available_width(), if preview.is_some() { 45. } else { 30. }), egui::Sense::click(),
                 );
                 if response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect, 6, hover());
@@ -67,7 +69,13 @@ impl Conversation<'_> {
                     .max_rect(rect.shrink2(egui::vec2(5., 0.)))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)));
                 helper_badges::symbol(&mut row, self.first.glyph());
-                row.add(egui::Label::new(&label).truncate().selectable(false));
+                row.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    ui.add(egui::Label::new(&label).truncate().selectable(false));
+                    if let Some(text) = preview {
+                        ui.add(egui::Label::new(egui::RichText::new(text).weak().small()).truncate().selectable(false));
+                    }
+                });
                 response
             })
             .inner
@@ -141,7 +149,9 @@ pub(super) fn show(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Option<S
 }
 
 fn reply(ui: &mut egui::Ui, run: &HelperRun) {
-    if run.conversation.is_some()
+    if run.result.trim().is_empty() {
+        ui.weak("No reply was recorded for this run.");
+    } else if run.conversation.is_some()
         && let (text, Some(Ok(envelope))) = crate::tools::extract(&run.result)
     {
         if !text.is_empty() {
@@ -226,26 +236,30 @@ pub(super) fn panel(
         ));
     }
     ui.separator();
+    let single_finished = runs.len() == 1 && first.status != HelperStatus::Running;
     egui::ScrollArea::vertical()
         .id_salt(("helper-transcript", chat, first.conversation_id()))
         .auto_shrink([false, false])
-        .stick_to_bottom(true)
+        .stick_to_bottom(!single_finished)
         .show(ui, |ui| {
             for run in runs {
                 ui.push_id(&run.id, |ui| {
-                    ui.weak(if run.tool_input {
-                        "Tool result"
+                    let input_label = if run.tool_input { "Tool result" } else { "Assignment" };
+                    let input = |ui: &mut egui::Ui| {
+                        if run.tool_input {
+                            tool_activity::standalone_result(ui, &run.assignment);
+                        } else {
+                            reader::markdown(ui, &run.assignment, false);
+                        }
+                    };
+                    if single_finished {
+                        egui::CollapsingHeader::new(input_label).id_salt("input").show(ui, input);
                     } else {
-                        "Assignment"
-                    })
-                    .on_hover_text(crate::automation::local_time(run.started));
-                    if run.tool_input {
-                        tool_activity::standalone_result(ui, &run.assignment);
-                    } else {
-                        reader::markdown(ui, &run.assignment, false);
+                        ui.weak(input_label).on_hover_text(crate::automation::local_time(run.started));
+                        input(ui);
                     }
                     ui.add_space(8.);
-                    ui.strong(name);
+                    ui.strong(if single_finished { "Reply" } else { name });
                     if run.status == HelperStatus::Running {
                         let preview = state
                             .helper_previews

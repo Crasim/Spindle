@@ -334,7 +334,7 @@ fn roster(args: &str, default: &str, models: &[String]) -> Result<(String, Vec<W
             }
             "--worker" => {
                 let (role, model) = value.split_once('=').context("Use --worker role=model")?;
-                workers.push(MemberSpec { role: role.into(), model: model.into(), badge: None });
+                workers.push(MemberSpec { role: role.into(), model: model.into(), ..Default::default() });
             }
             _ => bail!("Unknown swarm option: {flag}"),
         }
@@ -348,7 +348,7 @@ fn roster(args: &str, default: &str, models: &[String]) -> Result<(String, Vec<W
         workers.extend((1..=n).map(|i| MemberSpec {
             role: format!("worker-{i}"),
             model: default.into(),
-            badge: None,
+            ..Default::default()
         }));
     }
     Ok((text, swarm::members(&workers, models)?))
@@ -508,6 +508,7 @@ impl Engine {
                 self.state.queue.push_back(Task {
                     parent_model: None,
                     helper_conversation: None,
+                    coordinating_swarm: None,
                     subagent: false,
                     queued_follow_up: false,
                     queued_at: Some(automation::now()),
@@ -605,6 +606,7 @@ impl Engine {
         self.state.queue.push_back(Task {
             parent_model: None,
             helper_conversation: None,
+            coordinating_swarm: None,
             subagent: false,
             queued_follow_up: false,
             queued_at: Some(automation::now()),
@@ -874,6 +876,9 @@ impl Engine {
                         "Council model {m} is unavailable. Update the roster in Settings."
                     );
                     workers.push(Worker {
+                        files: Vec::new(),
+                        assignment: String::new(),
+                        after: Vec::new(),
                         role: format!("reviewer-{}", i + 1),
                         swarm_id: None,
                         badge: None,
@@ -2849,7 +2854,12 @@ fn request_model<'a>(state: &State, task: &'a Task) -> Result<&'a str> {
     }
 }
 
+#[cfg(test)]
 fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
+    request_with_window(state, task, crate::compaction::UNKNOWN_WINDOW)
+}
+
+fn request_with_window(state: &State, task: &Task, window: u64) -> Result<(String, Vec<Message>)> {
     let model = request_model(state, task)?.to_owned();
     if let Some(run) = state.bobbins.runs.get(&task.origin.unwrap_or(state.chat_id)) {
         let draft = &run.configuration;
@@ -2890,11 +2900,9 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
         ),
         Mode::Swarm(workers) => {
             if let Some(w) = workers.iter().find(|w| w.answer.is_none()) {
-                for s in &w.corrections {
-                    user.push_str(&format!("\nWorker correction: {s}"));
-                }
+                user = swarm::worker_prompt(&task.text, w, workers, window);
                 format!(
-                    "Your role is {}. Work independently on the brief. Give the coordinator a concise finding, supporting evidence, assumptions and any uncertainty. If you need additional access, return NEEDS_LEAD and identify the specific action.",
+                    "Your role is {}. Complete your own assignment. For implementation, return complete source in fenced code blocks with filename=RELATIVE_PATH on each opening fence. For review, inspect the supplied work and identify concrete defects. Use prerequisite reports as evidence. The coordinator can stage files and run checks. Distinguish checks you ran from proposed checks. If blocked, return NEEDS_LEAD and identify the missing input or action.",
                     w.role
                 )
             } else {
@@ -2913,8 +2921,8 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
         if !state.preferences.over_18 { system.push_str(" Keep the response suitable for minors."); }
         if !task.tool_result {
             user.push_str(&task.context);
-            for change in &task.steering { user.push_str(&format!("\nUser follow-up: {change}")); }
         }
+        for change in &task.steering { user.push_str(&format!("\nUser follow-up: {change}")); }
         return Ok((model, request_messages(task, system, user)));
     }
     let archived = task
@@ -3016,10 +3024,10 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             } else if level.get(crate::trust::Capability::CallModel) != crate::trust::Permit::Deny
                 || model_calls::handoff_requested(request_intent) || task.text.contains("Connected helper IDs:") {
                 system.push_str(r#"
-- For a subagent, list connected IDs: {"name":"call_model","args":{}}. If the recipient is ambiguous, use ask_user with the model and provider names people recognize. Use routing IDs only in tool arguments. Then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. Start at inherited trust without asking the user to pick a level. Request elevation only for a specific action that needs it. Verify returned work."#);
+- Discover helper models yourself with {"name":"call_model","args":{}}. Use the connected name or routing ID in tool arguments. If the name is ambiguous, offer up to four friendly model choices. Never ask the user to find IDs. Spindle assigns each helper its own identity at launch. To delegate: {"name":"call_model","args":{"model":"CONNECTED MODEL","assignment":"Self-contained assignment"}}. Start at inherited trust and request elevation only for a specific action that needs it. Verify returned work."#);
                 if request_intent.to_ascii_lowercase().contains("swarm") {
                     system.push_str(r#"
-For a swarm use {"name":"call_model","args":{"assignment":"Shared brief","workers":[{"role":"Analyst","model":"EXACT ID"},{"role":"Reviewer","model":"EXACT ID"}]}}. You will receive the reports for synthesis."#);
+For a delegated build, put the user's desired outcome in the shared brief. Give each worker its own assignment. Example: {"name":"call_model","args":{"model":"CONNECTED MODEL","assignment":"Build the requested program","workers":[{"role":"Designer","assignment":"Specify the interfaces"},{"role":"Implementer","after":["Designer"],"assignment":"Write the working program","files":["src/main.rs"]},{"role":"Reviewer","after":["Implementer"],"assignment":"Inspect the implementation and supply test cases"}]}}. Adapt the deliverables, paths, roles and count to the actual task. Keep unrelated roles independent. A plan alone does not fulfill a build request."#);
                 }
             }
         }
@@ -3103,9 +3111,23 @@ For a swarm use {"name":"call_model","args":{"assignment":"Shared brief","worker
             user = format!("Notes attached to this project:{evidence}\n\nCurrent request:\n{user}");
         }
     }
-    if task.tool_result && task.text.starts_with("Tool result · Swarm findings\n") {
+    if task.coordinating_swarm.is_some() || (task.tool_result && task.text.starts_with("Tool result · Swarm findings\n")) {
         system.push('\n');
         system.push_str(swarm::SYNTHESIS);
+        system.push('\n');
+        system.push_str(swarm::FILE_HANDOFF);
+        if let Some(group) = task.coordinating_swarm.as_ref()
+            && let Some((thread, _)) = state.thread_data(origin) {
+            let mut roles = std::collections::BTreeMap::new();
+            for run in &thread.helper_runs {
+                if let Some(member) = &run.swarm && &member.id == group {
+                    roles.insert(&member.role, (&run.model, run.status.label(), &member.files));
+                }
+            }
+            if !roles.is_empty() {
+                user.push_str(&format!("\n\nDelegated roles (model, status, assigned files): {}", serde_json::to_string(&roles)?));
+            }
+        }
     }
     Ok((model, request_messages(task, system, user)))
 }
@@ -4149,12 +4171,13 @@ pub(crate) fn continue_tool(state: &mut State, pending: &Pending, text: String, 
 pub(crate) fn continue_tool_at(state: &mut State, chat: u64, model: &str, steps: u32, read_only: bool, row: Option<usize>, text: String, busy: bool) {
     continue_tool_result(state, chat, model, steps, read_only, text, busy);
     let origin = row.and_then(|row| state.thread_data(chat)?.0.turns.get(&row))
-        .map(|turn| (turn.subagent, turn.parent_model.clone(), turn.helper_conversation.clone()));
-    if let Some((subagent, parent, conversation)) = origin
+        .map(|turn| (turn.subagent, turn.parent_model.clone(), turn.helper_conversation.clone(), turn.coordinating_swarm.clone()));
+    if let Some((subagent, parent, conversation, swarm)) = origin
         && let Some(task) = state.queue.iter_mut().find(|t| t.id == state.serial) {
         task.subagent = subagent;
         task.parent_model = parent;
         task.helper_conversation = conversation;
+        task.coordinating_swarm = swarm;
     }
 }
 
@@ -4176,11 +4199,13 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
     let previous = thread.as_ref().and_then(|t| t.turns.values().next_back());
     let parent_model = previous.and_then(|turn| turn.parent_model.clone());
     let helper_conversation = previous.and_then(|turn| turn.helper_conversation.clone());
+    let coordinating_swarm = previous.and_then(|turn| turn.coordinating_swarm.clone());
     let steering = thread.map_or_else(Vec::new, |thread| std::mem::take(&mut thread.pending_steering));
     let task = Task {
         subagent,
         parent_model,
         helper_conversation,
+        coordinating_swarm,
         queued_follow_up: false,
         queued_at: Some(automation::now()),
         steps,
@@ -4367,6 +4392,10 @@ fn route_call(
             env.call = serde_json::from_value(serde_json::json!({"tool":action,"args":arguments}))
                 .map_err(|e| format!("Invalid action for approval: {e}"))?;
             ask_permission = true;
+        }
+        model_calls::bind_names(state, &mut env.call).map_err(|error| error.to_string())?;
+        if let crate::tools::Call::SaveHelperFile { role, path } = &env.call {
+            env.call = swarm::resolve_file(state, chat, role, path).map_err(|error| error.to_string())?;
         }
         if builtin_browser_request(state, chat) && let crate::tools::Call::BrowserTab(action) = &env.call {
             let crate::browser_link::Action::Read { url } = action else {
@@ -5926,12 +5955,19 @@ fn finish_turn(
     }
     if let Mode::Swarm(workers) = &mut task.mode {
         if let Some(w) = workers.iter_mut().find(|w| w.answer.is_none()) {
-            let public = helper_activity::public_result(&answer);
+            let answer = swarm::checked_delivery(&w.files, answer);
+            let public = helper_activity::public_text(&answer);
             w.answer = Some(if public.is_empty() { "No public finding returned".into() } else { public });
             let notice = format!("{} finished on {}", w.role, w.model);
             task.continuation = Default::default();
-            if task.tool_result && workers.iter().all(|w| w.answer.is_some()) {
-                task.text = format!("Tool result · Swarm findings\n{}\n{}", task.text, swarm::reports(workers));
+            if workers.iter().all(|w| w.answer.is_some()) {
+                task.coordinating_swarm.clone_from(&workers[0].swarm_id);
+                let reports = swarm::reports(workers);
+                if task.tool_result {
+                    task.text = format!("Tool result · Swarm findings\n{}\n{reports}", task.text);
+                } else {
+                    task.context.push_str(&format!("\nWorker reports:\n{reports}"));
+                }
                 task.mode = Mode::Chat;
                 task.actual = None;
             }
@@ -5968,6 +6004,7 @@ fn finish_turn(
     turn.subagent = task.subagent;
     turn.parent_model.clone_from(&task.parent_model);
     turn.helper_conversation.clone_from(&task.helper_conversation);
+    turn.coordinating_swarm.clone_from(&task.coordinating_swarm);
     let mut answer = answer;
     let origin = task.origin.unwrap_or(state.chat_id);
     let is_bobbin = state.bobbins.runs.contains_key(&origin);
@@ -6024,16 +6061,25 @@ fn finish_turn(
             crate::tools::extract(&answer)
         };
         crate::tools::DEFAULT_PATH.with(|d| *d.borrow_mut() = None);
-        if found.is_some() {
+        let clarification = if !is_bobbin && !answer.starts_with(crate::generation::LOOPED) {
+            match found.as_ref().map(|result| result.as_ref().map(|env| &env.call)) {
+                Some(Ok(crate::tools::Call::AskUser { question, .. })) =>
+                    questions::helper_clarification(state, origin, &task, &clean, Some(question)),
+                None => questions::helper_clarification(state, origin, &task, &clean, None),
+                _ => None,
+            }
+        } else { None };
+        if let Some(result) = clarification {
+            match result {
+                Ok(tool) => {
+                    call = Some(Ok(crate::tools::Envelope { v: 1, id: "choose-helper".into(), call: tool }));
+                    answer.clear();
+                }
+                Err(status) => answer = status.into(),
+            }
+        } else if found.is_some() {
             answer = clean;
             call = found;
-        } else if !is_bobbin && task.tool_result && answer.contains('?')
-            && state.thread_data(origin).and_then(|(t, _)| t.turns.values().next_back())
-                .and_then(|t| t.call.as_deref()).is_some_and(|c| c.contains(r#""name":"call_model""#))
-            && let Some(choices) = questions::helper_choices(&task.text, &answer) {
-            let tool = crate::tools::Call::AskUser { question: "Which helper model should I use?".into(), choices };
-            call = Some(Ok(crate::tools::Envelope { v: 1, id: "choose-helper".into(), call: tool }));
-            answer.clear();
         } else if !is_bobbin && !task.tool_result && !answer.starts_with(crate::generation::LOOPED)
             && model_calls::handoff_requested(browser_request_text(state, origin, &task.text, false))
             && model_calls::project_allows(state, origin) {
@@ -6127,7 +6173,7 @@ fn finish_turn(
         if call.is_none() && repair_request(report) {
             turn.repair_checked = Some(latest_check == Some(Passed) && turn.edits.is_empty());
         }
-        let about_to_edit = matches!(&call, Some(Ok(env)) if matches!(env.call, crate::tools::Call::Create { .. } | crate::tools::Call::Patch { .. }));
+        let about_to_edit = matches!(&call, Some(Ok(env)) if matches!(env.call, crate::tools::Call::Create { .. } | crate::tools::Call::Patch { .. } | crate::tools::Call::SaveHelperFile { .. }));
         if let Some(updated) = &mut steps && let Some((thread, _)) = state.thread_data(origin)
             && (about_to_edit || !turn.edits.is_empty() || latest_check == Some(Failed)
                 || (latest_check == Some(Changed) && !thread.unchecked.is_empty())) {
@@ -7100,6 +7146,104 @@ mod tests {
         finish_turn(&mut e.state, call.into(), Turn::default(), Some(dir.path()))?;
         assert!(e.state.requests.is_empty() && e.state.thread.helper_runs.is_empty());
         assert!(e.state.queue.front().unwrap().text.contains("project's trust limit"));
+        Ok(())
+    }
+
+    #[test]
+    fn swarm_resolves_a_model_question_without_asking_for_worker_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        let tags = ["gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol"];
+        e.state.providers.push(serde_json::from_value(serde_json::json!({
+            "id":"p-work", "name":"Work", "base":"http://localhost:1234/v1",
+            "protocol":"ChatCompletions", "models":tags
+        }))?);
+        e.models.extend(tags.iter().map(|tag| format!("@p-work/{tag}")));
+        e.state.hidden_models.insert("@p-work/gpt-6.2-sol".into());
+        let run = |e: &mut Engine, text: &str| finish_turn(&mut e.state, text.into(), Turn::default(), Some(dir.path()));
+        e.command("/trust model one medium", false)?;
+        e.command("Can you spawn a swarm of 3 sol luna 6 sub-agents to write a notepad program in Rust?", false)?;
+        // A model can ask before discovery or search for incompatible family names together.
+        run(&mut e, "I need the exact model IDs for the three sub-agents before I can spawn the swarm.")?;
+        assert!(e.state.thread.questions.is_empty());
+        e.dispatch_ready(false)?;
+        assert!(e.state.queue[0].text.contains("@p-work/gpt-6-luna"));
+        run(&mut e, r#"{"name":"call_model","args":{"model":"sol luna 6"}}"#)?;
+        e.dispatch_ready(false)?;
+        assert!(e.state.queue[0].text.contains("No exact filter match"));
+        // The structured question quotes the user's wording and supplies no options.
+        run(&mut e, r#"{"name":"ask_user","args":{"question":"What are the exact connected model IDs for the three sol luna 6 sub-agents you want?"}}"#)?;
+        let q = &e.state.thread.questions[0];
+        assert_eq!(q.prompt, "Which model should the swarm use?");
+        assert_eq!(q.choices, ["gpt-6-sol", "gpt-6-luna"]);
+        let question = q.id;
+        let chat = e.state.chat_id;
+        // Let the model finish independent work, then answer by number in the same chat.
+        run(&mut e, "I’ll wait for your model choice.")?;
+        e.command(&format!("/answer-question {chat} {question} \"2\""), false)?;
+        assert!(e.state.queue[0].text.contains("2. gpt-6-luna"));
+        run(&mut e, r#"{"name":"call_model","args":{"model":"gpt-6-luna","assignment":"Write a Rust notepad","workers":[{"role":"Editor"},{"role":"Storage"},{"role":"Tests"}]}}"#)?;
+        assert!(e.state.requests.iter().all(|p| p.approved));
+        e.dispatch_ready(false)?;
+        let Mode::Swarm(workers) = &e.state.queue[0].mode else { bail!("Expected a queued swarm") };
+        assert_eq!(workers.len(), 3);
+        assert!(workers.iter().all(|w| w.model == "@p-work/gpt-6-luna"));
+        assert_eq!(e.state.queue[0].origin, Some(chat));
+        assert!(e.state.thread.questions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn helper_discovery_preserves_product_questions_and_reports_an_empty_catalog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        e.command("/trust model one medium", false)?;
+        e.command("Spawn a helper sub-agent to design a model log viewer", false)?;
+        let run = |e: &mut Engine, text: &str| finish_turn(&mut e.state, text.into(), Turn::default(), Some(dir.path()));
+        let list = r#"{"name":"call_model","args":{}}"#;
+        run(&mut e, list)?;
+        e.dispatch_ready(false)?;
+        let design = "Which model ID format should the viewer display?";
+        run(&mut e, &serde_json::json!({"name":"ask_user","args":{"question":design}}).to_string())?;
+        assert_eq!(e.state.thread.questions[0].prompt, design);
+        e.state.hidden_models.extend(e.models.iter().cloned());
+        run(&mut e, list)?;
+        e.dispatch_ready(false)?;
+        run(&mut e, "I need the exact model IDs for the helpers.")?;
+        assert!(e.state.history.last().unwrap().content.contains("no visible connected helper models"));
+        assert_eq!(e.state.thread.questions.len(), 1);
+        assert!(e.state.queue.is_empty() && e.state.thread.helper_runs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn helper_aliases_bind_before_approval_and_keep_providers_distinct() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        for (id, name) in [("p1", "Home"), ("p2", "Work")] {
+            e.state.providers.push(serde_json::from_value(serde_json::json!({
+                "id":id, "name":name, "base":"http://localhost:1234/v1",
+                "protocol":"ChatCompletions", "models":["gpt-6-luna"]
+            }))?);
+            e.models.push(format!("@{id}/gpt-6-luna"));
+        }
+        let run = |e: &mut Engine, text: &str| finish_turn(&mut e.state, text.into(), Turn::default(), Some(dir.path()));
+        e.command("/trust model one medium", false)?;
+        e.command("Spawn a Luna sub-agent to review the editor", false)?;
+        run(&mut e, r#"{"name":"call_model","args":{}}"#)?;
+        e.dispatch_ready(false)?;
+        run(&mut e, "I need the exact model IDs for the helpers.")?;
+        let q = &e.state.thread.questions[0];
+        assert_eq!(q.choices, ["gpt-6-luna · Home", "gpt-6-luna · Work"]);
+        let qid = q.id;
+        e.command(&format!("/answer-question {} {qid} 1", e.state.chat_id), false)?;
+        run(&mut e, r#"{"name":"call_model","args":{"model":"gpt-6-luna","assignment":"Review the editor"}}"#)?;
+        assert!(e.state.requests.is_empty());
+        assert!(e.state.queue[0].text.contains("Several connections"));
+        run(&mut e, r#"{"name":"request_permission","args":{"action":"call_model","arguments":{"model":"gpt-6-luna · Work","assignment":"Review the editor","trust":"high"}}}"#)?;
+        let p = e.state.requests.first().context("Expected an elevation request")?;
+        assert!(!p.approved && p.preview.contains("@p2/gpt-6-luna"));
+        assert!(e.state.thread.helper_runs.is_empty());
         Ok(())
     }
 
@@ -11506,7 +11650,7 @@ impl Engine {
                                         for w in &workers { prepared.get_mut(&id).unwrap().reports.insert(w.clone(), None); }
                                         Vec::new()
                                     } else {
-                                        match request(&self.state, task) {
+                                        match request_with_window(&self.state, task, window) {
                                             Ok((_, msgs)) => msgs,
                                             Err(error) => {
                                                 notice_chat = Some(origin);
@@ -11586,9 +11730,16 @@ impl Engine {
                                     api.1 = (!preparing).then_some(sender);
                                     let threshold = self.state.automation.reported_percent;
                                     let over_18 = self.state.preferences.over_18;
+                                    let swarm_segment = match &task.mode {
+                                        Mode::Swarm(members) if !preparing => members.iter().find(|w| w.answer.is_none())
+                                            .map(|w| (task.continuation.clone(), w.files.clone())),
+                                        _ => None,
+                                    };
                                     let single_assignment = (!preparing).then(|| match &task.mode {
-                                        Mode::Swarm(members) | Mode::Council(members) if members.iter().any(|w| w.answer.is_none()) =>
-                                            msgs.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()),
+                                        Mode::Swarm(members) => members.iter().find(|w| w.answer.is_none())
+                                            .map(|w| swarm::assignment(&task.text, w)),
+                                        Mode::Council(members) if members.iter().any(|w| w.answer.is_none()) =>
+                                            msgs.iter().find(|m| m.role == "user").map(|m| m.content.clone()),
                                         _ if task.subagent => {
                                             let mut assignment = task.text.clone();
                                             for follow_up in &task.steering {
@@ -11631,7 +11782,11 @@ impl Engine {
                                             InferenceReply::Helpers(futures_util::future::join_all(helper_calls.into_iter().map(run)).await)
                                         } else {
                                             let (obs, answer) = model_reply(&api, &model, provider.as_ref(), &msgs, threshold, observation()).await;
-                                            if let Some(call) = single_call { call.finish(&obs, &answer); }
+                                            if let Some(call) = single_call {
+                                                if let Some((prior, files)) = swarm_segment {
+                                                    call.finish_segment(&obs, &answer, prior, &files);
+                                                } else { call.finish(&obs, &answer); }
+                                            }
                                             InferenceReply::Model(obs, answer)
                                         };
                                         (model, result)

@@ -48,6 +48,20 @@ impl Activity {
         model: &str,
         assignment: &str,
     ) -> anyhow::Result<Call> {
+        // A model output limit may split one worker reply across several requests.
+        // Keep its identity, public transcript and completion state together.
+        if let Some(group) = state.queue.iter().find(|q| q.id == task && q.origin.unwrap_or(state.chat_id) == chat)
+            .and_then(|q| match &q.mode {
+                crate::state::Mode::Swarm(workers) => workers.iter().find(|w| w.answer.is_none()),
+                _ => None,
+            })
+            && let Some(id) = group.swarm_id.as_ref()
+            && let Some(run) = state.thread_data(chat).and_then(|(t, _)| t.helper_runs.iter().rev().find(|r|
+                r.task == task && r.model == model && r.status == HelperStatus::Running
+                && state.local_helper_runs.contains_key(&r.id)
+                && r.swarm.as_ref().is_some_and(|s| &s.id == id && s.role == group.role))) {
+            return Ok(Call { id: Some(run.id.clone()), sender: self.sender.clone() });
+        }
         let turn = state
             .queue
             .iter()
@@ -70,6 +84,18 @@ impl Activity {
     pub(super) fn drain(&mut self, state: &mut State) {
         while let Ok(event) = self.events.try_recv() {
             event.save(state);
+        }
+        // Stopping between output segments removes the task while no inference
+        // owns its receipt. Clear those pending receipts just like a cancelled call.
+        let stopped: Vec<_> = state.local_helper_runs.iter().filter_map(|(id, chat)| {
+            let (thread, _) = state.thread_data(*chat)?;
+            let run = thread.helper_runs.iter().rev().find(|r| r.id == *id)?;
+            run.swarm.as_ref()?;
+            (!state.queue.iter().any(|t| t.id == run.task && t.origin.unwrap_or(state.chat_id) == *chat))
+                .then(|| id.clone())
+        }).collect();
+        for id in stopped {
+            state.finish_helper(&id, HelperStatus::Stopped, "The swarm stopped before the reply was complete.".into(), crate::automation::now());
         }
     }
 }
@@ -118,6 +144,18 @@ pub(super) fn preview(
 }
 
 impl Call {
+    pub(super) fn finish_segment(mut self, obs: &Observation, answer: &anyhow::Result<String>,
+        mut prior: crate::generation::Continuation, files: &[String]) {
+        if !obs.rejected && let Ok(text) = answer {
+            match prior.accept(text.clone(), obs.output_limited, obs.output) {
+                Ok(None) => { self.id.take(); }
+                Ok(Some(full)) => self.finish(obs, &Ok(super::swarm::checked_delivery(files, full))),
+                Err(error) => self.send(HelperStatus::Failed, format!("{error}\n{}", public_text(&prior.text))),
+            }
+        } else {
+            self.finish(obs, answer);
+        }
+    }
     pub(super) fn preview(
         &self,
         state: &mut State,

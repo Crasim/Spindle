@@ -3491,6 +3491,7 @@ mod tests {
         draw_at(&mut app, &ctx, vec![], wide);
         let summary = run_at(&mut app, &ctx, vec![], wide);
         assert!(!summary.contains_key("The meter reads 42."));
+        assert!(summary.contains_key("Reply · The meter reads 42."));
         let name = &crate::state::HelperRun::names(&app.view.state.thread.helper_runs)[id.as_str()];
         let helper = summary[&format!("{name} · Completed · Check the meter")];
         assert!(docked.x_range().contains(helper.x));

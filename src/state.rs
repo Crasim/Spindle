@@ -8,6 +8,13 @@ pub const MAX_SWARM_MEMBERS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct MemberSpec {
     pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assignment: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<HelperBadge>,
@@ -74,6 +81,12 @@ impl<'a> IntoIterator for &'a mut History {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Worker {
     pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assignment: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
     pub model: String,
     pub answer: Option<String>,
     #[serde(default)]
@@ -97,6 +110,8 @@ pub enum Mode {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinating_swarm: Option<String>,
     /// A user explicitly assigned this turn to a subagent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagent: bool,
@@ -1007,6 +1022,8 @@ pub enum Verification {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinating_swarm: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_resources: Vec<String>,
     /// Verification evidence from the tool dispatched by this turn.

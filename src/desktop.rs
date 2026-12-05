@@ -1367,7 +1367,7 @@ impl Desktop {
             commands_dismissed: String::new(),
             swarm: false,
             swarm_members: ["Analyst", "Reviewer"].into_iter().enumerate().map(|(i, role)| crate::state::MemberSpec {
-                role: role.into(), model: String::new(), badge: Some(crate::state::HelperBadge::numbered(i))
+                role: role.into(), badge: Some(crate::state::HelperBadge::numbered(i)), ..Default::default()
             }).collect(),
             assignment: String::new(),
             heading_font,
@@ -3285,6 +3285,8 @@ impl Desktop {
                         if count > 1 && small(ui, Icon::Trash, "Remove helper") { remove = Some(i); }
                     });
                     let width = ui.available_width().min(480.);
+                    self.android_ime.multiline(ui, ("swarm-assignment", i), &mut member.assignment,
+                        |f| f.desired_width(width).desired_rows(2).hint_text("What should this helper deliver?"));
                     crate::widgets::InlineChoice::from_id_salt("worker-model").width(width)
                         .selected_text(self.view.state.model_label(&member.model)).show_ui(ui, |ui| {
                             for model in &self.view.models {
@@ -3299,7 +3301,7 @@ impl Desktop {
             if self.swarm_members.len() < MAX_SWARM_MEMBERS && ui.button("+ Add helper").clicked() {
                 let i = (1..).find(|i| !self.swarm_members.iter().any(|m| m.role == format!("Helper {i}"))).unwrap();
                 let badge = (0..).map(HelperBadge::numbered).find(|b| !self.swarm_members.iter().any(|m| m.badge == Some(*b))).unwrap();
-                self.swarm_members.push(MemberSpec { role: format!("Helper {i}"), model: self.view.state.model.clone(), badge: Some(badge) });
+                self.swarm_members.push(MemberSpec { role: format!("Helper {i}"), model: self.view.state.model.clone(), badge: Some(badge), ..Default::default() });
             }
             let mut roles = std::collections::HashSet::new();
             let ready = self.swarm_members.iter().all(|m| !m.role.trim().is_empty() && m.role.trim().len() <= 96
@@ -5084,10 +5086,9 @@ mod transcript_tests {
                 helper_activity::panel(ui, &app.view.state, &mut app.reader.helper);
             });
         });
-        assert!(finished.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(t) if t.galley.text() == assignment && t.galley.rows.len() > 1
-                && t.galley.rect.translate(t.pos.to_vec2()).right() <= 320.
-        )));
+        assert!(visible_text(&finished, "Assignment").is_some());
+        assert!(visible_text(&finished, assignment).is_none());
+        assert!(visible_text(&finished, "Reply").is_some());
         assert!(visible_text(&finished, "fixture").is_some());
         assert!(visible_text(&finished, &name).is_some());
         assert!(visible_text(&finished, "The inputs use metres.").is_some());

@@ -18,6 +18,7 @@ Spindle is a local-first workspace for AI chats and projects. Run models through
 
 | Topic | Guide |
 | --- | --- |
+| Features, controls and platform support, with links to their implementation | [Spindle feature inventory](docs/feature-inventory.md) |
 | Models, chats, files, and automations | [Using Spindle](docs/user-guide.md) |
 | Project folders, device pairing, and encrypted sync | [Projects and sync](docs/projects-and-sync.md) |
 | Named workers, assignments, and run history | [Bobbins](docs/bobbins.md) |
