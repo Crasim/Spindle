@@ -1216,12 +1216,17 @@ fn message_row(ui: &mut egui::Ui, user: bool, contents: impl FnOnce(&mut egui::U
                 };
                 frame.show(ui, |ui| {
                     ui.set_min_width((row_width - if user { 24. } else { 0. }).max(1.));
+                    if !user {
+                        ui.spacing_mut().item_spacing.y = 3.;
+                    }
                     contents(ui);
                 });
             },
         );
     });
-    ui.add_space(8.);
+    if user {
+        ui.add_space(8.);
+    }
 }
 
 fn pending_user_message(ui: &mut egui::Ui, label: &str, text: &str) {
@@ -2636,48 +2641,26 @@ impl Desktop {
                         continue;
                     }
                     ui.push_id(("history-row", state.chat_id, index), |ui| {
-                    ui.add_space(12.);
+                    if user { ui.add_space(12.); }
                     let inset = if group_box.is_some() { 11 } else { 0 };
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(inset,0)).show(ui,|ui| {
                     message_row(ui,user,|ui|{
                     let failed=turn.is_some_and(|turn|turn.failed);
-                    ui.horizontal_wrapped(|ui|{
-                        if let Some(speaker) = transcript_speaker(state, index)
-                            && Some(speaker) != previous_transcript_speaker(state, index) {
-                            ui.label(Text::new(speaker.label()).strong().color(
-                                if matches!(speaker, TranscriptSpeaker::Model(_)) { accent() } else { muted() }
-                            ));
-                        }
-                        if failed && index + 1 == state.history.len() && state.can_continue_stopped_goal()
-                            && ui.small_button("Continue goal").on_hover_text("Use the selected model and the saved plan").clicked() {
-                            let _ = self.tx.send("/goal continue".into());
-                        }
-                        if let Some(turn)=turn.filter(|_| state.preferences.nerd_stats) {
-                            if let Some(rate)=turn.tokens_per_second {ui.weak(format!("{rate:.1} tok/s"));}
-                            if turn.output>0 || turn.earlier_output>0 {
-                                let count=ui.weak(format!("{} output tokens",turn.output.saturating_add(turn.earlier_output)));
-                                if let Some(n)=turn.output_budget {count.on_hover_text(format!("Output allowance for the final request: {n} tokens"));}
+                    let speaker = transcript_speaker(state, index)
+                        .filter(|&speaker| Some(speaker) != previous_transcript_speaker(state, index));
+                    if user {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(speaker) = speaker { ui.label(Text::new(speaker.label()).strong().color(muted())); }
+                            message_edit::versions(ui, state, index, &self.tx);
+                            if state.thread.edited_messages.contains(&index) { ui.weak("Edited"); }
+                            if self.message_editors.toolbar(ui, state.chat_id, index, message) {
+                                self.notice = "Message text copied".into();
                             }
-                        }
-                        if user { message_edit::versions(ui, state, index, &self.tx); }
-                        if state.thread.edited_messages.contains(&index) { ui.weak("Edited"); }
-                        if self.message_editors.toolbar(ui, state.chat_id, index, message) {
-                            self.notice = "Message text copied".into();
-                        }
-                        if !user && !message.content.trim().is_empty() {
-                            if let Some(passed) = turn.and_then(|turn| turn.repair_checked) {
-                                ui.weak(if passed { "Repair check passed" } else { "Repair open · no passing check" });
-                            }
-                            if turn.is_some_and(|t| t.call.is_none()) && ui.small_button("Verify and repair")
-                                .on_hover_text("Reopen this response and test its behavior in this chat").clicked() {
-                                let _ = self.tx.send(format!("/verify-response {}", index + 1));
-                            }
-                            let at=(state.chat_id,index);
-                            if audio::listen_button(ui,self.voice.playing==Some(at),self.voice.busy_with(at)) {
-                                listen=Some((at,message.content.clone()));
-                            }
-                        }
-                    });
+                        });
+                    } else if let Some(speaker) = speaker {
+                        let color = if matches!(speaker, TranscriptSpeaker::Model(_)) { accent() } else { muted() };
+                        ui.label(Text::new(speaker.label()).strong().color(color));
+                    }
                     let mut files = reply_files::Summary::default();
                     if user {
                         if let Some(turn) = state.thread.turns.get(&(index + 1)) {
@@ -2709,9 +2692,7 @@ impl Desktop {
                         }
                     }).inner;
                     if let Some(turn) = turn.filter(|_| !user) {
-                        ui.push_id(("reply-notes", index), |ui| {
-                            note = notes::reply_notes(ui, turn, &state.memories).or(note.take());
-                        });
+                        note = notes::reply_notes(ui, turn, &state.memories).or(note.take());
                         if groups[index].is_none() {
                             notes::permission_history(ui, turn.permissions.iter());
                         }
@@ -2731,6 +2712,44 @@ impl Desktop {
                         }).inner;
                         file_click = click.or(file_click.take());
                         undo_at = undo.or(undo_at);
+                    }
+                    if !user {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        ui.horizontal_wrapped(|ui| {
+                            if self.message_editors.toolbar(ui, state.chat_id, index, message) {
+                                self.notice = "Message text copied".into();
+                            }
+                            if !message.content.trim().is_empty() {
+                                let at = (state.chat_id, index);
+                                if audio::listen_button(ui, self.voice.playing == Some(at), self.voice.busy_with(at)) {
+                                    listen = Some((at, message.content.clone()));
+                                }
+                                if turn.is_some_and(|t| t.call.is_none()) && ui.small_button("Verify and repair")
+                                    .on_hover_text("Reopen this response and test its behavior in this chat").clicked() {
+                                    let _ = self.tx.send(format!("/verify-response {}", index + 1));
+                                }
+                                if let Some(passed) = turn.and_then(|turn| turn.repair_checked) {
+                                    ui.weak(if passed { "Repair check passed" } else { "Repair open · no passing check" });
+                                }
+                            }
+                            if failed && index + 1 == state.history.len() && state.can_continue_stopped_goal()
+                                && ui.small_button("Continue goal").on_hover_text("Use the selected model and the saved plan").clicked() {
+                                let _ = self.tx.send("/goal continue".into());
+                            }
+                            if state.thread.edited_messages.contains(&index) { ui.weak("Edited"); }
+                            if let Some(turn) = turn.filter(|_| state.preferences.nerd_stats) {
+                                if let Some(rate) = turn.tokens_per_second {
+                                    ui.weak(Text::new(format!("{rate:.1} tok/s")).small());
+                                }
+                                let output = turn.output.saturating_add(turn.earlier_output);
+                                if output > 0 {
+                                    let count = ui.weak(Text::new(format!("{output} output tokens")).small());
+                                    if let Some(n) = turn.output_budget {
+                                        count.on_hover_text(format!("Output allowance for the final request: {n} tokens"));
+                                    }
+                                }
+                            }
+                        });
                     }
                     match clicked {
                         Some(reader::CodeAction::OpenFile(name)) => {
@@ -5198,6 +5217,53 @@ mod transcript_tests {
         assert!(y("Model changed from first-model to second-model") < y("Resume work"));
         assert!(y("Resume work") < y("Model changed from second-model to fallback-model"));
         assert!(y("Model changed from second-model to fallback-model") < y("Work resumed."));
+    }
+
+    #[test]
+    fn reply_footers_follow_their_text_and_hide_usage_when_disabled() {
+        use egui::{Event, Modifiers, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        for width in [320., 1150.] {
+            let (ctx, mut app) = fixture(dir.path(), 0);
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            app.tx = tx;
+            for (index, text) in ["Looking for the file.", "Found the file."].into_iter().enumerate() {
+                app.view.state.history.push(crate::ollama::Message::new("assistant", text));
+                let turn = app.view.state.thread.turns.entry(index).or_default();
+                turn.model = "Inkling".into();
+                turn.tokens_per_second = Some(4.6);
+                turn.output = 100 + index as u64;
+                turn.earlier_output = 18;
+            }
+            app.view.state.preferences.nerd_stats = true;
+            draw_at_width(&ctx, &mut app, 0, vec![], width);
+            let output = draw_at_width(&ctx, &mut app, 1, vec![], width);
+            let y = |label| visible_text(&output, label).unwrap().y;
+            assert!(y("Inkling") < y("Looking for the file."));
+            assert!(y("Looking for the file.") < y("118 output tokens"));
+            assert!(y("118 output tokens") < y("Found the file."));
+            assert!(y("Found the file.") < y("119 output tokens"));
+            assert!(y("Looking for the file.") < y("4.6 tok/s"));
+
+            app.view.state.preferences.nerd_stats = false;
+            let output = draw_at_width(&ctx, &mut app, 2, vec![], width);
+            for label in ["118 output tokens", "119 output tokens", "4.6 tok/s"] {
+                assert!(visible_text(&output, label).is_none());
+            }
+            let first = visible_text_rect(&output, "Looking for the file.").unwrap();
+            let second = visible_text_rect(&output, "Found the file.").unwrap();
+            let repair = visible_text_rect(&output, "Verify and repair").unwrap();
+            assert!(first.bottom() <= repair.top() && repair.bottom() <= second.top());
+            let gap = second.top() - first.bottom();
+            assert!(gap <= 45., "Expected one compact action row between replies at {width} pt, got {gap} pt");
+            let pos = repair.center();
+            for (i, pressed) in [true, false].into_iter().enumerate() {
+                draw_at_width(&ctx, &mut app, i + 3, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }], width);
+            }
+            assert_eq!(commands.try_recv().unwrap(), "/verify-response 1");
+        }
     }
 
     #[test]
