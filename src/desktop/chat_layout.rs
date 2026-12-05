@@ -5,7 +5,6 @@ const CHAT_MAX: f32 = 880.;
 const CHAT_MIN_WITH_PLAN: f32 = 720.;
 const PLAN_WIDTH: f32 = 300.;
 const GAP: f32 = 24.;
-const PLAN_MAX_HEIGHT: f32 = 490.;
 
 pub(super) fn margin(ctx: &egui::Context) -> i8 {
     if narrow(ctx) { 10 } else { 24 }
@@ -37,7 +36,7 @@ impl Layout {
                 pos2(bounds.right() - inset - PLAN_WIDTH, bounds.top() + inset),
                 vec2(
                     PLAN_WIDTH,
-                    (bounds.height() - 2. * inset).min(PLAN_MAX_HEIGHT),
+                    bounds.height() - 2. * inset,
                 ),
             )
         });

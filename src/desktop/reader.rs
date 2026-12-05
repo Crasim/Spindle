@@ -36,6 +36,7 @@ pub(super) struct ReaderPane {
     text_preview: bool,
     selection: Option<(usize, usize)>,
     pub(super) tab: side_tabs::Tab,
+    pub(super) helper: Option<(u64, String)>,
     pub(super) prompt_context: Option<std::sync::Arc<crate::compaction::PromptSnapshot>>,
     pub(super) browser: side_tabs::BrowserPane,
     library: side_tabs::Library,
@@ -671,6 +672,16 @@ impl ReaderPane {
         }
     }
 
+    pub(super) fn open_helper(&mut self, chat: u64, id: String) {
+        self.history = None;
+        self.edit_excerpt = None;
+        self.preview.hide();
+        self.browser.hide();
+        self.helper = Some((chat, id));
+        self.tab = side_tabs::Tab::Helpers;
+        self.open = true;
+    }
+
     pub(super) fn showing_plan(&self) -> bool {
         self.open && self.tab == side_tabs::Tab::Plan && self.history.is_none() && self.edit_excerpt.is_none()
     }
@@ -682,7 +693,7 @@ impl ReaderPane {
         root: &std::path::Path,
         attach: &mut Option<String>,
         plan: Option<(&mut notes::PlanPane, &crate::state::ThreadInfo, &str, &mut android_ime::ComposerIme)>,
-        browser_prefs: &crate::state::Preferences,
+        state: &crate::state::State,
         browser_chat: (u64, &[(u64, String)], bool),
         can_restore: bool,
     ) {
@@ -806,7 +817,8 @@ impl ReaderPane {
                     }
                     return;
                 }
-                if self.tab == side_tabs::Tab::Plan && plan.is_none() {
+                if (self.tab == side_tabs::Tab::Plan && plan.is_none())
+                    || (self.tab == side_tabs::Tab::Helpers && (plan.is_none() || state.thread.helper_runs.is_empty())) {
                     self.tab = side_tabs::Tab::Viewer;
                 }
                 ui.horizontal_top(|ui| {
@@ -820,6 +832,7 @@ impl ReaderPane {
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.), tabs, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
                             for (tab, name, hint) in side_tabs::Tab::ALL {
+                                if tab == side_tabs::Tab::Helpers && (plan.is_none() || state.thread.helper_runs.is_empty()) { continue; }
                                 let mut hover = if tab == side_tabs::Tab::Plan {
                                     let Some((_, thread, _, _)) = plan.as_ref() else { continue };
                                     format!("{name} · {hint} · {}/{} complete", thread.steps.iter().filter(|s| s.done).count(), thread.steps.len())
@@ -861,13 +874,17 @@ impl ReaderPane {
                     return;
                 }
                 match self.tab {
+                    side_tabs::Tab::Helpers => {
+                        self.picked = super::helper_activity::panel(ui, state, &mut self.helper);
+                        return;
+                    }
                     side_tabs::Tab::Context => {
                         super::prompt_context::show(ui, self.prompt_context.as_deref());
                         return;
                     }
                     side_tabs::Tab::Plan => {
                         if let Some((pane, thread, goal, ime)) = plan {
-                            self.picked = egui::ScrollArea::vertical().id_salt("session-panel").show(ui, |ui| pane.show(ui, thread, goal, ime)).inner;
+                            self.picked = egui::ScrollArea::vertical().id_salt(("session-panel", state.chat_id)).show(ui, |ui| pane.show(ui, thread, goal, ime)).inner;
                         }
                         return;
                     }
@@ -886,7 +903,7 @@ impl ReaderPane {
                     }
                     side_tabs::Tab::Browser => {
                         let (chat, fallbacks, ready) = browser_chat;
-                        self.picked = self.browser.show(ui, frame, chat, fallbacks, ready, browser_prefs);
+                        self.picked = self.browser.show(ui, frame, chat, fallbacks, ready, &state.preferences);
                         return;
                     }
                 }
@@ -907,7 +924,7 @@ impl ReaderPane {
                     {
                         self.load_document(self.file.clone());
                     } else {
-                        self.preview.show(ui, frame, &browser_prefs.browser_path);
+                        self.preview.show(ui, frame, &state.preferences.browser_path);
                         return;
                     }
                 }

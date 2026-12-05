@@ -64,6 +64,7 @@ pub(super) fn model_raise(state: &State, chat: u64, model: &str, current: &crate
 
 pub(crate) struct Completion {
     id: String,
+    name: String,
     model: String,
     usage: Observation,
     answer: Result<String>,
@@ -77,9 +78,9 @@ impl Completion {
         } else {
             match &self.answer {
                 Ok(text) if text.starts_with("NEEDS_LEAD") => {
-                    (HelperStatus::NeedsLead, text.chars().take(1200).collect())
+                    (HelperStatus::NeedsLead, text.clone())
                 }
-                Ok(text) => (HelperStatus::Completed, text.chars().take(1200).collect()),
+                Ok(text) => (HelperStatus::Completed, text.clone()),
                 Err(e) => (HelperStatus::Failed, e.to_string()),
             }
         };
@@ -87,7 +88,7 @@ impl Completion {
             .state
             .finish_helper(&self.id, status, summary, automation::now());
         self.answer
-            .map(|a| format!("Helper {} returned:\n{a}", self.model))
+            .map(|a| format!("Helper {} ({}) returned:\n{}", self.name, engine.state.model_label(&self.model), helper_activity::public_result(&a)))
     }
 }
 
@@ -179,9 +180,11 @@ impl Engine {
         let quoted_level = serde_json::to_string(&run_level)?;
         messages[0].content.push_str(&format!(" Your trust ceiling for this assignment is {quoted_level}. Return any action needing more access to the lead for user approval."));
         let id = self.state.start_helper_from(p.chat, p.id, &p.model, model, assignment, run_level)?;
+        let runs = &self.state.thread_data(p.chat).context("Helper conversation unavailable")?.0.helper_runs;
+        let name = crate::state::HelperRun::names(runs)[id.as_str()].clone();
         self.state.automation.debit(model);
         let mut api = self.api.clone();
-        api.1 = None;
+        api.1 = Some(helper_activity::preview(&mut self.state, &id, None));
         let model = model.clone();
         let provider = self
             .state
@@ -210,7 +213,7 @@ impl Engine {
             };
             let answer = answer.and_then(|text| {
                 ensure!(!usage.rejected, "The helper provider declined this request");
-                let text = helper_activity::public_result(&text);
+                let text = helper_activity::public_text(&text);
                 ensure!(!text.trim().is_empty(), "Helper returned an empty answer");
                 if usage.output_limited {
                     return Ok(format!(
@@ -223,6 +226,7 @@ impl Engine {
                 pending,
                 completion: Box::new(Completion {
                     id,
+                    name,
                     model,
                     usage,
                     answer,

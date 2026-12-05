@@ -1,90 +1,272 @@
 use super::*;
-use crate::state::{HelperRun, HelperStatus};
+use crate::state::{HelperRun, HelperStatus, State};
+use std::collections::HashMap;
+
+pub(super) struct Conversation<'a> {
+    name: String,
+    pub first: &'a HelperRun,
+    pub latest: &'a HelperRun,
+}
+
+fn order(run: &HelperRun) -> (usize, i64, u64, &str) {
+    (run.history_row, run.started, run.task, &run.id)
+}
+
+// Workers may share both a model and a task number. Only an explicit conversation
+// ID joins tool continuations. Older receipts remain individually accessible.
+pub(super) fn conversations(runs: &[HelperRun]) -> Vec<Conversation<'_>> {
+    let mut by_id = HashMap::new();
+    let mut names = HelperRun::names(runs);
+    for run in runs {
+        let group = by_id.entry(run.conversation_id()).or_insert_with(|| Conversation {
+            name: names.remove(run.conversation_id()).unwrap(),
+            first: run,
+            latest: run,
+        });
+        if order(run) < order(group.first) {
+            group.first = run;
+        }
+        if order(run) > order(group.latest) {
+            group.latest = run;
+        }
+    }
+    let mut groups: Vec<_> = by_id.into_values().collect();
+    groups.sort_by(|a, b| order(a.latest).cmp(&order(b.latest)));
+    groups
+}
+
+impl Conversation<'_> {
+    fn title(&self) -> &str {
+        self.first
+            .swarm
+            .as_ref()
+            .map(|member| member.role.as_str())
+            .or_else(|| {
+                self.first
+                    .assignment
+                    .lines()
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+            })
+            .unwrap_or(crate::providers::route(&self.first.model).1)
+    }
+
+    pub fn row(&self, ui: &mut egui::Ui) -> egui::Response {
+        let status = self.latest.status.label();
+        let title = self.title();
+        let label = format!("{} · {status} · {title}", self.name);
+        let response = ui
+            .push_id(self.first.conversation_id(), |ui| {
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 30.), egui::Sense::click(),
+                );
+                if response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(rect, 6, hover());
+                }
+                let mut row = ui.new_child(egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(egui::vec2(5., 0.)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)));
+                helper_badges::symbol(&mut row, self.first.glyph());
+                row.add(egui::Label::new(&label).truncate().selectable(false));
+                response
+            })
+            .inner
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Open {}’s conversation\n{} · {title}", self.name, crate::providers::route(&self.first.model).1));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        response
+    }
+}
+
+fn roster(ui: &mut egui::Ui, groups: &[Conversation<'_>]) -> Option<String> {
+    let mut swarms = HashMap::<&str, Vec<&Conversation<'_>>>::new();
+    for group in groups {
+        if let Some(member) = &group.first.swarm {
+            swarms.entry(&member.id).or_default().push(group);
+        }
+    }
+    let mut selected = None;
+    let mut entry = |ui: &mut egui::Ui, group: &Conversation<'_>| {
+        if group.row(ui).clicked() {
+            selected = Some(group.first.conversation_id().to_owned());
+        }
+    };
+    for group in groups.iter().rev() {
+        if let Some(member) = &group.first.swarm {
+            if let Some(workers) = swarms.remove(member.id.as_str()) {
+                egui::CollapsingHeader::new(format!("Swarm · {}", crate::providers::route(&member.coordinator).1))
+                    .id_salt(&member.id)
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for worker in workers {
+                            entry(ui, worker);
+                        }
+                    });
+            }
+        } else {
+            entry(ui, group);
+        }
+    }
+    selected
+}
 
 pub(super) fn show(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Option<String> {
     if runs.is_empty() {
         return None;
     }
-    let running = runs
+    let groups = conversations(runs);
+    let running = groups
         .iter()
-        .filter(|run| matches!(run.status, HelperStatus::Running))
+        .filter(|g| g.latest.status == HelperStatus::Running)
         .count();
     let title = if running > 0 {
         format!("Helper activity · {running} running")
     } else {
-        format!("Helper activity · {}", runs.len())
+        format!("Helper activity · {}", groups.len())
     };
-    let mut change = None;
+    let mut selected = None;
     egui::CollapsingHeader::new(title)
         .id_salt(("helper-activity", chat))
         .default_open(running > 0)
         .show_unindented(ui, |ui| {
-            let height = (ui.available_height() * 0.36).clamp(48., 320.);
             egui::ScrollArea::vertical()
                 .id_salt(("helper-list", chat))
-                .max_height(height)
+                .max_height((ui.available_height() * 0.36).clamp(48., 320.))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let mut groups = std::collections::HashMap::<&str, Vec<&HelperRun>>::new();
-                    for run in runs {
-                        if let Some(s) = &run.swarm { groups.entry(&s.id).or_default().push(run); }
-                    }
-                    for run in runs.iter().rev() {
-                        if let Some(s) = &run.swarm {
-                            if let Some(members) = groups.remove(s.id.as_str()) {
-                                egui::CollapsingHeader::new(format!("Swarm · {}", s.coordinator))
-                                    .id_salt(("swarm", &s.id)).default_open(true).show(ui, |ui| {
-                                        for member in members { ui.push_id(&member.id, |ui| entry(ui, member, chat, &mut change)); }
-                                    });
-                            }
-                        } else { ui.push_id((&run.id, chat), |ui| entry(ui, run, chat, &mut change)); }
-                    }
+                    selected = roster(ui, &groups);
                 });
         });
-    change
+    selected
 }
 
-fn entry(ui: &mut egui::Ui, run: &HelperRun, chat: u64, change: &mut Option<String>) {
-    let status = run.status.label();
-    let first_line = run
-        .assignment
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("Helper");
-    let label = format!("{status} · {}", first_line.trim());
-    let mut badge = run.glyph();
-    tool_activity::row_with(
-        ui,
-        &label,
-        matches!(run.status, HelperStatus::Failed),
-        |ui, _| helper_badges::symbol(ui, run.glyph()),
-        |ui| {
-            ui.add(egui::Label::new(Text::new(&run.assignment).strong()).wrap());
-            ui.add(egui::Label::new(format!("{} · Task #{}", run.model, run.task)).wrap());
-            if let Some(trust) = &run.trust {
-                ui.weak(format!("Trust ceiling · {} · Called by {}", trust.level, trust.caller));
-            }
-            for (label, stamp) in [("Started", Some(run.started)), ("Finished", run.finished)] {
-                if let Some(time) =
-                    stamp.and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
-                {
-                    ui.weak(format!(
-                        "{label} {}",
-                        time.with_timezone(&chrono::Local)
-                            .format("%b %d, %Y %H:%M:%S")
-                    ));
+fn reply(ui: &mut egui::Ui, run: &HelperRun) {
+    if run.conversation.is_some()
+        && let (text, Some(Ok(envelope))) = crate::tools::extract(&run.result)
+    {
+        if !text.is_empty() {
+            reader::markdown(ui, &text, false);
+        }
+        egui::CollapsingHeader::new(envelope.call.summary())
+            .id_salt("tool-request")
+            .show(ui, |ui| {
+                if let Ok(raw) = serde_json::to_string(&envelope.call) {
+                    tool_activity::request_payload(ui, &raw);
                 }
-            }
-            if !run.result.is_empty() {
-                ui.separator();
-                ui.add(egui::Label::new(&run.result).wrap().selectable(true));
-            }
-            ui.horizontal(|ui| {
-                if helper_badges::picker(ui, &mut badge) {
-                    *change = Some(format!("/helper-glyph {chat} {} {} {}", run.id, badge.shape, badge.color));
-                }
-                ui.label("Helper glyph");
             });
-        },
-    );
+    } else {
+        reader::markdown(ui, &run.result, false);
+    }
+}
+
+pub(super) fn panel(
+    ui: &mut egui::Ui,
+    state: &State,
+    selected: &mut Option<(u64, String)>,
+) -> Option<side_tabs::Pick> {
+    let chat = state.chat_id;
+    let key = selected
+        .as_ref()
+        .filter(|(owner, _)| *owner == chat)
+        .map(|(_, key)| key.as_str());
+    let mut runs: Vec<_> = state
+        .thread
+        .helper_runs
+        .iter()
+        .filter(|r| Some(r.conversation_id()) == key)
+        .collect();
+    runs.sort_by(|a, b| order(a).cmp(&order(b)));
+    let Some(&first) = runs.first() else {
+        *selected = None;
+        ui.strong("Subagents");
+        egui::ScrollArea::vertical()
+            .id_salt(("helper-index", chat))
+            .show(ui, |ui| {
+                if let Some(key) = roster(ui, &conversations(&state.thread.helper_runs)) {
+                    *selected = Some((chat, key));
+                }
+            });
+        return None;
+    };
+    let mut back = false;
+    let names = HelperRun::names(&state.thread.helper_runs);
+    let name = &names[first.conversation_id()];
+    let mut badge = first.glyph();
+    let mut pick = None;
+    ui.horizontal_wrapped(|ui| {
+        back = ui
+            .small_button("‹")
+            .on_hover_text("Back to subagents")
+            .clicked();
+        if helper_badges::picker(ui, &mut badge) {
+            pick = Some(side_tabs::Pick::HelperGlyph {
+                id: first.id.clone(),
+                badge,
+            });
+        }
+        ui.strong(name);
+        let latest = runs.last().unwrap();
+        let status = ui.weak(latest.status.label());
+        if let Some(end) = latest.finished {
+            status.on_hover_text(format!("Finished {}", crate::automation::local_time(end)));
+        }
+    });
+    if back {
+        *selected = None;
+        return None;
+    }
+    ui.weak(state.model_label(&first.model));
+    if let Some(s) = &first.swarm {
+        ui.weak(format!("{} · Coordinator {}", s.role, state.model_label(&s.coordinator)));
+    }
+    if let Some(trust) = &first.trust {
+        ui.weak(format!(
+            "{} trust · Called by {}",
+            trust.level, state.model_label(&trust.caller)
+        ));
+    }
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt(("helper-transcript", chat, first.conversation_id()))
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            for run in runs {
+                ui.push_id(&run.id, |ui| {
+                    ui.weak(if run.tool_input {
+                        "Tool result"
+                    } else {
+                        "Assignment"
+                    })
+                    .on_hover_text(crate::automation::local_time(run.started));
+                    if run.tool_input {
+                        tool_activity::standalone_result(ui, &run.assignment);
+                    } else {
+                        reader::markdown(ui, &run.assignment, false);
+                    }
+                    ui.add_space(8.);
+                    ui.strong(name);
+                    if run.status == HelperStatus::Running {
+                        let preview = state
+                            .helper_previews
+                            .get(&run.id)
+                            .map(|receiver| {
+                                crate::engine::helper_activity::public_text(&receiver.borrow().text)
+                            })
+                            .unwrap_or_default();
+                        if preview.is_empty() {
+                            ui.spinner();
+                        } else {
+                            reader::markdown(ui, &preview, false);
+                        }
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(120));
+                    } else {
+                        reply(ui, run);
+                    }
+                    ui.add_space(12.);
+                });
+            }
+        });
+    pick
 }

@@ -24,8 +24,7 @@ impl PlanPane {
         let plan = egui::CollapsingHeader::new("Plan").default_open(true)
             .show(ui, |ui| self.show_plan(ui, thread, goal, ime)).body_returned.flatten();
         ui.separator();
-        self.session.show(ui, thread);
-        plan
+        self.session.show(ui, thread).or(plan)
     }
 
     fn show_plan(&mut self, ui: &mut egui::Ui, thread: &crate::state::ThreadInfo, goal: &str, ime: &mut android_ime::ComposerIme) -> Option<side_tabs::Pick> {
@@ -74,79 +73,74 @@ impl PlanPane {
             ui.weak(format!("{done} of {} done", steps.len()));
         }
         ui.add_space(6.);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .max_height(ui.available_height() - 90.)
-            .show(ui, |ui| {
-                for (i, step) in steps.iter().enumerate() {
-                    let lit = self.highlight.contains(&i);
-                    egui::Frame::new()
-                        .fill(if lit {
-                            highlight()
+        for (i, step) in steps.iter().enumerate() {
+            let lit = self.highlight.contains(&i);
+            egui::Frame::new()
+                .fill(if lit {
+                    highlight()
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut checked = step.done;
+                        if ui.checkbox(&mut checked, "").changed() {
+                            let mut s = steps.to_vec();
+                            s[i].done = checked;
+                            next = Some(s);
+                        }
+                        if let Some((at, text)) = &mut self.editing
+                            && *at == i
+                        {
+                            let width = (ui.available_width() - 30.).max(40.);
+                            let r = ime.field(ui, ("plan-step", i), text, Default::default(),
+                                |edit| edit.desired_width(width));
+                            r.request_focus();
+                            if ui.input(|inp| inp.key_pressed(egui::Key::Enter))
+                                || r.lost_focus()
+                            {
+                                let mut s = steps.to_vec();
+                                s[i].text = text.trim().to_owned();
+                                if s[i].text.is_empty() {
+                                    s.remove(i);
+                                }
+                                next = Some(s);
+                                self.editing = None;
+                            } else if ui
+                                .input(|inp| inp.key_pressed(egui::Key::Escape))
+                            {
+                                self.editing = None;
+                            }
+                            return;
+                        }
+                        let text = if step.done {
+                            Text::new(&step.text).strikethrough().color(muted())
                         } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut checked = step.done;
-                                if ui.checkbox(&mut checked, "").changed() {
+                            Text::new(&step.text).color(ink())
+                        };
+                        let r = ui.add(
+                            egui::Label::new(text)
+                                .wrap()
+                                .sense(egui::Sense::click()),
+                        );
+                        if r.on_hover_text("Click to edit").clicked() {
+                            self.editing = Some((i, step.text.clone()));
+                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if cross(ui, "Remove step") {
                                     let mut s = steps.to_vec();
-                                    s[i].done = checked;
+                                    s.remove(i);
                                     next = Some(s);
                                 }
-                                if let Some((at, text)) = &mut self.editing
-                                    && *at == i
-                                {
-                                    let width = (ui.available_width() - 30.).max(40.);
-                                    let r = ime.field(ui, ("plan-step", i), text, Default::default(),
-                                        |edit| edit.desired_width(width));
-                                    r.request_focus();
-                                    if ui.input(|inp| inp.key_pressed(egui::Key::Enter))
-                                        || r.lost_focus()
-                                    {
-                                        let mut s = steps.to_vec();
-                                        s[i].text = text.trim().to_owned();
-                                        if s[i].text.is_empty() {
-                                            s.remove(i);
-                                        }
-                                        next = Some(s);
-                                        self.editing = None;
-                                    } else if ui
-                                        .input(|inp| inp.key_pressed(egui::Key::Escape))
-                                    {
-                                        self.editing = None;
-                                    }
-                                    return;
-                                }
-                                let text = if step.done {
-                                    Text::new(&step.text).strikethrough().color(muted())
-                                } else {
-                                    Text::new(&step.text).color(ink())
-                                };
-                                let r = ui.add(
-                                    egui::Label::new(text)
-                                        .wrap()
-                                        .sense(egui::Sense::click()),
-                                );
-                                if r.on_hover_text("Click to edit").clicked() {
-                                    self.editing = Some((i, step.text.clone()));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if cross(ui, "Remove step") {
-                                            let mut s = steps.to_vec();
-                                            s.remove(i);
-                                            next = Some(s);
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                }
-            });
+                            },
+                        );
+                    });
+                });
+        }
         ui.add_space(6.);
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 50.).max(40.);
@@ -448,14 +442,19 @@ fn preview(call: &crate::tools::Call) -> Option<String> {
     }
 }
 
-pub(super) fn question_card(ui: &mut egui::Ui, chat: u64, q: &crate::state::ChatQuestion) -> Option<String> {
+pub(super) fn question_card(ui: &mut egui::Ui, state: &crate::state::State, q: &crate::state::ChatQuestion) -> Option<String> {
+    let chat = state.chat_id;
     let mut reply = None;
     let id = egui::Id::new(("question-draft", chat, q.id));
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong(&q.prompt);
         ui.horizontal_wrapped(|ui| {
             for (index, label) in q.choices.iter().take(4).enumerate() {
-                if ui.button(label).clicked() { reply = Some(serde_json::json!(index)); }
+                let (provider, tag) = crate::providers::route(label);
+                let display = if tag != label && state.provider_name(provider) != "Disconnected" {
+                    state.model_label(label)
+                } else { label.clone() };
+                if ui.button(display).clicked() { reply = Some(serde_json::json!(index)); }
             }
         });
         let mut draft = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
@@ -3460,6 +3459,36 @@ mod tests {
         let inset = f32::from(super::super::chat_layout::margin(&ctx));
         let docked = summary_rect(&output).unwrap();
         assert!((wide.x - docked.right() - inset).abs() <= 1., "{docked:?}");
+
+        let chat = app.view.state.chat_id;
+        let id = app.view.state.start_helper(chat, 3, "helper", "Check the meter").unwrap();
+        app.view.state.finish_helper(&id, crate::state::HelperStatus::Completed, "The meter reads 42.".into(), crate::automation::now());
+        app.plan.session = super::super::session_summary::Session::capture(&app.view);
+        draw_at(&mut app, &ctx, vec![], wide);
+        let summary = run_at(&mut app, &ctx, vec![], wide);
+        assert!(!summary.contains_key("The meter reads 42."));
+        let name = &crate::state::HelperRun::names(&app.view.state.thread.helper_runs)[id.as_str()];
+        let helper = summary[&format!("{name} · Completed · Check the meter")];
+        assert!(docked.x_range().contains(helper.x));
+        for pressed in [true, false] {
+            draw_at(&mut app, &ctx, vec![Event::PointerMoved(helper), Event::PointerButton {
+                pos: helper, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }], wide);
+        }
+        assert!(app.reader.open && app.reader.tab == side_tabs::Tab::Helpers);
+        let opened = run_at(&mut app, &ctx, vec![], wide);
+        let panel = egui::containers::panel::PanelState::load(&ctx, egui::Id::new("document-reader")).unwrap().rect;
+        assert!(panel.contains(opened["The meter reads 42."]));
+        app.reader.open = false;
+
+        for n in 0..60 {
+            app.view.state.thread.steps.push(Step { text: format!("Plan step {n}"), done: false });
+        }
+        draw_at(&mut app, &ctx, vec![], wide);
+        let tall = summary_rect(&draw_at(&mut app, &ctx, vec![], wide)).unwrap();
+        assert!(tall.height() > 600. && tall.bottom() <= wide.y, "{tall:?}");
+        app.view.state.thread.steps.truncate(1);
+        draw_at(&mut app, &ctx, vec![], wide);
 
         app.reader.open = true;
         app.reader.tab = side_tabs::Tab::Files;

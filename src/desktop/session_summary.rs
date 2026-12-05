@@ -55,7 +55,7 @@ impl Session {
         for h in &thread.helper_runs {
             spans.push((h.started, h.finished.unwrap_or(now)));
             if h.status == HelperStatus::Running {
-                active.insert(h.model.clone());
+                active.insert(state.model_label(&h.model));
             }
         }
         let reply = view.reply_in(state.chat_id);
@@ -67,12 +67,12 @@ impl Session {
                 .find(|a| a.chat == state.chat_id && a.outcome.is_empty())
         {
             spans.push((action.time, now));
-            active.insert(action.model.clone());
+            active.insert(state.model_label(&action.model));
         }
         for task in &state.queue {
             if task.origin.unwrap_or(state.chat_id) == state.chat_id && reply == Some(task.id) {
                 spans.push((task.queued_at.unwrap_or(now), now));
-                active.insert(task.actual.as_ref().unwrap_or(&task.model).clone());
+                active.insert(state.model_label(task.actual.as_ref().unwrap_or(&task.model)));
             }
         }
         let since = latest_block(spans);
@@ -82,7 +82,7 @@ impl Session {
             ..Default::default()
         };
         if !state.model.is_empty() {
-            session.models.insert(state.model.clone());
+            session.models.insert(state.model_label(&state.model));
         }
         let Some(start) = since else { return session };
         for (row, t) in &thread.turns {
@@ -90,7 +90,7 @@ impl Session {
                 continue;
             }
             if !t.model.is_empty() {
-                session.models.insert(t.model.clone());
+                session.models.insert(state.model_label(&t.model));
             }
             let previous = row.checked_sub(1).and_then(|i| state.history.get(i));
             if let Some(message) = previous.filter(|m| m.role == "user")
@@ -164,14 +164,15 @@ impl Session {
         }
         for h in &thread.helper_runs {
             if h.finished.unwrap_or(now) >= start {
-                session.models.insert(h.model.clone());
+                session.models.insert(state.model_label(&h.model));
             }
         }
         session.models.extend(session.active.iter().cloned());
         session
     }
 
-    pub fn show(&self, ui: &mut egui::Ui, thread: &ThreadInfo) {
+    pub fn show(&self, ui: &mut egui::Ui, thread: &ThreadInfo) -> Option<super::side_tabs::Pick> {
+        let mut pick = None;
         ui.strong("Models");
         let idle_color = if ui.visuals().dark_mode { egui::Color32::WHITE } else { ui.visuals().text_color() };
         for model in &self.models {
@@ -179,29 +180,15 @@ impl Session {
             ui.colored_label(color, model);
         }
         let start = self.since.unwrap_or(i64::MAX);
-        let helpers: Vec<_> = thread
-            .helper_runs
-            .iter()
-            .filter(|h| h.finished.unwrap_or(i64::MAX) >= start)
-            .collect();
-        if !helpers.is_empty() {
+        let helpers = super::helper_activity::conversations(&thread.helper_runs);
+        let mut recent = helpers.iter().rev().filter(|h| h.latest.finished.unwrap_or(i64::MAX) >= start).peekable();
+        if recent.peek().is_some() {
             ui.separator();
             ui.strong("Subagents");
-            for h in helpers {
-                ui.horizontal_top(|ui| {
-                    super::helper_badges::symbol(ui, h.glyph());
-                    let name = h.swarm.as_ref().map_or(h.model.as_str(), |s| s.role.as_str());
-                    egui::CollapsingHeader::new(format!("{name} · {}", h.status.label()))
-                        .id_salt(&h.id)
-                        .show(ui, |ui| {
-                            ui.label(&h.assignment);
-                            if let Some(swarm) = &h.swarm { ui.weak(format!("{} · Coordinator {}", h.model, swarm.coordinator)); }
-                            if let Some(trust) = &h.trust {
-                                ui.weak(format!("Trust ceiling · {} · Called by {}", trust.level, trust.caller));
-                            }
-                            if !h.result.is_empty() { ui.label(&h.result); }
-                        });
-                });
+            for helper in recent {
+                if helper.row(ui).clicked() {
+                    pick = Some(super::side_tabs::Pick::Helper(helper.first.conversation_id().to_owned()));
+                }
             }
         }
         if !self.tools.is_empty() {
@@ -249,6 +236,7 @@ impl Session {
             ui.separator();
             ui.weak(format!("Started {}", crate::automation::local_time(start)));
         }
+        pick
     }
 }
 

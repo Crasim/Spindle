@@ -292,6 +292,7 @@ pub fn due(state: &mut State, t: i64) -> bool {
     state.serial += 1;
     state.queue.push_back(Task {
         parent_model: None,
+        helper_conversation: None,
         subagent: false,
         queued_follow_up: false,
         queued_at: Some(now()),

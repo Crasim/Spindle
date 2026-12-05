@@ -102,6 +102,8 @@ pub struct Task {
     pub subagent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_conversation: Option<String>,
     /// This turn was explicitly queued behind work in the same chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued_follow_up: bool,
@@ -381,6 +383,9 @@ pub struct State {
     /// Calls owned by this process, retained locally for crash recovery.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) local_helper_runs: BTreeMap<String, u64>,
+    /// Public streaming output, scoped to the individual call and never serialized.
+    #[serde(skip)]
+    pub(crate) helper_previews: BTreeMap<String, tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>>,
     /// Explicitly attached snapshots used in chats for the matching project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_notes: BTreeMap<PathBuf, Vec<Attachment>>,
@@ -1002,6 +1007,8 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_at: Option<i64>,
@@ -1197,6 +1204,20 @@ impl State {
         self.automation.chain.retain(|m| crate::providers::route(m).0 != id);
         self.favorites.retain(|m| crate::providers::route(m).0 != id);
         Ok(())
+    }
+
+    pub(crate) fn provider_name(&self, id: &str) -> &str {
+        match id {
+            "ollama" => "Ollama",
+            "ollama-cloud" => "Ollama Cloud",
+            _ => self.providers.iter().find(|p| p.id == id).map_or("Disconnected", |p| p.name.as_str()),
+        }
+    }
+
+    pub(crate) fn model_label(&self, model: &str) -> String {
+        let (provider, tag) = crate::providers::route(model);
+        if tag == model { return model.to_owned(); }
+        format!("{tag} · {}", self.provider_name(provider))
     }
 
     pub(crate) fn available_provider_name(&self, label: &str) -> String {

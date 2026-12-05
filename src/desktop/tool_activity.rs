@@ -337,7 +337,7 @@ pub(super) fn row_with(ui: &mut egui::Ui, label: &str, error: bool, mark: impl F
     }
 }
 
-fn request_payload(ui: &mut egui::Ui, raw: &str) {
+pub(super) fn request_payload(ui: &mut egui::Ui, raw: &str) {
     let parsed = (raw.len() <= MAX_FORMATTED_REQUEST)
         .then(|| {
             ui.memory_mut(|memory| {

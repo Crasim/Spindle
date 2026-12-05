@@ -14,6 +14,7 @@ pub(super) enum Tab {
     Browser,
     Plan,
     Context,
+    Helpers,
 }
 
 impl Tab {
@@ -27,10 +28,11 @@ impl Tab {
             Tab::Browser => Icon::Globe,
             Tab::Plan => Icon::Plan,
             Tab::Context => Icon::Chip,
+            Tab::Helpers => Icon::Branch,
         }
     }
 
-    pub const ALL: [(Tab, &'static str, &'static str); 6] = [
+    pub const ALL: [(Tab, &'static str, &'static str); 7] = [
         (Tab::Viewer, "Viewer", "Documents and source"),
         (
             Tab::Files,
@@ -44,6 +46,7 @@ impl Tab {
         ),
         (Tab::Browser, "Browser", "Browse the web and preview HTML"),
         (Tab::Plan, "Summary", "Plan, helpers, models, tools and file changes"),
+        (Tab::Helpers, "Subagents", "Open a helper conversation"),
         (Tab::Context, "Context", "Inspect the latest model request for this chat"),
     ];
 }
@@ -60,6 +63,8 @@ pub(super) struct ChatFile {
 
 /// What the user picked in a tab.
 pub(super) enum Pick {
+    Helper(String),
+    HelperGlyph { id: String, badge: crate::state::HelperBadge },
     PlanSteps(Vec<crate::plan::Step>),
     RevisePlan { change: String, replace_goal: bool },
     DisconnectBrowser(u64),

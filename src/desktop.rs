@@ -2373,8 +2373,8 @@ impl Desktop {
             });
         }
         self.build_outputs(ui);
-        if let Some(command) = helper_activity::show(ui, self.view.state.chat_id, &self.view.state.thread.helper_runs) {
-            self.send(command);
+        if let Some(id) = helper_activity::show(ui, self.view.state.chat_id, &self.view.state.thread.helper_runs) {
+            self.reader.open_helper(self.view.state.chat_id, id);
         }
         let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
             let copy = ui.small_button("Copy selection");
@@ -2778,7 +2778,7 @@ impl Desktop {
                 if let Some(c)=trust_settings::switch_bar(ui,state) {decision=Some(c);}
                 let approval_start = ui.cursor().min;
                 for q in &state.thread.questions {
-                    if let Some(c) = notes::question_card(ui, state.chat_id, q) { decision = Some(c); }
+                    if let Some(c) = notes::question_card(ui, state, q) { decision = Some(c); }
                 }
                 for req in state.requests.iter().filter(|r|r.chat==state.chat_id && !r.approved) {
                     ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req,&state.preferences.approvals,&state.preferences.trust_levels) {decision=Some(c);});
@@ -3253,7 +3253,7 @@ impl Desktop {
             ui.label("Shared assignment");
             self.android_ime.multiline(ui, "swarm-brief", &mut self.assignment, |field|
                 field.desired_rows(3).desired_width(f32::INFINITY));
-            ui.weak(format!("Coordinator · {}", self.view.state.model));
+            ui.weak(format!("Coordinator · {}", self.view.state.model_label(&self.view.state.model)));
             let mut remove = None;
             let count = self.swarm_members.len();
             for (i, member) in self.swarm_members.iter_mut().enumerate() {
@@ -3267,10 +3267,10 @@ impl Desktop {
                     });
                     let width = ui.available_width().min(480.);
                     crate::widgets::InlineChoice::from_id_salt("worker-model").width(width)
-                        .selected_text(&member.model).show_ui(ui, |ui| {
+                        .selected_text(self.view.state.model_label(&member.model)).show_ui(ui, |ui| {
                             for model in &self.view.models {
                                 if !self.view.state.hidden_models.contains(model) {
-                                    ui.selectable_value(&mut member.model, model.clone(), model);
+                                    ui.selectable_value(&mut member.model, model.clone(), self.view.state.model_label(model));
                                 }
                             }
                         });
@@ -3574,6 +3574,7 @@ impl eframe::App for Desktop {
             if v.state.chat_id != self.view.state.chat_id || v.state.model != self.view.state.model {
                 settings::ComposerMenu::dismiss(ctx);
             }
+            if switched_version || v.state.chat_id != self.view.state.chat_id { self.reader.helper = None; }
             if switched_version {
                 self.chat_selection = Default::default();
                 self.reader.history = None;
@@ -3832,7 +3833,7 @@ impl eframe::App for Desktop {
                 self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !prefs.block_web);
             let was_showing_plan = self.reader.showing_plan();
             self.reader.show(ctx, frame, &self.root, &mut attachment, plan,
-                prefs, browser_chat,
+                &self.view.state, browser_chat,
                 self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && self.view.state.requests.is_empty());
             if was_showing_plan && !self.reader.open {
                 chat_layout::dismiss_plan(ctx, self.view.state.chat_id);
@@ -3855,6 +3856,8 @@ impl eframe::App for Desktop {
             side_tabs::Pick::ShareBrowserPage { id, snapshot } => {
                 let _ = self.tx.send(format!("/browser-preview-read [{id},{snapshot}]"));
             }
+            side_tabs::Pick::Helper(id) => self.reader.open_helper(self.view.state.chat_id, id),
+            side_tabs::Pick::HelperGlyph { id, badge } => self.send(format!("/helper-glyph {} {id} {} {}", self.view.state.chat_id, badge.shape, badge.color)),
             side_tabs::Pick::PlanSteps(steps) => self.set_steps(steps),
             side_tabs::Pick::RevisePlan { change, replace_goal } => {
                 let command = if replace_goal { "/goal replace" } else { "/plan revise" };
@@ -5018,6 +5021,8 @@ mod transcript_tests {
         let assignment = "Check the units and independently verify the temperatures and pressure readings at the top of Table 7.";
         app.view.state.thread.helper_runs.push(HelperRun {
             id: "test-run".into(),
+            name: None,
+            conversation: None, tool_input: false,
             task: 42,
             history_row: app.view.state.history.len(),
             model: "fixture".into(),
@@ -5032,7 +5037,8 @@ mod transcript_tests {
         draw_at_width(&ctx, &mut app, 0, vec![], 320.);
         let running = draw_at_width(&ctx, &mut app, 1, vec![], 320.);
         assert!(visible_text(&running, "Helper activity · 1 running").is_some());
-        let heading = format!("Running · {assignment}");
+        let name = HelperRun::names(&app.view.state.thread.helper_runs)["test-run"].clone();
+        let heading = format!("{name} · Running · {assignment}");
         let pos = visible_text(&running, &heading).unwrap();
         assert!(running.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == heading && t.galley.elided
@@ -5047,12 +5053,24 @@ mod transcript_tests {
         run.status = HelperStatus::Completed;
         run.finished = Some(run.started + 12);
         run.result = "The inputs use metres.".into();
-        let finished = draw_at_width(&ctx, &mut app, 4, vec![], 320.);
+        assert!(app.reader.open && app.reader.tab == side_tabs::Tab::Helpers);
+        assert_eq!(app.reader.helper, Some((owner, "test-run".into())));
+        let chat = draw_at_width(&ctx, &mut app, 4, vec![], 320.);
+        assert!(visible_text(&chat, "The inputs use metres.").is_none());
+        let finished = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 760.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                helper_activity::panel(ui, &app.view.state, &mut app.reader.helper);
+            });
+        });
         assert!(finished.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == assignment && t.galley.rows.len() > 1
                 && t.galley.rect.translate(t.pos.to_vec2()).right() <= 320.
         )));
-        assert!(visible_text(&finished, "fixture · Task #42").is_some());
+        assert!(visible_text(&finished, "fixture").is_some());
+        assert!(visible_text(&finished, &name).is_some());
         assert!(visible_text(&finished, "The inputs use metres.").is_some());
         app.view.state.switch_chat(None).unwrap();
         let other = draw_at_width(&ctx, &mut app, 5, vec![], 320.);

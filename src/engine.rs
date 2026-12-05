@@ -14,7 +14,7 @@ use tokio::{sync::mpsc as channel, task::JoinHandle};
 
 mod enhancement;
 mod follow_up;
-mod helper_activity;
+pub(crate) mod helper_activity;
 mod skill_guidance;
 pub(crate) mod model_calls;
 mod questions;
@@ -507,6 +507,7 @@ impl Engine {
                 }
                 self.state.queue.push_back(Task {
                     parent_model: None,
+                    helper_conversation: None,
                     subagent: false,
                     queued_follow_up: false,
                     queued_at: Some(automation::now()),
@@ -603,6 +604,7 @@ impl Engine {
         self.state.thread.started = true;
         self.state.queue.push_back(Task {
             parent_model: None,
+            helper_conversation: None,
             subagent: false,
             queued_follow_up: false,
             queued_at: Some(automation::now()),
@@ -2075,8 +2077,9 @@ The user denied this action. Continue with other work or explain the denial. Do 
             "/helpers" => {
                 let records = &self.state.thread.helper_runs;
                 if records.is_empty() { return Ok("No helper activity in this chat yet.".into()); }
-                Ok(records.iter().rev().map(|r| format!("{} · {} · task #{} · started {}{}\n{}{}",
-                    r.status.label(), r.model, r.task, automation::local_time(r.started), r.finished.map_or_else(String::new, |t| format!(" · finished {}", automation::local_time(t))),
+                let names = HelperRun::names(records);
+                Ok(records.iter().rev().map(|r| format!("{} · {} · {} · started {}{}\n{}{}",
+                    names[r.conversation_id()], r.status.label(), self.state.model_label(&r.model), automation::local_time(r.started), r.finished.map_or_else(String::new, |t| format!(" · finished {}", automation::local_time(t))),
                     r.assignment, if r.result.is_empty() { String::new() } else { format!("\n{}", r.result) })).collect::<Vec<_>>().join("\n\n"))
             }
             "/helper-glyph" => {
@@ -2104,6 +2107,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     self.state.attachment.is_none() || route(&self.state.model).0 == route(model).0,
                     "Approve the attachment for the worker’s provider first"
                 );
+                let conversation = crate::sync::core::hex(&crate::vault::random::<16>()?);
                 let prior = std::mem::replace(&mut self.state.model, model.into());
                 let result = self.enqueue(brief, Mode::Chat, String::new());
                 self.state.model.clone_from(&prior);
@@ -2111,6 +2115,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     let task = self.state.queue.back_mut().unwrap();
                     task.subagent = true;
                     task.parent_model = Some(prior);
+                    task.helper_conversation = Some(conversation);
                     task.chain.clear();
                 }
                 result
@@ -3008,7 +3013,7 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
             } else if level.get(crate::trust::Capability::CallModel) != crate::trust::Permit::Deny
                 || model_calls::handoff_requested(request_intent) || task.text.contains("Connected helper IDs:") {
                 system.push_str(r#"
-- For a subagent, list connected IDs: {"name":"call_model","args":{}}. If the recipient is ambiguous, use ask_user. Then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. Start at inherited trust without asking the user to pick a level. Request elevation only for a specific action that needs it. Verify returned work."#);
+- For a subagent, list connected IDs: {"name":"call_model","args":{}}. If the recipient is ambiguous, use ask_user with the model and provider names people recognize. Use routing IDs only in tool arguments. Then {"name":"call_model","args":{"model":"EXACT ID","assignment":"Self-contained assignment"}}. Start at inherited trust without asking the user to pick a level. Request elevation only for a specific action that needs it. Verify returned work."#);
                 if request_intent.to_ascii_lowercase().contains("swarm") {
                     system.push_str(r#"
 For a swarm use {"name":"call_model","args":{"assignment":"Shared brief","workers":[{"role":"Analyst","model":"EXACT ID"},{"role":"Reviewer","model":"EXACT ID"}]}}. You will receive the reports for synthesis."#);
@@ -4141,11 +4146,12 @@ pub(crate) fn continue_tool(state: &mut State, pending: &Pending, text: String, 
 pub(crate) fn continue_tool_at(state: &mut State, chat: u64, model: &str, steps: u32, read_only: bool, row: Option<usize>, text: String, busy: bool) {
     continue_tool_result(state, chat, model, steps, read_only, text, busy);
     let origin = row.and_then(|row| state.thread_data(chat)?.0.turns.get(&row))
-        .map(|turn| (turn.subagent, turn.parent_model.clone()));
-    if let Some((subagent, parent)) = origin
+        .map(|turn| (turn.subagent, turn.parent_model.clone(), turn.helper_conversation.clone()));
+    if let Some((subagent, parent, conversation)) = origin
         && let Some(task) = state.queue.iter_mut().find(|t| t.id == state.serial) {
         task.subagent = subagent;
         task.parent_model = parent;
+        task.helper_conversation = conversation;
     }
 }
 
@@ -4164,11 +4170,14 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
     let thread = if chat == state.chat_id { Some(&mut state.thread) }
         else { state.chats.get_mut(&chat).map(|conversation| &mut conversation.thread) };
     let subagent = thread.as_ref().and_then(|t| t.turns.values().next_back()).is_some_and(|turn| turn.subagent);
-    let parent_model = thread.as_ref().and_then(|t| t.turns.values().next_back()).and_then(|turn| turn.parent_model.clone());
+    let previous = thread.as_ref().and_then(|t| t.turns.values().next_back());
+    let parent_model = previous.and_then(|turn| turn.parent_model.clone());
+    let helper_conversation = previous.and_then(|turn| turn.helper_conversation.clone());
     let steering = thread.map_or_else(Vec::new, |thread| std::mem::take(&mut thread.pending_steering));
     let task = Task {
         subagent,
         parent_model,
+        helper_conversation,
         queued_follow_up: false,
         queued_at: Some(automation::now()),
         steps,
@@ -5955,6 +5964,7 @@ fn finish_turn(
     let task = state.queue.pop_front().unwrap();
     turn.subagent = task.subagent;
     turn.parent_model.clone_from(&task.parent_model);
+    turn.helper_conversation.clone_from(&task.helper_conversation);
     let mut answer = answer;
     let origin = task.origin.unwrap_or(state.chat_id);
     let is_bobbin = state.bobbins.runs.contains_key(&origin);
@@ -10530,6 +10540,15 @@ mod tests {
             e.command(&format!("/trust model {model} {level}"), false)?;
         }
         e.command("/subagent two Review the project", false)?;
+        let conversation = e.state.queue[0].helper_conversation.clone().context("direct helper conversation")?;
+        let activity = helper_activity::Activity::default();
+        let chat = e.state.chat_id;
+        let task_id = e.state.queue[0].id;
+        let _first = activity.start_turn(&mut e.state, chat, task_id, "two", "Review the project")?;
+        assert_eq!(e.state.thread.helper_runs[0].conversation_id(), conversation);
+        assert!(!e.state.thread.helper_runs[0].tool_input);
+        let _independent = activity.start(&mut e.state, chat, task_id, "two", "Check the wording")?;
+        assert_ne!(e.state.thread.helper_runs[1].conversation_id(), conversation);
         assert!(e.state.requests.is_empty());
         let call = r#"{"name":"list","args":{"path":"."}}"#;
         finish_turn(&mut e.state, call.into(), Turn::default(), Some(root.path()))?;
@@ -10543,6 +10562,12 @@ mod tests {
         e.dispatch_ready(false)?;
         assert_eq!(e.state.queue[0].parent_model.as_deref(), Some("one"));
         assert!(e.state.queue[0].subagent);
+        assert_eq!(e.state.queue[0].helper_conversation.as_deref(), Some(conversation.as_str()));
+        let task_id = e.state.queue[0].id;
+        let _continued = activity.start_turn(&mut e.state, chat, task_id, "two", "List result")?;
+        assert_eq!(e.state.thread.helper_runs[2].conversation_id(), conversation);
+        assert!(e.state.thread.helper_runs[2].tool_input);
+        assert_eq!(e.state.thread.helper_runs[0].name, e.state.thread.helper_runs[2].name);
         finish_turn(&mut e.state, r#"{"name":"request_permission","args":{"action":"call_model","arguments":{"model":"two","assignment":"Verify a claim","trust":"high"}}}"#.into(), Turn::default(), Some(root.path()))?;
         let p = e.state.requests.first().context("specific elevation request")?;
         assert!(!p.approved && p.level == "Medium" && p.raise.is_none());
@@ -11559,10 +11584,15 @@ impl Engine {
                                     let threshold = self.state.automation.reported_percent;
                                     let over_18 = self.state.preferences.over_18;
                                     let single_assignment = (!preparing).then(|| match &task.mode {
-                                        Mode::Swarm(members) | Mode::Council(members) => members.iter().find(|w| w.answer.is_none())
-                                            .map(|w| format!("{}\n{}", w.role, task.text)),
-                                        _ if task.subagent && task.tool_result => Some(format!("Continue the assignment after a tool result.\n{}", browser_prompt(&self.state, origin))),
-                                        _ if task.subagent => Some(task.text.clone()),
+                                        Mode::Swarm(members) | Mode::Council(members) if members.iter().any(|w| w.answer.is_none()) =>
+                                            msgs.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()),
+                                        _ if task.subagent => {
+                                            let mut assignment = task.text.clone();
+                                            for follow_up in &task.steering {
+                                                assignment.push_str(&format!("\nUser follow-up: {follow_up}"));
+                                            }
+                                            Some(assignment)
+                                        }
                                         _ => None,
                                     }).flatten();
                                     let mut prompt_resources = Vec::new();
@@ -11575,19 +11605,22 @@ impl Engine {
                                         if let Some(skill) = skill { prompt_resources.push(format!("Skill · {skill}")); }
                                     }
                                     let single_call = single_assignment.as_deref().map(|assignment|
-                                        follow_ups.activity.start(&mut self.state, origin, id, &model, assignment)).transpose()?;
+                                        follow_ups.activity.start_turn(&mut self.state, origin, id, &model, assignment)).transpose()?;
+                                    if let Some(call) = &single_call { api.1 = Some(call.preview(&mut self.state, api.1.take())); }
                                     let helper_calls = workers.into_iter().filter(|_| consulting).map(|assignment| {
                                         let call = follow_ups.activity.start(&mut self.state, origin, id, &model, &assignment)?;
-                                        Ok((assignment, call))
+                                        let mut worker_api = api.clone();
+                                        worker_api.1 = Some(call.preview(&mut self.state, None));
+                                        Ok((assignment, call, worker_api))
                                     }).collect::<Result<Vec<_>>>()?;
                                     let handle = inference.spawn(async move {
                                         let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting, helper_references, prompt_resources: prompt_resources.clone(), ..Default::default() };
                                         let result = if consulting {
-                                            let run = |(assignment, receipt): (String, helper_activity::Call)| {
-                                                let (api, model, provider, obs) = (&api, &model, provider.as_ref(), observation());
+                                            let run = |(assignment, receipt, worker_api): (String, helper_activity::Call, Ollama)| {
+                                                let (model, provider, obs) = (&model, provider.as_ref(), observation());
                                                 async move {
                                                     let messages = enhancement::worker_messages(&assignment, over_18);
-                                                    let (obs, result) = model_reply(api, model, provider, &messages, threshold, obs).await;
+                                                    let (obs, result) = model_reply(&worker_api, model, provider, &messages, threshold, obs).await;
                                                     receipt.finish(&obs, &result);
                                                     (assignment, obs, result)
                                                 }

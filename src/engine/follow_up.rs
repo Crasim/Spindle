@@ -310,7 +310,7 @@ impl Router {
             };
             engine.state.automation.debit(&model);
             let mut api = engine.api.clone();
-            api.1 = None;
+            api.1 = receipt.as_ref().map(|call| call.preview(&mut engine.state, None));
             let provider = engine
                 .state
                 .providers

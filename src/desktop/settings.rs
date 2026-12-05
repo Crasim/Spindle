@@ -697,19 +697,7 @@ pub(super) struct LocalServers {
 
 impl Desktop {
     pub(super) fn provider_name(&self, id: &str) -> &str {
-        if id == "ollama" {
-            "Ollama"
-        } else if id == "ollama-cloud" {
-            "Ollama Cloud"
-        } else {
-            self.view
-                .state
-                .providers
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| p.name.as_str())
-                .unwrap_or("Disconnected")
-        }
+        self.view.state.provider_name(id)
     }
 
     pub(super) fn model_picker(&mut self, ui: &mut egui::Ui, compact: bool) {

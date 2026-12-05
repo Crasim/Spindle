@@ -1,4 +1,21 @@
 use super::*;
+use std::collections::BTreeSet;
+
+fn identity_hash(id: &str) -> u32 {
+    id.bytes().fold(2166136261_u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+
+fn name_for(id: &str) -> String {
+    const FIRST: &[&str] = &["Amber", "Aspen", "Birch", "Cedar", "Cobalt", "Copper", "Coral", "Fern", "Indigo", "Jade", "Juniper", "Maple", "Moss", "Pine", "Silver", "Willow"];
+    const LAST: &[&str] = &["Badger", "Crane", "Dipper", "Finch", "Fox", "Gecko", "Heron", "Jay", "Kestrel", "Lynx", "Marten", "Moth", "Otter", "Owl", "Robin", "Wren"];
+    let seed = identity_hash(id) as usize;
+    format!("{} {}", FIRST[seed % FIRST.len()], LAST[seed / FIRST.len() % LAST.len()])
+}
+
+fn available_name(base: &str, used: &BTreeSet<String>) -> String {
+    if !used.contains(base) { return base.into(); }
+    (2..).map(|n| format!("{base} {n}")).find(|candidate| !used.contains(candidate)).unwrap()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HelperBadge {
@@ -15,8 +32,7 @@ impl HelperBadge {
     }
 
     pub fn from_id(id: &str) -> Self {
-        let hash = id.bytes().fold(2166136261_u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-        Self::numbered(hash as usize)
+        Self::numbered(identity_hash(id) as usize)
     }
 
     pub fn valid(self) -> bool {
@@ -57,6 +73,8 @@ impl HelperStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperRun {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub task: u64,
     #[serde(default)]
     pub history_row: usize,
@@ -70,6 +88,10 @@ pub struct HelperRun {
     pub badge_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_input: bool,
     pub assignment: String,
     pub started: i64,
     pub finished: Option<i64>,
@@ -84,6 +106,27 @@ pub struct HelperTrust {
 }
 
 impl HelperRun {
+    pub fn conversation_id(&self) -> &str { self.conversation.as_deref().unwrap_or(&self.id) }
+
+    /// Use the same name on every device, including for receipts from older clients.
+    /// Assign numeric suffixes in creation order when separate helpers draw the same name.
+    pub fn names(runs: &[Self]) -> BTreeMap<&str, String> {
+        let mut firsts = BTreeMap::new();
+        for run in runs {
+            let first = firsts.entry(run.conversation_id()).or_insert(run);
+            if (run.started, &run.id) < (first.started, &first.id) { *first = run; }
+        }
+        let mut ordered: Vec<_> = firsts.into_iter().collect();
+        ordered.sort_unstable_by_key(|&(id, first)| (first.started, id));
+        let mut used = BTreeSet::new();
+        ordered.into_iter().map(|(id, first)| {
+            let base = first.name.clone().unwrap_or_else(|| name_for(id));
+            let name = available_name(&base, &used);
+            used.insert(name.clone());
+            (id, name)
+        }).collect()
+    }
+
     pub fn glyph(&self) -> HelperBadge {
         self.badge.filter(|b| b.valid()).unwrap_or_else(|| HelperBadge::from_id(&self.id))
     }
@@ -94,14 +137,17 @@ impl HelperRun {
             .enumerate()
             .map(|(i, r)| (r.id.clone(), i))
             .collect();
-        for item in incoming {
+        for mut item in incoming {
             if let Some(&i) = positions.get(&item.id) {
                 let current = &mut existing[i];
                 let badge = (current.badge_revision, current.badge).max((item.badge_revision, item.badge));
                 let rank = |r: &Self| (r.status != HelperStatus::Running, r.finished, r.status);
                 if rank(&item) > rank(current) {
-                    *current = item;
+                    std::mem::swap(current, &mut item);
                 }
+                if current.name.is_none() { current.name = item.name; }
+                if current.conversation.is_none() { current.conversation = item.conversation; }
+                current.tool_input |= item.tool_input;
                 (current.badge_revision, current.badge) = badge;
             } else {
                 positions.insert(item.id.clone(), existing.len());
@@ -109,6 +155,46 @@ impl HelperRun {
             }
         }
         existing.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn helper_names_survive_sync_and_distinguish_collisions_and_continuations() -> Result<()> {
+        let mut state = State::default();
+        let chat = state.chat_id;
+        let id = state.start_helper(chat, 1, "same-model", "First task")?;
+        let first = &mut state.thread.helper_runs[0];
+        first.name = Some("Cedar Finch".into());
+        first.started = 100;
+        let mut second = first.clone();
+        second.id = "other-device".into();
+        second.started += 1;
+        let mut next = first.clone();
+        next.id = "continuation".into();
+        next.conversation = Some(id.clone());
+        next.started += 2;
+        let mut runs = vec![second, next, first.clone()];
+        let check = |runs: &[HelperRun]| {
+            let names = HelperRun::names(runs);
+            assert_eq!(names.len(), 2);
+            assert_eq!(names[id.as_str()], "Cedar Finch");
+            assert_eq!(names["other-device"], "Cedar Finch 2");
+        };
+        check(&runs);
+        runs.reverse();
+        check(&runs);
+        let mut older = serde_json::to_value(&*first)?;
+        older.as_object_mut().unwrap().remove("name");
+        let mut legacy: HelperRun = serde_json::from_value(older)?;
+        assert!(HelperRun::names(std::slice::from_ref(&legacy))[id.as_str()].contains(' '));
+        legacy.status = HelperStatus::Completed;
+        HelperRun::merge(&mut runs, [legacy]);
+        check(&runs);
+        Ok(())
     }
 }
 
@@ -150,13 +236,19 @@ impl State {
             .context("Conversation no longer exists")?
             .1
             .len();
-        self.thread_mut(chat)?.helper_runs.push(HelperRun {
+        let runs = &mut self.thread_mut(chat)?.helper_runs;
+        let used = HelperRun::names(runs).into_values().collect();
+        let name = available_name(&name_for(&id), &used);
+        runs.push(HelperRun {
             id: id.clone(),
+            name: Some(name),
             badge: None,
             badge_revision: 0,
             swarm: None,
             task,
             history_row,
+            conversation: None,
+            tool_input: false,
             model: model.into(),
             trust,
             assignment: assignment.into(),
@@ -177,6 +269,7 @@ impl State {
         result: String,
         when: i64,
     ) {
+        self.helper_previews.remove(id);
         let Some(chat) = self.local_helper_runs.remove(id) else {
             return;
         };

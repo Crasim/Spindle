@@ -40,6 +40,33 @@ impl Activity {
             sender: self.sender.clone(),
         })
     }
+    pub(super) fn start_turn(
+        &self,
+        state: &mut State,
+        chat: u64,
+        task: u64,
+        model: &str,
+        assignment: &str,
+    ) -> anyhow::Result<Call> {
+        let turn = state
+            .queue
+            .iter()
+            .find(|q| q.id == task && q.subagent && q.origin.unwrap_or(state.chat_id) == chat)
+            .and_then(|q| q.helper_conversation.clone().map(|id| (id, q.tool_result)));
+        let call = self.start(state, chat, task, model, assignment)?;
+        if let Some((id, tool_input)) = turn {
+            let runs = &mut state.thread_mut(chat)?.helper_runs;
+            if let Some((receipt, previous)) = runs.split_last_mut() {
+                if let Some(first) = previous.iter().find(|r| r.conversation_id() == id) {
+                    receipt.name = first.name.clone();
+                }
+                receipt.conversation = Some(id);
+                receipt.tool_input = tool_input;
+            }
+        }
+        Ok(call)
+    }
+
     pub(super) fn drain(&mut self, state: &mut State) {
         while let Ok(event) = self.events.try_recv() {
             event.save(state);
@@ -52,7 +79,7 @@ pub(super) struct Call {
     sender: mpsc::UnboundedSender<Event>,
 }
 
-pub(super) fn public_result(text: &str) -> String {
+pub(crate) fn public_text(text: &str) -> String {
     let mut content = text.to_owned();
     for tag in ["think", "thinking", "analysis"] {
         let open = format!("<{tag}>");
@@ -64,7 +91,11 @@ pub(super) fn public_result(text: &str) -> String {
             content.replace_range(start..end, "");
         }
     }
-    let content = content.trim();
+    content.trim().to_owned()
+}
+
+pub(super) fn public_result(text: &str) -> String {
+    let content = public_text(text);
     if content.len() <= 16384 {
         return content.into();
     }
@@ -74,7 +105,30 @@ pub(super) fn public_result(text: &str) -> String {
     )
 }
 
+pub(super) fn preview(
+    state: &mut State,
+    id: &str,
+    sender: Option<tokio::sync::watch::Sender<crate::ollama::ReplyPreview>>,
+) -> tokio::sync::watch::Sender<crate::ollama::ReplyPreview> {
+    let sender = sender.unwrap_or_else(|| tokio::sync::watch::channel(Default::default()).0);
+    state
+        .helper_previews
+        .insert(id.to_owned(), sender.subscribe());
+    sender
+}
+
 impl Call {
+    pub(super) fn preview(
+        &self,
+        state: &mut State,
+        existing: Option<tokio::sync::watch::Sender<crate::ollama::ReplyPreview>>,
+    ) -> tokio::sync::watch::Sender<crate::ollama::ReplyPreview> {
+        preview(
+            state,
+            self.id.as_deref().expect("unfinished helper"),
+            existing,
+        )
+    }
     fn send(&mut self, status: HelperStatus, result: String) {
         if let Some(id) = self.id.take() {
             let _ = self.sender.send(Event {
@@ -94,15 +148,12 @@ impl Call {
             ),
             Ok(text) if obs.output_limited => (
                 HelperStatus::Failed,
-                format!("Output limit reached.\n{}", public_result(text)),
+                format!("Output limit reached.\n{}", public_text(text)),
             ),
             Ok(text) => {
-                let text = public_result(text);
+                let text = public_text(text);
                 if text.starts_with("NEEDS_LEAD") {
-                    (
-                        HelperStatus::NeedsLead,
-                        text,
-                    )
+                    (HelperStatus::NeedsLead, text)
                 } else if text.is_empty() {
                     (
                         HelperStatus::Failed,
@@ -147,7 +198,13 @@ mod tests {
         let first = activity.start(&mut state, chat, 10, "local", "Check the total")?;
         let second = activity.start(&mut state, chat, 10, "local", "Draft the title")?;
         let third = activity.start(&mut state, chat, 11, "local", "Check another task")?;
-        assert!(state.thread.helper_runs.iter().all(|run| run.status == HelperStatus::Running));
+        assert!(
+            state
+                .thread
+                .helper_runs
+                .iter()
+                .all(|run| run.status == HelperStatus::Running)
+        );
         first.finish(&Observation::default(), &Ok("The total is 43.".into()));
         activity.drain(&mut state);
         assert_eq!(state.thread.helper_runs[0].result, "The total is 43.");
@@ -158,9 +215,18 @@ mod tests {
         let snapshot = serde_json::to_value(&state)?;
         let mut restored: State = serde_json::from_value(snapshot)?;
         restored.recover_helpers();
-        assert_eq!(restored.thread.helper_runs[0].status, HelperStatus::Completed);
+        assert_eq!(
+            restored.thread.helper_runs[0].status,
+            HelperStatus::Completed
+        );
         assert_eq!(restored.thread.helper_runs[2].status, HelperStatus::Stopped);
-        assert!(restored.thread.helper_runs.iter().all(|run| run.finished.is_some()));
+        assert!(
+            restored
+                .thread
+                .helper_runs
+                .iter()
+                .all(|run| run.finished.is_some())
+        );
         drop(third);
         Ok(())
     }
@@ -172,5 +238,34 @@ mod tests {
             "Finding A"
         );
         assert_eq!(public_result(""), "");
+    }
+
+    #[test]
+    fn concurrent_helpers_keep_separate_streams_and_full_public_transcripts() -> anyhow::Result<()>
+    {
+        let mut state = State::default();
+        let chat = state.chat_id;
+        let mut activity = Activity::default();
+        let a = activity.start(&mut state, chat, 10, "same-model", "First assignment")?;
+        let b = activity.start(&mut state, chat, 10, "same-model", "Second assignment")?;
+        let first = a.id.clone().unwrap();
+        let second = b.id.clone().unwrap();
+        a.preview(&mut state, None)
+            .send_modify(|p| p.text = "First draft".into());
+        b.preview(&mut state, None)
+            .send_modify(|p| p.text = "Second draft".into());
+        assert_eq!(state.helper_previews[&first].borrow().text, "First draft");
+        assert_eq!(state.helper_previews[&second].borrow().text, "Second draft");
+        let full = "A finding. ".repeat(1700);
+        a.finish(
+            &Observation::default(),
+            &Ok(format!("<think>private</think>{full}")),
+        );
+        activity.drain(&mut state);
+        assert_eq!(state.thread.helper_runs[0].result, full.trim_end());
+        assert!(public_result(&full).len() < state.thread.helper_runs[0].result.len());
+        assert!(!state.helper_previews.contains_key(&first));
+        assert!(!serde_json::to_string(&state)?.contains("Second draft"));
+        Ok(())
     }
 }
