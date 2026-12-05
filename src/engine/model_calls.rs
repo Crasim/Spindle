@@ -174,26 +174,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires local Ollama with inkling-2-mini and qwen3.5:9b installed"]
-    async fn local_inkling_calls_a_second_model_for_hello_world_source() -> Result<()> {
+    #[ignore = "requires local Inkling 2 Mini and a signed-in Ollama with cloud Inkling 2 Small"]
+    async fn local_inkling_delegates_hello_world_to_cloud_inkling_after_approval() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut e = super::super::tests::fixture(dir.path());
-        let lead = "@ollama/inkling-2-mini:latest";
-        let worker = "@ollama/qwen3.5:9b";
-        e.api = e
-            .api
-            .scoped("ollama", "http://127.0.0.1:11434", String::new());
+        let lead = "inkling-2-mini:latest";
+        let worker = "@ollama-cloud/inkling-2-small:cloud";
         let catalog = e.api.models().await?;
         ensure!(
             [lead, worker]
                 .iter()
                 .all(|id| catalog.iter().any(|m| m == *id)),
-            "Both local models must be installed"
+            "The local lead and the cloud helper must both be in the Ollama catalog"
         );
         e.models = vec![lead.into(), worker.into()];
         e.state.model = lead.into();
         e.command(&format!("/trust model {lead} medium"), false)?;
-        e.command("Can you ask a qwen3.5:9b sub-agent to write the C source for a hello world executable? Have the helper send you the source.", false)?;
+        e.command("Can you ask an Inkling 2 Small cloud sub-agent to write the C source for a hello world executable? Have the helper send you the source.", false)?;
+        let mut approved = false;
         for _ in 0..4 {
             let task = e.state.queue.front().context("missing lead task")?;
             let (_, mut messages) = request(&e.state, task)?;
@@ -216,6 +214,14 @@ mod tests {
                 "The lead did not call the delegation tool"
             );
             finish_turn(&mut e.state, answer, Turn::default(), Some(dir.path()))?;
+            if let Some(p) = e.state.requests.iter().find(|p| !p.approved) {
+                ensure!(matches!(&p.call.call, Call::CallModel { model, assignment }
+                    if model == worker && !assignment.trim().is_empty()) && p.preview.contains(worker),
+                    "Expected a one-time approval for the named cloud helper");
+                ensure!(e.state.thread.helper_runs.is_empty(), "Cloud helper started before approval");
+                e.command(&format!("/approve {} once", p.id), false)?;
+                approved = true;
+            }
             e.dispatch_ready(false)?;
             if let Some(job) = e.jobs.started.take() {
                 e.finish_job(job.await?);
@@ -226,7 +232,7 @@ mod tests {
                     .last()
                     .context("missing helper receipt")?;
                 ensure!(
-                    receipt.model == worker && receipt.status == HelperStatus::Completed,
+                    approved && receipt.model == worker && receipt.status == HelperStatus::Completed,
                     "The named worker did not finish"
                 );
                 let returned = &e
