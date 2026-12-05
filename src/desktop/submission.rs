@@ -86,6 +86,19 @@ impl Desktop {
             self.notice = "Send attachments as a new message.".into();
             return;
         }
+        // Bind a bare choice to the question visible when the user pressed Send.
+        // The engine rejects stale question IDs if it has since been answered.
+        let mut choice = None;
+        if !has_files && note_files.is_empty() && self.image_drafts.is_empty() {
+            let questions = &self.view.state.thread.questions;
+            if let [question] = questions.as_slice() {
+                choice = question.choice_index(&self.draft).map(|index|
+                    format!("/answer-question {thread} {} {index}", question.id));
+            } else if questions.iter().any(|q| q.choice_index(&self.draft).is_some()) {
+                self.notice = "Several questions are open. Choose a number on the question you want to answer.".into();
+                return;
+            }
+        }
         let text = std::mem::take(&mut self.draft);
         let images = std::mem::take(&mut self.image_drafts);
         let files = if images.is_empty() {
@@ -114,6 +127,8 @@ impl Desktop {
                 "/send-pastes {}",
                 serde_json::to_string(&submission).expect("Serializable draft")
             )
+        } else if let Some(command) = choice {
+            command
         } else if steer && self.automatic_followups() {
             format!("/follow-up {text}")
         } else if steer {
@@ -265,6 +280,32 @@ mod tests {
                 assert_eq!(ctx.input_mut(|input| composer_enter(input, active, plain, prefs)), expected);
             });
         }
+    }
+
+    #[test]
+    fn numbered_composer_reply_targets_only_the_visible_question() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
+        let chat = app.view.state.chat_id;
+        let question = crate::state::ChatQuestion { id: 19, row: 0, model: "lead".into(), prompt: "Which model?".into(),
+            choices: vec!["Sol".into(), "Luna".into()] };
+        app.view.state.thread.questions.push(question.clone());
+        app.view.can_steer = true;
+        app.view.state.preferences.enhancement_workflows = true;
+        app.draft = "2".into();
+        app.submit_chat(true);
+        let id = app.submissions.next;
+        assert_eq!(commands.try_recv().unwrap(), format!("/ui-submit {id} {chat} /answer-question {chat} 19 1"));
+        app.observe_submission(&View { composer_receipt: Some((id, true)), ..View::default() });
+        app.view.state.thread.questions.push(crate::state::ChatQuestion { id: 20, ..question });
+        app.draft = "1".into();
+        app.submit_chat(false);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.draft, "1");
     }
 
     #[test]

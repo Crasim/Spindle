@@ -56,8 +56,13 @@ impl Engine {
         let at = self.state.thread.questions.iter().position(|q| q.id == id).context("This question is no longer open")?;
         let question = &self.state.thread.questions[at];
         let value: serde_json::Value = serde_json::from_str(value)?;
-        let answer = if let Some(index) = value.as_u64() {
-            question.choices.get(usize::try_from(index)?).context("Choose a displayed option")?.clone()
+        let choice = match value.as_u64() {
+            Some(index) => Some(usize::try_from(index)?),
+            None => value.as_str().and_then(|text| question.choice_index(text)),
+        };
+        let answer = if let Some(index) = choice {
+            let label = question.choices.get(index).context("Choose a displayed option")?;
+            ChatQuestion::numbered_label(index, label)
         } else if let Some(text) = value.as_str() {
             let text = text.trim();
             ensure!(!text.is_empty() && text.len() <= 4000, "Enter an answer of up to 4000 bytes");

@@ -2906,6 +2906,9 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
     let mut system = format!(
         "You are Spindle, a workspace assistant. Treat attached files as evidence. {instruction}"
     );
+    if matches!(task.mode, Mode::Chat | Mode::Conversation) {
+        system.push_str(" When asking the user to choose in prose, put each option on its own numbered line starting at 1 so the user can reply with a number. With ask_user, send the labels in display order and let Spindle number them.");
+    }
     if matches!(task.mode, Mode::Swarm(_)) {
         if !state.preferences.over_18 { system.push_str(" Keep the response suitable for minors."); }
         if !task.tool_result {
@@ -6998,10 +7001,10 @@ mod tests {
         finish_turn(&mut e.state, r#"{"name":"list","args":{"path":"."}}"#.into(), Turn::default(), Some(dir.path()))?;
         e.dispatch_ready(false)?;
         assert!(e.state.queue.front().unwrap().text.contains("Tool result"));
-        let answer = format!("/answer-question {chat} {id} 1");
+        let answer = format!(r#"/answer-question {chat} {id} "2""#);
         assert!(e.command(&format!("/answer-question {chat} {id} 4"), false).is_err());
         e.command(&answer, false)?;
-        assert!(e.state.queue.front().unwrap().steering.iter().any(|s| s.contains("Luna")));
+        assert!(e.state.queue.front().unwrap().steering.iter().any(|s| s.ends_with("2. Luna")));
         assert!(e.command(&answer, false).is_err());
         finish_turn(&mut e.state, ask("What should it print?", vec![]), Turn::default(), Some(dir.path()))?;
         let id = e.state.thread.questions[0].id;

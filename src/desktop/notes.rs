@@ -448,18 +448,19 @@ pub(super) fn question_card(ui: &mut egui::Ui, state: &crate::state::State, q: &
     let id = egui::Id::new(("question-draft", chat, q.id));
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong(&q.prompt);
-        ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
             for (index, label) in q.choices.iter().take(4).enumerate() {
                 let (provider, tag) = crate::providers::route(label);
                 let display = if tag != label && state.provider_name(provider) != "Disconnected" {
                     state.model_label(label)
                 } else { label.clone() };
-                if ui.button(display).clicked() { reply = Some(serde_json::json!(index)); }
+                let label = crate::state::ChatQuestion::numbered_label(index, &display);
+                if ui.add(egui::Button::new(label).wrap()).clicked() { reply = Some(serde_json::json!(index)); }
             }
         });
         let mut draft = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
         let edited = ui.add(egui::TextEdit::singleline(&mut draft).id(id.with("input"))
-            .desired_width(ui.available_width()).hint_text("Your answer"));
+            .desired_width(ui.available_width()).hint_text(if q.choices.is_empty() { "Your answer" } else { "Choice number or your own answer" }));
         let enter = edited.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             if !draft.trim().is_empty() && (ui.button("Send answer").clicked() || enter) {
@@ -2496,18 +2497,38 @@ mod tests {
         app.page = Page::Chat;
         let chat = app.view.state.chat_id;
         app.view.state.thread.questions.push(crate::state::ChatQuestion { id: 19, row: 1,
-            prompt: "Which model?".into(), choices: vec!["Sol".into(),"Luna".into()], model: "lead".into() });
+            prompt: "Which model?".into(), choices: vec!["Sol".into(),"2) Luna".into()], model: "lead".into() });
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, labels["Luna"]);
+        assert!(labels["1. Sol"].y < labels["2. Luna"].y);
+        click(&mut app, &ctx, labels["2. Luna"]);
         assert_eq!(commands.try_recv().unwrap(), format!("/answer-question {chat} 19 1"));
+        let labels = run(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, labels["Choice number or your own answer"]);
+        run(&mut app, &ctx, vec![Event::Text("2".into())]);
+        let labels = run(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, labels["Send answer"]);
+        assert_eq!(commands.try_recv().unwrap(), format!(r#"/answer-question {chat} 19 "2""#));
+        // Simulate the next open question with its own draft.
+        app.view.state.thread.questions[0].id = 20;
         app.view.state.thread.questions[0].choices.clear();
         let labels = run(&mut app, &ctx, vec![]);
         click(&mut app, &ctx, labels["Your answer"]);
         run(&mut app, &ctx, vec![Event::Text("Another model".into())]);
         let labels = run(&mut app, &ctx, vec![]);
         click(&mut app, &ctx, labels["Send answer"]);
-        assert_eq!(commands.try_recv().unwrap(), format!(r#"/answer-question {chat} 19 "Another model""#));
+        assert_eq!(commands.try_recv().unwrap(), format!(r#"/answer-question {chat} 20 "Another model""#));
+        let long = "Use the smaller model to review all the draft edits and check the final output before publishing";
+        app.view.state.thread.questions[0].choices = ["Sol", "Luna", "Both", long].map(str::to_owned).to_vec();
+        let phone = egui::vec2(320., 760.);
+        draw_at(&mut app, &ctx, vec![], phone);
+        let drawn = draw_at(&mut app, &ctx, vec![], phone);
+        let labels: BTreeMap<_, _> = label_positions(&drawn).into_iter().collect();
+        let last = format!("4. {long}");
+        assert!(labels["1. Sol"].y < labels["2. Luna"].y && labels["2. Luna"].y < labels["3. Both"].y
+            && labels["3. Both"].y < labels[&last].y);
+        assert!(drawn.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == last && t.galley.rows.len() > 1 && !t.galley.elided)));
     }
 
     #[test]

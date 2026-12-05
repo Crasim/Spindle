@@ -278,6 +278,21 @@ pub(crate) struct ChatQuestion {
     pub model: String,
 }
 
+impl ChatQuestion {
+    pub(crate) fn choice_index(&self, reply: &str) -> Option<usize> {
+        let &[digit @ b'1'..=b'4'] = reply.trim().as_bytes() else { return None };
+        let index = usize::from(digit - b'1');
+        (index < self.choices.len()).then_some(index)
+    }
+
+    pub(crate) fn numbered_label(index: usize, label: &str) -> String {
+        let number = index + 1;
+        let label = label.strip_prefix(&format!("{number}. "))
+            .or_else(|| label.strip_prefix(&format!("{number}) "))).unwrap_or(label);
+        format!("{number}. {label}")
+    }
+}
+
 impl Pending {
     pub(crate) fn delegation_exception(&self) -> bool {
         matches!(self.call.call, crate::tools::Call::CallModel { .. })
