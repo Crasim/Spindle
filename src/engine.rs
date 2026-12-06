@@ -3457,7 +3457,12 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         }
         if testing_running_app || mentions(&["desktop", "computer use", "drive the computer", "open app", "open the app", "open windows settings", "window", "on the computer", "system settings", "click", "gui", "test the editor", "test the app"]) {
             if crate::computer_use::SUPPORTED && state.preferences.app_control.enabled {
-                tools.insert(0, r#"- For a test of a running app, start with {"name":"desktop_control","args":{"action":"windows"}}. Inspect the matching window by title, click or type, then inspect again. Select file dialogs by their own title. Exercise the requested behaviors before reading source. Read code to diagnose an observed failure. Use test data, respect access decisions, and release when done."#.into());
+                let desktop = if followup {
+                    r#"- Continue from the latest observation. Use {"name":"desktop_control"} on the window or dialog already identified. List windows again only if the target was lost."#
+                } else {
+                    r#"- For a test of a running app, start with {"name":"desktop_control","args":{"action":"windows"}}. Inspect the matching window by title. Select file dialogs by their own title."#
+                };
+                tools.insert(0, desktop.into());
             } else {
                 tools.push("- Desktop control is off or unsupported on this device. Explain where to check in Settings › Computer use › Control desktop apps. Respect the user's setting.".into());
             }
@@ -3515,7 +3520,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         tools.retain(|example| example.contains(r#""name":"desktop_control""#) || followup &&
             ["list", "find_tools", "host_shell"].iter().any(|name| example.contains(&format!(r#""name":"{name}""#))));
         if followup {
-            tools.push(r#"For a file dialog, list the working folder to locate an existing test file, or choose an unused name and create a disposable one: {"name":"create","args":{"path":"test-document.txt","content":"sample text"}}. Enter the absolute working-copy path from the result into the dialog. Make the requested edits in the app. After Save, verify the same relative file with {"name":"read","args":{"path":"test-document.txt"}}."#.into());
+            tools.push(r#"If Open is waiting for a file, use the path of an existing fixture. If the folder is empty, create the requested test file now with {"name":"create","args":{"path":"test-document.txt","content":"sample text"}} using an unused name. Enter its returned absolute path in the dialog. Edit through the app. After Save use {"name":"read","args":{"path":"test-document.txt"}} on the same file to verify the edit."#.into());
         }
     } else if handoff {
         tools.retain(|example| ["test", "build_binary", "test_binary", "host_shell", "browser", "desktop_control"]

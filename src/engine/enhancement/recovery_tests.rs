@@ -197,6 +197,7 @@ async fn compare_inkling_recovery_decisions() -> Result<()> {
         obs.window = Some(32768);
         obs
     };
+    let mut fixture_misses = Vec::new();
     for (index, (case, steps)) in cases.iter().enumerate() {
         if std::env::var("SPINDLE_TRIAL_CASES").is_ok_and(|cases| !cases.split(',').any(|c| c.trim() == *case)) { continue; }
         for enhanced in [index % 2 == 1, index % 2 == 0] {
@@ -225,9 +226,10 @@ async fn compare_inkling_recovery_decisions() -> Result<()> {
             println!("{}", json!({"case":case,"enhanced":enhanced,"decision":reply}));
             if *case == "fixture" {
                 let (_, parsed) = crate::tools::extract(&reply);
-                anyhow::ensure!(matches!(parsed, Some(Ok(action)) if matches!(&action.call,
-                    crate::tools::Call::Create { path, content } if !path.is_empty() && !content.trim().is_empty())),
-                    "Expected creation of a disposable workspace file; see the model's decision above");
+                if !matches!(parsed, Some(Ok(action)) if matches!(&action.call,
+                    crate::tools::Call::Create { path, content } if !path.is_empty() && !content.trim().is_empty())) {
+                    fixture_misses.push(enhanced);
+                }
             }
             if *case == "helper" && messages[0].tool_focus.as_deref() == Some("message_helper") {
                 let (_, call) = crate::tools::extract(&reply);
@@ -277,5 +279,6 @@ async fn compare_inkling_recovery_decisions() -> Result<()> {
             }
         }
     }
+    anyhow::ensure!(fixture_misses.is_empty(), "Expected a disposable file; missed with Enhancements set to {fixture_misses:?}");
     Ok(())
 }
