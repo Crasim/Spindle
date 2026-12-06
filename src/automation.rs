@@ -82,6 +82,7 @@ pub struct Observation {
     pub prompt_resources: Vec<String>,
     /// Only the preparatory call requests a structured task brief on supporting providers.
     pub preparing_brief: bool,
+    pub reviewing_step: bool,
     pub routing_follow_up: bool,
     pub helper_references: usize,
     pub output_budget: Option<u64>,

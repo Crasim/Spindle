@@ -9,7 +9,7 @@ pub(super) struct Conversation<'a> {
 }
 
 fn order(run: &HelperRun) -> (usize, i64, u64, &str) {
-    (run.history_row, run.started, run.task, &run.id)
+    run.order()
 }
 
 // Workers may share both a model and a task number. Only an explicit conversation
@@ -52,7 +52,7 @@ impl Conversation<'_> {
     }
 
     pub fn row(&self, ui: &mut egui::Ui) -> egui::Response {
-        let status = self.latest.status.label();
+        let status = self.latest.status_label();
         let title = self.title();
         let label = format!("{} · {status} · {title}", self.name);
         let preview = self.latest.result.lines().map(str::trim).find(|line| !line.is_empty())
@@ -216,7 +216,7 @@ pub(super) fn panel(
         }
         ui.strong(name);
         let latest = runs.last().unwrap();
-        let status = ui.weak(latest.status.label());
+        let status = ui.weak(latest.status_label());
         if let Some(end) = latest.finished {
             status.on_hover_text(format!("Finished {}", crate::automation::local_time(end)));
         }
@@ -277,6 +277,10 @@ pub(super) fn panel(
                             .request_repaint_after(std::time::Duration::from_millis(120));
                     } else {
                         reply(ui, run);
+                        if let Some(reason) = &run.verification {
+                            ui.weak("Accepted by lead");
+                            reader::markdown(ui, reason, false);
+                        }
                     }
                     ui.add_space(12.);
                 });

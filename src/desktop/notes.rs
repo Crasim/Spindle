@@ -2555,6 +2555,7 @@ mod tests {
             trust: crate::policy::Trust::Restricted, risk: crate::policy::Risk::Read,
             call: crate::tools::Envelope { v: 1, id: "c".into(), call: crate::tools::Call::CallModel {
                 model: "other".into(), assignment: "Write hello world".into(), trust: None, workers: vec![],
+                helper: None, accept: None, source: None, resume: false,
             } },
             preview: "Helper: other\n\nWrite hello world".into(), reason: String::new(),
             rewrite_base: None, remote: None, chat_read_only: false, steps: 0, created: 0,
@@ -3493,7 +3494,7 @@ mod tests {
         assert!(!summary.contains_key("The meter reads 42."));
         assert!(summary.contains_key("Reply · The meter reads 42."));
         let name = &crate::state::HelperRun::names(&app.view.state.thread.helper_runs)[id.as_str()];
-        let helper = summary[&format!("{name} · Completed · Check the meter")];
+        let helper = summary[&format!("{name} · Replied · Check the meter")];
         assert!(docked.x_range().contains(helper.x));
         for pressed in [true, false] {
             draw_at(&mut app, &ctx, vec![Event::PointerMoved(helper), Event::PointerButton {

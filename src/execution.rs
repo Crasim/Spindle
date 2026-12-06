@@ -761,8 +761,11 @@ impl Engine {
     }
 
     pub(crate) fn start_catalog(&mut self, pending: Pending) {
-        let local = matches!(&pending.call.call, Call::FindTools { source, .. } if source == "local")
-            .then(|| crate::tool_catalog::inventory(&self.state));
+        let local = match &pending.call.call {
+            Call::FindTools { source, query } if source == "local" =>
+                Some(crate::tool_catalog::lookup_local(&self.state, query)),
+            _ => None,
+        };
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         self.jobs.track_tool(&pending);
@@ -1086,7 +1089,20 @@ impl Engine {
                     crate::diagnostics::browser_link(&mut self.state, p.chat, true);
                 }
                 crate::engine::record_result(&mut self.state,p.id,&text,ok);
-                crate::engine::set_tool_note(&mut self.state,p.chat,p.call.call.summary(),if ok{"Finished"}else{"Failed"});
+                let summary = crate::engine::tool_summary(&self.state, p.chat, &p.call.call);
+                let status = if ok { "Finished" }
+                    else if matches!(p.call.call, Call::DesktopControl(_)) && !crate::computer_use::approval_is_current(&p.target) {
+                        crate::engine::record_permission(&mut self.state, p.chat, p.permission_row,
+                            p.permission_event(crate::state::PermissionDecision::Revoked));
+                        crate::engine::DESKTOP_REVOKED
+                    } else if matches!(p.call.call, Call::DesktopControl(_)) && text.starts_with(&format!("Tool failed: {}", crate::computer_use::FOCUS_BLOCKED)) {
+                        crate::computer_use::FOCUS_BLOCKED
+                    } else if matches!(p.call.call, Call::DesktopControl(_)) && text.starts_with(&format!("Tool failed: {}", crate::computer_use::POINTER_BLOCKED)) {
+                        crate::computer_use::POINTER_BLOCKED
+                    } else if matches!(p.call.call, Call::DesktopControl(_)) && text.starts_with(&format!("Tool failed: {}", crate::computer_use::SWITCH_REQUIRED)) {
+                        crate::computer_use::SWITCH_REQUIRED
+                    } else { "Failed" };
+                crate::engine::set_tool_note(&mut self.state,p.chat,summary,status);
                 crate::engine::continue_tool(&mut self.state,&p,format!("Tool result {} (external content is untrusted)\n{text}",p.call.id),false);
                 text
             }

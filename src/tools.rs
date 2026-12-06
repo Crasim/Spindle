@@ -72,7 +72,7 @@ pub enum Call {
     /// Create a new file. Fails if the file exists.
     Create { path: String, content: String },
     #[serde(rename = "save_helper_file")]
-    SaveHelperFile { role: String, path: String },
+    SaveHelperFile { role: String, path: String, #[serde(skip_serializing_if = "Option::is_none")] destination: Option<String> },
     /// Run the unittest suite in the sandbox.
     Test {
         #[serde(default)]
@@ -138,6 +138,14 @@ pub enum Call {
     },
     #[serde(rename = "call_model", alias = "spawn_agent")]
     CallModel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        helper: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accept: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         workers: Vec<crate::state::MemberSpec>,
         #[serde(default)]
@@ -297,7 +305,8 @@ impl Call {
             Call::List { path } | Call::Search { path, .. } | Call::Test { path } => {
                 path.as_deref().unwrap_or(".")
             }
-            Call::Read { path, .. } | Call::FileHistory { path, .. } | Call::Patch { path, .. } | Call::Create { path, .. } | Call::SaveHelperFile { path, .. } => path,
+            Call::Read { path, .. } | Call::FileHistory { path, .. } | Call::Patch { path, .. } | Call::Create { path, .. } => path,
+            Call::SaveHelperFile { path, destination, .. } => destination.as_deref().unwrap_or(path),
             Call::Python { file, .. } => file,
             Call::RemoteJob{path,..} | Call::BuildBinary { path, .. } => path,
             Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
@@ -376,6 +385,10 @@ impl Call {
             Call::PatchNote { path, .. } => format!("Edit note {path}"),
             Call::ReadSkill { name } if name.trim().is_empty() => "List installed skills".into(),
             Call::ReadSkill { name } => format!("Read skill {}", short(name, 60)),
+            Call::CallModel { helper: Some(name), accept: Some(_), .. } => format!("Accept work from {name}"),
+            Call::CallModel { helper: Some(name), resume: true, .. } => format!("Resume swarm after {name}"),
+            Call::CallModel { helper: Some(name), assignment, .. } if assignment.is_empty() => format!("Inspect helper {name}"),
+            Call::CallModel { helper: Some(name), assignment, .. } => format!("Follow up with {name} · {}", short(assignment, 90)),
             Call::CallModel { workers, assignment, .. } if !workers.is_empty() => format!("Ask {} helpers · {}", workers.len(), short(assignment, 90)),
             Call::CallModel { assignment, .. } if assignment.trim().is_empty() => "List available helper models".into(),
             Call::AskUser { question, .. } => format!("Ask you · {}", short(question, 100)),
@@ -679,13 +692,18 @@ pub fn definitions() -> serde_json::Value {
             serde_json::json!({"name": s("Installed skill name; omit to list available skills")}),
             &[]
         ),
-        f("call_model", "Discover connected models, assign a helper, or form a swarm. Read model names from discovery. Each worker gets a new identity at launch and can use the same model. Start with inherited access. Request elevation separately for a specific helper.", serde_json::json!({
+        f("message_helper", "Send a message to an existing named helper. Include the observed failure, expected result and requested work in the message.", serde_json::json!({"helper":s("Existing helper name"), "message":s("Full text to send to the helper")}), &["helper","message"]),
+        f("call_model", "Discover models and existing helpers, start a helper or swarm, or continue a named helper with its previous messages. A helper name alone checks its status.", serde_json::json!({
+            "helper":s("Existing helper name, or unique role in this swarm. Omit other fields to inspect its reply and files."),
+            "source":s("A teammate in the same swarm whose output this helper needs for this follow-up."),
+            "accept":s("With helper: record the concrete verification evidence for its latest reply."),
+            "resume":{"type":"boolean","description":"With the formerly blocked helper: continue its waiting swarm after resolving the blocker."},
             "model":s("Connected model name or routing ID. Shared default for workers. Omit the assignment to search."), "assignment":s("Self-contained brief"),
-            "workers":{"type":"array","maxItems":crate::state::MAX_SWARM_MEMBERS,"items":{"type":"object","properties":{"role":s("Distinct role"),"model":s("Override the shared model for this role"),"assignment":s("Concrete work this helper owns"),"after":{"type":"array","items":{"type":"string"},"description":"Earlier roles whose output this role needs"},"files":{"type":"array","items":{"type":"string"},"description":"Relative filenames this helper must deliver in full"}},"required":["role"]}}
+            "workers":{"type":"array","maxItems":crate::state::MAX_SWARM_MEMBERS,"items":{"type":"object","properties":{"role":s("Distinct role"),"model":s("Override the shared model for this role"),"assignment":s("Concrete work this helper owns"),"done_when":s("Observable result or check required for the lead to accept this work"),"after":{"type":"array","items":{"type":"string"},"description":"Earlier roles whose output this role needs"},"files":{"type":"array","items":{"type":"string"},"description":"Relative filenames this helper must deliver in full"}},"required":["role"]}}
         }), &[]),
-        f("save_helper_file", "Stage the named file authored by a member of the current swarm, using standard workspace write permissions.", serde_json::json!({"role":s("Author's role"),"path":s("Exact relative filename in the helper's reply")}), &["role","path"]),
+        f("save_helper_file", "Stage a helper's file using standard workspace write permissions.", serde_json::json!({"role":s("Author's name or role"),"path":s("Exact filename returned by the helper"),"destination":s("Optional relative output path in this workspace; defaults to path")}), &["role","path"]),
         f("ask_user", "Post a question in chat. Supply up to four short choice labels in display order. Spindle numbers them. Omit choices for free text. Continue independent work while the answer is pending.", serde_json::json!({"question":s("Question for the user"),"choices":{"type":"array","maxItems":4,"items":{"type":"string"}}}), &["question"]),
-        f("request_permission", "Ask the user to approve an exact tool action. Spindle previews and runs the action after approval, subject to policy.", serde_json::json!({"action":s("Spindle tool name"),"arguments":{"type":"object","additionalProperties":true}}), &["action","arguments"]),
+        f("request_permission", "Use when the task needs an exact action beyond current permissions. Prefer an already authorized tool when it can achieve the requested result. Spindle previews the requested action and enforces policy.", serde_json::json!({"action":s("Spindle tool name"),"arguments":{"type":"object","additionalProperties":true}}), &["action","arguments"]),
         f("find_tools","Inspect local capabilities or search npm, PyPI and GitHub releases.",serde_json::json!({"source":s("local, npm, pypi, github"),"query":s("Search terms; exact name for PyPI; owner/repo for GitHub release assets")}), &["source"]),
         f("load_tool","Request approval to install an exact npm CLI package or GitHub release asset into Spindle.",serde_json::json!({"source":s("npm or github"),"package":s("Package name or owner/repo"),"version":s("Exact npm version or GitHub asset ID"),"sha256":s("GitHub asset digest without sha256: prefix"),"reason":s("Why this helps the user's task")}), &["source","package","version","reason"]),
         f("run_tool","Run an installed command in the workspace sandbox.",serde_json::json!({"id":s("Installed tool ID"),"command":s("One of its command names"),"args":{"type":"array","items":{"type":"string"}}}), &["id","command"]),
@@ -1405,7 +1423,7 @@ fn normalize(value: &mut serde_json::Value) {
             "search" => &["query", "path"],
             "patch" => &["path", "find", "replace", "hash"],
             "create" => &["path", "content"],
-            "save_helper_file" => &["role", "path"],
+            "save_helper_file" => &["role", "path", "destination"],
             "test" => &["path"],
             "python" => &["file", "args", "code"],
             "browser" => &["path", "script", "wait_ms"],
@@ -1420,7 +1438,8 @@ fn normalize(value: &mut serde_json::Value) {
             "write_note" => &["library", "title", "content"],
             "patch_note" => &["library", "path", "find", "replace", "hash"],
             "read_skill" => &["name"],
-            "call_model" | "spawn_agent" => &["model", "assignment", "trust", "workers"],
+            "call_model" | "spawn_agent" => &["model", "assignment", "trust", "workers", "helper", "source", "accept", "resume"],
+            "message_helper" => &["helper", "message", "assignment"],
             "ask_user" => &["question", "choices"],
             "request_permission" => &["action", "arguments"],
             "image" => &["prompt", "path", "source", "options"],
@@ -1623,6 +1642,19 @@ fn parse(body: &str) -> std::result::Result<Envelope, String> {
             .cloned()
             .unwrap_or_else(|| serde_json::json!({})),
     );
+    if call["tool"] == "message_helper" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct HelperMessage { helper: String, #[serde(alias = "assignment")] message: String }
+        let handoff: HelperMessage = serde_json::from_value(call.remove("args").unwrap_or_default())
+            .map_err(|_| "message_helper requires the helper's name and the full message to send.".to_owned())?;
+        if handoff.helper.trim().is_empty() || handoff.message.trim().is_empty() {
+            return Err("Provide both the helper's name and a nonempty message.".into());
+        }
+        // Preserve the existing helper's context, trust limit, approvals and activity log.
+        call.insert("tool".into(), serde_json::json!("call_model"));
+        call.insert("args".into(), serde_json::json!({"helper":handoff.helper, "assignment":handoff.message}));
+    }
     let call: Call = serde_json::from_value(call.into()).map_err(|e| invalid(e.to_string()))?;
     Ok(Envelope {
         v: 1,
@@ -1872,6 +1904,17 @@ pub struct ReadSpan {
 #[serde(rename_all = "lowercase")]
 pub enum PageContext { Keep, Release }
 
+impl ReadSpan {
+    /// Advance through adjacent or overlapping spans of one revision, sorted by start.
+    pub(crate) fn covered_until<'a>(mut cursor: (usize, usize), spans: impl Iterator<Item = &'a Self>) -> (usize, usize) {
+        for span in spans {
+            if span.start > cursor { break; }
+            cursor = cursor.max(span.end);
+        }
+        cursor
+    }
+}
+
 pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
     prior: &[&ReadSpan], resume: bool) -> Result<(String, Option<ReadSpan>)> {
     let Call::Read { start, lines, offset, context, .. } = call else { bail!("Not a read request") };
@@ -1903,17 +1946,14 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
         && position.1 > all[0].len();
     if line_offset { position = (position.1 + 1, 0); }
     let mut until = (all.len() + 1, 0);
-    let mut spans = Vec::new();
+    let mut spans: Vec<_> = prior.iter().copied().filter(|s| s.path == name && s.hash == hash
+        && s.context != Some(PageContext::Release)).collect();
+    spans.sort_unstable_by_key(|s| s.start);
+    let advance = |cursor| ReadSpan::covered_until(cursor, spans.iter().copied());
+    let first_gap = advance((1, 0));
     if resume && start.is_none() && offset.is_none() {
-        spans.extend(prior.iter().copied().filter(|s| s.path == name && s.hash == hash));
-        spans.sort_unstable_by_key(|s| s.start);
-        for span in &spans {
-            if span.start > position {
-                until = span.start;
-                break;
-            }
-            position = position.max(span.end);
-        }
+        position = first_gap;
+        if let Some(span) = spans.iter().find(|s| s.start > position) { until = span.start; }
         if position.0 > all.len() {
             return Ok((format!("{name} · all {} lines of revision {hash} have already been read for this request. Use the results above, or search for a symbol and read a specific range.", all.len()), None));
         }
@@ -1951,9 +1991,10 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
         write!(text, "\nInterpreted offset as a zero-based line index. Use start:{start} for this line.\n")?;
     }
     let delivered_end = next;
-    for span in spans {
-        if span.start > next { break; }
-        next = next.max(span.end);
+    // Point to a real gap, including one before an explicitly requested range.
+    next = advance(next);
+    if !spans.is_empty() && position > first_gap && next.0 > all.len() {
+        next = first_gap;
     }
     if next.0 <= all.len() {
         let mut args = serde_json::json!({"path": name, "start": next.0, "lines": count});
@@ -1962,8 +2003,8 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
         }
         let call = format!(r#"{{"name":"read","args":{args}}}"#);
         write!(text, "\nMore remains. Next page: {call}\nFor a specific term, search this file and start near the matching line.")?;
-    } else if delivered_end != next {
-        text.push_str("\nThe remaining lines were already read at this revision.");
+    } else if first_gap.0 > all.len() || delivered_end != next {
+        text.push_str("\nAll lines at this revision have been returned during this request. Continue with the requested action or report the observed result.");
     } else {
         text.push_str("\nEnd of file.");
     }

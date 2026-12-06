@@ -32,6 +32,28 @@ pub fn available() -> bool {
     sysroot().is_some()
 }
 
+pub(crate) fn host_cargo() -> Option<PathBuf> {
+    let exe = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(||
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|p| PathBuf::from(p).join(".cargo")));
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .chain(cargo_home.map(|p| p.join("bin")))
+        .map(|p| p.join(&exe)).find(|p| p.is_absolute() && p.is_file())
+}
+
+#[cfg(windows)]
+fn visual_studio_editions() -> impl Iterator<Item = PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(std::env::var_os)
+        .flat_map(|pf| fs::read_dir(PathBuf::from(pf).join("Microsoft Visual Studio")).into_iter().flatten().flatten())
+        .flat_map(|year| fs::read_dir(year.path()).into_iter().flatten().flatten())
+        .map(|edition| edition.path())
+}
+
+#[cfg(windows)]
+pub(crate) fn developer_shell() -> Option<PathBuf> {
+    visual_studio_editions().map(|dir| dir.join("VC/Auxiliary/Build/vcvars64.bat")).find(|p| p.is_file())
+}
+
 #[cfg(windows)]
 fn newest_dir(parent: &Path, child: &str) -> Option<PathBuf> {
     fs::read_dir(parent)
@@ -101,23 +123,8 @@ pub fn prepare(
         );
         let kits = newest_dir(&x86.join("Windows Kits/10/Lib"), "um/x64")
             .context("Install a Windows 10 or 11 SDK")?;
-        let mut vc = None;
-        for pf in ["ProgramFiles", "ProgramFiles(x86)"]
-            .iter()
-            .filter_map(std::env::var_os)
-        {
-            for year in fs::read_dir(PathBuf::from(pf).join("Microsoft Visual Studio"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                for edition in fs::read_dir(year.path()).into_iter().flatten().flatten() {
-                    vc =
-                        vc.or_else(|| newest_dir(&edition.path().join("VC/Tools/MSVC"), "lib/x64"));
-                }
-            }
-        }
-        let vc = vc.context("Install the Visual C++ x64 build tools")?;
+        let vc = visual_studio_editions().find_map(|edition| newest_dir(&edition.join("VC/Tools/MSVC"), "lib/x64"))
+            .context("Install the Visual C++ x64 build tools")?;
         let tool_dir = vc.join("bin/Hostx64/x64");
         copy_files(&tool_dir, &tools, |p| {
             p.ends_with("link.exe") || p.extension().is_some_and(|e| e == "dll")

@@ -797,16 +797,18 @@ struct Lease {
 }
 static ACTIVE: Mutex<Option<Lease>> = Mutex::new(None);
 
-pub fn stop(chat: Option<u64>) {
+pub fn stop(chat: Option<u64>) -> bool {
     let mut active = ACTIVE.lock().unwrap();
     if chat.is_none()
         || active
             .as_ref()
             .is_some_and(|active| chat == Some(active.chat))
     {
-        *active = None;
+        let released = active.take().is_some();
         epoch().fetch_add(1, Ordering::AcqRel);
+        return released;
     }
+    false
 }
 
 pub fn current() -> Option<String> {

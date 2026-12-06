@@ -18,7 +18,46 @@ pub enum Protocol {
     PolyStrata,
 }
 
+fn schema_tokens(tools: &[Value]) -> u64 {
+    if tools.is_empty() { return 0; }
+    let bytes = serde_json::to_vec(tools).expect("JSON values serialize").len() as u64;
+    bytes.div_ceil(crate::generation::TEXT_BYTES_PER_TOKEN)
+}
+
+#[derive(Debug)]
+pub(crate) struct PromptTooLong(String);
+
+impl std::fmt::Display for PromptTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PromptTooLong {}
+
+async fn polystrata_rejection(mut response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let mut body = Vec::new();
+    while let Ok(Some(bytes)) = response.chunk().await {
+        if body.len() + bytes.len() > 16 * 1024 { break; }
+        body.extend_from_slice(&bytes);
+    }
+    let value = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+    let error = &value["error"];
+    let message = error["message"].as_str().unwrap_or(status.canonical_reason().unwrap_or("Request rejected"));
+    let detail = format!("PolyStrata returned {status}: {}", message.chars().take(750).collect::<String>());
+    let lower = message.to_ascii_lowercase();
+    if error["code"] == "context_length_exceeded" || lower.contains("request exceeds the context window")
+        || lower.contains("prompt is too long") {
+        PromptTooLong(detail).into()
+    } else { anyhow::anyhow!(detail) }
+}
+
 impl Protocol {
+    pub(crate) fn tool_prompt_tokens(self, system: &Message) -> u64 {
+        if self == Self::PolyStrata { schema_tokens(&system.offered_tools()) } else { 0 }
+    }
+
     pub fn oauth(self) -> bool {
         matches!(self, Self::ChatGpt | Self::ClaudeConsole)
     }
@@ -648,7 +687,10 @@ impl Provider {
         };
         let available = crate::generation::effective_window(limits.context, obs.window);
         obs.window = crate::generation::effective_window(available, obs.tuning.context);
-        let allowance = limits.allowance(obs.window, messages);
+        let native_tools = if self.protocol == Protocol::PolyStrata {
+            messages.first().filter(|m| m.role == "system").map(Message::offered_tools).unwrap_or_default()
+        } else { Vec::new() };
+        let allowance = limits.allowance(obs.window.map(|w| w.saturating_sub(schema_tokens(&native_tools))), messages);
         let (path, mut body) = match self.protocol {
             Protocol::Responses | Protocol::ChatGpt => (
                 "responses",
@@ -680,12 +722,9 @@ impl Provider {
             }
         }
         apply_tuning(self.protocol, &obs.tuning, &mut body, allowance);
-        if self.protocol == Protocol::PolyStrata && let Some(system) = messages.first().filter(|m| m.role == "system") {
-            let offered = crate::tools::offered(&system.content);
-            if !offered.is_empty() {
-                body["tools"] = json!(offered);
-                body["parallel_tool_calls"] = json!(false);
-            }
+        if !native_tools.is_empty() {
+            body["tools"] = Value::Array(native_tools);
+            body["parallel_tool_calls"] = json!(false);
         }
         let inkling = (local || self.name.eq_ignore_ascii_case("Maya")) && self.protocol == Protocol::ChatCompletions
             && model.to_ascii_lowercase().contains("inkling");
@@ -695,7 +734,8 @@ impl Provider {
         // Maya's Inkling template expects the browser call in its native tool channel.
         let browser_tool = inkling
             && messages.first().is_some_and(|m| {
-                m.role == "system" && m.content.contains(crate::engine::BROWSER_TOOL_EXAMPLE)
+                m.role == "system" && m.tool_focus.as_deref().is_none_or(|tool| tool == "browser_tab")
+                    && m.content.contains(crate::engine::BROWSER_TOOL_EXAMPLE)
             });
         if browser_tool
             && let Some(definition) = crate::tools::definitions().as_array()
@@ -706,7 +746,7 @@ impl Provider {
         if matches!(self.protocol, Protocol::Responses | Protocol::ChatGpt)
             && let Some(system) = messages.first().filter(|m| m.role == "system")
         {
-            let offered = response_tools(&system.content);
+            let offered = response_tools(system);
             if !offered.is_empty() {
                 body["tools"] = json!(offered);
                 body["parallel_tool_calls"] = json!(false);
@@ -733,6 +773,9 @@ impl Provider {
                 .json(&body).send().await?;
         }
         obs.http(&response, threshold);
+        if self.protocol == Protocol::PolyStrata && matches!(response.status().as_u16(), 400 | 422) {
+            return Err(polystrata_rejection(response).await);
+        }
         let mut response = response.error_for_status()?;
         let mut buffer = Vec::new();
         let mut answer = String::new();
@@ -770,10 +813,13 @@ impl Provider {
                             && !obs.rejected && obs.limit.is_none() {
                             return self.inkling_final(client, &key, &body, allowance, obs, preview).await;
                         }
-                        if reasoning || !obs.output_limited {
+                        // A length stop is recoverable even when all generated tokens
+                        // went to reasoning. The chat owns bounded continuation.
+                        if !obs.output_limited {
                             let detail = if reasoning { "reasoning but no final answer" } else { "no final answer text" };
                             bail!("{model} returned {detail} (finish: {finish_reason}, {} output tokens)", obs.output);
                         }
+                        answer.clear();
                     }
                     return complete(answer, obs.output_limited);
                 }
@@ -949,8 +995,8 @@ impl Provider {
 }
 /// Messages in each protocol's format. Text-only messages stay plain strings; images
 /// become the protocol's content parts.
-fn response_tools(system: &str) -> Vec<Value> {
-    crate::tools::offered(system).into_iter().map(|definition| {
+fn response_tools(system: &Message) -> Vec<Value> {
+    system.offered_tools().into_iter().map(|definition| {
         let mut function = definition["function"].clone();
         function["type"] = json!("function");
         function["strict"] = json!(false);
@@ -1230,6 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn polystrata_connects_and_streams_with_an_optional_key() -> Result<()> {
         use axum::{Json, Router, http::HeaderMap, routing::{get, post}};
+        use axum::http::StatusCode;
         for key in ["", "fixture-key"] {
             let auth = move |headers: &HeaderMap| {
                 assert_eq!(headers.get("authorization").and_then(|h| h.to_str().ok()),
@@ -1251,9 +1298,12 @@ mod tests {
                     assert_eq!(body["stream"], true);
                     assert_eq!(body["tools"].as_array().unwrap().len(), 1);
                     assert_eq!(body["tools"][0]["function"]["name"], "read");
+                    if body["messages"][1]["content"] == "oversize" {
+                        return (StatusCode::BAD_REQUEST, json!({"error":{"message":"Request exceeds the context window: 8310 tokens", "code":"context_length_exceeded"}}).to_string());
+                    }
                     let text = json!({"choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}]});
                     let usage = json!({"choices":[], "usage":{"prompt_tokens":10,"completion_tokens":2}});
-                    format!("data: {text}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+                    (StatusCode::OK, format!("data: {text}\n\ndata: {usage}\n\ndata: [DONE]\n\n"))
                 }));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
             let base = format!("http://{}/v1", listener.local_addr()?);
@@ -1268,10 +1318,17 @@ mod tests {
             obs.tuning.thinking = crate::state::Thinking::Off;
             let messages = [Message::new("system", r#"{"name":"read","args":{"path":"main.rs"}}"#), Message::new("user","Hello")];
             let result = provider.chat(&api, "second", &messages, 100, &mut obs).await;
-            provider.forget_key()?;
-            server.abort();
             assert_eq!(result?, "Ready.");
             assert_eq!((obs.input, obs.output, obs.window), (10, 2, Some(8192)));
+            let expected = Limits::default().allowance(Some(8192), &messages)
+                - Protocol::PolyStrata.tool_prompt_tokens(&messages[0]);
+            assert_eq!(obs.output_budget, Some(expected));
+            let mut oversized = messages;
+            oversized[1].content = "oversize".into();
+            let error = provider.chat(&api, "second", &oversized, 100, &mut obs).await.unwrap_err();
+            provider.forget_key()?;
+            server.abort();
+            assert!(error.is::<PromptTooLong>() && error.to_string().contains("8310 tokens"));
         }
         Ok(())
     }
@@ -1327,7 +1384,7 @@ mod tests {
 
     #[test]
     fn responses_use_the_offered_schema_and_return_a_native_tool_call() {
-        let tools = response_tools(r#"{"name":"web_search","args":{"query":"public terms"}}"#);
+        let tools = response_tools(&Message::new("system", r#"{"name":"web_search","args":{"query":"public terms"}}"#));
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["name"], "web_search");

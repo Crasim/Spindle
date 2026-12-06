@@ -231,6 +231,46 @@ pub(crate) fn installed_plugins() -> Vec<Tool> {
     });
     tools
 }
+fn host_program_hint(name: &str) -> Option<String> {
+    let name = name.trim().to_ascii_lowercase();
+    let program = name.strip_suffix(".exe").unwrap_or(&name);
+    if !matches!(program, "git" | "cargo" | "rustc") { return None; }
+    use crate::host_shell::Shell;
+    let shell = if cfg!(windows) { Shell::Cmd } else { Shell::Sh };
+    let example = crate::tools::taught(&crate::tools::Call::HostShell {
+        shell, command: format!("{program} --version"),
+    });
+    Some(format!("{program} is a host program. If the task requires it, check availability on the selected local host with {example}. The command goes through host-shell approval. For a running-app test, continue from the last observed control unless the program is needed for a specific check."))
+}
+
+pub fn lookup_local(state: &crate::state::State, query: &str) -> String {
+    let query = query.trim();
+    if query.is_empty() { return inventory(state); }
+    let search = query.to_ascii_lowercase();
+    let capabilities = inventory(state);
+    let mut matches: Vec<String> = capabilities.lines()
+        .filter(|line| line.to_ascii_lowercase().contains(&search)).map(str::to_owned).collect();
+    if let Some(hint) = host_program_hint(query) { matches.insert(0, hint); }
+    if matches!(search.as_str(), "workspace" | "workspace path" | "working directory" | "temp directory" | "temp folder" | "temporary directory" | "temporary file" | "test fixture") {
+        matches.insert(0, r#"For disposable test data, use the chat's working folder. List existing files with {"name":"list","args":{"path":"."}}. To create a fresh fixture, choose an unused relative filename and call {"name":"create","args":{"path":"test-document.txt","content":"sample text"}}. In a local desktop test the result includes the path for the Open dialog. Use read on the same relative file after Save."#.into());
+    }
+    if !matches.is_empty() { return matches.join("\n"); }
+    if Path::new(query).extension().is_some() {
+        let read = json!({"name":"read","args":{"path":query}});
+        return format!("No matching installed tool. For a known workspace file use {read}. To locate a file use list or search in the project.");
+    }
+    format!("No installed tool matched {query:?}. Use find_tools with source local and an empty query for device capabilities.")
+}
+
+pub(crate) fn validate_run(id: &str, args: &[String]) -> Result<()> {
+    ensure!(id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "run_tool needs a 24-character installed tool ID. {}",
+        host_program_hint(id).unwrap_or_else(|| "Look up the package or command using find_tools with source local.".into()));
+    ensure!(args.len() <= 48 && args.iter().all(|a| a.len() <= 2000 && !a.contains('\0')),
+        "Supply up to 48 arguments of 2000 bytes each, without NUL characters.");
+    Ok(())
+}
+
 pub fn inventory(state: &crate::state::State) -> String {
     let sandbox_ready = crate::execution::ready(state);
     let mut lines = host_inventory(sandbox_ready);
@@ -252,7 +292,15 @@ pub fn inventory(state: &crate::state::State) -> String {
     let shells = crate::host_shell::available();
     if !shells.is_empty() {
         lines.push(format!("Approved local shells (host_shell): {shells}. Each command requires one-time approval."));
+        if let Some(cargo) = crate::rust_build::host_cargo() {
+            lines.push(format!("Cargo executable for Cargo.toml projects: {}. Use host_shell in the project folder to run cargo check or cargo test.", crate::projects::display_path(&cargo)));
+            #[cfg(windows)]
+            if let Some(batch) = crate::rust_build::developer_shell() {
+                lines.push(format!("For MSVC use host_shell with shell=cmd. In the same command run: call \"{}\" && \"{}\" check", crate::projects::display_path(&batch), crate::projects::display_path(&cargo)));
+            }
+        }
     }
+    lines.push("For a standalone Rust, C or C++ program, use build_binary. run_tool accepts only tool IDs and commands listed as installed. The python tool runs an existing script; list the workspace before choosing its filename.".into());
     if crate::computer_use::SUPPORTED && state.preferences.app_control.enabled {
         lines.push(format!("Native apps (desktop_control): list windows, inspect, click, type and release. Each access action requires approval. Press Escape to end access. {}", crate::computer_use::setup_status()));
     } else if crate::computer_use::SUPPORTED {
@@ -701,13 +749,7 @@ pub fn run(
     work: &Path,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
-    ensure!(
-        id.len() == 24
-            && id.bytes().all(|b| b.is_ascii_hexdigit())
-            && args.len() <= 48
-            && args.iter().all(|a| a.len() <= 2000 && !a.contains('\0')),
-        "Invalid tool ID or arguments"
-    );
+    validate_run(id, args)?;
     let dir = store().join(id).canonicalize()?;
     let t: Tool = serde_json::from_slice(&fs::read(dir.join("tool.json"))?)?;
     let entry = dir

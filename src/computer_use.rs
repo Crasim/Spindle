@@ -2,6 +2,11 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+pub(crate) const FOCUS_BLOCKED: &str = "The approved window did not receive focus.";
+pub(crate) const POINTER_BLOCKED: &str = "The approved click target changed before input.";
+pub(crate) const SWITCH_REQUIRED: &str = "Release the current desktop window before controlling another one.";
+pub(crate) const RELEASED: &str = "Desktop access released";
+pub(crate) const NOT_HELD: &str = "No window held by this chat";
 #[cfg(any(windows, target_os = "linux"))]
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
 
@@ -152,11 +157,11 @@ pub fn run(
     }
 }
 
-pub fn stop(chat: Option<u64>) {
+pub fn stop(chat: Option<u64>) -> bool {
     #[cfg(any(windows, target_os = "linux"))]
-    platform::stop(chat);
+    return platform::stop(chat);
     #[cfg(not(any(windows, target_os = "linux")))]
-    let _ = chat;
+    { let _ = chat; false }
 }
 
 pub fn current() -> Option<String> {

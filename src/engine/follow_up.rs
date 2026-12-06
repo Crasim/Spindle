@@ -385,7 +385,7 @@ impl Router {
         if stage == Stage::Helper {
             let public = super::helper_activity::public_result(&text);
             let finding = public.trim();
-            if finding.is_empty() || finding.starts_with("NEEDS_LEAD") {
+            if finding.is_empty() || crate::state::HelperRun::blocked_reply(finding) {
                 return queued();
             }
             let bounded = &finding[..finding.floor_char_boundary(finding.len().min(4096))];

@@ -494,6 +494,10 @@ fn launch_configured(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Keep the headless process in our Child handle so Drop closes its test profile.
+        if exe.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("msedge")) {
+            cmd.arg("--edge-skip-compat-layer-relaunch");
+        }
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     configure(&mut cmd);

@@ -1949,6 +1949,11 @@ impl Desktop {
                 let context = ui.ctx().clone();
                 let ctx = &context;
                 let chat = self.view.state.chat_id;
+                if self.view.state.thread.turns.values().next_back().is_some_and(|t| t.stopped_at_tool_limit)
+                    && !self.view.state.queue.iter().any(|t| t.origin.unwrap_or(chat) == chat)
+                    && ui.button("Resume unfinished checks").on_hover_text("Continue this request with a fresh tool step budget").clicked() {
+                    self.send("/resume");
+                }
                 if let Some(snapshot) = self.view.prompt_context.as_deref()
                     && snapshot.model == self.view.state.model
                     && self.view.context.is_none_or(|window| snapshot.window == Some(window))
@@ -4899,6 +4904,8 @@ mod transcript_tests {
                     0 => click(&mut app, visible_text(&out, "second-model").unwrap()),
                     1 => {
                         assert!(visible_text(&out, "Auto · Medium").is_some());
+                        assert!(visible_text(&out, "Uses additional model calls and tokens.").is_none());
+                        assert!(visible_text(&out, "Verify and repair").is_none());
                         let track = out.shapes.iter().find_map(|shape| match &shape.shape {
                             egui::Shape::Rect(rect) if rect.rect.width() > 140.
                                 && rect.rect.height() <= 12.
@@ -4906,10 +4913,19 @@ mod transcript_tests {
                                 && shape.clip_rect.contains_rect(rect.rect) => Some(rect.rect),
                             _ => None,
                         }).expect("thinking slider track stays within the popup");
+                        let ticks = out.shapes.iter().filter(|shape| matches!(&shape.shape,
+                            egui::Shape::LineSegment { points: [a, b], .. }
+                                if a.x == b.x && (b.y - a.y - 3.).abs() < 0.1
+                                && track.x_range().contains(a.x) && a.y >= track.center().y
+                                && b.y < track.bottom() + 20.
+                        )).count();
+                        assert_eq!(ticks, 1 + app.view.think_levels["@test/reasoning-model"].values.len());
                         click(&mut app, egui::pos2(track.right() - 4., track.center().y));
                         let (out, _) = frame(&mut app, vec![]);
                         assert!(visible_text(&out, "Extra high").is_some());
-                        assert!(visible_text(&out, "Use Enhancement workflows").is_some());
+                        let enhancements = visible_text(&out, "Enhancements").unwrap();
+                        let below = enhancements.y - track.bottom();
+                        assert!(below > 0. && below < 68., "Enhancements is {below} points below the slider");
                         let switch = visible_text(&out, "Off").expect("Enhancements default to off");
                         click(&mut app, switch);
                         assert!(app.view.state.preferences.enhancement_workflows);
@@ -4932,7 +4948,7 @@ mod transcript_tests {
             click(&mut app, anchors[1]);
             let (out, _) = frame(&mut app, vec![]);
             assert!(visible_text(&out, "Thinking level").is_none());
-            assert!(visible_text(&out, "Use Enhancement workflows").is_some());
+            assert!(visible_text(&out, "Enhancements").is_some());
             click(&mut app, visible_text(&out, "On").unwrap());
             assert!(!app.view.state.preferences.enhancement_workflows);
             app.go_back(&ctx);
@@ -5042,6 +5058,7 @@ mod transcript_tests {
         let assignment = "Check the units and independently verify the temperatures and pressure readings at the top of Table 7.";
         app.view.state.thread.helper_runs.push(HelperRun {
             id: "test-run".into(),
+            verification: None,
             name: None,
             conversation: None, tool_input: false,
             task: 42,
@@ -5561,7 +5578,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/queue", "Show or manage queued messages"),
     ("/queue add ", "Queue a message for later"),
     ("/cancel", "Stop the current task"),
-    ("/resume", "Release held work"),
+    ("/resume", "Resume held work or unfinished checks"),
     ("/compact status", "Show the compaction setting"),
     ("/read ", "Read a workspace file into the reader"),
     ("/add ", "Attach a workspace file to the next message"),

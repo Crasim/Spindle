@@ -236,6 +236,9 @@ fn trace(body: &Value, answer: &str, native: &[Value], outcome: &dyn std::fmt::D
 pub struct Message {
     pub role: String,
     pub content: String,
+    /// An optional, one-reply subset of the tools already available in this system prompt.
+    #[serde(skip)]
+    pub(crate) tool_focus: Option<String>,
     /// Base64 images for vision models. Ollama reads this field as is; other providers
     /// get it converted by `providers::wire_messages`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -248,7 +251,16 @@ impl Message {
             role: role.into(),
             content: content.into(),
             images: vec![],
+            tool_focus: None,
         }
+    }
+
+    pub(crate) fn offered_tools(&self) -> Vec<serde_json::Value> {
+        let mut tools = crate::tools::offered(&self.content);
+        if let Some(name) = &self.tool_focus {
+            tools.retain(|tool| tool["function"]["name"].as_str() == Some(name.as_str()));
+        }
+        tools
     }
 }
 
@@ -683,7 +695,10 @@ impl Ollama {
                     "workers": {"type": "array", "maxItems": 3, "items": {"type": "string"}}},
                 "required": ["brief", "workers"], "additionalProperties": false
             });
-            if obs.helper_references > 0 {
+            if obs.reviewing_step {
+                body["format"]["properties"]["next_tool"] = json!({"type":"string"});
+                body["format"]["required"] = json!(["brief", "workers", "next_tool"]);
+            } else if obs.helper_references > 0 {
                 body["format"]["properties"]["keep"] = json!({"type":"array","maxItems":obs.helper_references,
                     "items":{"type":"integer", "enum":(1..=obs.helper_references).collect::<Vec<_>>()}});
                 body["format"]["required"] = json!(["brief", "keep", "workers"]);
@@ -697,7 +712,7 @@ impl Ollama {
             .is_some_and(|c| c.iter().any(|s| s == "tools"));
         if native_tools && let Some(system) = messages.first().filter(|message| message.role == "system") {
             // Only the tools the instructions offer, so a small model's list stays short.
-            let offered = crate::tools::offered(&system.content);
+            let offered = system.offered_tools();
             if !offered.is_empty() {
                 body["tools"] = json!(offered);
             }

@@ -91,6 +91,7 @@ impl Activity {
             let (thread, _) = state.thread_data(*chat)?;
             let run = thread.helper_runs.iter().rev().find(|r| r.id == *id)?;
             run.swarm.as_ref()?;
+            if run.conversation.is_some() { return None; } // Follow-ups run as normal model-call jobs.
             (!state.queue.iter().any(|t| t.id == run.task && t.origin.unwrap_or(state.chat_id) == *chat))
                 .then(|| id.clone())
         }).collect();
@@ -190,7 +191,7 @@ impl Call {
             ),
             Ok(text) => {
                 let text = public_text(text);
-                if text.starts_with("NEEDS_LEAD") {
+                if crate::state::HelperRun::blocked_reply(&text) {
                     (HelperStatus::NeedsLead, text)
                 } else if text.is_empty() {
                     (

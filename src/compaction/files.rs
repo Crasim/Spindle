@@ -3,7 +3,7 @@ use crate::{generation, ollama::Message, state::Attachment};
 use std::collections::BTreeMap;
 
 const OMITTED: &str =
-    "\n[… middle omitted to fit this request; use a narrower file read for missing lines …]\n";
+    "\n[… middle omitted from this context excerpt; request a specific line only if the task needs it …]\n";
 const MESSAGE_TOKENS: u64 = 12;
 
 enum Excerpt<'a> {
@@ -52,7 +52,19 @@ impl<'a> WorkingFiles<'a> {
             .push(Excerpt::Read(text));
     }
 
-    pub fn select(self, budget: u64) -> (FileContext, Vec<Message>) {
+    pub fn select(mut self, budget: u64, current: Option<(&str, &'a str)>) -> (FileContext, Vec<Message>) {
+        // A newly requested page gets one full showing if it fits the shared budget.
+        // Older excerpts still share the rest, and oversized pages use normal clipping.
+        let mut messages = Vec::new();
+        if let Some((path, text)) = current {
+            let text = text.split("\nCorrection: ").next().unwrap_or(text);
+            if text_cost(text.len()) <= budget {
+                messages.push(Message::new("user", text));
+            } else {
+                self.0.entry(crate::engine::file_key(path)).or_default().insert(0, Excerpt::Read(text));
+            }
+        }
+        let current_cost = generation::message_tokens(&messages);
         let files: Vec<_> = self
             .0
             .into_values()
@@ -69,17 +81,16 @@ impl<'a> WorkingFiles<'a> {
                 (tokens, index)
             })
             .collect();
-        let wanted = demands.iter().map(|(tokens, _)| tokens).sum();
+        let wanted = current_cost + demands.iter().map(|(tokens, _)| tokens).sum::<u64>();
         // Give each file an equal share, recycling the part a smaller file doesn't need.
         demands.sort_unstable();
-        let mut left = budget;
+        let mut left = budget - current_cost;
         let mut shares = vec![0; files.len()];
         for (i, (need, file)) in demands.into_iter().enumerate() {
             let share = need.min(left.div_ceil((files.len() - i) as u64));
             shares[file] = share;
             left -= share;
         }
-        let mut messages = Vec::new();
         for (excerpts, mut share) in files.into_iter().zip(shares) {
             for (header, body) in excerpts {
                 let max_bytes = share.saturating_sub(MESSAGE_TOKENS)

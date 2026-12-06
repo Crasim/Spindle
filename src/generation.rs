@@ -116,6 +116,10 @@ impl Continuation {
         self.segments > 0 || !self.text.is_empty()
     }
 
+    pub fn needs_new_answer(&self) -> bool {
+        self.segments > 0 && self.text.is_empty()
+    }
+
     pub fn messages(&self, space: usize) -> Vec<Message> {
         if !self.pending() {
             return vec![];
@@ -123,7 +127,7 @@ impl Continuation {
         if self.text.is_empty() {
             return vec![Message::new(
                 "user",
-                "The preceding generation reached its token limit before producing a visible answer. Give the requested answer directly and concisely.",
+                "The previous generation reached its output limit before returning an answer or usable tool call. Continue from the last confirmed result. If work remains, make the next complete tool call now. Otherwise give the requested answer.",
             )];
         }
         // Keep the continuation inside the same history budget as an ordinary prompt.

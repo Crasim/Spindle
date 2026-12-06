@@ -100,6 +100,8 @@ pub(super) fn model_raise(state: &State, chat: u64, model: &str, current: &crate
 }
 
 pub(crate) struct Completion {
+    chat: u64,
+    shared_input: Option<String>,
     id: String,
     name: String,
     model: String,
@@ -110,11 +112,15 @@ pub(crate) struct Completion {
 impl Completion {
     pub(crate) fn finish(self, engine: &mut Engine) -> Result<String> {
         record_inference_usage(&mut engine.state, &self.model, &self.usage);
+        if let Some(input) = self.shared_input && let Ok(t) = engine.state.thread_mut(self.chat)
+            && let Some(run) = t.helper_runs.iter_mut().find(|r| r.id == self.id) {
+            run.assignment = input;
+        }
         let (status, summary) = if engine.jobs.cancel.load(Ordering::Relaxed) {
             (HelperStatus::Stopped, "Stopped by user".to_owned())
         } else {
             match &self.answer {
-                Ok(text) if text.starts_with("NEEDS_LEAD") => {
+                Ok(text) if crate::state::HelperRun::blocked_reply(text) => {
                     (HelperStatus::NeedsLead, text.clone())
                 }
                 Ok(text) => (HelperStatus::Completed, text.clone()),
@@ -124,14 +130,14 @@ impl Completion {
         engine
             .state
             .finish_helper(&self.id, status, summary, automation::now());
-        self.answer
-            .map(|a| format!("Helper {} ({}) returned:\n{}", self.name, engine.state.model_label(&self.model), helper_activity::public_result(&a)))
+        let files = engine.state.thread_data(self.chat).and_then(|(t,_)| t.helper_runs.iter().find(|r| r.id == self.id).map(|r| helper_session::inventory(t,r))).unwrap_or_default();
+        self.answer.map(|a| format!("Helper {} ({}) · {}. Available files: {}. Follow up with this helper by name.\n{}", self.name, engine.state.model_label(&self.model), status.label(), files.join(", "), helper_activity::public_result(&a)))
     }
 }
 
 impl Engine {
     pub(super) fn start_model_call(&mut self, p: &Pending) -> Result<()> {
-        let Call::CallModel { model, assignment, trust, workers } = &p.call.call else {
+        let Call::CallModel { model, assignment, trust, workers, helper, source, accept, resume } = &p.call.call else {
             unreachable!()
         };
         let project = self
@@ -151,6 +157,57 @@ impl Engine {
             "This Bobbin has its own model scope"
         );
         let available = |id: &String| !self.state.hidden_models.contains(id);
+        let (thread, _) = self.state.thread_data(p.chat).context("Conversation unavailable")?;
+        let target = helper.as_deref().map(|id| helper_session::lookup(thread, id, None)).transpose()?;
+        if let Some(run) = target {
+            ensure!(model == &run.model, "The helper's model changed. Inspect this chat's helpers again.");
+            ensure!((accept.is_none() && !*resume) || helper.as_deref() == Some(run.id.as_str()), "A newer reply arrived. Review it before accepting or resuming.");
+            if let Some(evidence) = accept {
+                let evidence = evidence.trim();
+                ensure!(!evidence.is_empty() && evidence.len() <= 4000, "Record what was checked and the observed result.");
+                ensure!(run.status == HelperStatus::Completed && !run.needs_lead(), "Resolve this helper's outstanding work before accepting it.");
+                if let Some(member) = &run.swarm {
+                    for path in &member.files { swarm::retained_file(thread, run, path)?; }
+                }
+                let id = run.id.clone();
+                let entry = self.state.thread_mut(p.chat)?.helper_runs.iter_mut().find(|r| r.id == id).context("Missing helper reply")?;
+                ensure!(entry.verification.as_deref().is_none_or(|v| v == evidence), "This reply already has a recorded review. Send a follow-up to reopen it.");
+                entry.verification = Some(evidence.into());
+                self.state.note_thread_update(p.chat);
+                crate::sync::live::want(&mut self.state, crate::sync::adapter::Want::Send);
+                self.helper_result(p, "Accepted by lead", format!("Recorded verification: {evidence}"));
+                return Ok(());
+            }
+            if *resume {
+                let member = run.swarm.as_ref().context("This helper has no waiting swarm")?;
+                let group = member.id.clone();
+                let waiting = thread.waiting_swarms.get(&group).context("This swarm has no waiting roles")?;
+                ensure!(waiting.blocked_role == member.role && run.status == HelperStatus::Completed && !run.needs_lead(), "Message the blocked helper and resolve its request before resuming.");
+                ensure!(waiting.workers.iter().filter(|w| w.answer.is_none()).all(|w| self.models.contains(&w.model) && available(&w.model)), "A waiting helper model is no longer available.");
+                let answer = helper_session::evidence(thread, run);
+                swarm::require_files(&member.files, &answer)?;
+                let mut waiting = self.state.thread_mut(p.chat)?.waiting_swarms.remove(&group).unwrap();
+                if let Some(worker) = waiting.workers.iter_mut().find(|w| w.role == waiting.blocked_role) { worker.answer = Some(answer); }
+                self.helper_result(p, "Resumed swarm", waiting.brief);
+                let task = self.state.queue.iter_mut().find(|q| q.id == self.state.serial).context("Missing resumed swarm task")?;
+                task.mode = Mode::Swarm(waiting.workers);
+                return Ok(());
+            }
+            if assignment.trim().is_empty() {
+                let files = helper_session::inventory(thread, run);
+                let mut detail = format!("{} · {}\nAvailable files: {}\n{}", run.status_label(), run.model, files.join(", "), helper_activity::public_result(&run.result));
+                if let Some(path) = files.first() {
+                    let names = crate::state::HelperRun::names(&thread.helper_runs);
+                    let example = crate::tools::Call::SaveHelperFile {
+                        role: names[run.conversation_id()].clone(), path: path.clone(), destination: None,
+                    };
+                    detail.push_str(&format!("\n\nThese files are attached to this helper reply. To stage a missing file, use {}. Set destination to the full relative path in the user's chosen folder. Then build or test the staged files. Send any failure to the same helper.", crate::tools::taught(&example)));
+                }
+                self.helper_result(p, "Inspected helper", detail);
+                return Ok(());
+            }
+            ensure!(run.status != HelperStatus::Running, "This helper is still generating its reply. Continue other work until it returns.");
+        }
         if !workers.is_empty() {
             ensure!(trust.is_none(), "A swarm starts with inherited access. Request elevation separately for a specific helper and assignment.");
             ensure!(!assignment.trim().is_empty() && assignment.len() <= 9000, "Give the swarm a brief of up to 9000 bytes");
@@ -199,7 +256,7 @@ impl Engine {
             format!("{notice}\nConnected helper IDs:\n{}", names.join("\n"))
         };
         if assignment.trim().is_empty() {
-            let text = listing();
+            let text = format!("{}{}", listing(), helper_session::directory(thread, None));
             record_outcome(&mut self.state, p.id, "Listed helper models", true);
             set_tool_note(&mut self.state, p.chat, p.call.call.summary(), "Done");
             continue_tool(
@@ -220,17 +277,27 @@ impl Engine {
             "Keep the helper assignment under 9000 bytes."
         );
         let (run_level, elevation) = run_level(&self.state, p.chat, &p.model, model, trust.as_deref(), parent)?;
-        self.state
-            .automation
-            .select(model, &[], &[], automation::now())
-            .map_err(|limit| anyhow::anyhow!(limit.reason))?;
         ensure!(!elevation || p.allowed_once_by_user(), "Elevating helper trust requires your approval for this run");
+        let prior = target.map(|r| (r.conversation_id().to_owned(), r.name.clone(), r.glyph(), r.swarm.clone()));
+        let history: Vec<_> = target.into_iter().flat_map(|r| helper_session::transcript(thread, r.conversation_id()))
+            .map(|r| (r.assignment.clone(), helper_activity::public_text(&r.result))).collect();
+        let shared = source.as_deref().map(|id| helper_session::lookup(thread, id, None).map(|r| helper_session::evidence(thread,r))).transpose()?;
+        self.state.automation.select(model, &[], &[], automation::now()).map_err(|limit| anyhow::anyhow!(limit.reason))?;
         let mut messages = enhancement::worker_messages(assignment, self.state.preferences.over_18);
+        messages[0].content.push_str(" When blocked, start with NEEDS_LEAD: followed by the exact missing input or check. Otherwise begin with your result. For new or corrected files return the full contents in fenced blocks with filename=RELATIVE_PATH on each opening fence. The lead stages and tests the files and can send further messages.");
         let quoted_level = serde_json::to_string(&run_level)?;
         messages[0].content.push_str(&format!(" Your trust ceiling for this assignment is {quoted_level}. Return any action needing more access to the lead for user approval."));
         let id = self.state.start_helper_from(p.chat, p.id, &p.model, model, assignment, run_level)?;
+        if let Some((conversation, name, badge, member)) = prior {
+            let receipt = self.state.thread_mut(p.chat)?.helper_runs.last_mut().unwrap();
+            receipt.conversation = Some(conversation);
+            receipt.name = name;
+            receipt.badge = Some(badge);
+            receipt.swarm = member;
+        }
         let runs = &self.state.thread_data(p.chat).context("Helper conversation unavailable")?.0.helper_runs;
-        let name = crate::state::HelperRun::names(runs)[id.as_str()].clone();
+        let name = crate::state::HelperRun::names(runs)[runs.last().unwrap().conversation_id()].clone();
+        let window = self.model_window(model);
         self.state.automation.debit(model);
         let mut api = self.api.clone();
         api.1 = Some(helper_activity::preview(&mut self.state, &id, None));
@@ -250,15 +317,24 @@ impl Engine {
         self.jobs.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.jobs.cancel.clone();
         let pending = Box::new(p.clone());
+        let p_chat = p.chat;
         self.jobs.started = Some(tokio::spawn(async move {
+            let inference = async {
+                let messages = if history.is_empty() && shared.is_none() { messages } else {
+                    helper_session::replay(messages, &history, shared.as_deref(), window.await.unwrap_or(Ollama::DEFAULT_CONTEXT))
+                };
+                let shared_input = shared.and_then(|_| messages.last().map(|m| m.content.clone()));
+                let (usage, answer) = model_reply(&api, &model, provider.as_ref(), &messages, threshold, usage).await;
+                (usage, answer, shared_input)
+            };
             let stopped = async {
                 while !cancel.load(Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             };
-            let (usage, answer) = tokio::select! {
-                answer = model_reply(&api, &model, provider.as_ref(), &messages, threshold, usage) => answer,
-                _ = stopped => (Observation::default(), Err(anyhow::anyhow!("Helper stopped"))),
+            let (usage, answer, shared_input) = tokio::select! {
+                answer = inference => answer,
+                _ = stopped => (Observation::default(), Err(anyhow::anyhow!("Helper stopped")), None),
             };
             let answer = answer.and_then(|text| {
                 ensure!(!usage.rejected, "The helper provider declined this request");
@@ -274,6 +350,8 @@ impl Engine {
             JobDone::ModelCall {
                 pending,
                 completion: Box::new(Completion {
+                    chat: p_chat,
+                    shared_input,
                     id,
                     name,
                     model,
@@ -283,6 +361,13 @@ impl Engine {
             }
         }));
         Ok(())
+    }
+
+    fn helper_result(&mut self, p: &Pending, status: &str, detail: String) {
+        let summary = tool_summary(&self.state, p.chat, &p.call.call);
+        record_outcome(&mut self.state, p.id, status, true);
+        set_tool_note(&mut self.state, p.chat, summary, status);
+        continue_tool(&mut self.state, p, detail, false);
     }
 }
 

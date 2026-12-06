@@ -127,8 +127,8 @@ mod tests {
         let rebuilt: String = (0..body.len().div_ceil(TEXT_PAGE)).map(|n| excerpt(&body, n)).collect();
         assert_eq!(rebuilt, body);
         let message = crate::ollama::Message {
-            role: "user".into(), content: "Tool result r · Read game.js\ngame.js · lines 2-4 of 9 · hash abc\n2  score()".into(),
             images: vec!["private-image-bytes".into()],
+            ..crate::ollama::Message::new("user", "Tool result r · Read game.js\ngame.js · lines 2-4 of 9 · hash abc\n2  score()")
         };
         let snapshot = PromptSnapshot::capture(2, 1, "fixture", Some(8192), &[message.clone()]);
         assert_eq!(snapshot.entries[0].text, message.content);

@@ -2,7 +2,7 @@
 
 ## Using Verify and repair
 
-Choose **Verify and repair** beside an assistant response to recheck that result in the same chat. In **Response settings**, the same action prepares a request you can edit before sending. You can also type `/verify` followed by the failing behavior, or reply **“still broken”**. Describe the action you took and what you saw when you have those details.
+Choose **Verify and repair** beside an assistant response to recheck that result in the same chat. You can also type `/verify` followed by the failing behavior, or reply **“still broken”**. Describe the action you took and what you saw when you have those details.
 
 Spindle uses the chat’s selected model, workspace, tool approvals and step budget. To escalate, select another model in that chat and send the remaining failure. Ordinary implementation requests also ask the model to test each changed behavior. In a repair, expand the work steps to inspect the actual calls and results. **Repair open** means Spindle has no passing check for the current attempt. A browser check can cover clicking, typing or moving a game character. A clean page load covers startup.
 

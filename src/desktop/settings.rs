@@ -1109,8 +1109,8 @@ impl Desktop {
                     changed |= ui.radio_value(&mut prefs.enter_steers, true, format!("Enter {send} · Ctrl+Enter queues")).changed();
                     changed |= ui.radio_value(&mut prefs.enter_steers, false, format!("Enter queues · Ctrl+Enter {send}")).changed();
                     ui.add_space(8.);
-                    changed |= ui.checkbox(&mut prefs.enhancement_workflows, "Use Enhancement workflows").changed();
-                    ui.weak("Prepare a task brief and decide which follow-ups to address now, queue for later, or give to a read-only helper. Extra model calls use more tokens.");
+                    changed |= ui.checkbox(&mut prefs.enhancement_workflows, "Enhancements")
+                        .on_hover_text("Prepare a task brief and coordinate follow-ups. Extra calls use more tokens.").changed();
                 });
             ui.add_space(14.);
             ui.heading("Tool step limits");
@@ -3332,18 +3332,10 @@ impl Desktop {
                         self.view.state.tuning.insert(model.clone(), tuning.clone());
                         self.send(format!("/model-tuning {}", serde_json::json!([model, tuning])));
                     }
-                    ui.separator();
                 }
                 if enhancement_switch(ui, &mut enhanced) {
                     self.view.state.preferences.enhancement_workflows = enhanced;
                     self.send(format!("/enhancement-workflows {enhanced}"));
-                }
-                if ui.button("Verify and repair").on_hover_text("Describe a failing behavior or send to recheck the last result").clicked() {
-                    if !self.draft.starts_with("/verify ") {
-                        self.draft = format!("/verify {}", self.draft);
-                    }
-                    self.focus = true;
-                    ComposerMenu::dismiss(ui.ctx());
                 }
             });
         });
@@ -3351,14 +3343,13 @@ impl Desktop {
 }
 
 fn enhancement_switch(ui: &mut egui::Ui, enabled: &mut bool) -> bool {
-    let label = "Use Enhancement workflows";
-    let changed = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let changed = crate::widgets::switch(ui, enabled, label).changed();
-        ui.add(egui::Label::new(label).wrap());
-        changed
-    }).inner;
-    ui.weak("Routes follow-ups and can consult read-only helpers. Uses more calls and tokens.");
-    changed
+    let label = "Enhancements";
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            crate::widgets::switch(ui, enabled, label).changed()
+        }).inner
+    }).inner
 }
 
 struct ThinkingOption {
@@ -3410,8 +3401,16 @@ impl ThinkingScale {
             ui.spacing_mut().slider_width = ui.available_width().clamp(1., 280.);
             ui.add(egui::Slider::new(&mut index, 0..=self.options.len() - 1)
                 .show_value(false)
+                .handle_shape(egui::style::HandleShape::Circle)
                 .trailing_fill(true))
         }).inner;
+        // egui positions a round handle one radius in from each end of its response.
+        let stops = slider.rect.x_range().shrink(slider.rect.height() / 2.5);
+        let y = slider.rect.bottom();
+        for level in 0..self.options.len() {
+            let x = egui::lerp(stops, level as f32 / (self.options.len() - 1).max(1) as f32);
+            ui.painter().vline(x, y - 3.0..=y, (1.0, ui.visuals().text_color()));
+        }
         let option = &self.options[index];
         slider.widget_info(|| egui::WidgetInfo::slider(
             ui.is_enabled(), index as f64, format!("Thinking level · {}", option.label),

@@ -146,6 +146,22 @@ pub(crate) fn environment() -> Vec<(String, String)> {
     .into_iter()
     .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
     .collect();
+    // Desktop launches can have an older PATH than the user's Rust installation.
+    // Make the Cargo reported by local discovery available in the approved shell.
+    if let Some(cargo) = crate::rust_build::host_cargo()
+        && let Some(bin) = cargo.parent()
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths: Vec<_> = std::env::split_paths(&path).collect();
+        if !paths.iter().any(|p| p == bin) {
+            paths.retain(|p| !p.as_os_str().is_empty());
+            paths.push(bin.to_path_buf());
+            if let Ok(updated) = std::env::join_paths(paths) {
+                clean.retain(|(key, _)| key != "PATH");
+                clean.push(("PATH".into(), updated.to_string_lossy().into_owned()));
+            }
+        }
+    }
     if cfg!(target_os = "android") {
         clean.push(("ANDROID_ROOT".into(), "/system".into()));
         clean.push(("ANDROID_DATA".into(), "/data".into()));
@@ -189,10 +205,19 @@ pub fn run(shell: Shell, command: &str, root: &Path, cancel: &Arc<AtomicBool>) -
             ],
             _ => vec![],
         };
+        // cmd treats even a verbatim local drive path as UNC and silently
+        // changes directory to Windows. Give it the equivalent DOS path.
+        let work = if matches!(shell, Shell::Cmd) {
+            let path = PathBuf::from(crate::projects::display_path(root));
+            ensure!(!path.to_string_lossy().starts_with(r"\\"),
+                "Command Prompt cannot work in a UNC directory. Use PowerShell for this folder.");
+            ensure!(path.canonicalize()? == root.canonicalize()?, "The folder needs its extended path. Use PowerShell here.");
+            path
+        } else { root.to_owned() };
         let spec = crate::sandbox::Spec {
             program,
             args,
-            work: root.to_owned(),
+            work,
             readonly: vec![],
             python_path: vec![],
             timeout,
@@ -300,17 +325,18 @@ mod tests {
     #[test]
     fn installed_shells_run_on_the_local_host() -> Result<()> {
         let folder = tempfile::tempdir()?;
+        std::fs::write(folder.path().join("shell-cwd-fixture.txt"), "spindle-shell-fixture")?;
         for shell in Shell::ALL
             .into_iter()
             .filter(|shell| shell.path().is_some())
         {
             let code = match shell {
                 Shell::PowerShell => "Write-Output spindle-shell-fixture",
-                Shell::Cmd => "echo spindle-shell-fixture",
+                Shell::Cmd => "type shell-cwd-fixture.txt",
                 _ => "printf 'spindle-shell-fixture\\n'",
             };
             assert!(preview(shell, code, folder.path())?.contains(code));
-            let response = run(shell, code, folder.path(), &Arc::default())?;
+            let response = run(shell, code, &folder.path().canonicalize()?, &Arc::default())?;
             assert!(response.contains("spindle-shell-fixture"), "{response}");
         }
         Ok(())

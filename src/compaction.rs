@@ -496,19 +496,22 @@ impl State {
         } else {
             None
         };
+        let test_start = active_request.map(|(i, m)| (i, m.content.as_str()))
+            .or_else(|| messages.get(1).map(|m| (history.len(), m.content.as_str())))
+            .filter(|(_, text)| crate::engine::testing_running_app(text)).map(|(i, _)| i);
         let saved = active_request.and_then(|(i, _)| thread.turns.get(&(i + 1)));
         let attached = saved.map_or(&[][..], |turn| turn.pastes.as_slice());
         let file_group = |path: &str| attached.iter()
             .find(|f| attachment_at(path, &f.path, thread.project.is_some()))
             .map(|f| f.path.as_str());
-        if let Some((text, start, span)) = current_read.and_then(|text| {
+        let current_page = current_read.and_then(|text| {
             let span = thread.turns.get(&history.len().checked_sub(1)?)?.read_span.as_ref()?;
             Some((text, messages.get(1)?.content.find(text)?, span))
-        }) {
-            working.add_read(file_group(&span.path).unwrap_or(&span.path), text);
+        }).map(|(text, start, span)| {
             seen.insert((&span.path, &span.hash, span.start, span.end));
             messages[1].content.replace_range(start..start + text.len(), &files::read_reference(text, false));
-        }
+            (file_group(&span.path).unwrap_or(&span.path), text)
+        });
         let fixed = generation::message_tokens(messages) + 64;
         let mut room = input_limit.saturating_sub(fixed);
         // A tool result is a continuation of the last real request. Reserve its
@@ -557,7 +560,7 @@ impl State {
         for file in attachments {
             working.add_attachment(file);
         }
-        let (mut allocation, file_messages) = working.select(file_token_budget(window).min(room));
+        let (mut allocation, file_messages) = working.select(file_token_budget(window).min(room), current_page);
         room -= allocation.used;
         let fixed = fixed + allocation.used;
         if !tool_chain && checkpoint(thread, history, fixed, gate.min(input_limit), false) {
@@ -597,6 +600,11 @@ impl State {
         }
         let mut duplicate_pages = BTreeSet::new();
         let mut file_references = std::collections::BTreeMap::new();
+        // Earlier calls cannot verify a fresh live test. Preserve earlier user
+        // instructions and final answers, and replay this test's actions normally.
+        let prior_test_step = |i: usize| test_start.is_some_and(|start| i < start)
+            && (thread.tool_results.contains(&i) || thread.turns.get(&i).is_some_and(|t| t.call.is_some()))
+            && !history[i].content.contains("\nCorrection: ");
         let mut first_recent = history.len();
         for pair in history[start..].rchunks_exact(2) {
             let at = first_recent - pair.len();
@@ -607,6 +615,10 @@ impl State {
                 cost -= original;
             }
             for index in at..first_recent {
+                if prior_test_step(index) {
+                    cost -= generation::message_tokens(std::slice::from_ref(&history[index]));
+                    continue;
+                }
                 if let Some(short) = prior_read_reference(thread, index, &history[index]) {
                     cost = cost - history[index].content.len().div_ceil(3) as u64
                         + short.len().div_ceil(3) as u64;
@@ -636,6 +648,7 @@ impl State {
         // A reply that called a tool is sent back with its call: without it the model sees
         // itself announcing steps and stopping, and small models copy that.
         for (i, m) in history.iter().enumerate().skip(first_recent) {
+            if prior_test_step(i) { continue; }
             if let Some(short) = file_references.remove(&i) {
                 recalled.push(Message::new("user", short));
                 continue;
@@ -866,6 +879,45 @@ mod tests {
         assert!(messages.iter().any(|m| m.content.ends_with("<title>Small file</title>")));
         assert_eq!(messages.iter().filter(|m| m.content.contains("LONG_LINE")).count(), 1);
         assert!(messages.last().unwrap().content.ends_with("User correction: check the timer"));
+        Ok(())
+    }
+
+    #[test]
+    fn current_read_that_fits_stays_whole_under_attachment_pressure() -> Result<()> {
+        let mut state = State::default();
+        state.history.extend([Message::new("user", "Test this change."), Message::new("assistant", "Reading the source.")]);
+        let turn = state.thread.turns.entry(1).or_default();
+        turn.pastes = ["one.rs", "two.rs"].map(|path| Attachment { path: path.into(), text: "older code ".repeat(2000) }).to_vec();
+        turn.read_span = Some(serde_json::from_value(serde_json::json!({
+            "path":"current.rs","hash":"abcdef123456","start":[1,0],"end":[31,0]
+        }))?);
+        let excerpt = format!("current.rs · lines 1-30 of 30 · hash abcdef123456\n{}\nIMPORTANT MIDDLE\n{}", "before ".repeat(145), "after ".repeat(155));
+        let body = format!("Tool result r · Read current.rs\n{excerpt}");
+        let mut messages = vec![Message::new("system", "Rules"), Message::new("user", &body)];
+        let files = state.add_chat_history(0, 4096, &mut messages, true, &[], Some(&body))?;
+        assert!(files.used <= files.budget && files.wanted > files.budget);
+        assert_eq!(messages.iter().filter(|m| m.content.contains(&excerpt)).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn live_test_keeps_the_users_constraints_and_its_own_actions() -> Result<()> {
+        let mut state = State::default();
+        state.history.extend([
+            Message::new("user", "Only use disposable files"), Message::new("assistant", "Checking git"),
+            Message::new("user", "Old git diagnostic"), Message::new("assistant", "The editor was built."),
+            Message::new("user", "Test the running editor"), Message::new("assistant", "Inspecting its window"),
+        ]);
+        state.thread.tool_results.insert(2);
+        state.thread.turns.entry(1).or_default().call = Some("old_git_command".into());
+        state.thread.turns.entry(5).or_default().call = Some("new_inspection".into());
+        let mut messages = vec![Message::new("system","Rules"), Message::new("user","Editor controls")];
+        state.add_chat_history(0, 32_768, &mut messages, true, &[], None)?;
+        for expected in ["Only use disposable files", "The editor was built.", "Test the running editor", "new_inspection", "Editor controls"] {
+            assert!(messages.iter().any(|m| m.content.contains(expected)));
+        }
+        assert!(!messages.iter().any(|m| m.content.contains("old_git_command") || m.content.contains("Old git diagnostic")));
+        assert_eq!(state.history[2].content, "Old git diagnostic");
         Ok(())
     }
 

@@ -8,6 +8,8 @@ pub const MAX_SWARM_MEMBERS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct MemberSpec {
     pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub done_when: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -95,6 +97,13 @@ pub struct Worker {
     pub badge: Option<HelperBadge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_id: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct WaitingSwarm {
+    pub brief: String,
+    pub workers: Vec<Worker>,
+    pub blocked_role: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -922,6 +931,9 @@ pub struct ThreadInfo {
     pub(crate) questions: Vec<ChatQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helper_runs: Vec<HelperRun>,
+    /// Runnable work belongs to the device handling this chat, like its task queue.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) waiting_swarms: BTreeMap<String, WaitingSwarm>,
     /// The chat trusts its model more than usual, for this chat only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_bump: Option<crate::trust::Bump>,
@@ -1020,8 +1032,22 @@ pub enum Verification {
     Passed,
 }
 
+/// Successful local staging of one exact revision from a helper conversation.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct HelperFileReceipt {
+    pub helper: String,
+    pub source: String,
+    pub destination: String,
+    pub revision: String,
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) helper_file_receipt: Option<HelperFileReceipt>,
+    /// An explicit /resume may start a fresh tool budget for this ordinary chat request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stopped_at_tool_limit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinating_swarm: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

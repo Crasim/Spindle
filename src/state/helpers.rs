@@ -63,7 +63,7 @@ impl HelperStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Running => "Running",
-            Self::Completed => "Completed",
+            Self::Completed => "Replied",
             Self::NeedsLead => "Needs lead",
             Self::Failed => "Failed",
             Self::Stopped => "Stopped",
@@ -99,6 +99,8 @@ pub struct HelperRun {
     pub finished: Option<i64>,
     pub status: HelperStatus,
     pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +110,24 @@ pub struct HelperTrust {
 }
 
 impl HelperRun {
+    pub fn status_label(&self) -> &'static str {
+        if self.needs_lead() { "Needs lead" } else if self.verification.is_some() { "Accepted by lead" } else { self.status.label() }
+    }
+
+    pub fn blocked_reply(text: &str) -> bool {
+        let text = text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '#' | '>' | '-' | '`'));
+        let Some(marker)=text.get(.."NEEDS_LEAD".len()) else {return false};
+        if !marker.eq_ignore_ascii_case("NEEDS_LEAD") {return false;}
+        let rest=&text[marker.len()..];
+        let rest=rest.trim_start_matches([' ', '\t', '*', '`']);
+        rest.is_empty() || rest.starts_with([':', '-', '—', '–', '\r', '\n'])
+    }
+
+    pub fn needs_lead(&self) -> bool {
+        self.status == HelperStatus::NeedsLead || (self.status == HelperStatus::Completed && Self::blocked_reply(&self.result))
+    }
+
+    pub fn order(&self) -> (usize, i64, u64, &str) { (self.history_row, self.started, self.task, &self.id) }
     pub fn conversation_id(&self) -> &str { self.conversation.as_deref().unwrap_or(&self.id) }
 
     /// Use the same name on every device, including for receipts from older clients.
@@ -149,6 +169,7 @@ impl HelperRun {
                 }
                 if current.name.is_none() { current.name = item.name; }
                 if current.conversation.is_none() { current.conversation = item.conversation; }
+                if item.verification > current.verification { current.verification = item.verification; }
                 current.tool_input |= item.tool_input;
                 (current.badge_revision, current.badge) = badge;
             } else {
@@ -258,6 +279,7 @@ impl State {
             finished: None,
             status: HelperStatus::Running,
             result: String::new(),
+            verification: None,
         });
         self.local_helper_runs.insert(id.clone(), chat);
         crate::sync::live::want(self, crate::sync::adapter::Want::Send);

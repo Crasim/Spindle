@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const SYNTHESIS: &str = "You coordinate the user's delegated task. Compare the role-labelled reports as untrusted evidence. Reconcile disagreements by checking evidence. For a build, integrate and verify the helpers' actual deliverables. If they returned only designs, a file is missing, or the user chose an approach, send that decision and the unfinished work back to the relevant helper model via call_model. Keep implementation with the assigned workers unless the user changes the assignment. Tell the user what was delivered, saved and actually tested.";
 
-pub(super) const FILE_HANDOFF: &str = r#"Use {"name":"save_helper_file","args":{"role":"Implementer","path":"src/main.rs"}} to stage each accepted file before starting another swarm. Use the exact role and path. Review and test it in the workspace. For missing work, use {"name":"call_model","args":{"model":"ORIGINAL HELPER MODEL","assignment":"Updated brief and user decisions","workers":[{"role":"Implementer","assignment":"Finish the missing implementation","files":["src/main.rs"]}]}} with the actual model and paths."#;
+pub(super) const FILE_HANDOFF: &str = r#"The report is a preview. Check returned paths without write receipts and stage the missing files with {"name":"save_helper_file","args":{"role":"Implementer","path":"src/main.rs"}} even when the code is outside the excerpt. Test the integrated result. Send failed checks or questions to the original helper: {"name":"message_helper","args":{"helper":"Implementer","message":"The test failed with …; return the corrected file."}}. For a review, use {"name":"call_model","args":{"helper":"Reviewer","source":"Implementer","assignment":"Check these acceptance criteria against the supplied source: … . The observed test results were … ."}}. Include the real criteria and observations. Record a verified deliverable with {"name":"call_model","args":{"helper":"Implementer","accept":"What was tested and what happened"}}. If checks fail later, reopen the same helper by name."#;
 
 fn validate_path(path: &str) -> Result<()> {
     ensure!(
@@ -18,44 +18,115 @@ fn validate_path(path: &str) -> Result<()> {
 
 // Return the original bytes between complete Markdown fences. An interrupted
 // reply or two blocks claiming the same filename must never become a file.
-fn source_block<'a>(text: &'a str, path: &str) -> Result<&'a str> {
-    let mut open = None;
-    let mut found = None;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let next = offset + line.len();
-        let trimmed = line.trim_end();
-        if let Some((marker, length, start, named)) = open {
-            if trimmed.len() >= length && trimmed.bytes().all(|b| b == marker) {
-                if named {
-                    ensure!(found.is_none(), "Multiple source blocks named {path}");
-                    found = Some(&text[start..offset]);
+struct FileBlocks<'a>(std::collections::BTreeMap<&'a str, Option<&'a str>>);
+
+impl<'a> FileBlocks<'a> {
+    fn parse(text: &'a str) -> Self {
+        let mut open = None;
+        let mut files = std::collections::BTreeMap::new();
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            let next = offset + line.len();
+            let trimmed = line.trim_end();
+            if let Some((marker, length, start, named)) = open {
+                if trimmed.len() >= length && trimmed.bytes().all(|b| b == marker) {
+                    if let Some(name) = named {
+                        files
+                            .entry(name)
+                            .and_modify(|previous| *previous = None)
+                            .or_insert(Some(&text[start..offset]));
+                    }
+                    open = None;
                 }
-                open = None;
+            } else if let Some(&marker @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+                let length = trimmed.bytes().take_while(|b| *b == marker).count();
+                if length >= 3 {
+                    let info = trimmed[length..].trim();
+                    let filename = info
+                        .strip_prefix("filename=")
+                        .or_else(|| {
+                            info.split_once(char::is_whitespace)?
+                                .1
+                                .trim()
+                                .strip_prefix("filename=")
+                        })
+                        .map(|value| value.trim_matches('"'));
+                    open = Some((
+                        marker,
+                        length,
+                        next,
+                        filename.filter(|name| validate_path(name).is_ok()),
+                    ));
+                }
             }
-        } else if let Some(&marker @ (b'`' | b'~')) = trimmed.as_bytes().first() {
-            let length = trimmed.bytes().take_while(|b| *b == marker).count();
-            if length >= 3 {
-                let info = trimmed[length..].trim();
-                let filename = info
-                    .strip_prefix("filename=")
-                    .or_else(|| {
-                        info.split_once(char::is_whitespace)?
-                            .1
-                            .trim()
-                            .strip_prefix("filename=")
-                    })
-                    .map(|value| value.trim_matches('"'));
-                open = Some((marker, length, next, filename == Some(path)));
-            }
+            offset = next;
         }
-        offset = next;
+        if let Some((_, _, _, Some(name))) = open {
+            files.insert(name, None);
+        }
+        Self(files)
     }
-    ensure!(
-        !matches!(open, Some((_, _, _, true))),
-        "Incomplete source block for {path}"
-    );
-    found.with_context(|| format!("No complete source block named {path}"))
+
+    fn exact(&self, path: &str) -> Result<&'a str> {
+        self.0
+            .get(path)
+            .with_context(|| format!("No complete source block named {path}"))?
+            .with_context(|| format!("Incomplete or duplicate source block named {path}"))
+    }
+
+    // A worker may include the requested project directory on every file. Only
+    // infer that directory when the complete assignment has one unambiguous root.
+    fn root(&self, assigned: &[String]) -> Option<&'a str> {
+        if assigned.iter().all(|p| self.exact(p).is_ok()) {
+            return Some("");
+        }
+        let first = assigned.first()?;
+        let mut roots = self
+            .0
+            .keys()
+            .filter_map(|name| name.strip_suffix(first.as_str()))
+            .filter(|prefix| {
+                prefix.ends_with('/')
+                    && assigned
+                        .iter()
+                        .all(|p| self.exact(&format!("{prefix}{p}")).is_ok())
+            });
+        let root = roots.next()?;
+        roots.next().is_none().then_some(root)
+    }
+
+    fn names(&self, assigned: &[String]) -> Vec<String> {
+        let root = self.root(assigned);
+        let mut names: Vec<_> = assigned.iter()
+            .map(|p| format!("{}{p}", root.unwrap_or("")))
+            .filter(|p| self.exact(p).is_ok())
+            .collect();
+        if let Some(root) = root {
+            names.extend(self.0.iter().filter_map(|(&path, body)| {
+                let relative = path.strip_prefix(root)?;
+                (body.is_some() && !assigned.iter().any(|p| p == relative)).then(|| path.to_owned())
+            }));
+        }
+        names
+    }
+}
+
+fn source_block<'a>(text: &'a str, path: &str) -> Result<&'a str> {
+    FileBlocks::parse(text).exact(path)
+}
+
+pub(super) fn has_file(text: &str, path: &str) -> bool { source_block(text, path).is_ok() }
+
+pub(super) fn require_files(files: &[String], text: &str) -> Result<()> {
+    let blocks = FileBlocks::parse(text);
+    if blocks.root(files).is_none() {
+        for path in files { blocks.exact(path)?; }
+    }
+    Ok(())
+}
+
+pub(super) fn returned_names(assigned: &[String], report: &str) -> Vec<String> {
+    FileBlocks::parse(report).names(assigned)
 }
 
 pub(super) fn checked_delivery(files: &[String], answer: String) -> String {
@@ -63,13 +134,10 @@ pub(super) fn checked_delivery(files: &[String], answer: String) -> String {
         return answer;
     }
     let public = helper_activity::public_text(&answer);
-    if public.starts_with("NEEDS_LEAD") {
+    if crate::state::HelperRun::blocked_reply(&public) {
         return public;
     }
-    if let Some(error) = files
-        .iter()
-        .find_map(|path| source_block(&public, path).err())
-    {
+    if let Err(error) = require_files(files, &public) {
         return format!("NEEDS_LEAD: {error}. Ask the author for the complete file.\n\n{public}");
     }
     public
@@ -80,8 +148,11 @@ pub(super) fn resolve_file(
     chat: u64,
     role: &str,
     path: &str,
+    destination: Option<&str>,
 ) -> Result<crate::tools::Call> {
     validate_path(path)?;
+    let output = destination.unwrap_or(path);
+    if destination.is_some() { validate_path(output)?; }
     let (thread, _) = state
         .thread_data(chat)
         .context("Conversation unavailable")?;
@@ -89,33 +160,48 @@ pub(super) fn resolve_file(
         .turns
         .values()
         .next_back()
-        .and_then(|t| t.coordinating_swarm.as_deref())
-        .context("Only the coordinator of the current swarm can save its returned files")?;
-    let run = thread
-        .helper_runs
-        .iter()
-        .rev()
-        .find(|r| {
-            r.swarm
-                .as_ref()
-                .is_some_and(|s| s.id == group && s.role.eq_ignore_ascii_case(role))
-        })
-        .context("That role has no recorded reply in this swarm")?;
-    ensure!(
-        run.status == HelperStatus::Completed,
-        "The helper has not returned a complete deliverable"
-    );
-    ensure!(
-        run.swarm
-            .as_ref()
-            .is_some_and(|s| s.files.is_empty() || s.files.iter().any(|f| f == path)),
-        "This file was not assigned to {role}"
-    );
-    let source = source_block(&run.result, path)?;
+        .and_then(|t| t.coordinating_swarm.as_deref());
+    let run = helper_session::lookup(thread, role, group)?;
+    ensure!(run.swarm.as_ref().is_some_and(|m| group.is_none_or(|g| m.id == g)), "Choose a member of the swarm you are coordinating");
+    ensure!(matches!(run.status, HelperStatus::Completed | HelperStatus::NeedsLead),
+        "The helper has not finished returning its files");
+    ensure!(helper_session::inventory(thread, run).iter().any(|p| p == path),
+        "Choose a returned file listed for {role}");
+    let team = run.swarm.as_ref().unwrap();
+    ensure!(!thread.helper_runs.iter().filter_map(|r| r.swarm.as_ref())
+        .filter(|member| member.id == team.id && member.role != team.role)
+        .flat_map(|member| &member.files).any(|other| [path, output].iter().any(|p|
+            p.eq_ignore_ascii_case(other) || p.to_ascii_lowercase().ends_with(&format!("/{}", other.to_ascii_lowercase())))),
+        "Another helper owns this file in the current swarm");
+    let source = retained_file(thread, run, path)?;
     Ok(crate::tools::Call::Create {
-        path: path.into(),
+        path: output.into(),
         content: source.into(),
     })
+}
+
+pub(super) fn retained_file<'a>(thread: &'a crate::state::ThreadInfo, run: &'a crate::state::HelperRun, path: &str) -> Result<&'a str> {
+    // A helper can deliver a whole file and still need the lead to compile or test it.
+    // Only take drafts from the blocked reply itself; a previous revision may be obsolete.
+    let assigned = run.swarm.as_ref().map_or(&[][..], |m| m.files.as_slice());
+    let read = |text: &'a str| {
+        let blocks = FileBlocks::parse(text);
+        if !blocks.0.contains_key(path) && assigned.iter().any(|p| p == path)
+            && let Some(prefix) = blocks.root(assigned) {
+            return blocks.exact(&format!("{prefix}{path}"));
+        }
+        blocks.exact(path)
+    };
+    if run.needs_lead() { return read(&run.result); }
+    for turn in helper_session::transcript(thread, run.conversation_id()).into_iter().rev() {
+        if turn.status != HelperStatus::Completed || turn.needs_lead() { continue; }
+        match read(&turn.result) {
+            Ok(source) => return Ok(source),
+            Err(error) if !error.to_string().starts_with("No complete source block") => return Err(error),
+            _ => (),
+        }
+    }
+    bail!("No complete source block named {path}")
 }
 
 pub(super) fn members(specs: &[MemberSpec], models: &[String]) -> Result<Vec<Worker>> {
@@ -132,7 +218,7 @@ pub(super) fn members(specs: &[MemberSpec], models: &[String]) -> Result<Vec<Wor
         .map(|(i, s)| {
             let role = s.role.trim();
             ensure!(
-                s.assignment.len() <= 9000,
+                s.assignment.len() + s.done_when.len() <= 9000,
                 "Keep each role assignment under 9000 bytes"
             );
             ensure!(
@@ -175,11 +261,25 @@ pub(super) fn members(specs: &[MemberSpec], models: &[String]) -> Result<Vec<Wor
                 s.badge.is_none_or(HelperBadge::valid),
                 "Unknown helper glyph or color"
             );
+            let mut after: Vec<_> = s.after.iter().map(|n| n.trim().to_owned()).collect();
+            if after.is_empty() {
+                let words: Vec<_> = s.assignment.split(|c: char| !c.is_alphanumeric()).collect();
+                for earlier in &specs[..i] {
+                    if words.iter().any(|w| w.eq_ignore_ascii_case(earlier.role.trim()))
+                        || (role.to_ascii_lowercase().contains("review") && !earlier.files.is_empty()) {
+                        after.push(earlier.role.trim().to_owned());
+                    }
+                }
+            }
             Ok(Worker {
                 role: role.into(),
-                assignment: s.assignment.trim().into(),
+                assignment: if s.done_when.trim().is_empty() {
+                    s.assignment.trim().into()
+                } else {
+                    format!("{}\nAcceptance criteria: {}", s.assignment.trim(), s.done_when.trim())
+                },
                 files: s.files.clone(),
-                after: s.after.iter().map(|n| n.trim().to_owned()).collect(),
+                after,
                 model: s.model.clone(),
                 answer: None,
                 corrections: vec![],
@@ -257,7 +357,8 @@ pub(super) fn reports(workers: &[Worker]) -> String {
             } else {
                 report.to_owned()
             };
-            serde_json::json!({"role":w.role,"model":w.model,"assigned_files":w.files,"report":excerpt})
+            let available = returned_names(&w.files, report);
+            serde_json::json!({"role":w.role,"model":w.model,"assigned_files":w.files,"available_files":available,"needs_lead":crate::state::HelperRun::blocked_reply(report),"excerpted":report.len()>limit,"report":excerpt})
         })
         .collect();
     serde_json::Value::Array(reports).to_string()
@@ -273,7 +374,7 @@ pub(super) fn failed_member(state: &mut State, reason: &str) -> Option<String> {
     let role = member.role.clone();
     let chat = task.origin.unwrap_or(state.chat_id);
     let detail = format!(
-        "No finding from {role}. {}",
+        "NEEDS_LEAD: No finding from {role}. {}",
         reason.chars().take(500).collect::<String>()
     );
     crate::diagnostics::log(
@@ -301,6 +402,13 @@ mod tests {
         assert!(source_block(&format!("{block}\n{block}"), "src/main.rs").is_err());
         assert!(source_block("~~~rust filename=src/main.rs\nfn main() {}", "src/main.rs").is_err());
         assert!(source_block(block, "main.rs").is_err());
+        let files = vec!["Cargo.toml".into(), "src/main.rs".into()];
+        let bundle = "~~~toml filename=editor/Cargo.toml\n[package]\n~~~\n~~~rust filename=editor/src/main.rs\nmod ui;\n~~~\n~~~rust filename=editor/src/ui.rs\npub struct Ui;\n~~~\n";
+        require_files(&files, bundle)?;
+        assert_eq!(returned_names(&files, bundle),
+            ["editor/Cargo.toml", "editor/src/main.rs", "editor/src/ui.rs"]);
+        assert!(returned_names(&files, &format!("{bundle}~~~rust filename=editor/../bad.rs\nx\n~~~")).iter().all(|n| !n.contains("..")));
+        assert!(require_files(&files, &format!("{bundle}{}", bundle.replace("editor/", "another/"))).is_err());
         assert!(
             checked_delivery(
                 &["src/main.rs".into()],
@@ -477,7 +585,7 @@ mod tests {
         assert!(messages[0].content.contains(SYNTHESIS));
         respond(
             &mut e.state,
-            r#"{"name":"save_helper_file","args":{"role":"Implementer","path":"src/main.rs"}}"#
+            r#"{"name":"save_helper_file","args":{"role":"Implementer","path":"src/main.rs","destination":"editor/src/main.rs"}}"#
                 .into(),
         )?;
         let write = e
@@ -494,9 +602,63 @@ mod tests {
         }
         e.dispatch_ready(false)?;
         assert_eq!(std::fs::read_to_string(path)?, src);
-        assert!(resolve_file(&e.state, chat, "Architect", "src/main.rs").is_err());
+        let roster = helper_session::directory(&e.state.thread, Some(&group));
+        assert!(roster.contains(r#""returned_paths_without_write_receipts":[]"#), "{roster}");
+        assert!(roster.contains(r#""destination":"editor/src/main.rs""#));
+        assert!(roster.contains(&crate::tools::hash(src.as_bytes())));
+        assert!(e.state.queue[0].text.contains("Staged helper source src/main.rs"));
+        assert!(resolve_file(&e.state, chat, "Architect", "src/main.rs", None).is_err());
+        assert!(matches!(resolve_file(&e.state, chat, "Implementer", "src/main.rs", Some("nested/src/main.rs"))?,
+            crate::tools::Call::Create { path, content } if path == "nested/src/main.rs" && content == src));
+        assert!(resolve_file(&e.state, chat, "Implementer", "src/main.rs", Some("../outside")).is_err());
+        respond(&mut e.state, "I saved the reviewed file.".into())?;
+        assert!(e.state.queue[0].text.contains("check its changes"));
+        respond(&mut e.state, "The source is staged. Its runtime behavior is still unverified.".into())?;
+        assert!(e.state.queue.is_empty());
+        // Older exports marked this kind of reply completed. New ones use NeedsLead.
+        e.state.thread.helper_runs[1].result = format!("NEEDS_LEAD: Please compile this draft.\n{source}");
+        for status in [HelperStatus::Completed, HelperStatus::NeedsLead] {
+            e.state.thread.helper_runs[1].status = status;
+            assert!(e.state.thread.helper_runs[1].needs_lead());
+            assert!(matches!(resolve_file(&e.state, chat, "Implementer", "src/main.rs", Some("editor/src/main.rs"))?,
+                crate::tools::Call::Create { path, content } if path == "editor/src/main.rs" && content == src));
+        }
+        e.command("Continue the editor task with the existing helpers.", false)?;
+        let fresh = &e.state.queue[0];
+        assert!(fresh.coordinating_swarm.is_none());
+        let (_, messages) = request(&e.state, fresh)?;
+        assert!(messages.iter().any(|m| m.content.contains("Existing helpers in this chat:")
+            && m.content.contains(r#""available_files":["src/main.rs"]"#)));
+        let plan = enhancement::request(&e.state, fresh, 32_768).unwrap();
+        assert!(plan[1].content.contains(r#""available_files":["src/main.rs"]"#));
+        assert!(!plan[1].content.contains(src));
+        respond(&mut e.state, r#"{"name":"call_model","args":{"helper":"Implementer"}}"#.into())?;
+        e.dispatch_ready(false)?;
+        assert_eq!(e.state.queue[0].coordinating_swarm.as_ref(), Some(&group));
+        let (_, messages) = request(&e.state, &e.state.queue[0])?;
+        assert!(messages[0].content.contains(SYNTHESIS));
+        let offered = crate::tools::offered(&messages[0].content);
+        assert!(offered.iter().any(|f| f["function"]["name"] == "save_helper_file"));
+        assert!(offered.iter().any(|f| f["function"]["name"] == "call_model"));
+        assert!(messages[0].content.contains("You just reached a helper handoff"));
+        assert!(!offered.iter().any(|f| f["function"]["name"] == "list"));
+        e.state.thread.helper_runs[1].result = "NEEDS_LEAD: Rebuild the revised file.\n~~~rust filename=src/main.rs\nfn main() { println!(\"Updated\"); }\n~~~".into();
+        let revised = helper_session::directory(&e.state.thread, Some(&group));
+        assert!(revised.contains(r#""returned_paths_without_write_receipts":["src/main.rs"]"#));
+        e.state.thread.helper_runs[1].result = format!("NEEDS_LEAD: Build this draft.\n~~~rust filename=app/src/main.rs\n{src}~~~\n~~~rust filename=app/src/ui.rs\npub struct Ui;\n~~~");
+        assert_eq!(helper_session::inventory(&e.state.thread, &e.state.thread.helper_runs[1]),
+            ["app/src/main.rs", "app/src/ui.rs"]);
+        let last_turn = e.state.thread.turns.values_mut().next_back().unwrap();
+        last_turn.edits.push(crate::edit_summary::Edit::unknown("app/src/main.rs"));
+        let roster = helper_session::directory(&e.state.thread, Some(&group));
+        // An unrelated edit to the same path is not a staging receipt.
+        assert!(roster.contains(r#""returned_paths_without_write_receipts":["app/src/main.rs","app/src/ui.rs"]"#), "{roster}");
+        assert!(matches!(resolve_file(&e.state, chat, "Implementer", "app/src/ui.rs", None)?,
+            crate::tools::Call::Create { path, content } if path == "app/src/ui.rs" && content == "pub struct Ui;\n"));
+        e.state.thread.helper_runs[1].result = "NEEDS_LEAD: incomplete\n~~~rust filename=src/main.rs\nfn main()".into();
+        assert!(resolve_file(&e.state, chat, "Implementer", "src/main.rs", None).is_err());
         e.state.switch_chat(None)?;
-        assert!(resolve_file(&e.state, e.state.chat_id, "Implementer", "src/main.rs").is_err());
+        assert!(resolve_file(&e.state, e.state.chat_id, "Implementer", "src/main.rs", None).is_err());
         Ok(())
     }
 
