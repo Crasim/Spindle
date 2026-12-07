@@ -45,7 +45,7 @@ impl FileIcon {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, name: &str) -> egui::Response {
+pub(super) fn show(ui: &mut egui::Ui, name: &str, path: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(24., 22.), Sense::click());
     let icon = FileIcon::for_name(name);
     if let Some(icon) = &icon {
@@ -90,7 +90,10 @@ pub(super) fn show(ui: &mut egui::Ui, name: &str) -> egui::Response {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
     });
     response
-        .on_hover_text(icon.map_or("File", |i| i.kind))
+        .on_hover_ui(|ui| {
+            ui.add(egui::Label::new(path).wrap());
+            ui.weak(icon.map_or("File", |i| i.kind));
+        })
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

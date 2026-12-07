@@ -115,7 +115,8 @@ pub(super) fn files_tab(ui: &mut egui::Ui, files: &[ChatFile]) -> Option<Pick> {
                 for f in group {
                     ui.push_id(("chat-file", input, &f.name), |ui| {
                         let filename = f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name);
-                        if let Some(p) = file_row(ui, filename, &f.name, f.size as u64, f.disk.as_deref(), f.changed, FILE_ROW_HEIGHT) {
+                        let file = FileRow { name: filename, path_label: &f.name, size: f.size as u64, disk: f.disk.as_deref(), changed: f.changed };
+                        if let Some(p) = file.show(ui, FILE_ROW_HEIGHT, |_| false) {
                             pick = Some(match p {
                                 RowAction::Open => Pick::ChatFile {
                                     name: f.name.clone(),
@@ -141,56 +142,148 @@ enum RowAction {
 
 const FILE_ROW_HEIGHT: f32 = 30.;
 
-fn file_row(
-    ui: &mut egui::Ui,
-    filename: &str,
-    tooltip: &str,
+struct FileRow<'a> {
+    name: &'a str,
+    path_label: &'a str,
     size: u64,
-    disk: Option<&std::path::Path>,
+    disk: Option<&'a std::path::Path>,
     changed: bool,
-    row_height: f32,
-) -> Option<RowAction> {
-    let mut action = None;
-    ui.horizontal(|ui| {
-        let gap = ui.spacing().item_spacing.x;
-        let button_size = egui::vec2(row_height + 2., row_height);
-        let controls = if disk.is_some() { 2. * (button_size.x + gap) } else { 0. };
-        let width = ui.available_width();
-        let size = (size > 0).then(|| {
-            egui::WidgetText::from(Text::new(size_text(size)).weak())
-                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
-        }).filter(|size| width - controls - gap - size.size().x >= 40.);
-        let metadata = size.as_ref().map_or(0., |size| size.size().x + gap);
-        let name_width = (width - controls - metadata).max(0.);
-        let open = ui
-            .allocate_ui_with_layout(
-                egui::vec2(name_width, row_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_width(name_width);
-                    let text = Text::new(filename).size(13.);
-                    ui.add(egui::Label::new(if changed { text.color(crate::widgets::diff_added()) } else { text }).truncate().sense(egui::Sense::click()))
-                },
+}
+
+impl FileRow<'_> {
+    fn show(
+        self,
+        ui: &mut egui::Ui,
+        row_height: f32,
+        leading: impl FnOnce(&mut egui::Ui) -> bool,
+    ) -> Option<RowAction> {
+        let background = ui.painter().add(egui::Shape::Noop);
+        let mut action = None;
+        let row = ui
+            .horizontal(|ui| {
+                if leading(ui) {
+                    action = Some(RowAction::Open);
+                }
+                let gap = ui.spacing().item_spacing.x;
+                let button_size = egui::vec2(row_height + 2., row_height);
+                let controls = if self.disk.is_some() {
+                    2. * (button_size.x + gap)
+                } else {
+                    0.
+                };
+                let width = ui.available_width();
+                let size = (self.size > 0)
+                    .then(|| {
+                        egui::WidgetText::from(Text::new(size_text(self.size)).weak()).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::TextStyle::Body,
+                        )
+                    })
+                    .filter(|size| width - controls - gap - size.size().x >= 40.);
+                let metadata = size.as_ref().map_or(0., |size| size.size().x + gap);
+                let name_width = (width - controls - metadata).max(0.);
+                let (slot, open) =
+                    ui.allocate_exact_size(egui::vec2(name_width, row_height), egui::Sense::click());
+                self.paint_name(ui, slot);
+                open.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), self.name)
+                });
+                let open = open
+                    .on_hover_ui(|ui| {
+                        ui.add(egui::Label::new(self.path_label).wrap());
+                        if self.changed {
+                            ui.weak("Recorded changes available");
+                        }
+                    })
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if open.clicked() {
+                    action = Some(RowAction::Open);
+                }
+                if let Some(size) = size {
+                    ui.label(size);
+                }
+                if let Some(path) = self.disk {
+                    if crate::widgets::small_control_sized(
+                        ui,
+                        Icon::Clock,
+                        "Compare and restore file versions",
+                        false,
+                        button_size,
+                    )
+                    .clicked()
+                    {
+                        action = Some(RowAction::History(path.to_owned()));
+                    }
+                    if crate::widgets::small_control_sized(
+                        ui,
+                        Icon::Folder,
+                        "Open containing folder",
+                        false,
+                        button_size,
+                    )
+                    .clicked()
+                    {
+                        action = Some(RowAction::Reveal(path.to_owned()));
+                    }
+                }
+                open
+            });
+        let bounds = row.response.rect;
+        // A full-path tooltip can temporarily cover its own row in a small window.
+        let under_own_tooltip = || {
+            ui.input(|i| i.pointer.hover_pos().is_some_and(|p| ui.clip_rect().intersect(bounds).contains(p)))
+                && row.inner.is_tooltip_open()
+        };
+        if row.inner.has_focus() || row.response.contains_pointer() || under_own_tooltip() {
+            ui.painter().set(
+                background,
+                egui::Shape::rect_filled(bounds, 6, crate::widgets::raised()),
+            );
+        }
+        action
+    }
+
+    fn paint_name(&self, ui: &egui::Ui, slot: egui::Rect) {
+        let color = if self.changed {
+            crate::widgets::diff_added()
+        } else {
+            ui.visuals().text_color()
+        };
+        let layout = |text: &str, width| {
+            egui::WidgetText::from(Text::new(text).size(13.).color(color)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                width,
+                egui::TextStyle::Body,
             )
-            .inner
-            .on_hover_text(if changed { format!("{tooltip}\nRecorded changes available") } else { tooltip.to_owned() })
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if open.clicked() {
-            action = Some(RowAction::Open);
-        }
-        if let Some(size) = size {
-            ui.label(size);
-        }
-        if let Some(path) = disk {
-            if crate::widgets::small_control_sized(ui, Icon::Clock, "Compare and restore file versions", false, button_size).clicked() {
-                action = Some(RowAction::History(path.to_owned()));
+        };
+        let painter = ui.painter_at(slot);
+        let draw = |x, text: std::sync::Arc<egui::Galley>| {
+            painter.galley(egui::pos2(x, slot.center().y - text.size().y / 2.), text, color);
+        };
+        let full = layout(self.name, slot.width());
+        if full.elided
+            && let Some((stem, extension)) = self.name.rsplit_once('.')
+            && !stem.is_empty()
+            && !extension.is_empty()
+        {
+            let suffix = layout(&self.name[stem.len()..], slot.width());
+            let remaining = slot.width() - suffix.size().x;
+            // At very narrow widths, give the available space to the start of the filename.
+            if !suffix.elided && remaining > 0. {
+                let prefix = layout(stem, remaining);
+                if prefix.rows.first().is_some_and(|row| row.glyphs.len() >= 2) && prefix.size().x <= remaining {
+                    let x = slot.left() + prefix.size().x;
+                    draw(slot.left(), prefix);
+                    draw(x, suffix);
+                    return;
+                }
             }
-            if crate::widgets::small_control_sized(ui, Icon::Folder, "Open containing folder", false, button_size).clicked() {
-                action = Some(RowAction::Reveal(path.to_owned()));
-            }
         }
-    });
-    action
+        draw(slot.left(), full);
+    }
 }
 
 fn size_text(n: u64) -> String {
@@ -1011,42 +1104,74 @@ mod tests {
     use crate::execution::{BrowserActivity, BrowserPanel};
 
     #[test]
-    fn file_names_stay_left_and_actions_stay_right_for_short_and_long_names() {
+    fn file_rows_highlight_and_keep_names_and_actions_inside_a_narrow_panel() {
         for (name, size) in [
             ("main.rs", 356),
             ("a-very-long-native-executable-name-0112233445566778899.exe", 3_500_000),
+            ("résumé-長いファイル名-notes-for-december.md", 128),
+            ("a-very-long-filename-with-no-extension", 128),
         ] {
             let ctx = egui::Context::default();
             let path = PathBuf::from(name);
+            let path_label = format!("project/folder/{name}");
+            let time = std::cell::Cell::new(10.);
             let render = |events| {
+                time.set(time.get() + 1. / 60.);
                 let mut action = None;
                 let mut left = 0.;
                 let mut buttons = [egui::Pos2::ZERO; 2];
                 let output = ctx.run(egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(190., 160.))),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 640.))),
+                    time: Some(time.get()),
                     events,
                     ..Default::default()
                 }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::SidePanel::left("file-test-panel").exact_width(190.).show(ctx, |ui| {
                         let row = ui.available_rect_before_wrap();
                         left = row.left();
                         let center = row.top() + FILE_ROW_HEIGHT / 2.;
                         let gap = ui.spacing().item_spacing.x;
                         buttons = [egui::pos2(row.right() - 48. - gap, center), egui::pos2(row.right() - 16., center)];
-                        action = file_row(ui, name, name, size, Some(&path), false, FILE_ROW_HEIGHT);
+                        let file = FileRow { name, path_label: &path_label, size, disk: Some(&path), changed: true };
+                        action = file.show(ui, FILE_ROW_HEIGHT, |_| false);
                         assert!(ui.min_rect().right() <= row.right() + 1.);
                     });
                 });
                 (output, action, left, buttons)
             };
-            let (output, _, left, [history, folder]) = render(vec![]);
+            let (output, _, left, [history, folder]) = render(vec![egui::Event::PointerMoved(egui::pos2(10., 140.))]);
             let text: Vec<_> = output.shapes.iter().filter_map(|s| {
                 if let egui::Shape::Text(text) = &s.shape { Some(text) } else { None }
             }).collect();
-            let filename = text.iter().find(|s| s.galley.text() == name).unwrap();
             let size_label = text.iter().find(|s| s.galley.text() == size_text(size)).unwrap();
-            assert!((filename.pos.x - left).abs() <= 1.);
-            assert!(filename.pos.x + filename.galley.size().x <= size_label.pos.x);
+            let parts: Vec<_> = text.iter().filter(|s| s.pos.x < size_label.pos.x).collect();
+            assert!((parts[0].pos.x - left).abs() <= 1.);
+            assert!(parts.iter().all(|s| s.pos.x + s.galley.size().x <= size_label.pos.x));
+            let displayed: String = parts.iter().flat_map(|s| s.galley.rows[0].glyphs.iter().map(|g| g.chr)).collect();
+            if name == "main.rs" {
+                assert_eq!(displayed, name);
+            } else {
+                assert!(displayed.contains('…'), "{displayed}");
+                if let Some((_, ext)) = name.rsplit_once('.') {
+                    assert!(displayed.ends_with(&format!(".{ext}")), "{displayed}");
+                }
+            }
+            let name_pos = egui::pos2(left + 5., history.y);
+            let highlight = |output: &egui::FullOutput| output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if r.rect.contains(name_pos) && r.rect.contains(folder)
+                    && r.corner_radius == egui::CornerRadius::same(6) && r.fill == crate::widgets::raised())
+            });
+            assert!(!highlight(&output));
+            for pos in [name_pos, size_label.pos + size_label.galley.size() / 2., history, folder] {
+                let hovered = render(vec![egui::Event::PointerMoved(pos)]).0;
+                assert!(highlight(&hovered), "{name} at {pos:?}");
+            }
+            // Let the name tooltip appear and finish sizing at the narrow panel edge.
+            render(vec![egui::Event::PointerMoved(name_pos)]);
+            time.set(time.get() + 1.);
+            assert!((0..4).any(|_| render(vec![]).0.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == path_label)
+            })), "{path_label}");
             let click = |pos| {
                 let pointer = |pressed| render(vec![
                     egui::Event::PointerMoved(pos),
@@ -1057,6 +1182,7 @@ mod tests {
                 pointer(true);
                 pointer(false)
             };
+            assert!(matches!(click(name_pos), Some(RowAction::Open)));
             assert!(matches!(click(history), Some(RowAction::History(found)) if found == path));
             assert!(matches!(click(folder), Some(RowAction::Reveal(found)) if found == path));
         }

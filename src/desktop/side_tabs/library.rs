@@ -1,4 +1,4 @@
-use super::{Pick, RowAction, file_row};
+use super::{FileRow, Pick, RowAction};
 use crate::desktop::file_scan::Scan;
 use crate::widgets::{self, Icon};
 use eframe::egui;
@@ -394,22 +394,19 @@ impl Library {
                         .unwrap_or_default()
                         .to_string_lossy();
                     if let Some(bytes) = entry.bytes {
-                        ui.horizontal(|ui| {
+                        let relative = entry.relative.to_string_lossy();
+                        let file = FileRow { name: &name, path_label: &relative, size: bytes, disk: Some(&path), changed: entry.changed };
+                        match file.show(ui, row_height, |ui| {
                             if indent > 0. {
                                 ui.add_space(indent);
                             }
-                            let icon = file_icon::show(ui, &name);
-                            if icon.clicked() {
-                                pick = Some(Pick::Path(path.clone()));
-                            }
-                            let relative = entry.relative.to_string_lossy();
-                            match file_row(ui, &name, &relative, bytes, Some(&path), entry.changed, row_height) {
-                                Some(RowAction::Open) => pick = Some(Pick::Path(path)),
-                                Some(RowAction::Reveal(p)) => pick = Some(Pick::Reveal(p)),
-                                Some(RowAction::History(p)) => pick = Some(Pick::History(p)),
-                                None => {}
-                            }
-                        });
+                            file_icon::show(ui, &name, &relative).clicked()
+                        }) {
+                            Some(RowAction::Open) => pick = Some(Pick::Path(path)),
+                            Some(RowAction::Reveal(p)) => pick = Some(Pick::Reveal(p)),
+                            Some(RowAction::History(p)) => pick = Some(Pick::History(p)),
+                            None => {}
+                        }
                     } else {
                         let collapsed = &self.collapsed[self.folder_view() as usize];
                         let expanded = !collapsed.contains(&entry.relative);
