@@ -5,6 +5,9 @@
 
 use super::*;
 
+mod library;
+pub(super) use library::Library;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
@@ -110,7 +113,8 @@ pub(super) fn files_tab(ui: &mut egui::Ui, files: &[ChatFile]) -> Option<Pick> {
                 );
                 for f in group {
                     ui.push_id(("chat-file", input, &f.name), |ui| {
-                        if let Some(p) = file_row(ui, &f.name, f.size as u64, f.disk.as_deref()) {
+                        let filename = f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name);
+                        if let Some(p) = file_row(ui, filename, &f.name, f.size as u64, f.disk.as_deref()) {
                             pick = Some(match p {
                                 RowAction::Open => Pick::ChatFile {
                                     name: f.name.clone(),
@@ -138,13 +142,13 @@ const FILE_ROW_HEIGHT: f32 = 30.;
 
 fn file_row(
     ui: &mut egui::Ui,
-    name: &str,
+    filename: &str,
+    tooltip: &str,
     size: u64,
     disk: Option<&std::path::Path>,
 ) -> Option<RowAction> {
     let mut action = None;
     ui.horizontal(|ui| {
-        let shown = name.rsplit(['/', '\\']).next().unwrap_or(name);
         let gap = ui.spacing().item_spacing.x;
         let controls = if disk.is_some() { 2. * (32. + gap) } else { 0. };
         let width = ui.available_width();
@@ -160,11 +164,11 @@ fn file_row(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_width(name_width);
-                    ui.add(egui::Label::new(Text::new(shown).size(13.)).truncate().sense(egui::Sense::click()))
+                    ui.add(egui::Label::new(Text::new(filename).size(13.)).truncate().sense(egui::Sense::click()))
                 },
             )
             .inner
-            .on_hover_text(name)
+            .on_hover_text(tooltip)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if open.clicked() {
             action = Some(RowAction::Open);
@@ -189,118 +193,6 @@ fn size_text(n: u64) -> String {
         0..1024 => format!("{n} B"),
         1024..1_048_576 => format!("{:.0} KB", n as f64 / 1024.),
         _ => format!("{:.1} MB", n as f64 / 1_048_576.),
-    }
-}
-
-/// Files in a folder, for the Library tab.
-#[derive(Default)]
-pub(super) struct Library {
-    root: PathBuf,
-    files: Vec<(String, u64)>,
-    filter: String,
-    truncated: bool,
-}
-
-const LIBRARY_MAX: usize = 2000;
-const SKIP: [&str; 7] = [
-    ".git",
-    "target",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    ".spindle",
-    "_attachments",
-];
-
-impl Library {
-    fn scan(&mut self, root: &std::path::Path) {
-        self.root = root.to_owned();
-        self.files.clear();
-        self.truncated = false;
-        let mut stack = vec![(root.to_owned(), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                if kind.is_dir() {
-                    if depth < 8 && !SKIP.contains(&name.as_str()) && !name.starts_with('.') {
-                        stack.push((entry.path(), depth + 1));
-                    }
-                } else if kind.is_file() {
-                    if self.files.len() >= LIBRARY_MAX {
-                        self.truncated = true;
-                        return;
-                    }
-                    let rel = entry
-                        .path()
-                        .strip_prefix(root)
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or(name);
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    self.files.push((rel, size));
-                }
-            }
-        }
-        self.files.sort_by_key(|(n, _)| n.to_lowercase());
-    }
-
-    pub fn show(&mut self, ui: &mut egui::Ui, root: &std::path::Path, label: &str) -> Option<Pick> {
-        if self.root != root {
-            self.scan(root);
-        }
-        let mut pick = None;
-        ui.horizontal(|ui| {
-            ui.label(Text::new(label).strong())
-                .on_hover_text(root.display().to_string());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small(ui, Icon::Cycle, "Refresh project files") {
-                    self.scan(root);
-                }
-            });
-        });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("Filter files")
-                .desired_width(f32::INFINITY),
-        );
-        let filter = self.filter.to_lowercase();
-        let shown: Vec<&(String, u64)> = self
-            .files
-            .iter()
-            .filter(|(n, _)| filter.is_empty() || n.to_lowercase().contains(&filter))
-            .collect();
-        ui.weak(format!(
-            "{} file{}{}",
-            shown.len(),
-            if shown.len() == 1 { "" } else { "s" },
-            if self.truncated {
-                format!(" · first {LIBRARY_MAX} only")
-            } else {
-                String::new()
-            }
-        ));
-        egui::ScrollArea::vertical()
-            .id_salt("library-files")
-            .auto_shrink([false, false])
-            .show_rows(ui, FILE_ROW_HEIGHT, shown.len(), |ui, rows| {
-                for (name, size) in &shown[rows] {
-                    let path = root.join(name);
-                    ui.push_id(("library", name), |ui| {
-                        match file_row(ui, name, *size, Some(&path)) {
-                            Some(RowAction::Open) => pick = Some(Pick::Path(path)),
-                            Some(RowAction::Reveal(p)) => pick = Some(Pick::Reveal(p)),
-                            Some(RowAction::History(p)) => pick = Some(Pick::History(p)),
-                            None => {}
-                        }
-                    });
-                }
-            });
-        pick
     }
 }
 
@@ -1129,7 +1021,7 @@ mod tests {
                         let center = row.top() + FILE_ROW_HEIGHT / 2.;
                         let gap = ui.spacing().item_spacing.x;
                         buttons = [egui::pos2(row.right() - 48. - gap, center), egui::pos2(row.right() - 16., center)];
-                        action = file_row(ui, name, size, Some(&path));
+                        action = file_row(ui, name, name, size, Some(&path));
                         assert!(ui.min_rect().right() <= row.right() + 1.);
                     });
                 });
