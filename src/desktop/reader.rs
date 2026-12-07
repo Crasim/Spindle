@@ -50,9 +50,11 @@ pub(super) struct ReaderPane {
 use crate::editing::column;
 
 impl ReaderPane {
-    pub(super) fn open_history(&mut self, path: PathBuf) -> Result<()> {
+    pub(super) fn invalidate_recorded_diffs(&mut self) { self.library.invalidate_records(); }
+
+    pub(super) fn open_history(&mut self, path: PathBuf, state: &crate::state::State, workspace: &Path) -> Result<()> {
         anyhow::ensure!(!self.dirty, "Save or cancel your file edits before opening history.");
-        self.history = Some(super::file_versions::Pane::open(&path)?);
+        self.history = Some(super::file_versions::Pane::open(&path, state, state.thread.project.as_deref().unwrap_or(workspace))?);
         self.preview.hide();
         self.browser.hide();
         self.open = true;
@@ -75,13 +77,14 @@ impl ReaderPane {
         self.browser.open_html(name, source, disk);
     }
 
-    pub fn open_image(&mut self, name: String, image: egui::TextureHandle) {
+    pub fn open_image(&mut self, name: String, image: egui::TextureHandle, disk: Option<PathBuf>) {
         self.preview.hide();
         self.browser.hide();
         *self = Self {
             open: true,
             width: self.width,
             artifact_image: Some((name, image)),
+            file: disk.unwrap_or_default(),
             browser: std::mem::take(&mut self.browser),
             library: std::mem::take(&mut self.library),
             ..Default::default()
@@ -759,7 +762,7 @@ impl ReaderPane {
             .frame(egui::Frame::new().fill(panel()).inner_margin(14))
             .show(ctx, |ui| {
                 if let Some(history) = &mut self.history {
-                    if history.show(ui, can_restore) {
+                    if history.show(ui, can_restore, state, state.thread.project.as_deref().unwrap_or(root)) {
                         let path = self.history.take().and_then(|history| history.restored_path());
                         if let Some(path) = path {
                             self.load(path);
@@ -898,16 +901,24 @@ impl ReaderPane {
                             .library_root
                             .clone()
                             .unwrap_or_else(|| (root.to_owned(), "Workspace".into()));
-                        self.picked = self.library.show(ui, &folder, &label);
+                        self.picked = self.library.show(ui, &folder, &label, || file_versions::recorded::paths(state));
                         return;
                     }
                     side_tabs::Tab::Browser => {
                         let (chat, fallbacks, ready) = browser_chat;
+                        if let Some(path) = self.browser.local_path() && ui.small_button("Diffs").clicked() {
+                            self.picked = Some(side_tabs::Pick::History(path.to_owned()));
+                            return;
+                        }
                         self.picked = self.browser.show(ui, frame, chat, fallbacks, ready, &state.preferences);
                         return;
                     }
                 }
                 if let Some((name, image)) = &self.artifact_image {
+                    if !self.file.as_os_str().is_empty() && ui.small_button("Diffs").clicked() {
+                        self.picked = Some(side_tabs::Pick::History(self.file.clone()));
+                        return;
+                    }
                     let size = image.size_vec2();
                     let scale = (ui.available_width() / size.x).min(ui.available_height() / size.y).min(1.);
                     ui.add(egui::Image::new((image.id(), size * scale)).alt_text(name));
@@ -919,10 +930,15 @@ impl ReaderPane {
                         self.preview = Default::default();
                         return;
                     }
-                    if !self.file.as_os_str().is_empty()
+                    let disk = self.preview.disk().map(Path::to_owned);
+                    if let Some(path) = &disk && ui.small_button("Diffs").clicked() {
+                        self.picked = Some(side_tabs::Pick::History(path.clone()));
+                        return;
+                    }
+                    if let Some(path) = disk.filter(|p| documents::readable(&p.to_string_lossy()))
                         && ui.small_button("Document tools").clicked()
                     {
-                        self.load_document(self.file.clone());
+                        self.load_document(path);
                     } else {
                         self.preview.show(ui, frame, &state.preferences.browser_path);
                         return;
@@ -947,10 +963,8 @@ impl ReaderPane {
                     if ready && !self.snapshot && ui.small_button("Reload").clicked() {
                         reload = true;
                     }
-                    if ready && !self.snapshot && !self.dirty && ui.small_button("File history").clicked()
-                        && let Err(error) = self.open_history(self.file.clone())
-                    {
-                        self.status = format!("{error:#}");
+                    if !self.file.as_os_str().is_empty() && !self.snapshot && !self.dirty && ui.small_button("Diffs").clicked() {
+                        self.picked = Some(side_tabs::Pick::History(self.file.clone()));
                     }
                     if ready
                         && self.editor.is_none()

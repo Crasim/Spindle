@@ -3718,6 +3718,7 @@ impl eframe::App for Desktop {
             self.drafts_by_thread
                 .retain(|id, _| v.state.thread_data(*id).is_some());
             self.plan.session = session_summary::Session::capture(&v);
+            self.reader.invalidate_recorded_diffs();
             self.view = v;
         }
         let light = match self.view.state.preferences.theme {
@@ -3974,6 +3975,7 @@ impl eframe::App for Desktop {
                 } else {
                     let body = source();
                     self.reader.open_output(name, body);
+                    self.reader.preview.set_disk(disk);
                     self.reader.preview.show_source();
                 }
             }
@@ -3995,6 +3997,7 @@ impl eframe::App for Desktop {
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or(name);
                                 self.reader.open_output(title, body);
+                                self.reader.preview.set_disk(Some(path));
                                 self.reader.preview.show_source();
                             }
                             Err(_) => self.notice = "That file isn't text Spindle can show".into(),
@@ -4186,7 +4189,7 @@ impl Desktop {
                     Some(ctx.load_texture(&name, pixels, egui::TextureOptions::LINEAR))
                 });
                 if let Some(image) = image {
-                    self.reader.open_image(name, image);
+                    self.reader.open_image(name, image, disk);
                 } else {
                     self.notice = format!("Could not preview {name}");
                 }
@@ -4267,7 +4270,7 @@ impl Desktop {
     }
 
     fn open_file_history(&mut self, path: PathBuf) {
-        if let Err(error) = self.reader.open_history(path) {
+        if let Err(error) = self.reader.open_history(path, &self.view.state, &self.root) {
             self.notice = format!("{error:#}");
         }
     }
@@ -4381,7 +4384,9 @@ impl Desktop {
                     else { crate::artifacts::existing_file(&root, chat, &name).ok() };
                 let size = if text.is_empty() { disk.as_ref().and_then(|p| p.metadata().ok()).map_or(0, |m| m.len() as usize) }
                     else { text.len() };
-                side_tabs::ChatFile { name, input, text, disk, size }
+                let changed = crate::file_history::is_patch(Path::new(&name)) || disk.as_ref().is_some_and(|p|
+                    crate::file_history::History::for_path(p).is_ok_and(|history| history.has_versions()));
+                side_tabs::ChatFile { name, input, text, disk, size, changed }
             }).collect()
         }
     }

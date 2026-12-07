@@ -48,6 +48,8 @@ impl HtmlPreview {
     pub fn show_source(&mut self) {
         self.render = false;
     }
+    pub fn disk(&self) -> Option<&Path> { self.disk.as_deref() }
+
     pub fn set_disk(&mut self, disk: Option<PathBuf>) {
         self.disk = disk;
     }
@@ -120,7 +122,9 @@ impl HtmlPreview {
                 .id_salt("artifact-source")
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(Text::new(&self.source).monospace())
+                        egui::Label::new(if crate::file_history::is_patch(Path::new(&self.title)) {
+                            egui::WidgetText::from(super::notes::diff_text(&self.source))
+                        } else { Text::new(&self.source).monospace().into() })
                             .selectable(true)
                             .extend(),
                     );

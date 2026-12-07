@@ -220,6 +220,9 @@ fn pick(dark: [u8; 3], light: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+pub fn diff_added() -> Color32 { pick([123, 211, 146], [20, 112, 57]) }
+pub fn diff_removed() -> Color32 { pick([245, 139, 139], [166, 43, 49]) }
+
 /// Body text.
 pub fn ink() -> Color32 {
     pick([240, 237, 230], [30, 30, 32])

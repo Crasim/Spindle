@@ -405,23 +405,54 @@ pub(super) fn permission_history<'a>(ui: &mut egui::Ui, events: impl Iterator<It
 /// A diff coloured for reading: added lines green, removed red, hunk headers in the accent.
 pub(super) fn diff_text(text: &str) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    let font = egui::FontId::monospace(12.);
-    for (i, line) in text.lines().enumerate() {
-        if i > 0 {
-            job.append("\n", 0., egui::TextFormat::simple(font.clone(), ink()));
-        }
-        let color = if line.starts_with("+ ") {
-            Color::from_rgb(120, 200, 130)
-        } else if line.starts_with("- ") {
-            Color::from_rgb(230, 120, 120)
-        } else if line.starts_with("@@") || line.starts_with("── ") {
-            accent()
-        } else {
-            ink()
-        };
-        job.append(line, 0., egui::TextFormat::simple(font.clone(), color));
-    }
+    append_diff(&mut job, text);
     job
+}
+
+fn append_diff(job: &mut egui::text::LayoutJob, text: &str) {
+    let font = egui::FontId::monospace(12.);
+    for (line, tone) in diff_lines(text) {
+        job.append(line, 0., egui::TextFormat::simple(font.clone(), tone.color()));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiffTone { Header, Added, Removed, Hunk, Body }
+
+impl DiffTone {
+    pub(super) fn color(self) -> Color {
+        match self {
+            Self::Header => muted(), Self::Added => crate::widgets::diff_added(),
+            Self::Removed => crate::widgets::diff_removed(), Self::Hunk => accent(), Self::Body => ink(),
+        }
+    }
+}
+
+pub(super) fn diff_lines(text: &str) -> impl Iterator<Item = (&str, DiffTone)> {
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut next_header = false;
+    let mut remaining = 0usize;
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let file_header = remaining == 0 && line.starts_with("--- ") && lines.peek().is_some_and(|l| l.starts_with("+++ "));
+        if let Some(header) = line.strip_prefix("@@ -") {
+            // A deletion of "-- text" followed by an addition of "++ text" also looks like file headers.
+            let count = |range: &str| range.split_once(',').map_or(Some(1usize), |(_, n)| n.parse().ok());
+            remaining = header.split_whitespace().take(2).map(count).collect::<Option<Vec<_>>>()
+                .filter(|counts| counts.len() == 2).map_or(0, |counts| counts[0].saturating_add(counts[1]));
+        } else if !file_header {
+            remaining = remaining.saturating_sub(match line.as_bytes().first() {
+                Some(b' ') => 2, Some(b'-' | b'+') => 1, _ => 0,
+            });
+        }
+        let tone = if next_header || file_header { DiffTone::Header }
+            else if line.starts_with('+') { DiffTone::Added }
+            else if line.starts_with('-') { DiffTone::Removed }
+            else if line.starts_with("@@") || line.starts_with("── ") { DiffTone::Hunk }
+            else { DiffTone::Body };
+        next_header = file_header;
+        Some((line, tone))
+    })
 }
 
 /// Text that shows what a tool call would change.
@@ -811,15 +842,8 @@ pub(super) fn file_summary(
                 for edit in &file.edits {
                     let patch = edit.patch.as_deref().filter(|patch| !patch.is_empty())
                         .unwrap_or("Text diff unavailable for this change.");
-                    for line in patch.lines() {
-                        let color = match line.as_bytes().first() {
-                            Some(b'+') if !line.starts_with("+++") => Color::from_rgb(120, 200, 130),
-                            Some(b'-') if !line.starts_with("---") => Color::from_rgb(230, 120, 120),
-                            Some(b'@') => accent(),
-                            _ => muted(),
-                        };
-                        job.append(&format!("{line}\n"), 0., egui::TextFormat::simple(egui::FontId::monospace(12.), color));
-                    }
+                    append_diff(&mut job, patch);
+                    if !patch.ends_with('\n') { append_diff(&mut job, "\n"); }
                 }
                 ui.add(egui::Label::new(job).extend().selectable(true));
             });

@@ -62,6 +62,7 @@ pub(super) struct ChatFile {
     pub disk: Option<PathBuf>,
     pub text: String,
     pub size: usize,
+    pub changed: bool,
 }
 
 /// What the user picked in a tab.
@@ -114,7 +115,7 @@ pub(super) fn files_tab(ui: &mut egui::Ui, files: &[ChatFile]) -> Option<Pick> {
                 for f in group {
                     ui.push_id(("chat-file", input, &f.name), |ui| {
                         let filename = f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name);
-                        if let Some(p) = file_row(ui, filename, &f.name, f.size as u64, f.disk.as_deref()) {
+                        if let Some(p) = file_row(ui, filename, &f.name, f.size as u64, f.disk.as_deref(), f.changed) {
                             pick = Some(match p {
                                 RowAction::Open => Pick::ChatFile {
                                     name: f.name.clone(),
@@ -146,6 +147,7 @@ fn file_row(
     tooltip: &str,
     size: u64,
     disk: Option<&std::path::Path>,
+    changed: bool,
 ) -> Option<RowAction> {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -164,11 +166,12 @@ fn file_row(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_width(name_width);
-                    ui.add(egui::Label::new(Text::new(filename).size(13.)).truncate().sense(egui::Sense::click()))
+                    let text = Text::new(filename).size(13.);
+                    ui.add(egui::Label::new(if changed { text.color(crate::widgets::diff_added()) } else { text }).truncate().sense(egui::Sense::click()))
                 },
             )
             .inner
-            .on_hover_text(tooltip)
+            .on_hover_text(if changed { format!("{tooltip}\nRecorded changes available") } else { tooltip.to_owned() })
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if open.clicked() {
             action = Some(RowAction::Open);
@@ -304,6 +307,13 @@ impl BrowserPane {
         let tab = &mut self.tabs[index];
         tab.address.clone_from(&name);
         tab.local.get_or_insert_with(Default::default).load_with_path(name, text, disk);
+    }
+
+    pub fn local_path(&self) -> Option<&Path> {
+        match self.tabs[self.selected].source.as_ref()? {
+            BrowserSource::Local { disk, .. } => disk.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn showing_html(&self) -> bool {
@@ -1021,7 +1031,7 @@ mod tests {
                         let center = row.top() + FILE_ROW_HEIGHT / 2.;
                         let gap = ui.spacing().item_spacing.x;
                         buttons = [egui::pos2(row.right() - 48. - gap, center), egui::pos2(row.right() - 16., center)];
-                        action = file_row(ui, name, name, size, Some(&path));
+                        action = file_row(ui, name, name, size, Some(&path), false);
                         assert!(ui.min_rect().right() <= row.right() + 1.);
                     });
                 });

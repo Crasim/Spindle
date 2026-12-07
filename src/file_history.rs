@@ -10,6 +10,63 @@ const MAX_VERSION: u64 = 32 * 1024 * 1024;
 const MAX_DIFF: usize = 1024 * 1024;
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn path_key(canonical: &Path) -> String {
+    crate::sync::core::hex(digest(canonical.as_os_str().as_encoded_bytes()).as_ref())
+}
+
+#[derive(Default)]
+pub(crate) struct RevisionIndex(std::collections::HashSet<String>);
+
+impl RevisionIndex {
+    pub(crate) fn read() -> Self {
+        Self::in_store(&crate::runtime::data_dir().join("file-history"))
+    }
+
+    fn in_store(store: &Path) -> Self {
+        let mut keys = std::collections::HashSet::new();
+        for folder in std::fs::read_dir(store).into_iter().flatten().flatten() {
+            let key = folder.file_name();
+            let Some(key) = key.to_str() else { continue };
+            if key.len() == 64 && folder.file_type().is_ok_and(|kind| kind.is_dir())
+                && std::fs::read_dir(folder.path()).into_iter().flatten().flatten().any(|entry| revision_id(&entry).is_some()) {
+                keys.insert(key.to_owned());
+            }
+        }
+        Self(keys)
+    }
+
+    pub(crate) fn contains(&self, canonical: &Path) -> bool {
+        !self.0.is_empty() && self.0.contains(&path_key(canonical))
+    }
+}
+
+fn revision_id(entry: &std::fs::DirEntry) -> Option<String> {
+    let name = entry.file_name();
+    let id = name.to_str()?.strip_suffix(".rev")?;
+    (valid_id(id) && entry.file_type().ok()?.is_file()).then(|| id.to_owned())
+}
+
+pub(crate) fn is_patch(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("diff") || ext.eq_ignore_ascii_case("patch"))
+}
+
+/// A sibling named file.ext.diff, file.ext.patch, or Spindle's file.ext-REVISION.diff export.
+pub(crate) fn patch_target(path: &Path) -> Option<PathBuf> {
+    if !is_patch(path) { return None; }
+    let stem = path.file_stem()?.to_str()?;
+    let target = stem.len().checked_sub(34)
+        .and_then(|at| stem.get(at..).and_then(|tail| tail.strip_prefix('-')).filter(|id| valid_id(id)).map(|_| &stem[..at]))
+        .unwrap_or(stem);
+    (!target.is_empty()).then(|| path.with_file_name(target))
+}
+
 pub(crate) struct History {
     pub path: PathBuf,
     folder: PathBuf,
@@ -34,11 +91,15 @@ impl History {
             }
             Err(e) => return Err(e.into()),
         };
-        let key = crate::sync::core::hex(digest(path.as_os_str().as_encoded_bytes()).as_ref());
+        let key = path_key(&path);
         Ok(Self {
             path,
             folder: store.join(key),
         })
+    }
+
+    pub(crate) fn has_versions(&self) -> bool {
+        std::fs::read_dir(&self.folder).into_iter().flatten().flatten().any(|entry| revision_id(&entry).is_some())
     }
 
     pub(crate) fn versions(&self) -> Result<Vec<String>> {
@@ -50,12 +111,8 @@ impl History {
         let mut versions = vec![];
         for entry in entries {
             let entry = entry?;
-            let name = entry.file_name();
-            if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".rev"))
-                && valid_id(id)
-                && entry.file_type()?.is_file()
-            {
-                versions.push(id.to_owned());
+            if let Some(id) = revision_id(&entry) {
+                versions.push(id);
             }
         }
         versions.sort_unstable_by(|a, b| b.cmp(a));
@@ -88,7 +145,12 @@ impl History {
     }
 
     fn snapshot(&self, before: &[u8]) -> Result<String> {
-        let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        // Keep the sortable IDs in write order even during bursts in one millisecond.
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let previous = LAST.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+            |last| Some(wall.max(last + 1))).unwrap();
+        let time = wall.max(previous + 1);
         let suffix = crate::sync::core::hex(&crate::vault::random::<8>()?);
         let id = format!("{time:016}-{suffix}");
         let mut record = self.binding(&id);
@@ -96,6 +158,7 @@ impl History {
         let sealed = crate::vault::local(&record, true)?;
         std::fs::create_dir_all(&self.folder)?;
         crate::tools::write_generated(&self.folder.join(format!("{id}.rev")), &sealed, false)?;
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(id)
     }
 
@@ -108,6 +171,15 @@ impl History {
             matches_current: current.as_deref() == Some(saved.as_slice()),
             current: current.as_deref().map(digest),
         })
+    }
+
+    pub(crate) fn adjacent_diff(&self, revision: &str, next: Option<&str>) -> Result<Option<String>> {
+        let old = self.saved(revision)?;
+        let new = match next {
+            Some(next) => Some(self.saved(next)?),
+            None => read_current(&self.path)?,
+        };
+        Ok(text_comparison(&self.path, &old, new.as_deref()))
     }
 
     pub(crate) fn restore(&self, revision: &str, view: &Comparison) -> Result<()> {

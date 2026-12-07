@@ -30,6 +30,8 @@ struct Entry {
     parent: Option<usize>,
     depth: usize,
     bytes: Option<u64>,
+    disk_changed: bool,
+    changed: bool,
 }
 
 impl Entry {
@@ -71,6 +73,8 @@ impl Entry {
             parent,
             depth,
             bytes: kind.is_file().then_some(metadata.len()),
+            disk_changed: false,
+            changed: false,
         }))
     }
 }
@@ -133,7 +137,26 @@ impl Tree {
             }
             tree.entries.push(entry);
         }
+        let history = crate::file_history::RevisionIndex::read();
+        let canonical_root = root.canonicalize()?;
+        let companions: HashSet<_> = tree.entries.iter().filter(|e| !e.is_folder())
+            .filter_map(|e| crate::file_history::patch_target(&e.relative)).collect();
+        for entry in &mut tree.entries {
+            entry.disk_changed = !entry.is_folder() && (crate::file_history::is_patch(&entry.relative)
+                || companions.contains(&entry.relative) || history.contains(&canonical_root.join(&entry.relative)));
+        }
         Ok(tree)
+    }
+
+    fn mark_changes(&mut self, recorded: &HashSet<PathBuf>) {
+        for entry in &mut self.entries {
+            entry.changed = entry.disk_changed || (!entry.is_folder() && recorded.contains(&entry.relative));
+        }
+        for index in (0..self.entries.len()).rev() {
+            if self.entries[index].changed && let Some(parent) = self.entries[index].parent {
+                self.entries[parent].changed = true;
+            }
+        }
     }
 
     fn rows(&self, filter: &str, collapsed: &HashSet<PathBuf>) -> (Vec<usize>, usize) {
@@ -189,6 +212,9 @@ pub(in crate::desktop) struct Library {
     visible: Vec<usize>,
     file_count: usize,
     deepest_row: usize,
+    recorded: HashSet<PathBuf>,
+    records_dirty: bool,
+    disk_epoch: u64,
 }
 
 impl Drop for Library {
@@ -234,14 +260,32 @@ impl Library {
         self.update_rows();
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, root: &Path, label: &str) -> Option<Pick> {
+    pub(in crate::desktop) fn invalidate_records(&mut self) { self.records_dirty = true; }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, root: &Path, label: &str, recorded: impl FnOnce() -> HashSet<PathBuf>) -> Option<Pick> {
         if self.root != root {
             self.root = root.to_owned();
+            self.recorded.clear();
+            self.records_dirty = true;
+            self.disk_epoch = crate::file_history::generation();
             self.tree = Tree::default();
             self.collapsed.clear();
             self.filtered_collapsed.clear();
             self.update_rows();
             self.refresh();
+        }
+        let epoch = crate::file_history::generation();
+        if self.disk_epoch != epoch && !self.loading {
+            self.disk_epoch = epoch;
+            self.refresh();
+        }
+        if self.records_dirty {
+            let paths = recorded();
+            if paths != self.recorded {
+                self.tree.mark_changes(&paths);
+                self.recorded = paths;
+            }
+            self.records_dirty = false;
         }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(label).strong())
@@ -261,7 +305,10 @@ impl Library {
         {
             self.loading = false;
             match result {
-                Ok(tree) => self.tree = tree,
+                Ok(mut tree) => {
+                    tree.mark_changes(&self.recorded);
+                    self.tree = tree;
+                }
                 Err(error) => {
                     self.tree = Tree::default();
                     self.error = Some(format!("Could not read this folder. {error}"));
@@ -327,7 +374,7 @@ impl Library {
                                 pick = Some(Pick::Path(path.clone()));
                             }
                             let relative = entry.relative.to_string_lossy();
-                            match file_row(ui, &name, &relative, bytes, Some(&path)) {
+                            match file_row(ui, &name, &relative, bytes, Some(&path), entry.changed) {
                                 Some(RowAction::Open) => pick = Some(Pick::Path(path)),
                                 Some(RowAction::Reveal(p)) => pick = Some(Pick::Reveal(p)),
                                 Some(RowAction::History(p)) => pick = Some(Pick::History(p)),
@@ -341,7 +388,7 @@ impl Library {
                             &self.filtered_collapsed
                         };
                         let expanded = !collapsed.contains(&entry.relative);
-                        let response = folder_row(ui, &name, indent, expanded);
+                        let response = folder_row(ui, &name, indent, expanded, entry.changed);
                         if response
                             .on_hover_text(entry.relative.display().to_string())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -360,7 +407,7 @@ impl Library {
     }
 }
 
-fn folder_row(ui: &mut egui::Ui, name: &str, indent: f32, expanded: bool) -> egui::Response {
+fn folder_row(ui: &mut egui::Ui, name: &str, indent: f32, expanded: bool, changed: bool) -> egui::Response {
     let (row, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), FILE_ROW_HEIGHT),
         egui::Sense::click(),
@@ -380,7 +427,7 @@ fn folder_row(ui: &mut egui::Ui, name: &str, indent: f32, expanded: bool) -> egu
         &response.clone().with_new_rect(arrow),
     );
     let folder = egui::Rect::from_center_size(center + egui::vec2(17., 0.), egui::vec2(18., 18.));
-    widgets::draw(ui, Icon::Folder, folder, widgets::accent());
+    widgets::draw(ui, Icon::Folder, folder, if changed { widgets::diff_added() } else { widgets::muted() });
     let x = folder.right() + ui.spacing().item_spacing.x;
     let text = egui::WidgetText::from(name).into_galley(
         ui,
@@ -391,7 +438,7 @@ fn folder_row(ui: &mut egui::Ui, name: &str, indent: f32, expanded: bool) -> egu
     ui.painter().galley(
         egui::pos2(x, center.y - text.size().y * 0.5),
         text,
-        ui.visuals().text_color(),
+        if changed { widgets::diff_added() } else { ui.visuals().text_color() },
     );
     response
 }
@@ -432,6 +479,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn revision_and_patch_marks_reach_only_the_matching_files_and_parents() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        for dir in ["src", "tests"] {
+            fs::create_dir(root.join(dir))?;
+            fs::write(root.join(dir).join("main.rs"), "original")?;
+        }
+        crate::file_history::write(&root.join("src/main.rs"), b"revised", true)?;
+        fs::write(root.join("manual.md"), "")?;
+        fs::write(root.join("manual.md-0000000000000001-1234567890abcdef.diff"), "+edit")?;
+        fs::write(root.join("added.js"), "")?;
+        let mut tree = Tree::scan(root, &AtomicBool::new(false))?;
+        tree.mark_changes(&HashSet::from([PathBuf::from("added.js")]));
+        let marked: HashSet<_> = tree.entries.into_iter().filter(|e| e.changed).map(|e| e.relative).collect();
+        assert_eq!(marked, ["src", "src/main.rs", "manual.md", "manual.md-0000000000000001-1234567890abcdef.diff", "added.js"]
+            .into_iter().map(PathBuf::from).collect());
+        Ok(())
+    }
+
     fn frame(
         library: &mut Library,
         root: &Path,
@@ -450,7 +517,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    pick = library.show(ui, root, "Project");
+                    pick = library.show(ui, root, "Project", HashSet::new);
                 });
             },
         );
