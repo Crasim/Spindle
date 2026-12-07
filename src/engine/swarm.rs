@@ -162,17 +162,18 @@ pub(super) fn resolve_file(
         .next_back()
         .and_then(|t| t.coordinating_swarm.as_deref());
     let run = helper_session::lookup(thread, role, group)?;
-    ensure!(run.swarm.as_ref().is_some_and(|m| group.is_none_or(|g| m.id == g)), "Choose a member of the swarm you are coordinating");
+    ensure!(group.is_none_or(|g| run.swarm.as_ref().is_some_and(|m| m.id == g)), "Choose a member of the swarm you are coordinating");
     ensure!(matches!(run.status, HelperStatus::Completed | HelperStatus::NeedsLead),
         "The helper has not finished returning its files");
     ensure!(helper_session::inventory(thread, run).iter().any(|p| p == path),
         "Choose a returned file listed for {role}");
-    let team = run.swarm.as_ref().unwrap();
-    ensure!(!thread.helper_runs.iter().filter_map(|r| r.swarm.as_ref())
-        .filter(|member| member.id == team.id && member.role != team.role)
-        .flat_map(|member| &member.files).any(|other| [path, output].iter().any(|p|
-            p.eq_ignore_ascii_case(other) || p.to_ascii_lowercase().ends_with(&format!("/{}", other.to_ascii_lowercase())))),
-        "Another helper owns this file in the current swarm");
+    if let Some(team) = &run.swarm {
+        ensure!(!thread.helper_runs.iter().filter_map(|r| r.swarm.as_ref())
+            .filter(|member| member.id == team.id && member.role != team.role)
+            .flat_map(|member| &member.files).any(|other| [path, output].iter().any(|p|
+                p.eq_ignore_ascii_case(other) || p.to_ascii_lowercase().ends_with(&format!("/{}", other.to_ascii_lowercase())))),
+            "Another helper owns this file in the current swarm");
+    }
     let source = retained_file(thread, run, path)?;
     Ok(crate::tools::Call::Create {
         path: output.into(),

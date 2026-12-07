@@ -99,6 +99,12 @@ pub struct HelperRun {
     pub finished: Option<i64>,
     pub status: HelperStatus,
     pub result: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_log: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<String>,
 }
@@ -167,6 +173,9 @@ impl HelperRun {
                 if rank(&item) > rank(current) {
                     std::mem::swap(current, &mut item);
                 }
+                if current.cli_model.is_none() { current.cli_model = item.cli_model; }
+                if current.reported_model.is_none() { current.reported_model = item.reported_model; }
+                if current.work_log.is_empty() { current.work_log = item.work_log; }
                 if current.name.is_none() { current.name = item.name; }
                 if current.conversation.is_none() { current.conversation = item.conversation; }
                 if item.verification > current.verification { current.verification = item.verification; }
@@ -251,8 +260,7 @@ impl State {
 
     pub(crate) fn start_helper_from(&mut self, chat: u64, task: u64, caller: &str, model: &str, assignment: &str, level: String) -> Result<String> {
         let id = crate::sync::core::hex(&crate::vault::random::<16>()?);
-        // Helper responses are text-only. Only the parent can submit a returned action to the
-        // broker, where the parent's current permissions and project rules apply.
+        // Returned drafts pass through the parent's broker before they can change the project.
         let trust = Some(HelperTrust { caller: caller.into(), level });
         let history_row = self
             .thread_data(chat)
@@ -279,6 +287,9 @@ impl State {
             finished: None,
             status: HelperStatus::Running,
             result: String::new(),
+            work_log: Vec::new(),
+            cli_model: None,
+            reported_model: None,
             verification: None,
         });
         self.local_helper_runs.insert(id.clone(), chat);

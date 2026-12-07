@@ -141,6 +141,8 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         helper: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         accept: Option<String>,
@@ -692,13 +694,14 @@ pub fn definitions() -> serde_json::Value {
             serde_json::json!({"name": s("Installed skill name; omit to list available skills")}),
             &[]
         ),
-        f("message_helper", "Send a message to an existing named helper. Include the observed failure, expected result and requested work in the message.", serde_json::json!({"helper":s("Existing helper name"), "message":s("Full text to send to the helper")}), &["helper","message"]),
+        f("message_helper", "Send a message to an existing named helper. Include the observed failure, expected result and requested work in the message.", serde_json::json!({"helper":s("Existing helper name"), "message":s("Full text to send to the helper"),"cli_model":s("Optional model switch for an external CLI helper. Omit to keep its current model.")}), &["helper","message"]),
         f("call_model", "Discover models and existing helpers, start a helper or swarm, or continue a named helper with its previous messages. A helper name alone checks its status.", serde_json::json!({
             "helper":s("Existing helper name, or unique role in this swarm. Omit other fields to inspect its reply and files."),
             "source":s("A teammate in the same swarm whose output this helper needs for this follow-up."),
             "accept":s("With helper: record the concrete verification evidence for its latest reply."),
             "resume":{"type":"boolean","description":"With the formerly blocked helper: continue its waiting swarm after resolving the blocker."},
             "model":s("Connected model name or routing ID. Shared default for workers. Omit the assignment to search."), "assignment":s("Self-contained brief"),
+            "cli_model":s("For an external CLI assignment, choose an advertised model ID or alias based on the difficulty and user preference. Use default for the CLI’s own choice. Follow-ups inherit the previous choice."),
             "workers":{"type":"array","maxItems":crate::state::MAX_SWARM_MEMBERS,"items":{"type":"object","properties":{"role":s("Distinct role"),"model":s("Override the shared model for this role"),"assignment":s("Concrete work this helper owns"),"done_when":s("Observable result or check required for the lead to accept this work"),"after":{"type":"array","items":{"type":"string"},"description":"Earlier roles whose output this role needs"},"files":{"type":"array","items":{"type":"string"},"description":"Relative filenames this helper must deliver in full"}},"required":["role"]}}
         }), &[]),
         f("save_helper_file", "Stage a helper's file using standard workspace write permissions.", serde_json::json!({"role":s("Author's name or role"),"path":s("Exact filename returned by the helper"),"destination":s("Optional relative output path in this workspace; defaults to path")}), &["role","path"]),
@@ -1438,8 +1441,8 @@ fn normalize(value: &mut serde_json::Value) {
             "write_note" => &["library", "title", "content"],
             "patch_note" => &["library", "path", "find", "replace", "hash"],
             "read_skill" => &["name"],
-            "call_model" | "spawn_agent" => &["model", "assignment", "trust", "workers", "helper", "source", "accept", "resume"],
-            "message_helper" => &["helper", "message", "assignment"],
+            "call_model" | "spawn_agent" => &["model", "cli_model", "assignment", "trust", "workers", "helper", "source", "accept", "resume"],
+            "message_helper" => &["helper", "message", "assignment", "cli_model"],
             "ask_user" => &["question", "choices"],
             "request_permission" => &["action", "arguments"],
             "image" => &["prompt", "path", "source", "options"],
@@ -1645,7 +1648,7 @@ fn parse(body: &str) -> std::result::Result<Envelope, String> {
     if call["tool"] == "message_helper" {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct HelperMessage { helper: String, #[serde(alias = "assignment")] message: String }
+        struct HelperMessage { helper: String, #[serde(alias = "assignment")] message: String, cli_model: Option<String> }
         let handoff: HelperMessage = serde_json::from_value(call.remove("args").unwrap_or_default())
             .map_err(|_| "message_helper requires the helper's name and the full message to send.".to_owned())?;
         if handoff.helper.trim().is_empty() || handoff.message.trim().is_empty() {
@@ -1653,7 +1656,7 @@ fn parse(body: &str) -> std::result::Result<Envelope, String> {
         }
         // Preserve the existing helper's context, trust limit, approvals and activity log.
         call.insert("tool".into(), serde_json::json!("call_model"));
-        call.insert("args".into(), serde_json::json!({"helper":handoff.helper, "assignment":handoff.message}));
+        call.insert("args".into(), serde_json::json!({"helper":handoff.helper, "assignment":handoff.message, "cli_model":handoff.cli_model}));
     }
     let call: Call = serde_json::from_value(call.into()).map_err(|e| invalid(e.to_string()))?;
     Ok(Envelope {

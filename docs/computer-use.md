@@ -6,6 +6,25 @@
 
 Ask Spindle to use a shell on **This device**. It shows the executable, working folder, and exact command and waits for **Allow once**. The command runs with the current account’s permissions outside the workspace sandbox. Windows supports PowerShell, Command Prompt, and Git Bash if detected. Linux supports Bash and `sh`. Android uses `/system/bin/sh` with Spindle’s app permissions. Output goes to the selected model. You can check detected shells in **Settings › Computer use**.
 
+### Delegate to Codex CLI or Claude Code
+
+On the computer that will run the chat, install the current CLI, sign in with `codex login` or `claude auth login`, then enable its card in **Settings › Computer use**. The **Setup** link opens the tool’s installation guide. To use that computer from a paired phone or another desktop, select it under **Run on**.
+
+Ask any delegation-enabled model, for example, “Ask Claude Code to review this parser and return a regression test.” The lead can discover enabled helpers with `call_model` and send an assignment to `@cli/codex` or `@cli/claude`. Review the assignment and choose **Allow once** to start the external process with that computer’s CLI credentials. The CLI receives the assignment and relevant helper conversation. It starts in a fresh temporary folder. Codex can run sandboxed commands. Claude has file tools. Supply source excerpts needed for the task.
+
+The lead can choose the model inside either CLI. For example, “Use Claude Haiku for this documentation edit” or “Ask Codex for a stronger model to investigate this failing regression test.” Model discovery gives the lead the Codex model IDs and descriptions cached on the execution device, or Claude’s Haiku, Sonnet, Opus and Fable aliases.
+
+| Assignment | Codex | Claude Code |
+| --- | --- | --- |
+| Bounded edits, documentation and simple tests | Luna | Haiku |
+| Everyday features, regression tests and reproducible bugs | Terra | Sonnet |
+| Complex changes across components and difficult debugging | Sol | Opus |
+| The hardest long-running investigations and design problems, including repeated verified failures | Astra | Fable |
+
+The lead sends the choice as `cli_model` alongside the helper route and assignment. If omitted for a new helper, Spindle requests Sonnet for Claude or the highest-priority visible Terra for Codex. A Codex catalog with no Terra uses its first visible model. Either family name in a row selects that tier on the requested CLI. An explicit Codex tier must be present in the catalog. If the catalog is unavailable, Codex chooses its own default. An explicit `default` also delegates selection to the CLI. Follow-ups retain the previous choice unless the lead requests a change. The approval shows the request, and the transcript also shows the model reported by the CLI when available.
+
+Open the named helper in **Summary** to see its public activity, work log, and final reply. The lead can stage returned source files through Spindle’s usual file controls and send follow-up checks to the same helper. Each follow-up gets the prior public conversation and a fresh working folder. The saved helper records travel with the chat.
+
 ### App control
 
 Open **Settings › Computer use › App control** to turn native app access on or off for this workspace. **Manage** lets you allow window listing, inspection, clicking, and typing independently. Every allowed action still asks for one-time approval, and the approval names the app window. These settings stay on the device. Use **Revoke access** or press **Esc** to end control and invalidate outstanding approvals. The Spindle cursor marks a click, and a border and badge identify the active window. Use Browser Link for your regular browser.

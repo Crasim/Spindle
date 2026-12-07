@@ -104,31 +104,33 @@ pub(super) fn directory(thread: &ThreadInfo, group: Option<&str>) -> String {
     let names = HelperRun::names(&thread.helper_runs);
     let entries: Vec<_> = latest.into_iter().map(|(id, run)| {
         let mut entry = serde_json::json!({"helper":names[id], "model":run.model, "status":run.status_label()});
+        if let Some(model) = &run.cli_model { entry["cli_model"] = serde_json::json!(model); }
+        if let Some(model) = &run.reported_model { entry["reported_model"] = serde_json::json!(model); }
         if let Some(member) = &run.swarm {
             entry["role"] = serde_json::json!(member.role);
             if !member.files.is_empty() {
                 entry["assigned_files"] = serde_json::json!(member.files);
             }
-            let returned = inventory(thread, run);
-            if !returned.is_empty() {
-                let mut outstanding = Vec::new();
-                let mut staged = Vec::new();
-                for path in &returned {
-                    // Only the latest successful staging of this helper's source counts.
-                    let receipt = receipts.get(&(id, path.as_str()));
-                    if let Some(receipt) = receipt
-                        && swarm::retained_file(thread, run, path).is_ok_and(|s| crate::tools::hash(s.as_bytes()) == receipt.revision) {
-                        staged.push(serde_json::json!({"source":path,"destination":receipt.destination,"revision":receipt.revision}));
-                    } else {
-                        outstanding.push(path);
-                    }
+        }
+        let returned = inventory(thread, run);
+        if !returned.is_empty() {
+            let mut outstanding = Vec::new();
+            let mut staged = Vec::new();
+            for path in &returned {
+                // Only the latest successful staging of this helper's source counts.
+                let receipt = receipts.get(&(id, path.as_str()));
+                if let Some(receipt) = receipt
+                    && swarm::retained_file(thread, run, path).is_ok_and(|s| crate::tools::hash(s.as_bytes()) == receipt.revision) {
+                    staged.push(serde_json::json!({"source":path,"destination":receipt.destination,"revision":receipt.revision}));
+                } else {
+                    outstanding.push(path);
                 }
-                entry["returned_paths_without_write_receipts"] = serde_json::json!(outstanding);
-                if !staged.is_empty() { entry["staged_files"] = serde_json::json!(staged); }
             }
-            if !returned.is_empty() || !member.files.is_empty() {
-                entry["available_files"] = serde_json::json!(returned);
-            }
+            entry["returned_paths_without_write_receipts"] = serde_json::json!(outstanding);
+            if !staged.is_empty() { entry["staged_files"] = serde_json::json!(staged); }
+        }
+        if !returned.is_empty() || run.swarm.as_ref().is_some_and(|m| !m.files.is_empty()) {
+            entry["available_files"] = serde_json::json!(returned);
         }
         if run.needs_lead() && let Some(line) = run.result.lines().find(|line| !line.trim().is_empty()) {
             entry["blocker"] = serde_json::json!(line.chars().take(240).collect::<String>());
@@ -175,8 +177,8 @@ pub(super) fn awaiting_reply(state: &State, p: &Pending) -> bool {
 }
 
 pub(super) fn inventory(thread: &ThreadInfo, run: &HelperRun) -> Vec<String> {
-    let Some(member) = &run.swarm else { return Vec::new(); };
     if !matches!(run.status, HelperStatus::Completed | HelperStatus::NeedsLead) { return Vec::new(); }
+    let Some(member) = &run.swarm else { return swarm::returned_names(&[], &run.result); };
     let mut paths = swarm::returned_names(&member.files, &run.result);
     if !run.needs_lead() {
         for path in &member.files {
@@ -225,6 +227,7 @@ pub(super) fn bind(state: &State, chat: u64, call: &mut crate::tools::Call) -> R
         resume,
         source,
         trust,
+        ..
     } = call
     else {
         return Ok(());

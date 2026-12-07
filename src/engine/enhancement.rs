@@ -467,9 +467,11 @@ pub(super) fn workers_fit(assignments: &[String], over_18: bool, window: u64) ->
 }
 
 pub(super) fn worker_messages(assignment: &str, over_18: bool) -> Vec<Message> {
-    let mut system = String::from(
-        "You are a read-only helper for Spindle. Return concise concrete findings for the lead about this assignment. Identify any missing evidence. You have no tools. Never claim to perform actions.",
-    );
+    helper_brief(assignment, over_18, "You are a read-only helper for Spindle. Return concise concrete findings for the lead about this assignment. Identify any missing evidence. You have no tools. Never claim to perform actions.")
+}
+
+pub(super) fn helper_brief(assignment: &str, over_18: bool, instructions: &str) -> Vec<Message> {
+    let mut system = String::from(instructions);
     if !over_18 {
         system.push_str(" Keep the response suitable for minors.");
     }

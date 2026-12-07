@@ -326,7 +326,10 @@ impl Pending {
     /// The approvals offered for this request: what its trust level allows asking for.
     pub fn offered(&self, preferences: &crate::policy::ApprovalPreferences) -> Vec<crate::policy::Level> {
         use crate::{policy::Level, trust::Permit};
-        if let crate::tools::Call::CallModel { trust, .. } = &self.call.call {
+        if let crate::tools::Call::CallModel { model, assignment, trust, .. } = &self.call.call {
+            if crate::engine::cli_helpers::Cli::from_id(model).is_some() && !assignment.trim().is_empty() {
+                return vec![Level::Once];
+            }
             return if self.permit == Some(Permit::Chat) && trust.is_none() {
                 vec![Level::Once, Level::Conversation]
             } else { vec![Level::Once] };
@@ -419,6 +422,9 @@ pub struct BrowserRead {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    /// Opt-ins for native CLI helpers installed on this device. Excluded from sync settings.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) cli_helpers: std::collections::BTreeSet<String>,
     /// Calls owned by this process, retained locally for crash recovery.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) local_helper_runs: BTreeMap<String, u64>,
@@ -1273,6 +1279,7 @@ impl State {
     }
 
     pub(crate) fn model_label(&self, model: &str) -> String {
+        if let Some(cli) = crate::engine::cli_helpers::Cli::from_id(model) { return cli.label().into(); }
         let (provider, tag) = crate::providers::route(model);
         if tag == model { return model.to_owned(); }
         format!("{tag} · {}", self.provider_name(provider))

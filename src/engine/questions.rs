@@ -44,7 +44,7 @@ pub(super) fn helper_clarification(
     if technical && (result.is_none() || result.is_some_and(|r| r.contains("\nNo matching helper models.")))
         && super::model_calls::handoff_requested(request)
         && super::model_calls::project_allows(state, chat) {
-        return Some(Ok(Call::CallModel { model: String::new(), assignment: String::new(), trust: None, workers: vec![], helper: None, accept: None, source: None, resume: false }));
+        return Some(Ok(Call::CallModel { model: String::new(), cli_model: None, assignment: String::new(), trust: None, workers: vec![], helper: None, accept: None, source: None, resume: false }));
     }
     let unavailable = "There are no visible connected helper models. Connect a model provider or show a model in Settings → Models to start the helpers.";
     let result = result?;

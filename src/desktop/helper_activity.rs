@@ -259,6 +259,17 @@ pub(super) fn panel(
                         input(ui);
                     }
                     ui.add_space(8.);
+                    if let Some(choice) = &run.cli_model {
+                        let choice = if choice == "default" { "CLI default" } else { choice.as_str() };
+                        ui.weak(format!("Requested model · {choice}"));
+                    }
+                    if let Some(model) = &run.reported_model { ui.weak(format!("Reported model · {model}")); }
+                    if !run.work_log.is_empty() {
+                        egui::CollapsingHeader::new(format!("Work log · {}", run.work_log.len()))
+                            .id_salt("work-log").show(ui, |ui| {
+                                for entry in &run.work_log { ui.label(entry); }
+                            });
+                    }
                     ui.strong(if single_finished { "Reply" } else { name });
                     if run.status == HelperStatus::Running {
                         let preview = state

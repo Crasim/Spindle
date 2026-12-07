@@ -19,7 +19,7 @@ pub(super) fn handoff_requested(text: &str) -> bool {
         .find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(&text);
     let directive = directive.strip_prefix("please ").unwrap_or(directive);
     ["spawn ", "ask ", "call ", "use ", "delegate ", "have ", "launch "].iter().any(|v| directive.starts_with(v))
-        && ["subagent", "sub-agent", "sub agent", "swarm"].iter().any(|word| directive.contains(word))
+        && ["subagent", "sub-agent", "sub agent", "swarm", "codex cli", "claude code", "claude cli"].iter().any(|word| directive.contains(word))
 }
 
 /// Bind friendly names before trust evaluation and approval. Dispatch still verifies each
@@ -41,6 +41,11 @@ pub(super) fn bind_names(state: &State, call: &mut Call) -> Result<()> {
     catalog.sort_unstable();
     catalog.dedup();
     let bind = |name: &mut String| -> Result<()> {
+        if let Some(cli) = cli_helpers::Cli::ALL.into_iter().find(|c| state.cli_helpers.contains(c.id())
+            && (c.label().eq_ignore_ascii_case(name) || (*c == cli_helpers::Cli::Claude && name.eq_ignore_ascii_case("Claude CLI")))) {
+            *name = cli.id().into();
+            return Ok(());
+        }
         if name.is_empty() || name.starts_with('@') || catalog.contains(name) || state.hidden_models.contains(name) { return Ok(()) }
         let mut matches = catalog.iter().filter(|id| route(id).1.eq_ignore_ascii_case(name)
             || state.model_label(id).eq_ignore_ascii_case(name));
@@ -59,7 +64,7 @@ pub(super) fn bind_names(state: &State, call: &mut Call) -> Result<()> {
     Ok(())
 }
 
-fn ceiling(state: &State, chat: u64) -> Option<crate::trust::Level> {
+pub(super) fn ceiling(state: &State, chat: u64) -> Option<crate::trust::Level> {
     let project = state.thread_data(chat)?.0.project.as_deref()?;
     let id = state.preferences.project_trust.get(project)?.at_most.as_deref()?;
     Some(crate::trust::find(&state.preferences.trust_levels, id))
@@ -107,14 +112,18 @@ pub(crate) struct Completion {
     model: String,
     usage: Observation,
     answer: Result<String>,
+    work_log: Vec<String>,
+    reported_model: Option<String>,
 }
 
 impl Completion {
     pub(crate) fn finish(self, engine: &mut Engine) -> Result<String> {
         record_inference_usage(&mut engine.state, &self.model, &self.usage);
-        if let Some(input) = self.shared_input && let Ok(t) = engine.state.thread_mut(self.chat)
+        if let Ok(t) = engine.state.thread_mut(self.chat)
             && let Some(run) = t.helper_runs.iter_mut().find(|r| r.id == self.id) {
-            run.assignment = input;
+            if let Some(input) = self.shared_input { run.assignment = input; }
+            run.work_log = self.work_log;
+            run.reported_model = self.reported_model;
         }
         let (status, summary) = if engine.jobs.cancel.load(Ordering::Relaxed) {
             (HelperStatus::Stopped, "Stopped by user".to_owned())
@@ -137,7 +146,7 @@ impl Completion {
 
 impl Engine {
     pub(super) fn start_model_call(&mut self, p: &Pending) -> Result<()> {
-        let Call::CallModel { model, assignment, trust, workers, helper, source, accept, resume } = &p.call.call else {
+        let Call::CallModel { model, cli_model, assignment, trust, workers, helper, source, accept, resume } = &p.call.call else {
             unreachable!()
         };
         let project = self
@@ -232,6 +241,7 @@ impl Engine {
                 .iter()
                 .filter(|id| available(id))
                 .map(String::as_str)
+                .chain(self.state.cli_helpers.iter().map(String::as_str))
                 .collect();
             if connected.is_empty() {
                 return "There are no visible connected helper models. A provider with a visible model is needed to delegate.".into();
@@ -253,7 +263,11 @@ impl Engine {
             } else {
                 ("Use the model name or route below. Reuse one model for multiple roles. Spindle assigns agent IDs on launch.", names)
             };
-            format!("{notice}\nConnected helper IDs:\n{}", names.join("\n"))
+            let mut listing = format!("{notice}\nConnected helper IDs:\n{}", names.join("\n"));
+            for cli in names.into_iter().filter_map(cli_helpers::Cli::from_id) {
+                listing.push_str(&cli_helpers::models::describe(cli));
+            }
+            listing
         };
         if assignment.trim().is_empty() {
             let text = format!("{}{}", listing(), helper_session::directory(thread, None));
@@ -267,8 +281,13 @@ impl Engine {
             );
             return Ok(());
         }
+        let cli = cli_helpers::Cli::from_id(model);
+        if let Some(cli) = cli {
+            cli.check_access(&self.state, p.chat, &level, p.chat_read_only)?;
+            ensure!(trust.is_none() && p.allowed_once_by_user(), "External CLI execution requires approval for this assignment.");
+        }
         ensure!(
-            self.models.iter().any(|id| id == model && available(id)),
+            cli.is_some() || self.models.iter().any(|id| id == model && available(id)),
             "Unknown or unavailable helper model '{model}'. Use the exact connected ID. {}",
             listing()
         );
@@ -276,18 +295,28 @@ impl Engine {
             assignment.len() <= 9000,
             "Keep the helper assignment under 9000 bytes."
         );
-        let (run_level, elevation) = run_level(&self.state, p.chat, &p.model, model, trust.as_deref(), parent)?;
+        let (run_level, elevation) = if cli.is_some() { (level.name.clone(), false) }
+            else { run_level(&self.state, p.chat, &p.model, model, trust.as_deref(), parent)? };
         ensure!(!elevation || p.allowed_once_by_user(), "Elevating helper trust requires your approval for this run");
         let prior = target.map(|r| (r.conversation_id().to_owned(), r.name.clone(), r.glyph(), r.swarm.clone()));
         let history: Vec<_> = target.into_iter().flat_map(|r| helper_session::transcript(thread, r.conversation_id()))
             .map(|r| (r.assignment.clone(), helper_activity::public_text(&r.result))).collect();
         let shared = source.as_deref().map(|id| helper_session::lookup(thread, id, None).map(|r| helper_session::evidence(thread,r))).transpose()?;
         self.state.automation.select(model, &[], &[], automation::now()).map_err(|limit| anyhow::anyhow!(limit.reason))?;
-        let mut messages = enhancement::worker_messages(assignment, self.state.preferences.over_18);
+        let mut messages = if cli.is_some() {
+            enhancement::helper_brief(assignment, self.state.preferences.over_18,
+                "You are an external coding helper for Spindle. Use the tools your CLI provides in the temporary workspace for this assignment. State what you actually checked. The lead can supply additional source or run project-specific checks.")
+        } else {
+            enhancement::worker_messages(assignment, self.state.preferences.over_18)
+        };
         messages[0].content.push_str(" When blocked, start with NEEDS_LEAD: followed by the exact missing input or check. Otherwise begin with your result. For new or corrected files return the full contents in fenced blocks with filename=RELATIVE_PATH on each opening fence. The lead stages and tests the files and can send further messages.");
         let quoted_level = serde_json::to_string(&run_level)?;
         messages[0].content.push_str(&format!(" Your trust ceiling for this assignment is {quoted_level}. Return any action needing more access to the lead for user approval."));
         let id = self.state.start_helper_from(p.chat, p.id, &p.model, model, assignment, run_level)?;
+        let cli_model = cli.map(|_| cli_model.as_deref().unwrap_or("default").to_owned());
+        if cli_model.is_some() {
+            self.state.thread_mut(p.chat)?.helper_runs.last_mut().unwrap().cli_model = cli_model.clone();
+        }
         if let Some((conversation, name, badge, member)) = prior {
             let receipt = self.state.thread_mut(p.chat)?.helper_runs.last_mut().unwrap();
             receipt.conversation = Some(conversation);
@@ -319,12 +348,20 @@ impl Engine {
         let pending = Box::new(p.clone());
         let p_chat = p.chat;
         self.jobs.started = Some(tokio::spawn(async move {
+            let mut work_log = vec![];
+            let mut reported_model = None;
             let inference = async {
                 let messages = if history.is_empty() && shared.is_none() { messages } else {
                     helper_session::replay(messages, &history, shared.as_deref(), window.await.unwrap_or(Ollama::DEFAULT_CONTEXT))
                 };
                 let shared_input = shared.and_then(|_| messages.last().map(|m| m.content.clone()));
-                let (usage, answer) = model_reply(&api, &model, provider.as_ref(), &messages, threshold, usage).await;
+                let (usage, answer) = if let Some(cli) = cli {
+                    let mut usage = usage;
+                    let answer = cli_helpers::run(cli, cli_model.as_deref(), &messages, &api, &mut usage, &mut work_log, &mut reported_model).await;
+                    (usage, answer)
+                } else {
+                    model_reply(&api, &model, provider.as_ref(), &messages, threshold, usage).await
+                };
                 (usage, answer, shared_input)
             };
             let stopped = async {
@@ -352,6 +389,8 @@ impl Engine {
                 completion: Box::new(Completion {
                     chat: p_chat,
                     shared_input,
+                    work_log,
+                    reported_model,
                     id,
                     name,
                     model,
@@ -374,6 +413,107 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_followups_inherit_change_and_recover_legacy_defaults() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = super::super::tests::fixture(dir.path());
+        let chat = engine.state.chat_id;
+        let id = engine.state.start_helper_from(chat, 1, "lead", "@cli/claude", "Review", "medium".into())?;
+        for (previous, explicit, expected) in [
+            (None, None, "default"), (Some("haiku"), None, "haiku"), (Some("sonnet"), Some("opus"), "opus"),
+        ] {
+            engine.state.thread.helper_runs.last_mut().unwrap().cli_model = previous.map(String::from);
+            let mut call: Call = serde_json::from_value(serde_json::json!({"tool":"call_model","args":{
+                "helper":id, "assignment":"Review the failed check", "cli_model":explicit
+            }}))?;
+            helper_session::bind(&engine.state, chat, &mut call)?;
+            cli_helpers::models::bind(&engine.state, chat, &mut call)?;
+            assert!(matches!(call, Call::CallModel { cli_model:Some(ref actual), .. } if actual == expected));
+        }
+        for args in [serde_json::json!({"model":"@cli/claude","cli_model":"haiku"}),
+                     serde_json::json!({"model":"@another/model","assignment":"Review","cli_model":"opus"})] {
+            let mut call: Call = serde_json::from_value(serde_json::json!({"tool":"call_model","args":args}))?;
+            assert!(cli_helpers::models::bind(&engine.state, chat, &mut call).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_cli_requires_one_time_approval_and_rechecks_device_opt_in() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = super::super::tests::fixture(dir.path());
+        let cli = cli_helpers::Cli::Claude;
+        engine.state.cli_helpers.insert(cli.id().into());
+        engine.command("/trust model one medium", false)?;
+        engine.command("Ask Claude Code for a helper review", false)?;
+        finish_turn(&mut engine.state, serde_json::json!({"name":"call_model","args":{"model":"Claude Code","cli_model":"Astra","assignment":"Review a function"}}).to_string(),
+            Turn::default(), Some(dir.path()))?;
+        let p = engine.state.requests.first().context("Missing launch approval")?.clone();
+        assert!(!p.approved && p.preview.contains("temporary workspace"));
+        assert!(p.preview.contains("Requested model: fable"));
+        assert_eq!(p.risk, crate::policy::Risk::Native);
+        assert_eq!(p.offered(&engine.state.preferences.approvals), vec![crate::policy::Level::Once]);
+        assert!(engine.start_model_call(&p).is_err());
+        assert!(engine.jobs.started.is_none());
+        let mut p = p;
+        p.approved = true;
+        p.reason = "Allowed once by you".into();
+        engine.command(r#"/cli-helper ["@cli/claude",false]"#, false)?;
+        assert!(engine.state.requests.is_empty());
+        assert!(engine.start_model_call(&p).unwrap_err().to_string().contains("Enable"));
+        assert!(engine.state.thread.helper_runs.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the real signed-in Codex CLI on the execution device"]
+    async fn signed_in_codex_returns_file_and_work_log_to_original_chat() -> Result<()> {
+        let choice = std::env::var("SPINDLE_TEST_CODEX_CLI_MODEL").ok();
+        check_signed_in_cli_handoff(cli_helpers::Cli::Codex, choice.as_deref()).await
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the real signed-in Claude Code CLI on the execution device"]
+    async fn signed_in_claude_returns_file_and_model_to_original_chat() -> Result<()> {
+        check_signed_in_cli_handoff(cli_helpers::Cli::Claude, Some("haiku")).await
+    }
+
+    async fn check_signed_in_cli_handoff(cli: cli_helpers::Cli, choice: Option<&str>) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = super::super::tests::fixture(dir.path());
+        engine.command(&format!("/cli-helper {}", serde_json::json!([cli.id(), true])), false)?;
+        engine.command("/trust model one medium", false)?;
+        engine.command(&format!("Ask {} to implement a tiny Rust function", cli.label()), false)?;
+        let assignment = "Write answer.rs defining pub fn answer() -> u8 { 42 }. Use your local tools to create or check the file. Return its full contents with filename=answer.rs on the opening fence.";
+        let call = serde_json::json!({"name":"call_model","args":{"model":cli.id(),"cli_model":choice,"assignment":assignment}});
+        finish_turn(&mut engine.state, call.to_string(), Turn::default(), Some(dir.path()))?;
+        let id = engine.state.requests.first().context("Expected approval")?.id;
+        engine.command(&format!("/approve {id} once"), false)?;
+        let done = engine.jobs.started.take().context("Missing CLI job")?.await?;
+        let origin = engine.state.chat_id;
+        engine.state.switch_chat(None)?;
+        engine.finish_job(done);
+        let thread = engine.state.thread_data(origin).unwrap().0;
+        let run = thread.helper_runs.last().context("Missing CLI receipt")?;
+        // A CLI whose sandbox forbids compilation can still deliver source and request a lead check.
+        ensure!(matches!(run.status, HelperStatus::Completed | HelperStatus::NeedsLead), "{}", run.result);
+        ensure!(!run.work_log.is_empty(), "Missing CLI activity");
+        ensure!(run.cli_model.is_some(), "Missing CLI model selection");
+        if let Some(choice) = choice { ensure!(run.cli_model.as_deref() == Some(choice), "CLI selection changed"); }
+        if cli == cli_helpers::Cli::Claude {
+            let model = run.reported_model.as_deref().context("No Claude model in the returned activity")?;
+            ensure!(model.contains("haiku"), "Expected a Haiku response, got {model}");
+            println!("{} reported {model}; {} public work-log entries", cli.label(), run.work_log.len());
+        }
+        ensure!(helper_session::inventory(thread, run).iter().any(|f| f == "answer.rs"), "Missing returned source: {}", run.result);
+        let name = crate::state::HelperRun::names(&thread.helper_runs)[run.conversation_id()].clone();
+        let returned = swarm::resolve_file(&engine.state, origin, &name, "answer.rs", None)?;
+        ensure!(matches!(returned, Call::Create { ref content, .. } if content.contains("fn answer") && content.contains("42")), "Returned source could not be staged");
+        assert!(engine.state.thread.helper_runs.is_empty());
+        assert!(engine.state.queue.iter().any(|t| t.origin == Some(origin) && t.text.contains("answer.rs")));
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires local Inkling 2 Mini and a signed-in Ollama with cloud Inkling 2 Small"]

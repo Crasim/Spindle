@@ -12,6 +12,7 @@ use std::{
 };
 use tokio::{sync::mpsc as channel, task::JoinHandle};
 
+pub(crate) mod cli_helpers;
 mod enhancement;
 mod follow_up;
 pub(crate) mod helper_activity;
@@ -1812,6 +1813,28 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 self.state.preferences = pref;
                 Ok("Preferences saved".into())
             }
+            "/cli-helper" => {
+                let (id, enabled): (String, bool) = serde_json::from_str(args)?;
+                let cli = cli_helpers::Cli::from_id(&id).context("Unknown external helper")?;
+                if enabled {
+                    cli.find()?;
+                    self.state.cli_helpers.insert(id);
+                } else {
+                    self.state.cli_helpers.remove(&id);
+                    if let Some((chat, task)) = self.jobs.tool_action && self.state.thread_data(chat)
+                        .is_some_and(|(t, _)| t.helper_runs.iter().any(|r| r.task == task && r.model == id && r.status == HelperStatus::Running)) {
+                        self.jobs.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let revoked: Vec<_> = self.state.requests.extract_if(.., |p| matches!(&p.call.call,
+                        crate::tools::Call::CallModel { model, assignment, .. } if model == &id && !assignment.trim().is_empty())).collect();
+                    for p in revoked {
+                        record_permission(&mut self.state, p.chat, p.permission_row, p.permission_event(PermissionDecision::Revoked));
+                        set_tool_note(&mut self.state, p.chat, p.call.call.summary(), "External CLI disabled");
+                        continue_tool(&mut self.state, &p, format!("Tool result {} · {} was disabled on this device.", p.call.id, cli.label()), busy);
+                    }
+                }
+                Ok(format!("{} {}", cli.label(), if enabled { "enabled" } else { "disabled" }))
+            }
             "/desktop-access" => {
                 let (setting, allowed): (String, bool) = serde_json::from_str(args)?;
                 let access = &mut self.state.preferences.app_control;
@@ -3077,6 +3100,15 @@ fn request_with_window(state: &State, task: &Task, window: u64) -> Result<(Strin
                 || model_calls::handoff_requested(request_intent) || task.text.contains("Connected helper IDs:") {
                 system.push_str(r#"
 - Discover helper models yourself with {"name":"call_model","args":{}}. Use the connected name or routing ID in tool arguments. If the name is ambiguous, offer up to four friendly model choices. Never ask the user to find IDs. Spindle assigns each helper its own identity at launch. To delegate: {"name":"call_model","args":{"model":"CONNECTED MODEL","assignment":"Self-contained assignment"}}. Start at inherited trust and request elevation only for a specific action that needs it. Verify returned work."#);
+                if !state.cli_helpers.is_empty() {
+                    system.push_str("\nExternal coding helpers enabled on this device: ");
+                    for id in &state.cli_helpers {
+                        system.push_str(id);
+                        system.push(' ');
+                    }
+                    system.push_str(&cli_helpers::models::guidance());
+                    system.push_str(" Assign one per call_model invocation. Include relevant source excerpts and an observable check. Each CLI works in a fresh temporary folder and returns its deliverables to this chat. Follow up by helper name.");
+                }
                 system.push_str(r#" Define the deliverable and an observable check. Send feedback to an existing helper with {"name":"message_helper","args":{"helper":"NAME","message":"Full diagnostic and request"}}. Discovery lists this chat's existing helpers. Inspect a helper with call_model and its name alone, review actual files or observed results, then use {"name":"call_model","args":{"helper":"NAME","accept":"What was checked and the observed result"}}. Keep the same helper if a later check fails."#);
                 if let Some((thread,_)) = state.thread_data(origin) {
                     if task.coordinating_swarm.is_none()
@@ -4563,6 +4595,7 @@ fn route_call(
         }
         model_calls::bind_names(state, &mut env.call).map_err(|error| error.to_string())?;
         helper_session::bind(state, chat, &mut env.call).map_err(|error| error.to_string())?;
+        cli_helpers::models::bind(state, chat, &mut env.call).map_err(|error| error.to_string())?;
         if let crate::tools::Call::SaveHelperFile { role, path, destination } = &env.call {
             env.call = swarm::resolve_file(state, chat, role, path, destination.as_deref()).map_err(|error| error.to_string())?;
         }
@@ -4866,7 +4899,7 @@ fn route_resolved_call(
         crate::bobbins::validate_path(&root, &env.call, access).and_then(|target| {
             crate::tools::classify_resolved(&root, &env.call, access == crate::bobbins::Access::Output, target, true)
         })
-    } else if let crate::tools::Call::CallModel { model: worker, assignment, trust, workers, helper, accept, .. } = &env.call {
+    } else if let crate::tools::Call::CallModel { model: worker, cli_model, assignment, trust, workers, helper, accept, .. } = &env.call {
         preview = if helper.is_some() {
             format!("{summary}\nModel: {worker}\n{}", accept.as_deref().unwrap_or(assignment))
         } else if !workers.is_empty() {
@@ -4875,10 +4908,17 @@ fn route_resolved_call(
             if worker.trim().is_empty() { "List connected helper model names.".into() }
             else { format!("Find connected helper model names matching {worker}.") }
         } else { format!("Helper: {worker}\n\n{assignment}") };
+        let risk = if let Some(cli) = cli_helpers::Cli::from_id(worker) && !assignment.trim().is_empty() {
+            let choice = cli_model.as_deref().filter(|id| *id != "default").unwrap_or("CLI default");
+            preview = format!("Requested model: {choice}\n{} The assignment and this helper's prior replies are sent using its local sign-in.\n\n{preview}", cli.permission());
+            crate::policy::Risk::Native
+        } else {
+            crate::policy::Risk::Read
+        };
         if let Some(requested) = trust {
             preview = format!("Requested trust for this run: {requested}\n{preview}");
         }
-        Ok((crate::policy::Risk::Read, root.clone()))
+        Ok((risk, root.clone()))
     } else if host_access && !local_host_access(state, chat) {
         Err(anyhow::anyhow!("Select This device as the default in Run on to use its shell or desktop apps."))
     } else if let crate::tools::Call::HostShell { shell, command } = &env.call {
@@ -5239,6 +5279,13 @@ Error: {detail}",
     if let crate::tools::Call::CallModel { model: worker, assignment, trust, workers, .. } = &pending.call.call {
         if !model_calls::project_allows(state, chat) {
             decision = crate::policy::Decision::Deny("This project's trust limit blocks delegation".into());
+        } else if !assignment.trim().is_empty() && let Some(cli) = cli_helpers::Cli::from_id(worker) {
+            decision = match cli.check_access(state, chat, &level, chat_read_only) {
+                Err(e) => crate::policy::Decision::Deny(e.to_string()),
+                Ok(_) if trust.is_some() || !workers.is_empty() => crate::policy::Decision::Deny("Give each external CLI one assignment at inherited trust.".into()),
+                Ok(_) if matches!(decision, crate::policy::Decision::Deny(_)) => decision,
+                Ok(_) => crate::policy::Decision::Ask,
+            };
         } else if !workers.is_empty() && trust.is_some() {
             decision = crate::policy::Decision::Deny("Request elevation for a specific helper and assignment.".into());
         } else if assignment.trim().is_empty() && trust.is_some() {
@@ -6339,7 +6386,7 @@ fn finish_turn(
             let (level, _) = crate::trust::for_actor(state, &turn.model, origin, project, turn.parent_model.as_deref());
             if level.get(crate::trust::Capability::CallModel) == crate::trust::Permit::Deny {
                 call = Some(Ok(crate::tools::Envelope { v: 1, id: "helper-discovery".into(),
-                    call: crate::tools::Call::CallModel { model: String::new(), assignment: String::new(), trust: None, workers: vec![], helper: None, source: None, accept: None, resume: false } }));
+                    call: crate::tools::Call::CallModel { model: String::new(), cli_model: None, assignment: String::new(), trust: None, workers: vec![], helper: None, source: None, accept: None, resume: false } }));
                 answer = "Review helper discovery below to continue with the requested subagent.".into();
             }
         }

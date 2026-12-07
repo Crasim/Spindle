@@ -1552,6 +1552,22 @@ impl Desktop {
             }
         });
         ui.add_space(8.);
+        if cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos")) {
+            for cli in crate::engine::cli_helpers::Cli::ALL {
+                let mut enabled = self.view.state.cli_helpers.contains(cli.id());
+                let status = if enabled { "Available to models on this device".into() }
+                    else { format!("Uses your local sign-in · {}", cli.login()) };
+                integration_card(ui, Icon::Plug, enabled, cli.label(), Some(&status), |ui| {
+                    if crate::widgets::switch(ui, &mut enabled, cli.label()).changed() {
+                        self.send(format!("/cli-helper {}", serde_json::json!([cli.id(), enabled])));
+                    }
+                    ui.hyperlink_to("Setup", cli.docs());
+                });
+                ui.add_space(8.);
+            }
+        } else {
+            ui.weak("Use Run on to delegate to Codex CLI or Claude Code on a connected computer.");
+        }
         if !crate::browser::SUPPORTED {
             self.app_control_card(ui);
             ui.add_space(8.);
