@@ -813,7 +813,11 @@ pub fn starter(ui: &mut Ui, icon: Icon, title: &str, detail: &str, width: f32) -
 }
 
 pub fn small_control(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
-    let response = control(ui, icon, "", vec2(32., 30.), selected);
+    small_control_sized(ui, icon, label, selected, vec2(32., 30.))
+}
+
+pub fn small_control_sized(ui: &mut Ui, icon: Icon, label: &str, selected: bool, size: Vec2) -> Response {
+    let response = control(ui, icon, "", size, selected);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });

@@ -1,4 +1,4 @@
-use super::{FILE_ROW_HEIGHT, Pick, RowAction, file_row};
+use super::{Pick, RowAction, file_row};
 use crate::desktop::file_scan::Scan;
 use crate::widgets::{self, Icon};
 use eframe::egui;
@@ -12,6 +12,15 @@ use std::sync::{
 };
 
 mod file_icon;
+
+const ROW_HEIGHT: f32 = if cfg!(target_os = "android") { 30. } else { 24. };
+
+#[derive(Copy, Clone)]
+enum FolderView {
+    All,
+    Search,
+    Changed,
+}
 
 // Skip generated dependencies, VCS internals, and private Spindle work areas.
 const SKIP_DIRS: &[&str] = &[
@@ -159,7 +168,7 @@ impl Tree {
         }
     }
 
-    fn rows(&self, filter: &str, collapsed: &HashSet<PathBuf>) -> (Vec<usize>, usize) {
+    fn rows(&self, filter: &str, changed_only: bool, collapsed: &HashSet<PathBuf>) -> (Vec<usize>, usize) {
         let query = filter
             .trim()
             .replace(std::path::MAIN_SEPARATOR, "/")
@@ -167,7 +176,7 @@ impl Tree {
         let mut included: Vec<_> = self
             .entries
             .iter()
-            .map(|e| e.search_path.contains(&query))
+            .map(|e| (!changed_only || e.changed) && e.search_path.contains(&query))
             .collect();
         if !query.is_empty() {
             // A result always keeps its complete chain of parent folders.
@@ -207,8 +216,8 @@ pub(in crate::desktop) struct Library {
     loading: bool,
     error: Option<String>,
     filter: String,
-    collapsed: HashSet<PathBuf>,
-    filtered_collapsed: HashSet<PathBuf>,
+    changed_only: bool,
+    collapsed: [HashSet<PathBuf>; 3],
     visible: Vec<usize>,
     file_count: usize,
     deepest_row: usize,
@@ -232,13 +241,19 @@ impl Library {
         self.error = None;
     }
 
-    fn update_rows(&mut self) {
-        let collapsed = if self.filter.trim().is_empty() {
-            &self.collapsed
+    fn folder_view(&self) -> FolderView {
+        if self.changed_only {
+            FolderView::Changed
+        } else if self.filter.trim().is_empty() {
+            FolderView::All
         } else {
-            &self.filtered_collapsed
-        };
-        (self.visible, self.file_count) = self.tree.rows(&self.filter, collapsed);
+            FolderView::Search
+        }
+    }
+
+    fn update_rows(&mut self) {
+        let collapsed = &self.collapsed[self.folder_view() as usize];
+        (self.visible, self.file_count) = self.tree.rows(&self.filter, self.changed_only, collapsed);
         self.deepest_row = self
             .visible
             .iter()
@@ -248,12 +263,9 @@ impl Library {
     }
 
     fn toggle(&mut self, row: usize) {
+        let view = self.folder_view();
         let path = &self.tree.entries[row].relative;
-        let collapsed = if self.filter.trim().is_empty() {
-            &mut self.collapsed
-        } else {
-            &mut self.filtered_collapsed
-        };
+        let collapsed = &mut self.collapsed[view as usize];
         if !collapsed.remove(path) {
             collapsed.insert(path.clone());
         }
@@ -269,8 +281,7 @@ impl Library {
             self.records_dirty = true;
             self.disk_epoch = crate::file_history::generation();
             self.tree = Tree::default();
-            self.collapsed.clear();
-            self.filtered_collapsed.clear();
+            self.collapsed.iter_mut().for_each(HashSet::clear);
             self.update_rows();
             self.refresh();
         }
@@ -284,18 +295,12 @@ impl Library {
             if paths != self.recorded {
                 self.tree.mark_changes(&paths);
                 self.recorded = paths;
+                if self.changed_only {
+                    self.update_rows();
+                }
             }
             self.records_dirty = false;
         }
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(label).strong())
-                .on_hover_text(root.display().to_string());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::small(ui, Icon::Cycle, "Refresh project files") {
-                    self.refresh();
-                }
-            });
-        });
         if self.loading
             && let Some(result) = self.scan.poll(ui.ctx(), || {
                 let root = root.to_owned();
@@ -316,40 +321,64 @@ impl Library {
             }
             self.update_rows();
         }
-        let changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter files")
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
-        if changed {
-            self.filtered_collapsed.clear();
+        let row_height = ROW_HEIGHT.max(ui.text_style_height(&egui::TextStyle::Body).ceil());
+        ui.spacing_mut().item_spacing = egui::vec2(4., 2.);
+        ui.spacing_mut().interact_size.y = row_height;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let refresh_size = egui::vec2(row_height + 2., row_height);
+                if widgets::small_control_sized(ui, Icon::Cycle, "Refresh project files", false, refresh_size).clicked() {
+                    self.refresh();
+                }
+                if self.loading {
+                    ui.spinner().on_hover_text("Reading folders…");
+                } else {
+                    let count = self.file_count;
+                    let mut status = format!("{count} file{}", if count == 1 { "" } else { "s" });
+                    if self.tree.unreadable > 0 {
+                        status.push_str(&format!(" · {} unreadable", self.tree.unreadable));
+                    }
+                    ui.weak(status);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(label).strong()).truncate())
+                        .on_hover_text(root.display().to_string());
+                });
+            });
+        });
+        let (query_changed, mode_changed) = ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mode = ui.checkbox(&mut self.changed_only, "Changed only")
+                    .on_hover_text("Show files with recorded changes and their parent folders").changed();
+                let query = ui.add(egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter files").desired_width(f32::INFINITY)
+                    .horizontal_align(egui::Align::Min)).changed();
+                (query, mode)
+            }).inner
+        }).inner;
+        if query_changed || mode_changed {
+            self.collapsed[FolderView::Changed as usize].clear();
+            if query_changed {
+                self.collapsed[FolderView::Search as usize].clear();
+            }
             self.update_rows();
         }
         if let Some(message) = &self.error {
             ui.weak(message);
             return None;
         }
-        if self.loading {
-            ui.weak("Reading folders…");
-        } else {
-            let count = self.file_count;
-            let mut status = format!("{count} file{}", if count == 1 { "" } else { "s" });
-            if self.tree.unreadable > 0 {
-                status.push_str(&format!(" · {} unreadable", self.tree.unreadable));
-            }
-            ui.weak(status);
+        if self.changed_only && self.file_count == 0 && !self.loading {
+            ui.weak(if self.filter.trim().is_empty() { "No changed files" } else { "No matching changed files" });
         }
         let mut pick = None;
         let mut toggle = None;
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("library-files", root))
+            .id_salt(("library-files", root, self.changed_only))
             .auto_shrink([false, false]);
-        if changed {
+        if query_changed || (mode_changed && self.changed_only) {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        scroll.show_rows(ui, FILE_ROW_HEIGHT, self.visible.len(), |ui, rows| {
+        scroll.show_rows(ui, row_height, self.visible.len(), |ui, rows| {
             for &index in &self.visible[rows] {
                 let entry = &self.tree.entries[index];
                 ui.push_id(&entry.relative, |ui| {
@@ -374,7 +403,7 @@ impl Library {
                                 pick = Some(Pick::Path(path.clone()));
                             }
                             let relative = entry.relative.to_string_lossy();
-                            match file_row(ui, &name, &relative, bytes, Some(&path), entry.changed) {
+                            match file_row(ui, &name, &relative, bytes, Some(&path), entry.changed, row_height) {
                                 Some(RowAction::Open) => pick = Some(Pick::Path(path)),
                                 Some(RowAction::Reveal(p)) => pick = Some(Pick::Reveal(p)),
                                 Some(RowAction::History(p)) => pick = Some(Pick::History(p)),
@@ -382,11 +411,7 @@ impl Library {
                             }
                         });
                     } else {
-                        let collapsed = if self.filter.trim().is_empty() {
-                            &self.collapsed
-                        } else {
-                            &self.filtered_collapsed
-                        };
+                        let collapsed = &self.collapsed[self.folder_view() as usize];
                         let expanded = !collapsed.contains(&entry.relative);
                         let response = folder_row(ui, &name, indent, expanded, entry.changed);
                         if response
@@ -409,7 +434,7 @@ impl Library {
 
 fn folder_row(ui: &mut egui::Ui, name: &str, indent: f32, expanded: bool, changed: bool) -> egui::Response {
     let (row, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), FILE_ROW_HEIGHT),
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
         egui::Sense::click(),
     );
     response.widget_info(|| {
@@ -466,12 +491,12 @@ mod tests {
         std::os::unix::fs::symlink(root, deep.join("cycle"))?;
         let tree = Tree::scan(root, &AtomicBool::new(false))?;
         let collapsed = HashSet::from([PathBuf::from("a")]);
-        let (rows, count) = tree.rows("", &collapsed);
+        let (rows, count) = tree.rows("", false, &collapsed);
         assert_eq!(count, 2002);
         assert_eq!(rows.len(), 2004);
         assert_eq!(tree.entries[rows[0]].relative, Path::new(".github"));
         assert_eq!(tree.entries[rows[2]].relative, Path::new("empty"));
-        let (rows, count) = tree.rows("DIAGRAM.svg", &HashSet::new());
+        let (rows, count) = tree.rows("DIAGRAM.svg", false, &HashSet::new());
         assert_eq!((rows.len(), count), (11, 1));
         for (depth, row) in rows.iter().enumerate() {
             assert_eq!(tree.entries[*row].depth, depth);
@@ -505,6 +530,16 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<Event>,
     ) -> (Vec<(String, Pos2)>, Option<Pick>) {
+        frame_with_records(library, root, ctx, events, HashSet::new)
+    }
+
+    fn frame_with_records(
+        library: &mut Library,
+        root: &Path,
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        recorded: impl Fn() -> HashSet<PathBuf>,
+    ) -> (Vec<(String, Pos2)>, Option<Pick>) {
         let mut pick = None;
         let out = ctx.run(
             egui::RawInput {
@@ -517,7 +552,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    pick = library.show(ui, root, "Project", HashSet::new);
+                    pick = library.show(ui, root, "Project", &recorded);
                 });
             },
         );
@@ -549,6 +584,60 @@ mod tests {
             pick = frame(library, root, ctx, events).1;
         }
         pick
+    }
+
+    #[test]
+    fn changed_only_opens_matching_paths_and_restores_the_tree() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        for path in ["src/nested/main.rs", "src/clean.rs", "tests/main.rs", "untouched.md"] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "sample")?;
+        }
+        let mut library = Library::default();
+        library.root = root.into();
+        library.tree = Tree::scan(root, &AtomicBool::new(false))?;
+        library.disk_epoch = crate::file_history::generation();
+        library.records_dirty = true;
+        library.update_rows();
+        let ctx = egui::Context::default();
+        crate::desktop::apply_style(&ctx, false, 15);
+        let pos = |labels: &[(String, Pos2)], name: &str| {
+            labels.iter().find(|(label, _)| label == name).map(|(_, pos)| *pos)
+        };
+        let initial = frame_with_records(&mut library, root, &ctx, vec![], || {
+            HashSet::from([PathBuf::from("src/nested/main.rs")])
+        }).0;
+        let row_gap = pos(&initial, "nested").unwrap().y - pos(&initial, "src").unwrap().y;
+        assert!((row_gap - (ROW_HEIGHT + 2.)).abs() < 1., "row pitch {row_gap}");
+        click(&mut library, root, &ctx, pos(&initial, "src").unwrap());
+        click(&mut library, root, &ctx, pos(&initial, "Changed only").unwrap());
+        let labels = frame(&mut library, root, &ctx, vec![]).0;
+        for label in ["src", "nested", "main.rs", "1 file"] { assert!(pos(&labels, label).is_some(), "{label}"); }
+        for label in ["clean.rs", "tests", "untouched.md"] { assert!(pos(&labels, label).is_none(), "{label}"); }
+        assert_eq!(library.visible.len(), 3);
+        click(&mut library, root, &ctx, pos(&labels, "nested").unwrap());
+        assert_eq!(library.visible.len(), 2);
+        click(&mut library, root, &ctx, pos(&labels, "Changed only").unwrap());
+        let labels = frame(&mut library, root, &ctx, vec![]).0;
+        assert!(pos(&labels, "nested").is_none() && pos(&labels, "tests").is_some());
+
+        click(&mut library, root, &ctx, pos(&labels, "Changed only").unwrap());
+        assert_eq!(library.visible.len(), 3);
+        library.filter = "tests/".into();
+        library.update_rows();
+        assert!(library.visible.is_empty());
+        library.invalidate_records();
+        let labels = frame_with_records(&mut library, root, &ctx, vec![], || {
+            HashSet::from([PathBuf::from("src/nested/main.rs"), PathBuf::from("tests/main.rs")])
+        }).0;
+        assert!(pos(&labels, "tests").is_some() && pos(&labels, "src").is_none());
+        assert_eq!((library.visible.len(), library.file_count), (2, 1));
+        library.invalidate_records();
+        let labels = frame(&mut library, root, &ctx, vec![]).0;
+        assert!(pos(&labels, "No matching changed files").is_some());
+        Ok(())
     }
 
     #[test]

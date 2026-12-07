@@ -115,7 +115,7 @@ pub(super) fn files_tab(ui: &mut egui::Ui, files: &[ChatFile]) -> Option<Pick> {
                 for f in group {
                     ui.push_id(("chat-file", input, &f.name), |ui| {
                         let filename = f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name);
-                        if let Some(p) = file_row(ui, filename, &f.name, f.size as u64, f.disk.as_deref(), f.changed) {
+                        if let Some(p) = file_row(ui, filename, &f.name, f.size as u64, f.disk.as_deref(), f.changed, FILE_ROW_HEIGHT) {
                             pick = Some(match p {
                                 RowAction::Open => Pick::ChatFile {
                                     name: f.name.clone(),
@@ -148,11 +148,13 @@ fn file_row(
     size: u64,
     disk: Option<&std::path::Path>,
     changed: bool,
+    row_height: f32,
 ) -> Option<RowAction> {
     let mut action = None;
     ui.horizontal(|ui| {
         let gap = ui.spacing().item_spacing.x;
-        let controls = if disk.is_some() { 2. * (32. + gap) } else { 0. };
+        let button_size = egui::vec2(row_height + 2., row_height);
+        let controls = if disk.is_some() { 2. * (button_size.x + gap) } else { 0. };
         let width = ui.available_width();
         let size = (size > 0).then(|| {
             egui::WidgetText::from(Text::new(size_text(size)).weak())
@@ -162,7 +164,7 @@ fn file_row(
         let name_width = (width - controls - metadata).max(0.);
         let open = ui
             .allocate_ui_with_layout(
-                egui::vec2(name_width, FILE_ROW_HEIGHT),
+                egui::vec2(name_width, row_height),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_width(name_width);
@@ -180,10 +182,10 @@ fn file_row(
             ui.label(size);
         }
         if let Some(path) = disk {
-            if small(ui, Icon::Clock, "Compare and restore file versions") {
+            if crate::widgets::small_control_sized(ui, Icon::Clock, "Compare and restore file versions", false, button_size).clicked() {
                 action = Some(RowAction::History(path.to_owned()));
             }
-            if small(ui, Icon::Folder, "Open containing folder") {
+            if crate::widgets::small_control_sized(ui, Icon::Folder, "Open containing folder", false, button_size).clicked() {
                 action = Some(RowAction::Reveal(path.to_owned()));
             }
         }
@@ -1031,7 +1033,7 @@ mod tests {
                         let center = row.top() + FILE_ROW_HEIGHT / 2.;
                         let gap = ui.spacing().item_spacing.x;
                         buttons = [egui::pos2(row.right() - 48. - gap, center), egui::pos2(row.right() - 16., center)];
-                        action = file_row(ui, name, name, size, Some(&path), false);
+                        action = file_row(ui, name, name, size, Some(&path), false, FILE_ROW_HEIGHT);
                         assert!(ui.min_rect().right() <= row.right() + 1.);
                     });
                 });
