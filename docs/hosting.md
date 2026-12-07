@@ -22,4 +22,12 @@ Use a Linux host you control or a hosting service that permits encrypted applica
 
 Store mode retains encrypted records so a device can catch up after being offline. The host can see routing metadata such as device identifiers and record sizes. Use the host's disk encryption and keep any backups under the same access controls. Users manage pairing and removal from **Settings › Sync › Devices**.
 
+## Hosting models across networks
+
+For devices with a direct LAN or VPN route, use the host’s DNS name or the local Spindle model API. [Direct model API setup](projects-and-sync.md#sharing-models-between-devices)
+
+To use the hosted gateway, upgrade the Spindle sync-server binary and both Spindle devices. The proxy must also forward `/m/` to the same server, pass the Authorization header, support the WebSocket upgrade on `/v1/spaces/{space}/model-host`, and stream responses without buffering. Both devices need outbound access to this HTTPS address. The model host can be a phone, tablet, or computer behind NAT.
+
+Paired Spindle clients encrypt inference requests and responses end to end. Standard OpenAI-compatible clients send their prompts and bearer credentials over HTTPS to this server. Use a gateway you trust and keep authorization headers and request bodies out of proxy logs. Inference is live and the gateway keeps no prompt or response archive. When the host disconnects, the client receives an error and can decide whether to send a new request.
+
 The service supervises the sync process continuously and restarts it on failure. Spindle devices run their scheduled jobs using their existing workspace permissions.

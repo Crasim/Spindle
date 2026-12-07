@@ -602,7 +602,7 @@ pub fn validate_model_target(state: &State, chat: u64, call: &Call) -> Result<()
             matches!(state.placement.effective(state, &scope, kind), Some(Target::Device(id)) if id == device)
         });
         ensure!(routed && matches_operation,
-            "Use Run on to select a paired device for this operation. Local capabilities are available through find_tools with source local.");
+            "Choose a paired device for this operation in Settings › Sync › Remote execution. Local capabilities are available through find_tools with source local.");
     }
     Ok(())
 }
@@ -627,15 +627,15 @@ pub fn snapshot_call(state: &State, root: &Path, chat: u64, device: &str, call: 
     ensure!(!sync.paused, "Sync is paused. Resume it in Settings › Sync before requesting remote work.");
     let host = sync.remote.host_label(device);
     let os = sync.remote.platforms.get(device).filter(|_| device != sync.identity.device.id)
-        .with_context(|| format!("{host} is unavailable. Choose a paired destination in Run on."))?;
+        .with_context(|| format!("{host} is unavailable. Choose a paired destination in Remote execution settings."))?;
     ensure!(!sync.source_paused(device), "Sync with {host} is paused. Resume it in Settings › Sync.");
     if let Some(kind) = Kind::for_call(call) {
         if let Some(target) = state.placement.effective(state, &Scope::Chat(chat), kind) {
             ensure!(*target == Target::Device(device.to_owned()),
-                "{} is routed to {}. Change Run on before sending it to {host}.",
+                "{} is routed to {}. Change the tool destination in Remote execution settings before sending it to {host}.",
                 kind.label(), super::placement::target_label(state, Some(target)));
         }
-        ensure!(kind.supports(os), "{host} does not support {}. Change its destination in Run on.", kind.label().to_lowercase());
+        ensure!(kind.supports(os), "{host} does not support {}. Change its destination in Remote execution settings.", kind.label().to_lowercase());
     }
     let (op, path, inputs, args, inline) = match call {
         Call::RemoteJob { operation, path, inputs, args, package, activity, tool, command, .. } => {

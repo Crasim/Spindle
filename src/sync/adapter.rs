@@ -167,6 +167,30 @@ impl BranchInfo {
 /// Everything this device keeps about sync (inside Spindle's encrypted state).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SyncState {
+    #[serde(skip)]
+    pub(crate) relay_catalog: super::model_relay::Catalog,
+    /// Host-signed catalog revisions for this device, restored from the sync store.
+    #[serde(skip)]
+    pub(crate) relay_offers: BTreeMap<String,String>,
+    #[serde(skip)]
+    pub(crate) relay_grants: BTreeMap<String,[u8;32]>,
+    #[serde(skip)]
+    pub(crate) model_routes: BTreeMap<String,(String,Option<u16>)>,
+    #[serde(default)]
+    pub(crate) direct_model_api: bool,
+    #[serde(skip)]
+    pub(crate) direct_api_port: Option<u16>,
+    #[serde(skip)]
+    pub(crate) direct_api_error: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub(crate) remote_api_salt: Option<String>,
+    #[serde(skip)]
+    pub(crate) gateway_status: String,
+    /// Local salt for the loopback API credential. Never published as a sync record.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub(crate) api_salt: Option<String>,
+    #[serde(skip)]
+    pub(crate) api_status: String,
     #[serde(default)]
     pub remote: super::remote::Remote,
     pub identity: Identity,
@@ -176,6 +200,9 @@ pub struct SyncState {
     pub links: Vec<Link>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_rules: BTreeMap<String, DeviceRules>,
+    /// Keep launch receipts across restarts while the sender may still retry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) accepted_starts: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admitted_records: Option<BTreeSet<String>>,
     /// Local chat ID → synced chat ID.
@@ -248,6 +275,12 @@ pub struct SyncState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceRules {
+    pub hide_shared_models: bool,
+    pub relay_models: BTreeSet<String>,
+    #[serde(skip_serializing_if="String::is_empty")]
+    pub relay_epoch: String,
+    pub host_conversations: bool,
+    pub thread_approvals: bool,
     pub allow_host_jobs: bool,
     pub allow_browser: bool,
     pub paused: bool,
@@ -281,6 +314,7 @@ impl DeviceRules {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
     Now,
+    Activity,
     Open,
     Send,
 }
@@ -392,12 +426,24 @@ pub fn reconnect(state: &mut State, identity: Identity) -> SyncState {
 impl SyncState {
     pub fn new(identity: Identity) -> Self {
         SyncState {
+            relay_catalog: Default::default(),
+            relay_offers: Default::default(),
+            relay_grants: Default::default(),
+            model_routes: Default::default(),
+            direct_model_api: false,
+            direct_api_port: None,
+            direct_api_error: Default::default(),
+            remote_api_salt: None,
+            gateway_status: String::new(),
+            api_salt: None,
+            api_status: String::new(),
             remote: Default::default(),
             project_aliases: Default::default(),
             identity,
             switches: Switches::default(),
             links: vec![],
             device_rules: Default::default(),
+            accepted_starts: Default::default(),
             admitted_records: None,
             chats: BTreeMap::new(),
             resend_chats: BTreeSet::new(),
@@ -435,7 +481,25 @@ impl SyncState {
 
     pub(crate) fn set_device_rule(&mut self, device: &str, key: &str, on: bool, baseline: BTreeSet<String>) -> Result<()> {
         let mut rules = self.device_rules.get(device).cloned().unwrap_or_default();
-        if key == "sync" {
+        if key == "use-model-relay" {
+            rules.hide_shared_models = !on;
+        } else if key == "rotate-relay-key" {
+            anyhow::ensure!(!rules.relay_models.is_empty(),"Choose a model to share first");
+            rules.relay_epoch = super::core::hex(&crate::vault::random::<16>()?);
+        } else if let Some(model) = key.strip_prefix("relay-model:") {
+            anyhow::ensure!(!model.is_empty() && model.len() <= 512 && !super::model_relay::is_relay(model), "Choose a model configured on this device");
+            if on {
+                if rules.relay_models.is_empty() { rules.relay_epoch = super::core::hex(&crate::vault::random::<16>()?); }
+                rules.relay_models.insert(model.to_owned());
+            } else {
+                rules.relay_models.remove(model);
+                if rules.relay_models.is_empty() { rules.relay_epoch.clear(); }
+            }
+        } else if key == "host-conversations" {
+            rules.host_conversations = on;
+        } else if key == "thread-approvals" {
+            rules.thread_approvals = on;
+        } else if key == "sync" {
             rules.paused = !on;
         } else if key == "host-jobs" {
             rules.allow_host_jobs = on;
@@ -753,7 +817,7 @@ fn branch_turns(branch: &BranchInfo) -> Vec<Turn> {
     )).collect::<Vec<_>>())
 }
 
-fn line_tip(messages: &[Message]) -> String {
+pub(super) fn line_tip(messages: &[Message]) -> String {
     messages.iter().fold(String::new(), |parent, m| chat::turn_hash(&parent, &m.role, &m.content, &m.images))
 }
 
@@ -770,6 +834,7 @@ fn project_value(project: &crate::projects::Project, settings: &ProjectSync, hom
 
 /// Publish what changed on this device.
 pub fn export(state: &mut State, space: &mut Space) -> Result<usize> {
+    if let Some(sync) = state.space.as_ref() { super::model_relay::publish(sync,space)?; }
     let filtered = state.space.as_mut().and_then(|sync| sync.incoming(space));
     project_sync::read_links(state, filtered.as_ref().unwrap_or(space));
     project_sync::normalize_bindings(state);
@@ -981,20 +1046,13 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         let Some((thread, history)) = state.thread_data(id) else {
             continue;
         };
-        if history.is_empty() && thread.title.is_empty() {
+        if history.is_empty() && thread.title.is_empty() && state.placement.host(id).is_none() && !state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==id) {
             continue;
         }
         if !sync.project_conversations(thread.project.as_deref()) {
             continue;
         }
-        // Work still running stays local until the reply is in.
-        if state
-            .queue
-            .iter()
-            .any(|t| t.origin.unwrap_or(state.chat_id) == id)
-        {
-            continue;
-        }
+        // History contains committed turns only. The active reply travels separately.
         let project = match thread.project.as_deref() {
             Some(p) => match project_id(sync, p) {
                 Ok(id) if !policies.blocked(&id) => Some(id),
@@ -1258,6 +1316,7 @@ fn publish_chat_updates(
 /// Apply what other devices published.
 pub fn import(state: &mut State, space: &Space) -> Result<usize> {
     let Some(sync) = state.space.as_mut() else { return Ok(0) };
+    super::model_relay::read_offers(sync,space);
     let n = super::remote::import(sync, space)?;
     let incoming = sync.incoming(space);
     let space = incoming.as_ref().unwrap_or(space);
@@ -1616,6 +1675,11 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
     // Conversations.
     for (gid, v) in space.items(Kind::Chat) {
         let local = sync.chats.iter().find(|(_, g)| **g == gid).map(|(l, _)| *l);
+        if local.is_some_and(|id| state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==id)
+            || state.requests.iter().any(|p|p.chat==id) || state.browser_reads.contains_key(&id)
+            || sync.remote.waiting_in(id) || state.thread_data(id).is_some_and(|(t,_)|!t.questions.is_empty())) {
+            continue;
+        }
         if local.and_then(|id| state.thread_data(id))
             .and_then(|(t, _)| t.project.as_ref())
             .and_then(|path| sync.projects.get(path))
@@ -1625,12 +1689,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         }
         let Some(v) = v else {
             // Deleted elsewhere: remove here unless work is running in it.
-            if let Some(l) = local
-                && !state
-                    .queue
-                    .iter()
-                    .any(|t| t.origin.unwrap_or(state.chat_id) == l)
-                && l != state.chat_id
+            if let Some(l) = local && l != state.chat_id
             {
                 state.chats.remove(&l);
                 sync.chats.remove(&l);
@@ -1641,14 +1700,6 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             }
             continue;
         };
-        if let Some(l) = local
-            && state
-                .queue
-                .iter()
-                .any(|t| t.origin.unwrap_or(state.chat_id) == l)
-        {
-            continue;
-        }
         if sync.pending_merges.contains_key(&gid) || sync.pending_main.contains(&gid)
             || sync.pending_versions.contains(&gid) {
             continue;
@@ -1933,8 +1984,8 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     anyhow::ensure!(!sync.remote.waiting_in(chat), "Wait for this conversation's remote job to finish");
     let gid = sync.chats.get(&chat).cloned().context("This chat isn't synced")?;
     let list = sync.branches.get_mut(&chat).context("This conversation has no other versions")?;
-    let at = list.iter().position(|b| b.id == branch && b.is_prompt_version(&previous.history, &previous.thread))
-        .context("This prompt version changed. Review the latest versions before switching")?;
+    let at = list.iter().position(|b| b.id == branch)
+        .context("This branch changed. Review the latest branches before switching")?;
     let next = &list[at];
     let fork = next.fork;
     anyhow::ensure!(previous.history.get(..fork) == next.messages.get(..fork),
@@ -1947,7 +1998,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     saved.thread.prompt_versions.clear();
     saved.thread.helper_runs.clear();
     let outgoing = BranchInfo {
-        id: line_tip(&previous.history[..=fork]),
+        id: line_tip(&previous.history[..previous.history.len().min(fork.saturating_add(1))]),
         device: sync.identity.device.id.clone(),
         device_name: sync.identity.device.name.clone(),
         fork,
@@ -2444,6 +2495,42 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(receiver.thread_data(ids[0]).unwrap().1[0].content, "Original");
         assert_eq!(receiver.thread_data(ids[1]).unwrap().1[0].content, "Edited");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_six_alternate_replies_are_switchable_on_the_joined_device() -> Result<()> {
+        let links=[(0,Transport::Memory(Hub::default()))];
+        let mut desktop=Space::create("Desktop",None)?;
+        let mut tablet=joined(&mut desktop,"Android tablet");
+        let mut host=device_state(&desktop);
+        let mut viewer=device_state(&tablet);
+        say(&mut host,"user","Shared prompt");
+        say(&mut host,"assistant","Response 0");
+        round(&mut host,&mut desktop,&links,false).await?;
+        let gid=host.space.as_ref().unwrap().chats[&host.chat_id].clone();
+        for version in 1..=6 {
+            let lines=chat::chain(&[
+                ("user".into(),"Shared prompt".into(),vec![],Value::Null),
+                ("assistant".into(),format!("Response {version}"),vec![],Value::Null)
+            ]);
+            desktop.put_chat(&gid,json!({"turns":lines}),vec!["turns".into()],false)?;
+        }
+        round(&mut host, &mut desktop, &links, false).await?;
+        round(&mut viewer,&mut tablet,&links,false).await?;
+        let id=*viewer.space.as_ref().unwrap().chats.iter().find(|(_,g)|**g==gid).unwrap().0;
+        viewer.switch_chat(Some(id))?;
+        let mut visited=BTreeSet::new();
+        for _ in 0..7 {
+            visited.insert(viewer.history.last().unwrap().content.clone());
+            let list=&viewer.space.as_ref().unwrap().branches[&id];
+            assert_eq!(list.len(),6);
+            let Some(next)=list.iter().find(|b| !visited.contains(&b.messages.last().unwrap().content)) else {break};
+            let branch=next.id.clone();
+            switch_version(&mut viewer,id,&branch)?;
+        }
+        assert_eq!(visited.len(),7);
+        assert!(viewer.space.unwrap().pending_main.is_empty());
         Ok(())
     }
 

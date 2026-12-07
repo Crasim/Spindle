@@ -906,8 +906,9 @@ fn main() -> Result<()> {
     // A windowless Spindle (started by the CLI or MCP) may hold the workspace: the window
     // and the terminal ask it to hand over when opening the workspace fails.
     let mut opened = state::Store::open(&root);
-    if !background && !serving && opened.is_err() {
-        let _ = control::hand_over(&root);
+    if !background && !serving && opened.as_ref().is_err_and(|err|
+        matches!(err.downcast_ref::<std::fs::TryLockError>(), Some(std::fs::TryLockError::WouldBlock))) {
+        control::hand_over(&root)?;
         opened = state::Store::open(&root);
     }
     let (store, state) = match opened {

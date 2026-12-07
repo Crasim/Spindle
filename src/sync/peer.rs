@@ -127,12 +127,12 @@ pub fn serve(identity: &Identity, dir: &Path, members: Option<Vec<String>>) -> R
     let saved: Option<u16> = std::fs::read_to_string(&saved_at)
         .ok()
         .and_then(|s| s.trim().parse().ok());
-    let listener = std::net::TcpListener::bind(("0.0.0.0", PORT))
+    let listener = super::routes::listen(PORT)
         .or_else(|e| match saved {
-            Some(p) if p != PORT => std::net::TcpListener::bind(("0.0.0.0", p)),
+            Some(p) if p != PORT => super::routes::listen(p),
             _ => Err(e),
         })
-        .or_else(|_| std::net::TcpListener::bind(("0.0.0.0", 0)))?;
+        .or_else(|_| super::routes::listen(0))?;
     if let Ok(a) = listener.local_addr()
         && Some(a.port()) != saved
     {
@@ -422,9 +422,9 @@ pub struct Me {
 /// known; any member is accepted otherwise (an address typed by hand).
 pub async fn connect(me: &Me, addr: &str, expect: Option<&str>) -> Result<Conn> {
     let local = super::pair::local_ips();
-    let routes = super::routes::merge(addr, "");
+    let routes = if expect.is_some() { super::routes::dial_order(addr) } else { super::routes::merge(addr,"").split(',').filter(|s|!s.is_empty()).map(str::to_owned).collect() };
     let mut tries = FuturesUnordered::new();
-    for (index, candidate) in routes.split(',').filter(|a| !a.is_empty()).enumerate() {
+    for (index, candidate) in routes.iter().map(String::as_str).enumerate() {
         let local = &local;
         tries.push(async move {
             // Give the first route a head start without making each stale LAN address
@@ -565,6 +565,10 @@ async fn answer(mut s: TcpStream, from: std::net::SocketAddr) -> Result<()> {
     let Some(ctx) = CTX.lock().unwrap().clone() else {
         return Ok(());
     };
+    answer_member(s,from,ctx,hi).await
+}
+
+async fn answer_member(mut s: TcpStream, from: std::net::SocketAddr, ctx:Ctx, hi:Value) -> Result<()> {
     if hi["t"] != "hi" || hi["tag"].as_str() != Some(ctx.tag.as_str()) {
         note(format!("← {from}: turned away, not this sync space"));
         let _ = write_raw(&mut s, br#"{"error":"Not the same Spindle space"}"#).await;
@@ -623,7 +627,7 @@ async fn answer(mut s: TcpStream, from: std::net::SocketAddr) -> Result<()> {
     {
         heard(
             &device,
-            std::net::SocketAddr::new(from.ip(), port as u16).to_string(),
+            std::net::SocketAddr::new(from.ip().to_canonical(), port as u16).to_string(),
         );
     }
     loop {
@@ -631,7 +635,33 @@ async fn answer(mut s: TcpStream, from: std::net::SocketAddr) -> Result<()> {
             Ok(r) => r,
             Err(_) => return Ok(()),
         };
-        let reply = handle(&ctx.dir, &req).unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+        if req["op"] == "model-relay" || req["op"] == "model-relay-catalog" {
+            match super::model_relay::incoming(&ctx.identity.keys.space,&ctx.identity.device.id,&device,req) {
+                Ok(mut replies) => loop {
+                    let mut byte = [0u8;1];
+                    let frame = tokio::select! {
+                        // These requests own their connection. Closing it cancels inference.
+                        _ = conn.stream.peek(&mut byte) => return Ok(()),
+                        frame = replies.recv() => frame.unwrap_or_else(|| json!({"error":"The host stopped sharing this model"})),
+                    };
+                    let done = frame.get("preview").is_none();
+                    tokio::time::timeout(Duration::from_secs(20),conn.send(&frame)).await??;
+                    if done { break; }
+                },
+                Err(error) => conn.send(&json!({"error":error.to_string()})).await?,
+            }
+            continue;
+        }
+        let reply = if req["op"] == "thread-live" {
+            match serde_json::from_value::<Option<Envelope>>(req["envelope"].clone()) {
+                Ok(incoming) => {
+                    if let Some(frame)=incoming { super::thread_live::receive(&device,frame); }
+                    let frame=super::thread_live::for_peer(&ctx.identity.keys.space,&ctx.identity.device.id,&device);
+                    json!({"ok":true,"envelope":frame})
+                }
+                Err(_) => json!({"error":"Invalid live thread frame"}),
+            }
+        } else { handle(&ctx.dir, &req).unwrap_or_else(|e| json!({"error": format!("{e:#}")})) };
         conn.send(&reply).await?;
     }
 }
@@ -784,6 +814,38 @@ impl Client {
         self.conn.lock().await.as_ref().map(|conn| conn.device.clone())
     }
 
+    pub(super) async fn relay_catalog(&self) -> Result<Vec<super::model_relay::SharedModel>> {
+        let request=json!({"op":"model-relay-catalog"});
+        let cached=self.conn.lock().await.is_some();
+        let result=if cached {
+            // A socket can stay half-open after Wi-Fi drops. The catalog is safe to query again.
+            match tokio::time::timeout(Duration::from_millis(900),self.ask(request.clone())).await {
+                Ok(Ok(result))=>result,
+                _=>self.ask(request).await?,
+            }
+        } else { self.ask(request).await? };
+        Ok(serde_json::from_value(result["models"].clone())?)
+    }
+
+    pub(crate) async fn inference(&self, api: &crate::ollama::Ollama, model: &str, messages: &[crate::ollama::Message], obs: &mut crate::automation::Observation) -> Result<String> {
+        let expected = self.device.as_deref().context("Choose a paired model host")?;
+        let mut conn = connect(&self.me,&self.addr,Some(expected)).await.context("The paired model host is unreachable")?;
+        conn.send(&super::model_relay::request(model,messages,obs)).await?;
+        let prefix = api.1.as_ref().map(|tx| tx.borrow().text.clone()).unwrap_or_default();
+        loop {
+            let value = conn.recv().await.context("Lost connection to the model host")?;
+            if let Some(answer) = super::model_relay::read_reply(value,api,&prefix,obs)? { return Ok(answer); }
+        }
+    }
+
+    pub(super) async fn thread_frame(&self, envelope: Option<&Envelope>) -> Result<()> {
+        let reply=self.ask(json!({"op":"thread-live","envelope":envelope})).await?;
+        if let Some(device)=&self.device && let Some(frame)=serde_json::from_value(reply["envelope"].clone())? {
+            super::thread_live::receive(device,frame);
+        }
+        Ok(())
+    }
+
     pub async fn list(&self) -> Result<Listing> {
         let r = self.ask(json!({"op": "list"})).await?;
         Ok(Listing {
@@ -811,6 +873,25 @@ impl Client {
 /// Whether an error only means the other device isn't there right now.
 pub fn offline(e: &anyhow::Error) -> bool {
     e.to_string() == "OFFLINE"
+}
+
+#[cfg(test)]
+pub(crate) async fn loopback(identity:&Identity,dir:&Path,members:Vec<String>)->Result<(String,tokio::task::JoinHandle<()>)>{
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    serve_test_listener(identity,dir,members,listener)
+}
+
+#[cfg(test)]
+pub(crate) fn serve_test_listener(identity:&Identity,dir:&Path,members:Vec<String>,listener:tokio::net::TcpListener)->Result<(String,tokio::task::JoinHandle<()>)>{
+    let addr=listener.local_addr()?;
+    let ctx=Ctx{identity:identity.clone(),dir:dir.to_owned(),members,tag:tag(identity)?,port:addr.port()};
+    let server=tokio::spawn(async move{
+        while let Ok((mut socket,remote))=listener.accept().await{
+            let ctx=ctx.clone();
+            tokio::spawn(async move{if let Ok(hi)=read_json(&mut socket).await{let _=answer_member(socket,remote,ctx,hi).await;}});
+        }
+    });
+    Ok((addr.to_string(),server))
 }
 
 #[cfg(test)]
@@ -845,7 +926,7 @@ mod tests {
         };
         let t = Transport::Peer(Client::new(me.clone(), &addr, Some(&desk.id.device.id)));
         let mut p = Progress::default();
-        let o = sync(&mut lap, &t, &mut p).await.unwrap();
+        let o = sync(&mut lap, &t, &mut p).await.unwrap_or_else(|err| panic!("{addr}: {err:#}. Peer events: {:?}", events()));
         assert!(o.received > 0);
         assert_eq!(lap.value(Kind::Settings, "prefs").unwrap()["theme"], "dark");
         // The laptop's change goes to the desktop's inbox, and wakes it.

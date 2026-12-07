@@ -114,9 +114,15 @@ impl Engine {
         let chat: u64 = chat.parse()?;
         ensure!(chat == self.state.chat_id, "Open the conversation that asked this question");
         let id: u64 = id.parse()?;
-        let at = self.state.thread.questions.iter().position(|q| q.id == id).context("This question is no longer open")?;
-        let question = &self.state.thread.questions[at];
         let value: serde_json::Value = serde_json::from_str(value)?;
+        let running= self.inference_in_chat(chat,busy).then(||self.state.queue.front().map(|t|t.id)).flatten();
+        self.answer_in(chat,id,value,running)
+    }
+
+    pub(super) fn answer_in(&mut self,chat:u64,id:u64,value:serde_json::Value,running:Option<u64>)->Result<String> {
+        let thread=self.state.thread_data(chat).context("Conversation no longer exists")?.0;
+        let at=thread.questions.iter().position(|q|q.id==id).context("This question is no longer open")?;
+        let question=&thread.questions[at];
         let choice = match value.as_u64() {
             Some(index) => Some(usize::try_from(index)?),
             None => value.as_str().and_then(|text| question.choice_index(text)),
@@ -135,8 +141,8 @@ impl Engine {
         let row = question.row;
         let model = question.model.clone();
         let message = format!("Answer to “{}”\n{answer}", question.prompt);
-        let steered = if self.inference_in_chat(chat, busy) {
-            self.steer(&message).is_ok()
+        let steered = if let Some(task)=running {
+            self.steer_task(chat,task,&message).is_ok()
         } else if self.awaiting_tool(chat) {
             self.steer_waiting_tool(chat, &message).is_ok()
         } else if let Some(task) = self.state.queue.iter().find(|q| q.origin.unwrap_or(chat) == chat && q.tool_result) {
@@ -147,11 +153,12 @@ impl Engine {
             let at = self.state.queue.len();
             queue_followup_at(&mut self.state, chat, &model, 0, message, at);
             self.state.queue[at].tool_result = false;
-            self.state.queue[at].coordinating_swarm = self.state.thread.turns.get(&row)
+            self.state.queue[at].coordinating_swarm = self.state.thread_data(chat).and_then(|(t,_)| t.turns.get(&row))
                 .and_then(|turn| turn.coordinating_swarm.clone());
         }
-        self.state.thread.questions.remove(at);
-        if let Some(note) = self.state.thread.turns.get_mut(&row).and_then(|t| t.tool.as_mut()) {
+        let thread=self.state.thread_mut(chat)?;
+        thread.questions.remove(at);
+        if let Some(note) = thread.turns.get_mut(&row).and_then(|t| t.tool.as_mut()) {
             note.status = format!("Your answer · {answer}");
         }
         self.state.note_thread_update(chat);

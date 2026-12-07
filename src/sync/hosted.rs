@@ -97,6 +97,7 @@ struct Pairing {
 
 pub struct Server {
     cfg: Config,
+    pub(super) models: super::model_gateway::Hub,
     spaces: Mutex<BTreeMap<String, SpaceData>>,
     nonces: Mutex<VecDeque<(String, Instant)>>,
     attempts: Mutex<BTreeMap<String, Vec<Instant>>>,
@@ -142,12 +143,17 @@ impl Server {
         }
         Ok(Arc::new(Server {
             cfg,
+            models: Default::default(),
             spaces: Mutex::new(spaces),
             nonces: Mutex::new(VecDeque::new()),
             attempts: Mutex::new(BTreeMap::new()),
             enroll: Mutex::new(BTreeMap::new()),
             pairings: Mutex::new(BTreeMap::new()),
         }))
+    }
+
+    pub(super) fn has_device(&self, space: &str, device: &str) -> bool {
+        self.spaces.lock().unwrap().get(space).is_some_and(|s| s.meta.devices.contains(device))
     }
 
     fn save_meta(&self, space: &str, meta: &Meta) -> Result<()> {
@@ -161,7 +167,7 @@ impl Server {
 
     /// Check a signed request: a registered device, a fresh time, an unused nonce, and a
     /// signature over the method, path, time, nonce and body.
-    fn auth(
+    pub(super) fn auth(
         &self,
         space: &str,
         method: &Method,
@@ -243,6 +249,7 @@ pub fn signed_message(method: &str, path: &str, time: &str, nonce: &str, body: &
 
 pub fn router(server: Shared) -> Router {
     Router::new()
+        .merge(super::model_gateway::routes())
         .route("/v1/health", get(|| async { Json(json!({"ok": true})) }))
         .route("/v1/spaces", post(create_space))
         .route("/v1/spaces/{space}/devices", post(add_device))
@@ -403,6 +410,8 @@ async fn remove_device(
     let d = spaces.get_mut(&space).unwrap();
     d.meta.devices.remove(&device);
     let _ = s.save_meta(&space, &d.meta);
+    drop(spaces);
+    s.models.remove(&space, &device);
     Json(json!({"ok": true})).into_response()
 }
 
@@ -1086,8 +1095,12 @@ impl Client {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     > {
+        self.socket("live").await
+    }
+
+    pub(super) async fn socket(&self, endpoint: &str) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let path = format!("/v1/spaces/{}/live", self.space);
+        let path = format!("/v1/spaces/{}/{endpoint}", self.space);
         let signed = self.signed(Method::GET, &path, vec![])?.build()?;
         let ws_url = format!("{}{path}", self.base)
             .replacen("https://", "wss://", 1)
@@ -1106,7 +1119,7 @@ impl Client {
 use crate::sync::core::url_component as url_part;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::core::Kind;
     use super::super::space::{Identity, Space};
     use super::super::transport::{Progress, Transport, sync};
@@ -1119,7 +1132,7 @@ mod tests {
         (url, dir)
     }
 
-    async fn start_in(
+    pub(crate) async fn start_in(
         dir: &std::path::Path,
         mode: Mode,
         mailbox: Duration,

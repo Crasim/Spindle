@@ -443,6 +443,10 @@ fn preview(call: &crate::tools::Call) -> Option<String> {
 }
 
 pub(super) fn question_card(ui: &mut egui::Ui, state: &crate::state::State, q: &crate::state::ChatQuestion) -> Option<String> {
+    question_reply(ui,state,q).map(|value| format!("/answer-question {} {} {value}",state.chat_id,q.id))
+}
+
+pub(super) fn question_reply(ui: &mut egui::Ui, state: &crate::state::State, q: &crate::state::ChatQuestion) -> Option<serde_json::Value> {
     let chat = state.chat_id;
     let mut reply = None;
     let id = egui::Id::new(("question-draft", chat, q.id));
@@ -470,7 +474,7 @@ pub(super) fn question_card(ui: &mut egui::Ui, state: &crate::state::State, q: &
         });
         if edited.changed() { ui.data_mut(|d| d.insert_temp(id, draft)); }
     });
-    reply.map(|value| format!("/answer-question {chat} {} {value}", q.id))
+    reply
 }
 
 /// The approval card for a tool call waiting on the user. Returns the command for the choice.
@@ -1980,8 +1984,12 @@ mod tests {
     }
 
     fn click(app: &mut Desktop, ctx: &egui::Context, pos: Pos2) -> BTreeMap<String, Pos2> {
+        click_at_size(app, ctx, pos, egui::vec2(1280., 1200.))
+    }
+
+    fn click_at_size(app: &mut Desktop, ctx: &egui::Context, pos: Pos2, size: egui::Vec2) -> BTreeMap<String, Pos2> {
         for pressed in [true, false] {
-            run(
+            run_at(
                 app,
                 ctx,
                 vec![
@@ -1993,9 +2001,10 @@ mod tests {
                         modifiers: Default::default(),
                     },
                 ],
+                size,
             );
         }
-        run(app, ctx, vec![])
+        run_at(app, ctx, vec![], size)
     }
 
     #[test]
@@ -2716,25 +2725,102 @@ mod tests {
     }
 
     #[test]
-    fn run_on_opens_a_panel_and_keeps_the_draft() {
+    fn run_on_picks_a_device_inline_and_keeps_advanced_routes_in_settings() {
+        use crate::sync::{adapter::SyncState, placement::Selection, space::Space};
         let ctx = egui::Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let dir = tempfile::tempdir().unwrap();
-        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let (_views, rx) = std::sync::mpsc::channel();
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.draft = "Build a release".into();
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
-        let panel = click(&mut app, &ctx, labels["Run on · This device"]);
-        for text in ["Default device", "Native builds and smoke tests", "Python scripts", "Installed tools", "Android APK builds"] {
-            assert!(panel.contains_key(text), "missing execution control {text}");
+        let local = if cfg!(target_os = "android") { "This device" } else { "This computer" };
+        let button = format!("Run on · {local}");
+        let menu = click(&mut app, &ctx, labels[&button]);
+        assert!(menu.contains_key(local) && menu.contains_key("Run on"));
+        assert!(!menu.contains_key("Default device") && !menu.contains_key("Manage paired devices"));
+        app.go_back(&ctx);
+        assert!(commands.try_recv().is_err());
+
+        let space = Space::create("Source", None).unwrap();
+        let mut sync = SyncState::new(space.id);
+        for (id, platform) in [("laptop", "linux"), ("paused", "windows"), ("other", "macos")] {
+            sync.remote.platforms.insert(id.into(), platform.into());
         }
-        click(&mut app, &ctx, panel["Back"]);
-        assert!(app.execution_panel.is_none());
+        app.view.sync_devices = [("laptop", "My laptop", false, false), ("paused", "Paused PC", false, false),
+            ("other", "My Mac", false, false), ("self", "This phone", true, false), ("old", "Removed", false, true)]
+            .map(|(id, name, me, removed)| (id.into(), name.into(), me, removed)).to_vec();
+        sync.remote.platforms.insert(sync.identity.device.id.clone(), "windows".into());
+        sync.device_rules.entry("paused".into()).or_default().paused = true;
+        app.view.state.space = Some(sync);
+        app.send("/run-on");
+        run(&mut app, &ctx, vec![]);
+        let menu = run(&mut app, &ctx, vec![]);
+        let laptop = "My laptop";
+        assert!(menu.contains_key(local) && menu.contains_key(laptop));
+        assert!(menu.contains_key("My Mac") && !menu.contains_key("Removed") && !menu.contains_key("This phone"));
+        click(&mut app, &ctx, menu["Paused PC"]);
+        assert!(commands.try_recv().is_err());
+        click(&mut app, &ctx, menu[laptop]);
+        let selected = commands.try_recv().unwrap();
+        serde_json::from_str::<Selection>(selected.strip_prefix("/run-on ").unwrap()).unwrap().apply(&mut app.view.state).unwrap();
+        assert_eq!(app.view.state.placement.host(app.view.state.chat_id), Some("laptop"));
+        assert!(settings::ComposerMenu::current(&ctx).is_none() && app.page == Page::Chat);
+        let labels = run(&mut app, &ctx, vec![]);
+        assert!(labels.contains_key(&format!("Run on · {laptop}")));
         assert_eq!(app.draft, "Build a release");
+
+        // Click the drawn composer control at each size, including the icon-only layout.
+        for size in [egui::vec2(360., 640.), egui::vec2(940., 720.)] {
+            run_at(&mut app, &ctx, vec![], size);
+            run_at(&mut app, &ctx, vec![], size);
+            let button = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("run-on-hit-target"))).unwrap();
+            let menu = click_at_size(&mut app, &ctx, button.center(), size);
+            assert!(app.page == Page::Chat);
+            assert!(egui::Rect::from_min_size(Pos2::ZERO, size).contains(menu[local]));
+            assert!(menu.contains_key(laptop) && !menu.contains_key("Default device"));
+            click_at_size(&mut app, &ctx, menu[local], size);
+            let selected = commands.try_recv().unwrap();
+            serde_json::from_str::<Selection>(selected.strip_prefix("/run-on ").unwrap()).unwrap().apply(&mut app.view.state).unwrap();
+            assert_eq!(app.view.state.placement.host(app.view.state.chat_id), None);
+            assert!(settings::ComposerMenu::current(&ctx).is_none() && app.page == Page::Chat);
+
+            run_at(&mut app, &ctx, vec![], size);
+            let button = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("run-on-hit-target"))).unwrap();
+            let menu = click_at_size(&mut app, &ctx, button.center(), size);
+            click_at_size(&mut app, &ctx, menu[laptop], size);
+            let selected = commands.try_recv().unwrap();
+            serde_json::from_str::<Selection>(selected.strip_prefix("/run-on ").unwrap()).unwrap().apply(&mut app.view.state).unwrap();
+            assert_eq!(app.view.state.placement.host(app.view.state.chat_id), Some("laptop"));
+            assert_eq!(app.draft, "Build a release");
+        }
+
+        app.submit_chat(false);
+        let first = commands.try_recv().unwrap();
+        assert!(first.contains("/on-host") && first.contains("Build a release") && first.contains("laptop"));
+        assert!(app.view.state.queue.is_empty());
+        app.reject_submission();
+        assert_eq!(app.draft, "Build a release");
+        app.open_settings();
+        app.sync_tab = true;
+        run(&mut app, &ctx, vec![]);
+        let labels = run(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, labels["Remote execution"]);
+        let mut settings = run(&mut app, &ctx, vec![]);
+        // The route controls can span more than one viewport in Sync settings.
+        for _ in 0..8 {
+            settings.extend(run(&mut app, &ctx, vec![
+                Event::PointerMoved(egui::pos2(700., 620.)),
+                Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., 180.), modifiers: Default::default() },
+            ]));
+        }
+        for text in ["Default device", "Native builds and smoke tests", "Python scripts", "Installed tools", "Android APK builds"] {
+            assert!(settings.contains_key(text), "missing execution control {text}");
+        }
     }
 
     #[test]
@@ -3239,6 +3325,30 @@ mod tests {
         click(&mut app, &ctx, labels["Make main"]);
         let sent: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
         assert_eq!(sent, vec![format!("/branch main {chat} b1")]);
+
+        let branches=app.view.state.space.as_mut().unwrap().branches.get_mut(&chat).unwrap();
+        for index in 2..=6 {
+            let mut branch=branches[0].clone();
+            branch.id=format!("b{index}");
+            branch.messages[1].content=format!("Alternative {index}");
+            branches.push(branch);
+        }
+        let phone=egui::vec2(390.,780.);
+        let tap=|app:&mut Desktop,pos:Pos2| {
+            for pressed in [true,false] {
+                run_at(app,&ctx,vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}],phone);
+            }
+            run_at(app,&ctx,vec![],phone)
+        };
+        run_at(&mut app,&ctx,vec![],phone);
+        let labels=run_at(&mut app,&ctx,vec![],phone);
+        let options=tap(&mut app,labels["Branches · 7"]);
+        for index in 2..=6 {
+            assert!(options.keys().any(|label|label.ends_with(&format!(". Alternative {index}"))),"{:?}",options.keys());
+        }
+        let last=options.iter().find(|(label,_)|label.ends_with(". Alternative 6")).unwrap().1;
+        tap(&mut app,*last);
+        assert_eq!(commands.try_recv().unwrap(),format!("/branch version {chat} b6"));
     }
 
     #[test]

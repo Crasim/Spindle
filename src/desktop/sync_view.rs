@@ -111,6 +111,18 @@ fn qr(ui: &mut egui::Ui, link: &str, size: f32) -> bool {
     clicked
 }
 
+fn copy_model_urls(ui:&mut egui::Ui,s:&crate::sync::adapter::SyncState,host:&str) {
+    let mut urls=crate::sync::model_gateway::direct_addresses(s,host);
+    urls.extend(crate::sync::model_gateway::address(s,host));
+    match urls.as_slice() {
+        []=>{},
+        [url]=>{if ui.button("Copy URL").on_hover_text(url).clicked(){ui.ctx().copy_text(url.clone());}},
+        _=>{ui.menu_button("Copy URL",|ui|{
+            for url in urls {if ui.button(&url).clicked(){ui.ctx().copy_text(url);ui.close_menu();}}
+        });}
+    }
+}
+
 fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(panel())
@@ -429,6 +441,55 @@ impl Desktop {
             }
         });
         ui.heading("Devices");
+        ui.collapsing("Model API for local apps", |ui| {
+            let mut on = sync.api_salt.is_some();
+            if ui.checkbox(&mut on, "Allow apps with the API key to use local and shared models").changed() {
+                send.push(format!("/sync model-api {}",if on { "on" } else { "off" }));
+            }
+            if on { ui.weak("Use this address in an app on this device to follow shared models between Wi-Fi and VPN automatically."); }
+            if on && !sync.api_status.is_empty() {
+                ui.label(&sync.api_status);
+                if sync.api_status.starts_with("http://127.0.0.1:") {
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy URL").clicked() { ui.ctx().copy_text(sync.api_status.clone()); }
+                        if ui.button("Copy API key").clicked() && let Ok(key) = crate::sync::model_api::credential(sync) { ui.ctx().copy_text(key); }
+                    });
+                }
+            }
+        });
+        ui.collapsing("Model API for other devices", |ui| {
+            let mut on = sync.remote_api_salt.is_some();
+            if ui.checkbox(&mut on, "Share models configured here with apps that have the key").changed() {
+                send.push(format!("/sync remote-model-api {}", if on { "on" } else { "off" }));
+            }
+            let mut direct=sync.direct_model_api;
+            if ui.checkbox(&mut direct,"Allow direct LAN / VPN connections (HTTP)").changed() {
+                send.push(format!("/sync direct-model-api {}", if direct {"on"}else{"off"}));
+            }
+            if direct {
+                ui.weak("On plain Wi-Fi, HTTP sends the API key and prompts unencrypted. Tailscale encrypts traffic on its VPN.");
+                if let Some(port)=sync.direct_api_port {
+                    ui.label(format!("Listening on port {port}"));
+                } else if !sync.direct_api_error.is_empty() { ui.label(&sync.direct_api_error); }
+                else if !on && !sync.device_rules.values().any(|r|!r.paused && !r.relay_models.is_empty()) {
+                    ui.label("Enable the key above or share models with a paired device below.");
+                }
+            }
+            if on || direct {
+                if !sync.gateway_status.is_empty() {ui.weak(format!("Hosted gateway · {}",sync.gateway_status));}
+                ui.horizontal_wrapped(|ui| {
+                    copy_model_urls(ui,sync,&sync.identity.device.id);
+                    if on {
+                        if ui.button("Copy API key").clicked() && let Ok(key)=crate::sync::model_gateway::external_key(sync){ui.ctx().copy_text(key);}
+                        if ui.button("Rotate key").on_hover_text("Replaces the key for external apps").clicked(){send.push("/sync remote-model-api rotate".into());}
+                    }
+                });
+                if on && !direct && crate::sync::model_gateway::address(sync,&sync.identity.device.id).is_none(){
+                    ui.weak("Enable direct LAN / VPN connections above to use this key without a hosted server.");
+                }
+            }
+            ui.weak("Paired Spindle devices receive their own keys when you share models below.");
+        });
         let devices = &self.view.sync_devices;
         if devices.iter().any(|(_, _, _, removed)| *removed) {
             ui.checkbox(&mut f.show_removed, "Show removed devices");
@@ -502,6 +563,41 @@ impl Desktop {
                         });
                     }
                     let mut host_jobs = rules.allow_host_jobs;
+                    let mut host_chats = rules.host_conversations;
+                    if ui.checkbox(&mut host_chats, "Allow this device to run conversations here").changed() {
+                        send.push(change("host-conversations", host_chats));
+                    }
+                    let mut use_relay = !rules.hide_shared_models;
+                    if ui.checkbox(&mut use_relay, "Use models shared by this device").changed() {
+                        send.push(change("use-model-relay", use_relay));
+                    }
+                    if use_relay && !rules.paused && sync.relay_grants.contains_key(&id) {
+                        ui.collapsing("Use shared models in another app", |ui| {
+                            if sync.model_routes.get(&id).and_then(|(_,p)|*p).is_none() && crate::sync::model_gateway::address(sync,&id).is_none() {
+                                ui.weak("On the host, enable direct LAN / VPN connections. For a roaming client, use Model API for local apps on this device.");
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                copy_model_urls(ui,sync,&id);
+                                if ui.button("Copy API key").clicked() && let Some(token)=crate::sync::model_gateway::paired_api_key(sync,&id) { ui.ctx().copy_text(token); }
+                            });
+                        });
+                    }
+                    ui.collapsing("Share my models with this device", |ui| {
+                        for model in self.view.models.iter().chain(rules.relay_models.iter().filter(|m| !self.view.models.contains(m)))
+                            .filter(|m| !crate::sync::model_relay::is_relay(m)) {
+                            let mut allowed = rules.relay_models.contains(model);
+                            if ui.checkbox(&mut allowed, self.view.state.model_label(model)).changed() {
+                                send.push(change(&format!("relay-model:{model}"), allowed));
+                            }
+                        }
+                        if !rules.relay_models.is_empty() && ui.button("Rotate shared key").on_hover_text("Spindle sends the replacement to this device on its next sync").clicked() {
+                            send.push(change("rotate-relay-key",true));
+                        }
+                    });
+                    let mut approvals=rules.thread_approvals;
+                    if ui.checkbox(&mut approvals,"Allow this device to answer permission prompts for my running threads").changed() {
+                        send.push(change("thread-approvals",approvals));
+                    }
                     if ui.checkbox(&mut host_jobs, "Allow host jobs from this device").changed() {
                         send.push(change("host-jobs", host_jobs));
                     }
@@ -676,17 +772,17 @@ impl Desktop {
                     ui.add(egui::Label::new(egui::RichText::new(addresses.replace(',', ", ")).weak()).wrap());
                 }
             }
-            ui.weak("A DNS name is shared alongside this device’s IPs. Leave it blank to use names Spindle discovers.");
+            ui.weak("Separate this device’s LAN and VPN DNS names with commas. Spindle also discovers names automatically.");
             let name = f.peer_dns.get_or_insert_with(|| sync.peer_dns.clone());
             ui.horizontal_wrapped(|ui| {
                 let width = ui.available_width().min(260.);
                 self.android_ime.field(ui, "sync-peer-dns", name, Default::default(), |field| {
                     field
-                        .hint_text("This device’s DNS name")
+                        .hint_text("This device’s DNS names")
                         .desired_width(width)
                 });
-                if ui.add_enabled(name.trim() != sync.peer_dns, egui::Button::new("Save DNS name")).clicked() {
-                    *name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+                if ui.add_enabled(name.trim() != sync.peer_dns, egui::Button::new("Save")).clicked() {
+                    if let Ok(normalized)=crate::sync::routes::normalize_names(name) { *name=normalized; }
                     send.push(format!("/sync peer-dns {name}"));
                 }
             });
@@ -1228,6 +1324,57 @@ impl Desktop {
     /// Branches from other devices and the ways to resolve them.
     pub(super) fn branch_bar(&mut self, ui: &mut egui::Ui) {
         let state = &self.view.state;
+        let chat = state.chat_id;
+        let mut family = vec![chat];
+        if state.thread.prompt_family.is_some() || !state.thread.prompt_versions.is_empty() {
+            let families = state.prompt_families();
+            if let Some(root) = families.get(&chat) {
+                family = families.iter().filter_map(|(id, parent)| (parent == root).then_some(*id)).collect();
+            }
+        }
+        let branches = |id: &u64| state.space.as_ref().and_then(|s| s.branches.get(id)).map(Vec::as_slice).unwrap_or(&[]);
+        let total: usize = family.iter().map(|id| 1 + branches(id).len()).sum();
+        if total > 1 {
+            let mut choice = None;
+            ui.menu_button(format!("Branches · {total}"), |ui| {
+                family.sort_by_key(|id| {
+                    let version=state.thread_data(*id).and_then(|(t,_)|t.prompt_versions.values().next_back()).map(|v|v.number);
+                    (version,state.space.as_ref().and_then(|s|s.chats.get(id)))
+                });
+                egui::ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                    let mut number=0;
+                    for id in family {
+                        let Some((thread, history)) = state.thread_data(id) else { continue };
+                        let mut entry = |messages: &[crate::ollama::Message], branch: Option<&str>, fork: usize| {
+                            let text = messages.get(fork).or_else(|| messages.last()).map_or("", |m| &m.content);
+                            let text: String = text.trim_start().chars().take(48).map(|c|if c.is_whitespace(){' '}else{c}).collect();
+                            let label = if text.is_empty() { thread.title.as_str() } else { &text };
+                            number+=1;
+                            let label=format!("{number}. {label}");
+                            if ui.selectable_label(id == chat && branch.is_none(), label).clicked() {
+                                choice = Some((id, branch.map(str::to_owned)));
+                                ui.close_menu();
+                            }
+                        };
+                        let fork = thread.prompt_versions.keys().next_back().copied()
+                            .or_else(|| branches(&id).iter().map(|b| b.fork).min()).unwrap_or(0);
+                        let mut versions=vec![(history,None,fork)];
+                        for b in branches(&id) {versions.push((&b.messages,Some(b.id.as_str()),b.fork));}
+                        let shared=versions.iter().map(|(_,_,fork)|*fork).min().unwrap_or(0);
+                        versions.sort_by(|(a,..),(b,..)| {
+                            fn key(m:&crate::ollama::Message)->(&str,&str,&[String]) {(&m.role,&m.content,&m.images)}
+                            a.iter().skip(shared).map(key).cmp(b.iter().skip(shared).map(key))
+                        });
+                        for (messages,branch,fork) in versions {entry(messages,branch,fork);}
+                    }
+                });
+            });
+            if let Some((id, branch)) = choice {
+                if id != chat { let _ = self.tx.send(format!("/open {id}")); }
+                if let Some(branch) = branch { let _ = self.tx.send(format!("/branch version {id} {branch}")); }
+                return;
+            }
+        }
         let Some(list) = state
             .space
             .as_ref()
@@ -1235,10 +1382,9 @@ impl Desktop {
         else {
             return;
         };
-        let chat = state.chat_id;
         let merge_ready = !state.queue.iter().any(|task| task.origin.unwrap_or(chat) == chat);
         let mut send = None;
-        for b in list {
+        let mut manage=|ui:&mut egui::Ui| { for b in list {
             if b.is_prompt_version(&state.history, &state.thread) {
                 continue;
             }
@@ -1283,7 +1429,10 @@ impl Desktop {
                     });
                 }));
             ui.add_space(4.);
-        }
+        }};
+        if list.iter().filter(|b| !b.is_prompt_version(&state.history,&state.thread)).count()>1 {
+            ui.collapsing("Manage branches",manage);
+        } else {manage(ui);}
         if let Some((c, id)) = self.sync_form.reading.clone() {
             let mut open = true;
             if let Some(b) = list.iter().find(|b| b.id == id && c == chat) {

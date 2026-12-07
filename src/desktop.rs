@@ -371,8 +371,8 @@ pub struct Desktop {
     favorites_only: bool,
     select_focus: bool,
     /// Open the model picker on the next frame (from /model).
-    model_menu_requested: bool,
-    execution_panel: Option<crate::sync::placement::Scope>,
+    requested_composer_menu: Option<settings::ComposerMenu>,
+    project_execution: Option<PathBuf>,
     /// Images waiting to go with the next message: name, bytes and a thumbnail.
     image_drafts: Vec<submission::ImageDraft>,
     images_by_thread: std::collections::BTreeMap<u64, Vec<submission::ImageDraft>>,
@@ -1376,8 +1376,8 @@ impl Desktop {
             search: String::new(),
             favorites_only: false,
             select_focus: false,
-            model_menu_requested: false,
-            execution_panel: None,
+            requested_composer_menu: None,
+            project_execution: None,
             image_drafts: vec![],
             images_by_thread: Default::default(),
             share_pending: false,
@@ -1539,7 +1539,8 @@ impl Desktop {
         }
         match text.trim() {
             "/run-on" => {
-                self.execution_panel = Some(crate::sync::placement::Scope::Chat(self.view.state.chat_id));
+                self.requested_composer_menu = Some(settings::ComposerMenu::RunOn);
+                self.page = Page::Chat;
                 return Dispatch::Handled;
             }
             "/model" => {
@@ -1738,50 +1739,6 @@ impl Desktop {
                     self.send("/new");
                     self.page = Page::Chat;
                 }
-                ui.add_space(10.);
-                let waiting = crate::attention::waiting(&self.view).len();
-                if waiting != 0 || self.page == Page::Attention {
-                    let label = format!("Needs attention · {waiting}");
-                    if control(ui, Icon::Shield, if compact { "" } else { &label },
-                        egui::vec2(ui.available_width(), 37.), self.page == Page::Attention)
-                        .on_hover_text(&label).clicked() {
-                        self.page = Page::Attention;
-                    }
-                }
-                for (page, icon, label) in [
-                    (Page::ChatSearch, Icon::Search, "Search chats".into()),
-                    (
-                        Page::Queue,
-                        Icon::Queue,
-                        format!("Work queue    {}", self.view.state.queue.len()),
-                    ),
-                    (Page::Skills, Icon::Skill, "Skill library".into()),
-                    (Page::Notes, Icon::Memory, "Notes".into()),
-                    (Page::Bobbins, Icon::Swarm, "Bobbins".into()),
-                    (Page::Automations, Icon::Clock, "Automations".into()),
-                ] {
-                    if control(
-                        ui,
-                        icon,
-                        if compact { "" } else { &label },
-                        egui::vec2(ui.available_width(), 37.),
-                        self.page == page,
-                    )
-                    .on_hover_text(label)
-                    .clicked()
-                    {
-                        if page == Page::Projects {
-                            self.projects.refresh(self.root.clone());
-                        }
-                        self.page = page;
-                        if page == Page::ChatSearch {
-                            self.chat_search.activate();
-                        }
-                    }
-                }
-                if !compact {
-                    self.thread_list(ui);
-                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     let icon_only = compact || ui.available_width() < 175.;
                     if compact {
@@ -1820,6 +1777,16 @@ impl Desktop {
                         }
                     });
                     ui.separator();
+                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        if mobile_navigation(ctx) {
+                            egui::ScrollArea::vertical()
+                                .id_salt("mobile-sidebar-navigation")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.sidebar_contents(ui, compact, false));
+                        } else {
+                            self.sidebar_contents(ui, compact, true);
+                        }
+                    });
                 });
             });
         if !compact && !drawer {
@@ -1844,6 +1811,50 @@ impl Desktop {
                     serde_json::to_string(&prefs).expect("Serializable preferences")
                 ));
             }
+        }
+    }
+
+    fn sidebar_contents(&mut self, ui: &mut egui::Ui, compact: bool, scroll_threads_separately: bool) {
+        ui.add_space(10.);
+        let waiting = crate::attention::waiting(&self.view).len();
+        if waiting != 0 || self.page == Page::Attention {
+            let label = format!("Needs attention · {waiting}");
+            if control(ui, Icon::Shield, if compact { "" } else { &label },
+                egui::vec2(ui.available_width(), 37.), self.page == Page::Attention)
+                .on_hover_text(&label).clicked() {
+                self.page = Page::Attention;
+            }
+        }
+        for (page, icon, label) in [
+            (Page::ChatSearch, Icon::Search, "Search chats".into()),
+            (
+                Page::Queue,
+                Icon::Queue,
+                format!("Work queue    {}", self.view.state.queue.len()),
+            ),
+            (Page::Skills, Icon::Skill, "Skill library".into()),
+            (Page::Notes, Icon::Memory, "Notes".into()),
+            (Page::Bobbins, Icon::Swarm, "Bobbins".into()),
+            (Page::Automations, Icon::Clock, "Automations".into()),
+        ] {
+            if control(
+                ui,
+                icon,
+                if compact { "" } else { &label },
+                egui::vec2(ui.available_width(), 37.),
+                self.page == page,
+            )
+            .on_hover_text(label)
+            .clicked()
+            {
+                self.page = page;
+                if page == Page::ChatSearch {
+                    self.chat_search.activate();
+                }
+            }
+        }
+        if !compact {
+            self.thread_list(ui, scroll_threads_separately);
         }
     }
 
@@ -2007,7 +2018,7 @@ impl Desktop {
                     ui.label(format!("Attached for next task: {}", file.path));
                 }
                 let id = ui.make_persistent_id("prompt");
-                let menu_open = settings::ComposerMenu::current(ctx).is_some() || self.model_menu_requested;
+                let menu_open = settings::ComposerMenu::current(ctx).is_some() || self.requested_composer_menu.is_some();
                 if !menu_open && (std::mem::take(&mut self.focus) || typing_into_chat(ui, id)) {
                     ui.memory_mut(|m| m.request_focus(id));
                 }
@@ -2292,6 +2303,9 @@ impl Desktop {
                 }
                 if (submit || steer) && (!self.draft.trim().is_empty() || has_pastes || !self.image_drafts.is_empty()) {
                     self.submit_chat(steer);
+                }
+                if let Some((owner, message)) = &self.submissions.remote_notice && *owner == self.view.state.chat_id {
+                    ui.label(message);
                 }
                 if self.view.state.preferences.nerd_stats {
                     ui.add_space(5.);
@@ -2853,6 +2867,59 @@ impl Desktop {
                 }
                 let pending_selection = self.view.state.thread.model_selection.as_ref();
                 let active_task = self.view.state.queue.iter().find(|t|t.origin.unwrap_or(self.view.state.chat_id)==self.view.state.chat_id);
+                if let Some(remote)=self.view.remote_threads.get(&self.view.state.chat_id) {
+                    let w=&remote.work;
+                    if remote.same_branch && !w.prompt.is_empty() && self.view.state.history.last().is_none_or(|m|m.role!="user" || m.content!=w.prompt) {
+                        pending_user_message(ui,"You",&w.prompt);
+                    }
+                    if remote.same_branch {
+                        for text in &w.steered {pending_user_message(ui,"You · Steered",text);}
+                        for text in &w.queued {pending_user_message(ui,"You · Queued",text);}
+                    }
+                    message_row(ui,false,|ui| {
+                        if remote.reconnecting {
+                            ui.label(format!("Waiting to reconnect to {}",remote.name));
+                            if ui.button("Continue on this device").clicked() {
+                                let _=self.tx.send(format!("/continue-here {}",serde_json::json!([self.view.state.chat_id,remote.host,w.run])));
+                            }
+                            return;
+                        }
+                        if remote.ambiguous {ui.label("Multiple devices are working on this chat. Open a running device to send input.");return;}
+                        if !remote.same_branch {
+                            ui.label(format!("{} is working on another branch. Messages go to that branch.",remote.name));
+                            return;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.colored_label(accent(),&w.model);
+                            ui.label(format!("{} · {}",w.status,remote.name));
+                            if ui.small_button("Stop").clicked() {
+                                let _=self.tx.send(format!("/on-host {}",serde_json::json!([self.view.state.chat_id,remote.host,w.run,crate::sync::thread_live::Action::Stop])));
+                            }
+                        });
+                        if !w.preview.is_empty(){reader::markdown(ui,&w.preview,true);}
+                        let send_host=|action| {
+                            let _=self.tx.send(format!("/on-host {}",serde_json::json!([self.view.state.chat_id,remote.host,w.run,action])));
+                        };
+                        for q in &w.questions {
+                            if let Some(value)=notes::question_reply(ui,&self.view.state,q) {
+                                send_host(crate::sync::thread_live::Action::Answer(q.id,value));
+                            }
+                        }
+                        if let Some((id,details))=&w.permission {
+                            ui.collapsing("Permission request",|ui| {
+                                ui.label(details);
+                                if w.can_decide {
+                                    ui.horizontal(|ui| {
+                                        for (label,allow) in [("Allow once",true),("Deny",false)] {
+                                            if ui.button(label).clicked(){send_host(crate::sync::thread_live::Action::Decide(*id,allow));}
+                                        }
+                                    });
+                                } else { ui.weak(format!("Answer on {}, or enable permission decisions for this device in its sync settings.",remote.name)); }
+                            });
+                        }
+                    });
+                }
                 if let Some(change) = pending_selection.filter(|c| active_task.is_none_or(|t| t.model == c.to)) {
                     self.model_divider(ui, &change.from, &change.to, false);
                 }
@@ -3331,7 +3398,7 @@ impl Desktop {
             || self.details
             || self.builder
             || self.swarm
-            || self.execution_panel.is_some()
+            || self.project_execution.is_some()
             || self.tuning_editor.is_some()
             || self.threads.has_editor()
             || self.projects.has_dialog()
@@ -3409,8 +3476,8 @@ impl Desktop {
             self.image_task_panel(ui);
         } else if self.threads.has_editor() {
             self.thread_windows(ui);
-        } else if let Some(scope) = self.execution_panel.clone() {
-            self.render_execution_panel(ui, scope);
+        } else if let Some(project) = self.project_execution.clone() {
+            self.project_execution_panel(ui, project);
         } else if self.tuning_editor.is_some() {
             self.tuning_panel(ui);
         } else if self.builder {
@@ -3609,9 +3676,7 @@ impl eframe::App for Desktop {
             }
             if v.state.chat_id != self.view.state.chat_id {
                 self.reader.history = None;
-                if matches!(self.execution_panel, Some(crate::sync::placement::Scope::Chat(_))) {
-                    self.execution_panel = None;
-                }
+                self.requested_composer_menu = None;
                 self.chat_selection = Default::default();
                 self.plan = Default::default();
                 if self.reader.preview.active() {
@@ -3790,7 +3855,7 @@ impl eframe::App for Desktop {
         if narrow(ctx) {
             if self.drawer {
                 settings::ComposerMenu::dismiss(ctx);
-                self.model_menu_requested = false;
+                self.requested_composer_menu = None;
                 // The drawer covers the screen; choosing anything in it closes it.
                 let now = (std::mem::discriminant(&self.page), self.view.state.chat_id);
                 let at = *self.drawer_at.get_or_insert(now);
@@ -3824,7 +3889,7 @@ impl eframe::App for Desktop {
         let detail = self.has_detail_panel();
         if detail || self.page != Page::Chat || (narrow(ctx) && self.reader.open) {
             settings::ComposerMenu::dismiss(ctx);
-            self.model_menu_requested = false;
+            self.requested_composer_menu = None;
         }
         if detail {
             self.reader.preview.hide();
@@ -4435,6 +4500,75 @@ mod transcript_tests {
             }
         }
         output.shapes.iter().find_map(|shape| find(&shape.shape, shape.clip_rect, label))
+    }
+
+    #[test]
+    fn mobile_sidebar_scrolls_from_shortcuts_to_the_last_chat() {
+        use egui::{Event, PointerButton, TouchPhase};
+
+        for size in [egui::vec2(360., 640.), egui::vec2(600., 320.)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, mut app) = fixture(dir.path(), 0);
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            app.tx = tx;
+            for id in 10..30 {
+                let mut chat = crate::state::Conversation::default();
+                chat.thread.title = format!("Chat {id}");
+                if id >= 20 {
+                    chat.thread.project = Some(dir.path().join("Drawings"));
+                }
+                app.view.state.chats.insert(id, chat);
+            }
+            let mut draw = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            }, |ctx| app.sidebar(ctx));
+            let touch = |phase, pos| {
+                let mut events = vec![Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+                }, Event::PointerMoved(pos)];
+                if matches!(phase, TouchPhase::Start | TouchPhase::End) {
+                    events.push(Event::PointerButton {
+                        pos, button: PointerButton::Primary, pressed: phase == TouchPhase::Start,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                if phase == TouchPhase::End { events.push(Event::PointerGone); }
+                events
+            };
+            draw(vec![]);
+            let before = draw(vec![]);
+            let start = visible_text(&before, "Work queue    0").unwrap();
+            let footer = visible_text(&before, "Settings").unwrap();
+            assert!(visible_text(&before, "Chat 10").is_none());
+
+            // The first gesture starts on a shortcut. Later swipes cross project and chat rows.
+            let mut frame = before;
+            let mut saw_project = false;
+            for swipe in 0..20 {
+                let from = if swipe == 0 { start } else { egui::pos2(start.x, footer.y - 45.) };
+                let to = egui::pos2(from.x, 76.);
+                draw(touch(TouchPhase::Start, from));
+                draw(touch(TouchPhase::Move, from.lerp(to, 0.5)));
+                draw(touch(TouchPhase::Move, to));
+                draw(touch(TouchPhase::End, to));
+                frame = draw(vec![]);
+                saw_project |= visible_text(&frame, "Chat 29").is_some();
+                if visible_text(&frame, "Chat 10").is_some() { break; }
+            }
+            assert!(saw_project, "project chats at {size:?}");
+            assert!(visible_text(&frame, "Search chats").is_none());
+            assert_eq!(visible_text(&frame, "Settings"), Some(footer));
+            let last = visible_text(&frame, "Chat 10").expect("oldest chat above the footer");
+            assert!(last.y < footer.y);
+            // Let touch momentum settle before tapping the row.
+            for _ in 0..45 { frame = draw(vec![]); }
+            let last = visible_text(&frame, "Chat 10").unwrap();
+            draw(touch(TouchPhase::Start, last));
+            draw(touch(TouchPhase::End, last));
+            assert_eq!(commands.try_recv().unwrap(), "/open 10");
+        }
     }
 
     #[test]
@@ -5566,7 +5700,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/goal ", "Set a continuing goal for this chat"),
     ("/plan revise ", "Revise the current plan while working"),
     ("/remote ", "Build or run a script on a paired device"),
-    ("/run-on", "Choose where this conversation’s tools run"),
+    ("/run-on", "Choose the device that runs this conversation"),
     ("/image ", "Generate an image with ComfyUI"),
     ("/image edit ", "Edit an attached image or a workspace file"),
     ("/image inpaint ", "Regenerate a masked area"),

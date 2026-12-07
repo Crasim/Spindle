@@ -135,6 +135,17 @@ impl Engine {
             self.models.contains(&input.model),
             "Select a connected model"
         );
+        let model=input.model.clone();
+        let thread=input.thread;
+        let (text,files)=self.prepare_pastes(input)?;
+        self.enqueue(&text, crate::state::Mode::Chat, String::new())?;
+        let task = self.state.queue.back_mut().context("Missing submitted task")?;
+        task.chain.retain(|m| route(m).0 == route(&model).0);
+        task.pastes = files;
+        Ok(format!("Pasted files queued for thread #{thread} · task #{}", task.id))
+    }
+
+    pub(crate) fn prepare_pastes(&self,input:Submission)->Result<(String,Vec<Attachment>)> {
         ensure!(
             (1..=MAX_FILES).contains(&input.pastes.len())
                 && input.pastes.iter().map(String::len).sum::<usize>() <= MAX_BYTES,
@@ -183,18 +194,7 @@ impl Engine {
                 text: body,
             });
         }
-        self.enqueue(&text, crate::state::Mode::Chat, String::new())?;
-        let task = self
-            .state
-            .queue
-            .back_mut()
-            .context("Missing submitted task")?;
-        task.chain.retain(|m| route(m).0 == route(&input.model).0);
-        task.pastes = files;
-        Ok(format!(
-            "Pasted files queued for thread #{} · task #{}",
-            input.thread, task.id
-        ))
+        Ok((text,files))
     }
 }
 

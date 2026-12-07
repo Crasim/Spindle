@@ -106,6 +106,7 @@ pub(super) enum ComposerMenu {
     PlanUsage,
     Budget,
     Attachments,
+    RunOn,
 }
 
 /// The kinds of provider set up under Settings › Model providers.
@@ -141,7 +142,7 @@ impl ProviderKind {
 }
 
 impl ComposerMenu {
-    const ALL: [Self; 5] = [Self::Models, Self::ResponseSettings, Self::PlanUsage, Self::Budget, Self::Attachments];
+    const ALL: [Self; 6] = [Self::Models, Self::ResponseSettings, Self::PlanUsage, Self::Budget, Self::Attachments, Self::RunOn];
 
     fn id(self) -> egui::Id {
         egui::Id::new(("composer-menu", self))
@@ -154,11 +155,20 @@ impl ComposerMenu {
             Self::PlanUsage => "Plan usage",
             Self::Budget => "API budget",
             Self::Attachments => "Attach to message",
+            Self::RunOn => "Run on",
         }
     }
 
     pub(super) fn current(ctx: &egui::Context) -> Option<Self> {
         ctx.memory(|mem| Self::ALL.into_iter().find(|menu| mem.is_popup_open(menu.id())))
+    }
+
+    pub(super) fn open_if_requested(self, ui: &egui::Ui, button: &egui::Response, request: &mut Option<Self>) -> bool {
+        let requested = request.take_if(|menu| *menu == self).is_some();
+        if requested && !button.clicked() {
+            ui.memory_mut(|mem| mem.open_popup(self.id()));
+        }
+        requested
     }
 
     pub(super) fn dismiss(ctx: &egui::Context) -> bool {
@@ -704,6 +714,7 @@ impl Desktop {
     pub(super) fn model_picker(&mut self, ui: &mut egui::Ui, compact: bool) {
         let current = self.view.state.model.clone();
         let (id, model) = route(&current);
+        let model = crate::sync::model_relay::spec(&self.view.state,&current).map_or(model, |s| s.label.as_str());
         let full_label = format!("{}  /  {}", self.provider_name(id), model);
         let button = if compact {
             control(ui, Icon::Chip, "", egui::vec2(39., 33.), false)
@@ -765,19 +776,16 @@ impl Desktop {
         });
         let button = button.on_hover_text(format!("{full_label}  ·  Ctrl+K"));
         let menu = ComposerMenu::Models;
-        let open = std::mem::take(&mut self.model_menu_requested);
+        let open = menu.open_if_requested(ui, &button, &mut self.requested_composer_menu);
         if open || (button.clicked() && ComposerMenu::current(ui.ctx()) != Some(menu)) {
             self.search.clear();
             self.select_focus = !cfg!(target_os = "android");
-        }
-        if open && !button.clicked() {
-            ui.memory_mut(|mem| mem.open_popup(menu.id()));
         }
         menu.show(ui, &button, 420., |ui, height| self.model_menu(ui, height));
     }
 
     pub(super) fn show_models(&mut self) {
-        self.model_menu_requested = true;
+        self.requested_composer_menu = Some(ComposerMenu::Models);
     }
 
     fn model_menu(&mut self, ui: &mut egui::Ui, height: f32) {
@@ -853,6 +861,7 @@ impl Desktop {
                 let mut last = String::new();
                 for key in &matches {
                     let (p, tag) = route(key);
+                    let tag = crate::sync::model_relay::spec(&self.view.state,key).map_or(tag, |s| s.label.as_str()).to_owned();
                     if last != p {
                         ui.add_space(4.);
                         let name = self.provider_name(p);
@@ -881,9 +890,9 @@ impl Desktop {
                         if ui
                             .add_sized(
                                 [width, 29.],
-                                egui::Button::new(tag).frame(false).truncate(),
+                                egui::Button::new(&tag).frame(false).truncate(),
                             )
-                            .on_hover_text(tag)
+                            .on_hover_text(&tag)
                             .clicked()
                         {
                             chosen = Some(key.clone());
@@ -1051,6 +1060,8 @@ impl Desktop {
             return;
         }
         if self.sync_tab {
+            egui::CollapsingHeader::new("Remote execution")
+                .show(ui, |ui| self.execution_routes(ui, crate::sync::placement::Scope::Chat(self.view.state.chat_id)));
             self.sync_settings(ui);
             return;
         }

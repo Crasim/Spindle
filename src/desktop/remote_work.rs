@@ -1,59 +1,100 @@
 use super::*;
-use crate::sync::placement::{Kind, Scope, Target, target_label};
+use crate::sync::placement::{Kind, LOCAL_DEVICE, Scope, Selection, Target, target_label};
+
+fn paired_devices(state: &crate::state::State, kind: Kind) -> Vec<(Target, String, bool)> {
+    let Some(sync) = &state.space else { return Vec::new() };
+    let mut devices: Vec<_> = sync.remote.platforms.iter()
+        .filter(|(id, os)| *id != &sync.identity.device.id && kind.supports(os))
+        .map(|(id, _)| {
+            let paused = sync.paused || sync.source_paused(id);
+            let name = sync.remote.host_label(id);
+            let label = if paused { format!("{name} · Sync paused") } else { name };
+            (Target::Device(id.clone()), label, paused)
+        })
+        .collect();
+    devices.sort_by_cached_key(|(_, label, _)| label.to_lowercase());
+    devices
+}
 
 impl Desktop {
     pub(super) fn run_on_button(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use settings::ComposerMenu;
         let state = &self.view.state;
-        let scope = Scope::Chat(state.chat_id);
-        let targets = Kind::OPERATIONS.map(|kind| state.placement.effective(state, &scope, kind));
-        let first = targets[0];
-        let label = if targets.iter().all(|target| {
-            *target == first
-                || matches!(
-                    (target, first),
-                    (None, Some(Target::Local)) | (Some(Target::Local), None)
-                )
-        }) {
-            target_label(state, first)
-        } else {
-            "Multiple devices".into()
-        };
+        let chat = state.chat_id;
+        let selected = self.view.remote_threads.get(&chat).map(|r| r.host.as_str()).or(state.placement.host(chat));
+        let members = &self.view.sync_devices;
+        let label = selected.map_or_else(|| LOCAL_DEVICE.to_owned(), |id|
+            members.iter().find(|m| m.0 == id).map(|m| m.1.clone())
+                .unwrap_or_else(|| target_label(state, Some(&Target::Device(id.into())))));
+        let busy = self.awaiting_submission() || self.view.working_in(chat) || state.requests.iter().any(|p| p.chat == chat);
         let title = format!("Run on · {label}");
-        let clicked = if compact {
-            small(ui, Icon::Tool, &title)
+        let button = if compact {
+            crate::widgets::small_control(ui, Icon::Screen, &title, ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::RunOn))
         } else {
-            ui.small_button(&title).clicked()
+            ui.add(egui::Button::new(&title).small().truncate()).on_hover_text(&title)
         };
-        if clicked {
-            self.execution_panel = Some(scope);
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("run-on-hit-target"), button.interact_rect));
+        let menu = ComposerMenu::RunOn;
+        menu.open_if_requested(ui, &button, &mut self.requested_composer_menu);
+        let mut pick = None;
+        menu.show(ui, &button, 280., |ui, height| {
+            // The popup may have last opened before any other devices were paired.
+            ui.set_max_height(height);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    if ui.add_enabled(!busy, egui::SelectableLabel::new(selected.is_none(), LOCAL_DEVICE)).clicked() {
+                        pick = Some(Target::Local);
+                    }
+                    let mut paired: Vec<_> = members.iter().filter(|m| !m.2 && !m.3).collect();
+                    paired.sort_by_cached_key(|m| m.1.to_lowercase());
+                    for (id, name, _, _) in paired {
+                        let allowed = crate::sync::thread_live::permitted(state, id, chat);
+                        let row = egui::SelectableLabel::new(selected == Some(id.as_str()), name);
+                        let row = ui.add_enabled(!busy && allowed, row);
+                        if row.on_disabled_hover_text(if busy {
+                            "Wait for the current turn to finish before switching hosts."
+                        } else {
+                            "Conversation sync must be enabled for this device and project."
+                        }).clicked() {
+                            pick = Some(Target::Device(id.clone()));
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(device) = pick {
+            self.save_execution_selection(Selection::ChatDevice { chat, device });
+            ComposerMenu::dismiss(ui.ctx());
         }
     }
 
-    pub(super) fn render_execution_panel(&mut self, ui: &mut egui::Ui, scope: Scope) {
-        let project = matches!(scope, Scope::Project(_));
-        if super::panel_header(
-            ui,
-            if project {
-                "Project execution"
-            } else {
-                "Run on"
-            },
-            "Back",
-        ) {
-            self.execution_panel = None;
+    fn save_execution_selection(&mut self, selection: Selection) {
+        self.send(format!("/run-on {}", serde_json::to_string(&selection).expect("Serializable execution selection")));
+    }
+
+    pub(super) fn project_execution_panel(&mut self, ui: &mut egui::Ui, project: PathBuf) {
+        if super::panel_header(ui, "Project execution", "Back") {
+            self.project_execution = None;
             return;
         }
+        egui::ScrollArea::vertical().id_salt("execution-routes").show(ui, |ui| {
+            self.execution_routes(ui, Scope::Project(project));
+        });
+    }
+
+    pub(super) fn execution_routes(&mut self, ui: &mut egui::Ui, scope: Scope) {
         let state = &self.view.state;
+        let project = matches!(scope, Scope::Project(_));
         let has_project = matches!(&scope, Scope::Chat(id) if state.thread_data(*id).is_some_and(|(thread, _)| thread.project.is_some()));
         let mut change = None;
         let mut inventory = None;
-        let mut open_sync = false;
-        egui::ScrollArea::vertical().id_salt("execution-routes").show(ui, |ui| {
-        ui.weak(if project {
-            "Defaults for this project’s conversations on this device. A conversation can override them."
+        if project {
+            ui.weak("Default devices for conversations in this project.");
         } else {
-            "Choose where new tool requests run. The selected model and chat files stay in this workspace."
-        });
+            ui.strong(format!("Current chat · {}", state.thread.label(&state.history)));
+            ui.weak("Choose a default device or set one for a specific operation.");
+        }
         ui.add_space(8.);
         for kind in std::iter::once(Kind::Default).chain(Kind::OPERATIONS) {
             let choice = state.placement.configured(&scope, kind);
@@ -67,18 +108,12 @@ impl Desktop {
                     .selected_text(if choice.is_some() { label } else { format!("{inherited} · {label}") })
                     .show_ui(ui, |ui| {
                         if ui.selectable_label(choice.is_none(), inherited).clicked() { change = Some((kind, None)); }
-                        if ui.selectable_label(choice == Some(&Target::Local), "This device").clicked() {
+                        if ui.selectable_label(choice == Some(&Target::Local), LOCAL_DEVICE).clicked() {
                             change = Some((kind, Some(Target::Local)));
                         }
-                        if let Some(sync) = &state.space {
-                            for (id, os) in &sync.remote.platforms {
-                                if id == &sync.identity.device.id || !kind.supports(os) { continue; }
-                                let candidate = Target::Device(id.clone());
-                                let label = sync.remote.host_label(id);
-                                let label = if sync.source_paused(id) { format!("{label} · Sync paused") } else { label };
-                                if ui.selectable_label(choice == Some(&candidate), label).clicked() {
-                                    change = Some((kind, Some(candidate)));
-                                }
+                        for (device, label, _) in paired_devices(state, kind) {
+                            if ui.selectable_label(choice == Some(&device), label).clicked() {
+                                change = Some((kind, Some(device)));
                             }
                         }
                     });
@@ -98,20 +133,15 @@ impl Desktop {
             ui.add_space(6.);
         }
         ui.weak("Remote jobs ask before sending files. On the destination, enable sandboxed jobs for this device in Sync settings.");
-        if ui.button("Manage paired devices").clicked() { open_sync = true; }
-        });
         if let Some((kind, target)) = change {
-            self.send(format!(
-                "/run-on {}",
-                serde_json::json!([scope, kind, target])
-            ));
+            self.save_execution_selection(Selection::Route(scope, kind, target));
         }
         if let Some(id) = inventory {
             self.send(format!("/remote inventory {id}"));
-            self.execution_panel = None;
+            self.project_execution = None;
             self.page = Page::Queue;
-        } else if open_sync {
-            self.execution_panel = None;
+        } else if project && ui.button("Manage paired devices").clicked() {
+            self.project_execution = None;
             self.open_settings();
             self.sync_tab = true;
             self.integration_tab = None;

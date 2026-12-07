@@ -21,6 +21,7 @@ pub(crate) mod model_calls;
 mod questions;
 mod swarm;
 mod helper_session;
+mod remote_thread;
 pub(crate) use helper_session::tool_summary;
 
 pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
@@ -46,6 +47,7 @@ pub struct View {
     pub follow_up_status: std::collections::BTreeMap<u64, &'static str>,
     pub replies: std::collections::BTreeMap<u64, (u64, tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>)>,
     pub can_steer: bool,
+    pub(crate) remote_threads: std::collections::BTreeMap<u64,crate::sync::thread_live::Watching>,
     pub stop: Option<StopTarget>,
     pub notice: String,
     pub notice_chat: Option<u64>,
@@ -125,7 +127,7 @@ impl View {
     }
 
     pub(crate) fn working_in(&self, chat: u64) -> bool {
-        self.reply_in(chat).is_some()
+        self.remote_threads.contains_key(&chat) || self.reply_in(chat).is_some()
             || self.state.queue.iter().any(|q| q.origin == Some(chat) && q.hold_reason.is_none() &&
                 self.follow_up_status.get(&q.id).is_some_and(|status| *status != "Helper finding ready"))
             || self.job_in(chat).is_some()
@@ -172,7 +174,7 @@ enum InferenceReply {
     Helpers(Vec<(String, Observation, Result<String>)>),
 }
 
-async fn model_reply(
+pub(crate) async fn model_reply(
     api: &Ollama,
     model: &str,
     provider: Option<&Provider>,
@@ -182,7 +184,13 @@ async fn model_reply(
 ) -> (Observation, Result<String>) {
     let started = std::time::Instant::now();
     let (id, tag) = route(model);
-    let result = if matches!(id, "ollama" | "ollama-cloud") {
+    let result = if let Some(host) = id.strip_prefix("relay-") {
+        let client = api.7.lock().unwrap().get(host).cloned();
+        match client {
+            Some(client) => client.inference(api,tag,messages,&mut obs).await,
+            None => Err(anyhow::anyhow!("The paired model host is offline or has stopped sharing. Check Settings › Sync › Devices.")),
+        }
+    } else if matches!(id, "ollama" | "ollama-cloud") {
         api.chat_metered(model, messages, threshold, &mut obs).await
     } else if let Some(p) = provider {
         p.chat(api, tag, messages, threshold, &mut obs).await
@@ -195,7 +203,7 @@ async fn model_reply(
     (obs, result)
 }
 
-fn record_inference_usage(state: &mut State, model: &str, obs: &Observation) {
+pub(crate) fn record_inference_usage(state: &mut State, model: &str, obs: &Observation) {
     let meter = state.automation.meters.entry(model.to_owned()).or_default();
     if !obs.headers.is_empty() {
         state.automation.provider_stats.insert(
@@ -600,12 +608,18 @@ impl Engine {
             self.state.thread.goal_done = false;
         }
         self.state.attachment = None;
-        self.state.serial += 1;
-        let id = self.state.serial;
+        let chat=self.state.chat_id;
         if let Some(sync) = &mut self.state.sync {
             sync.remote_work.remove(&self.state.chat_id);
         }
         self.state.thread.started = true;
+        let id=self.queue_message(chat,self.state.model.clone(),text,mode,context,chain);
+        Ok(format!("Queued #{id}"))
+    }
+
+    fn queue_message(&mut self, chat:u64, model:String, text:&str, mode:Mode, context:String, chain:Vec<String>)->u64 {
+        self.state.serial += 1;
+        let id = self.state.serial;
         self.state.queue.push_back(Task {
             parent_model: None,
             helper_conversation: None,
@@ -622,18 +636,18 @@ impl Engine {
             retry_at: None,
             chain,
             disconnected: vec![],
-            origin: Some(self.state.chat_id),
+            origin: Some(chat),
             schedule: None,
             actual: None,
             id,
             text: text.into(),
-            model: self.state.model.clone(),
+            model,
             mode,
             context,
             steering: vec![],
             skill: None,
         });
-        Ok(format!("Queued #{id}"))
+        id
     }
 
     /// Insert a tool-free replanning turn before this chat's existing work. Other
@@ -803,15 +817,19 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .join("\n")),
             "/run-on" => {
-                use crate::sync::placement::{Kind, Scope, Target};
+                use crate::sync::placement::{Selection, Target, target_label};
                 if args.is_empty() {
-                    let scope = Scope::Chat(self.state.chat_id);
-                    return Ok(Kind::OPERATIONS.map(|kind| format!("{} · {}", kind.label(),
-                        crate::sync::placement::target_label(&self.state, self.state.placement.effective(&self.state, &scope, kind)))).join("\n"));
+                    let host = self.state.placement.host(self.state.chat_id).map(|id| Target::Device(id.into()));
+                    return Ok(target_label(&self.state, host.as_ref()));
                 }
-                let (scope, kind, target): (Scope, Kind, Option<Target>) = serde_json::from_str(args)?;
-                crate::sync::placement::set(&mut self.state, scope, kind, target)?;
-                Ok("Execution routing saved".into())
+                let selection = serde_json::from_str::<Selection>(args)?;
+                if let Selection::ChatDevice { chat, .. } = &selection {
+                    ensure!(!self.state.queue.iter().any(|t| t.origin.unwrap_or(self.state.chat_id) == *chat)
+                        && !self.state.requests.iter().any(|r| r.chat == *chat) && self.jobs.owner() != Some(*chat),
+                        "Finish or stop the current run before changing devices");
+                }
+                selection.apply(&mut self.state)?;
+                Ok("Execution destination saved".into())
             }
             "/remote" => {
                 let result = crate::sync::remote::command(&mut self.state, &self.root, args)?;
@@ -3468,7 +3486,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         Some(format!("{} → device {id}", kind.label()))
     }).collect();
     if !routed.is_empty() {
-        tools.push(format!("- Run on routes these tools after approval: {}. Use normal tool calls; Spindle selects the device. Check capabilities with remote_job inventory. File edits stay here.", routed.join(", ")));
+        tools.push(format!("- Remote execution settings route these tools after approval: {}. Use normal tool calls; Spindle selects the device. Check capabilities with remote_job inventory. File edits stay here.", routed.join(", ")));
         if remote_here(WorkKind::Build) {
             tools.push(r#"- Build and smoke-test on the configured host: {"name":"build_binary","args":{"path":"main.rs","name":"program","inputs":[],"args":[]}}. List every source file needed."#.into());
         }
@@ -3512,12 +3530,12 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     let targets: std::collections::BTreeSet<_> = crate::sync::remote::model_targets(state, chat).collect();
     if !targets.is_empty() {
         let targets = targets.into_iter().collect::<Vec<_>>().join(", ");
-        tools.push(format!(r#"- Check capabilities of a device selected in Run on: {{"name":"remote_job","args":{{"device":"DEVICE_ID","operation":"inventory"}}}}. Selected devices: {targets}. Use find_tools for this device."#));
+        tools.push(format!(r#"- Check capabilities of a device selected in Settings › Sync › Remote execution: {{"name":"remote_job","args":{{"device":"DEVICE_ID","operation":"inventory"}}}}. Selected devices: {targets}. Use find_tools for this device."#));
     } else if mentions(&["remote build", "remote job", "paired device", "remote host"]) {
         tools.push(if state.space.as_ref().is_some_and(|sync| sync.paused) {
             "- Remote work is paused. Resume sync in Settings › Sync.".into()
         } else {
-            "- Select the destination in Run on. Pair a device in Settings › Sync if needed.".into()
+            "- For a separate tool destination, use Settings › Sync › Remote execution.".into()
         });
     }
     let check = match (browser, code) {
@@ -4742,7 +4760,7 @@ fn route_resolved_call(
     if let Err(error) = crate::sync::remote::validate_model_target(state, chat, &env.call) {
         crate::diagnostics::log(state, chat, model, "remote_job", crate::diagnostics::Reason::Unavailable, false);
         let summary = env.call.summary();
-        set_tool_note(state, chat, summary, "Remote device needs a Run on selection");
+        set_tool_note(state, chat, summary, "Remote tool needs a destination in Remote execution settings");
         continue_tool_result(state, chat, model, steps, chat_read_only,
             format!("Tool result {}\n{error}", env.id), false);
         return;
@@ -4920,7 +4938,7 @@ fn route_resolved_call(
         }
         Ok((risk, root.clone()))
     } else if host_access && !local_host_access(state, chat) {
-        Err(anyhow::anyhow!("Select This device as the default in Run on to use its shell or desktop apps."))
+        Err(anyhow::anyhow!("Choose the local default in Settings › Sync › Remote execution to use this host’s shell or desktop apps."))
     } else if let crate::tools::Call::HostShell { shell, command } = &env.call {
         crate::host_shell::preview(*shell, command, &root).map(|text| {
             preview = text;
@@ -5772,7 +5790,7 @@ impl Engine {
             }
             if matches!(p.call.call, crate::tools::Call::HostShell { .. } | crate::tools::Call::DesktopControl(_)) {
                 let problem = if !local_host_access(&self.state, p.chat) {
-                    Some("Run on changed. Select This device and ask for a new approval.".to_owned())
+                    Some("Tool routing changed. Choose the local default in Remote execution settings and request approval again.".to_owned())
                 } else if let crate::tools::Call::DesktopControl(action) = &p.call.call {
                     if !self.jobs.web_region_ui || self.state.chat_id != p.chat {
                         Some("Open this chat in the Spindle desktop window and approve the action there.".to_owned())
@@ -6843,6 +6861,35 @@ impl Engine {
                 Ok("Syncing…".into())
             }
             "status" => Ok(self.sync_status()),
+            "model-api" => {
+                let on = live::on_off(rest)?.context("Choose on or off for the model API")?;
+                let sync = self.state.space.as_mut().context("Set up sync first")?;
+                if on && sync.api_salt.is_none() {
+                    sync.api_salt = Some(crate::sync::core::hex(&crate::vault::random::<32>()?));
+                } else if !on { sync.api_salt = None; }
+                Ok(if on { "Starting local model API" } else { "Stopped local model API" }.into())
+            }
+            "direct-model-api" => {
+                let on=live::on_off(rest)?.context("Choose on or off for the LAN / VPN API")?;
+                let sync=self.state.space.as_mut().context("Set up sync first")?;
+                sync.direct_model_api=on;
+                sync.wanted=Some(adapter::Want::Now);
+                Ok(if on {"Direct LAN / VPN model API enabled"} else {"Direct LAN / VPN model API disabled"}.into())
+            }
+            "remote-model-api" => {
+                let sync = self.state.space.as_mut().context("Set up sync first")?;
+                match rest.trim() {
+                    "off" => { sync.remote_api_salt = None; Ok("Stopped the remote model API".into()) }
+                    "on" | "rotate" => {
+                        ensure!(rest.trim() == "on" || sync.remote_api_salt.is_some(), "Turn on the remote API before rotating its key");
+                        if rest.trim() == "rotate" || sync.remote_api_salt.is_none() {
+                            sync.remote_api_salt = Some(crate::sync::core::hex(&crate::vault::random::<32>()?));
+                        }
+                        Ok("Remote model API enabled".into())
+                    }
+                    _ => anyhow::bail!("Choose on, off, or rotate for the remote model API"),
+                }
+            }
             "link-projects" => {
                 let (from, to) = split(rest);
                 crate::sync::project_sync::link(&mut self.state, from, to)
@@ -8433,7 +8480,7 @@ mod tests {
     }
 
     #[test]
-    fn model_inventory_requires_a_device_selected_in_run_on() -> Result<()> {
+    fn model_inventory_requires_an_explicit_tool_destination() -> Result<()> {
         use crate::sync::placement::{Kind, Scope, Target, set};
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -8452,7 +8499,7 @@ mod tests {
         assert!(!messages[0].content.contains("remote_job"));
         finish_turn(&mut engine.state, invocation.clone(), Turn::default(), Some(&root))?;
         assert!(engine.state.requests.is_empty());
-        assert!(engine.state.queue[0].text.contains("Run on"));
+        assert!(engine.state.queue[0].text.contains("Remote execution"));
         engine.state.queue.clear();
         set(&mut engine.state, Scope::Chat(chat), Kind::Default, Some(Target::Device(peer.id.clone())))?;
         engine.command(prompt, false)?;
@@ -11519,6 +11566,13 @@ mod tests {
         assert!(state.held);
         assert_eq!(state.queue.len(), 2);
         assert_eq!(state.queue[0].steering, ["retain signature"]);
+        let mut recovered = View { state, ..Default::default() };
+        assert!(crate::control::can_hand_over(&recovered));
+        recovered.busy = true;
+        assert!(!crate::control::can_hand_over(&recovered));
+        recovered.busy = false;
+        recovered.state.held = false;
+        assert!(!crate::control::can_hand_over(&recovered));
     }
 
     #[test]
@@ -11635,6 +11689,7 @@ impl Engine {
             .filter(|m| {
                 let (scope, tag) = route(m);
                 // What the model reports about itself overrides name-based guesses.
+                if let Some(remote) = crate::sync::model_relay::spec(&self.state,m) { return remote.reasoning; }
                 if let Some(info) = reported.get(*m) {
                     return info.supported();
                 }
@@ -11684,6 +11739,9 @@ impl Engine {
                 if let Some(c) = ollama.get(*m) {
                     return c.iter().any(|s| s == capability);
                 }
+                if let Some(remote) = crate::sync::model_relay::spec(&self.state,m) {
+                    return match capability { "vision" => remote.vision, "audio" => remote.audio, _ => false };
+                }
                 let (scope, tag) = route(m);
                 family(m)
                     || self
@@ -11696,12 +11754,17 @@ impl Engine {
             .collect()
     }
 
-    fn sync_catalog(&mut self) {
+    pub(crate) fn sync_catalog(&mut self) {
         self.models
             .retain(|m| matches!(route(m).0, "ollama" | "ollama-cloud"));
         for p in &self.state.providers {
             self.models
                 .extend(p.models.iter().map(|m| format!("@{}/{m}", p.id)));
+        }
+        if let Some(sync) = &self.state.space {
+            for (id,host) in &sync.relay_catalog {
+                self.models.extend(host.models.iter().map(|m| format!("@relay-{id}/{}",m.id)));
+            }
         }
     }
 
@@ -11739,9 +11802,11 @@ impl Engine {
         let api = self.api.clone();
         let model = model.to_owned();
         let configured = self.state.tuning.get(&model).and_then(|t| t.context);
+        let shared = crate::sync::model_relay::spec(&self.state,&model).and_then(|r| r.window);
         let provider = self.state.providers.iter().find(|p| p.id == route(&model).0).cloned();
         async move {
             let (scope, tag) = route(&model);
+            if scope.starts_with("relay-") { return crate::generation::effective_window(shared,configured); }
             if matches!(scope, "ollama-cloud" | "ollama") {
                 return api.context_window(&model, configured).await;
             }
@@ -11858,6 +11923,9 @@ impl Engine {
         let mut next_sync = std::time::Instant::now();
         let mut sync_after_open = tokio::time::Instant::now();
         let mut sync_devices = Vec::new();
+        let mut model_relay = crate::sync::model_relay::Service::new();
+        let mut remote = remote_thread::Live::default();
+        let mut next_live = tokio::time::Instant::now();
         let mut next_sync_devices = next_sync;
         let mut preload = if mode == SessionMode::Window { crate::sync::live::preload(&self.state) } else { None };
         let mut first_view = mode == SessionMode::Window;
@@ -11889,7 +11957,7 @@ impl Engine {
                     inference.abort_all();
                     active.clear();
                 }
-                cpu.set(!active.is_empty() || self.jobs.running.is_some());
+                cpu.set(!active.is_empty() || self.jobs.running.is_some() || model_relay.busy());
             }
             let time = automation::now();
             let endpoint = crate::ollama::endpoint();
@@ -11979,15 +12047,13 @@ impl Engine {
                 notice = n;
             }
             if may_work && !background {
-                crate::sync::live::notice_changes(&mut self.state, !active.is_empty());
+                crate::sync::live::notice_changes(&mut self.state);
             }
             // Display the saved chat immediately and coalesce sync requests while browsing chats.
             let browsing_chats = !background && tokio::time::Instant::now() < sync_after_open;
             if may_work && !first_view && preload.is_none() && !background
-                && self.jobs.running.is_none()
                 && !browsing_chats
                 && let Some(why) = crate::sync::live::due(&self.state)
-                && (why != crate::sync::adapter::Want::Now || (active.is_empty() && waiting_windows.is_empty()))
             {
                 #[cfg(target_os = "android")]
                 cpu.set(true);
@@ -12404,6 +12470,17 @@ impl Engine {
                 sync_devices = crate::sync::live::devices(&self.state);
                 next_sync_devices = std::time::Instant::now() + std::time::Duration::from_secs(8);
             }
+            model_relay.tick(&mut self,&sync_devices,may_work && !background);
+            let live_enabled = may_work && sync_devices.iter().any(|(_,_,me,removed)| !me && !removed)
+                && self.state.space.as_ref().is_some_and(|s| !s.paused && s.switches.background);
+            if live_enabled && tokio::time::Instant::now() >= next_live {
+                for (chat,id) in remote.tick(&mut self,&sync_devices,&mut active,&mut notice) {
+                    if let Some(p) = prepared.get_mut(&id) { p.revise(); }
+                    follow_ups.explicit_steer(chat);
+                }
+                next_live = tokio::time::Instant::now() + remote.interval();
+            } else if !live_enabled { remote.clear(); }
+            if let Some(delivered)=remote.delivered.take(){composer_receipt=Some(delivered);}
             if output
                 .send(View {
                     reasoning: self.reasoning_models(),
@@ -12427,7 +12504,8 @@ impl Engine {
                     models: self.models.clone(),
                     busy: !active.is_empty(),
                     replies: active.iter().map(|(chat, reply)| (*chat, (reply.task, reply.preview.clone()))).collect(),
-                    can_steer: active.contains_key(&self.state.chat_id) || self.awaiting_tool(self.state.chat_id),
+                    can_steer: remote.watching.contains_key(&self.state.chat_id) || active.contains_key(&self.state.chat_id) || self.awaiting_tool(self.state.chat_id),
+                    remote_threads: remote.watching.clone(),
                     stop: active.get(&self.state.chat_id).map(|r| StopTarget::Reply { chat: self.state.chat_id, task: r.task })
                         .or_else(|| self.stop_target(false)),
                     notice: notice.clone(),
@@ -12469,9 +12547,10 @@ impl Engine {
                 job = self.jobs.started.take();
             }
             #[cfg(target_os = "android")]
-            cpu.set(!active.is_empty() || job.is_some() || !follow_ups.jobs.is_empty());
+            cpu.set(!active.is_empty() || job.is_some() || !follow_ups.jobs.is_empty() || model_relay.busy());
             tokio::select! {
                 biased;
+                Some(event) = model_relay.rx.recv() => model_relay.handle(&mut self,&sync_devices,event),
                 _ = async {
                     #[cfg(target_os = "android")]
                     { let _ = android.changed().await; }
@@ -12512,6 +12591,7 @@ impl Engine {
                     }
                 }
                 _=tokio::time::sleep_until(next_inbox),if may_work && !background=>{}
+                _=tokio::time::sleep_until(next_live),if live_enabled=>{}
                 _=tokio::time::sleep_until(next_usage),if may_work && !background && usage_fetch.is_none()=>{}
                 Some((key, window)) = windows.fetches.next(), if !windows.fetches.is_empty() => {
                     waiting_windows.retain(|_, waiting| *waiting != key);
@@ -12555,12 +12635,36 @@ impl Engine {
                     }
                     notice_chat = None;
                     let result: Result<String> = async {
+                        if let Some(args)=line.strip_prefix("/continue-here ") {
+                            let (chat,host,run):(u64,String,String)=serde_json::from_str(args)?;
+                            ensure!(chat==self.state.chat_id,"The conversation changed");
+                            let message = remote.continue_here(chat,&host,&run)?;
+                            crate::sync::placement::Selection::ChatDevice { chat, device: crate::sync::placement::Target::Local }.apply(&mut self.state)?;
+                            return Ok(message);
+                        }
+                        if let Some(args)=line.strip_prefix("/on-host ") {
+                            let (chat,host,run,action): (u64,String,String,crate::sync::thread_live::Action) = serde_json::from_str(args)?;
+                            ensure!(chat==self.state.chat_id, "The conversation changed. Your draft was kept.");
+                            let outcome = if run.is_empty() {
+                                let member = sync_devices.iter().find(|m| m.0 == host && !m.2 && !m.3)
+                                    .context("This device is no longer paired. Your draft was kept.")?;
+                                remote.start(&mut self.state,chat,&host,&member.1,action,submission)?
+                            } else {
+                                remote.send(chat,host,run,action,submission)?
+                            };
+                            next_live=tokio::time::Instant::now();
+                            return Ok(outcome);
+                        }
                         if line == "/usage" {
                             if usage_fetch.is_none(){next_usage=tokio::time::Instant::now();}
                             announce_usage=true;
                             return Ok("Refreshing Ollama Cloud usage".into());
                         }
                         let (cmd,args)=split(line);
+                        if submission.is_some() && self.state.placement.host(self.state.chat_id).is_some() &&
+                            (!cmd.starts_with('/') || matches!(cmd,"/send-images"|"/send-pastes"|"/follow-up"|"/steer"|"/queue")) {
+                            bail!("The conversation destination changed. Send the message again to the selected device.");
+                        }
                         ensure!(!matches!(cmd,"/connect"|"/ollama-connect"|"/refresh") || connecting.is_none(), "Another provider connection is in progress");
                         if matches!(cmd, "/connect" | "/ollama-connect") {
                             let mut form: Connection = if cmd == "/ollama-connect" {
@@ -12680,7 +12784,7 @@ impl Engine {
                         }
                         Ok(message)
                     }.await;
-                    composer_receipt = submission.map(|id| (id, result.is_ok()));
+                    composer_receipt = submission.filter(|_|result.is_err() || !line.starts_with("/on-host ")).map(|id| (id, result.is_ok()));
                     notice = result.unwrap_or_else(|err| format!("Error: {err:#}"));
                 }
 

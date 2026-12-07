@@ -345,10 +345,10 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
         }
         // A full exit (the tray's Exit, `spindle service stop`): running work is held.
         "exit" => Ok(json!({"ok": true})),
-        // Another window may take over an idle service, never an existing window or terminal.
+        // A held queue survives shutdown and needs a window to resume it.
         "stop" => {
             ensure!(s.handover, "This workspace is already open");
-            ensure!(idle(s), "Spindle is busy; try again when its work is done");
+            ensure!(can_hand_over(&*s.latest()?), "Spindle is busy; try again when its work is done");
             Ok(json!({"ok": true}))
         }
         other => bail!("Unknown operation {other}"),
@@ -358,6 +358,12 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
 /// Ask a windowless Spindle that owns `root` to stop, and wait for it to let go.
 pub fn hand_over(root: &Path) -> Result<()> {
     exit_owner(root, "stop")
+}
+
+pub(crate) fn can_hand_over(v: &View) -> bool {
+    !v.busy && v.job.is_none() && v.state.requests.is_empty()
+        && v.state.local_helper_runs.is_empty()
+        && (v.state.held || v.state.queue.iter().all(|task| task.hold_reason.is_some()))
 }
 
 /// No work running, queued or waiting anywhere: the windowless owner may stop.

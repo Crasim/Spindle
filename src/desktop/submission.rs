@@ -27,6 +27,7 @@ struct Draft {
 pub(super) struct Submissions {
     next: u64,
     pending: Option<(u64, Draft, crate::diagnostics::Timing)>,
+    pub(super) remote_notice: Option<(u64, String)>,
 }
 
 fn restore_text(target: &mut String, mut original: String) {
@@ -66,6 +67,29 @@ impl Desktop {
             return;
         }
         let thread = self.view.state.chat_id;
+        let watching = self.view.remote_threads.get(&thread);
+        let host = watching.map(|remote| remote.host.as_str()).or(self.view.state.placement.host(thread));
+        if let Some(host) = host.filter(|_| !matches!(self.draft.trim(), "/run-on" | "/settings" | "/new" | "/model" | "/copy")) {
+            use crate::sync::thread_live::Action;
+            let run = watching.map_or("", |remote| remote.work.run.as_str()).to_owned();
+            let host = host.to_owned();
+            let attached = self.note_evidence();
+            let images=std::mem::take(&mut self.image_drafts);
+            let files=self.paste_drafts.files.remove(&thread).unwrap_or_default();
+            let text=std::mem::take(&mut self.draft);
+            let action=if !images.is_empty() || !files.is_empty() || !attached.is_empty() {
+                Action::Attach{prompt:text.clone(),files:files.iter().chain(&attached).map(|f|(f.name.clone(),f.body.clone())).collect(),
+                    images:images.iter().map(|(_,bytes,_)|base64::engine::general_purpose::STANDARD.encode(bytes)).collect()}
+            }else if text.trim()=="/cancel" { Action::Stop }
+                else if let Some(message)=text.strip_prefix("/queue add ") {Action::Queue(message.to_owned())}
+                else if let Some(message)=text.strip_prefix("/steer ") {Action::Steer(message.to_owned())}
+                else if let Some([q])=watching.map(|r| r.work.questions.as_slice()) { Action::Answer(q.id,serde_json::json!(text)) }
+                else if steer && watching.is_some() {Action::Steer(text.clone())} else {Action::Queue(text.clone())};
+            let command=format!("/on-host {}",serde_json::json!([thread,host,run,action]));
+            self.start_submission(command,Draft{destination:Destination::Chat(thread),text,files,images});
+            self.focus=true;
+            return;
+        }
         let is_command = self.draft.trim_start().starts_with('/');
         let steer = steer && !is_command && !self.followup_needs_attachments();
         let has_files = self.paste_drafts.files.contains_key(&thread);
@@ -173,6 +197,11 @@ impl Desktop {
     }
 
     fn start_submission(&mut self, command: String, draft: Draft) {
+        self.submissions.remote_notice = match &draft.destination {
+            Destination::Chat(chat) if command.starts_with("/on-host ") =>
+                Some((*chat, "Waiting for the other device to receive your message…".into())),
+            _ => None,
+        };
         self.submissions.next += 1;
         let id = self.submissions.next;
         self.submissions.pending = Some((id, draft, crate::diagnostics::Timing::start("Composer submission acknowledgment")));
@@ -227,6 +256,7 @@ impl Desktop {
             return;
         }
         if accepted {
+            self.submissions.remote_notice = None;
             let (_, draft, _) = self.submissions.pending.take().unwrap();
             match draft.destination {
                 Destination::Project(path) if self.page == Page::Project
@@ -241,6 +271,9 @@ impl Desktop {
                 _ => {}
             }
         } else {
+            if let Some((_, message)) = self.submissions.remote_notice.as_mut() {
+                message.clone_from(&view.notice);
+            }
             if matches!(self.submissions.pending.as_ref().map(|(_, draft, _)| &draft.destination),
                 Some(Destination::ImageEditor(chat)) if self.image_task.as_ref().is_some_and(|dialog| dialog.chat == *chat))
                 && let Some(dialog) = &mut self.image_task

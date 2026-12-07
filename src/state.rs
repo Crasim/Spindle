@@ -1271,6 +1271,9 @@ impl State {
     }
 
     pub(crate) fn provider_name(&self, id: &str) -> &str {
+        if let Some(device) = id.strip_prefix("relay-") {
+            return self.space.as_ref().and_then(|s| s.relay_catalog.get(device)).map_or("Paired device", |h| h.name.as_str());
+        }
         match id {
             "ollama" => "Ollama",
             "ollama-cloud" => "Ollama Cloud",
@@ -1281,6 +1284,7 @@ impl State {
     pub(crate) fn model_label(&self, model: &str) -> String {
         if let Some(cli) = crate::engine::cli_helpers::Cli::from_id(model) { return cli.label().into(); }
         let (provider, tag) = crate::providers::route(model);
+        if let Some(remote) = crate::sync::model_relay::spec(self,model) { return format!("{} · {}",remote.label,self.provider_name(provider)); }
         if tag == model { return model.to_owned(); }
         format!("{tag} · {}", self.provider_name(provider))
     }

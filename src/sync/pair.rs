@@ -533,7 +533,7 @@ pub(crate) fn local_ips() -> Vec<std::net::IpAddr> {
             std::net::IpAddr::V4(v4) => {
                 !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()
             }
-            std::net::IpAddr::V6(_) => false,
+            std::net::IpAddr::V6(v6) => v6.is_unique_local(),
         };
         if usable && !ips.contains(&ip) {
             ips.push(ip);
@@ -573,7 +573,7 @@ pub fn start(
     dns: &str,
 ) -> Result<Host> {
     let listener = if lan {
-        let l = std::net::TcpListener::bind("0.0.0.0:0")?;
+        let l = super::routes::listen(0)?;
         l.set_nonblocking(true)?;
         Some(tokio::net::TcpListener::from_std(l)?)
     } else {

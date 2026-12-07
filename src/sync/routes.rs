@@ -9,9 +9,59 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MAX_NAMES: usize = 4;
+const MAX_NAMES: usize = 8;
 const MAX_IPS: usize = 12;
 const REFRESH: Duration = Duration::from_secs(60);
+
+/// Pairing, sync and API hostnames can resolve to either address family.
+#[cfg(windows)]
+fn exclusive(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
+    };
+    // Windows can otherwise accept a dual-stack bind on an existing IPv4 listener's port.
+    // IPv4 callers would silently reach the other process.
+    let enabled = 1i32;
+    // SAFETY: the socket and the integer option are valid throughout this call.
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            std::ptr::from_ref(&enabled).cast(),
+            std::mem::size_of_val(&enabled) as i32,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    Ok(())
+}
+
+pub(super) fn listen(port: u16) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = (|| -> std::io::Result<Socket> {
+        let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        #[cfg(windows)]
+        exclusive(&sock)?;
+        sock.set_only_v6(false)?;
+        sock.bind(&SocketAddr::from(([0u16; 8], port)).into())?;
+        Ok(sock)
+    })()
+    .or_else(|_| -> std::io::Result<Socket> {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        #[cfg(windows)]
+        exclusive(&sock)?;
+        sock.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())?;
+        Ok(sock)
+    })?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
 
 pub(super) fn endpoint(text: &str, default_port: u16) -> Option<String> {
     let text = text.trim();
@@ -60,6 +110,7 @@ struct DnsCache {
     last: Option<Instant>,
     interfaces: Vec<IpAddr>,
     name: Option<String>,
+    lan_name: Option<String>,
     vpn_ips: Vec<IpAddr>,
 }
 
@@ -67,6 +118,7 @@ static DNS: Mutex<DnsCache> = Mutex::new(DnsCache {
     last: None,
     interfaces: Vec::new(),
     name: None,
+    lan_name: None,
     vpn_ips: Vec::new(),
 });
 
@@ -82,11 +134,15 @@ pub(super) async fn refresh_dns() {
         cache.last = Some(Instant::now());
         cache.interfaces.clone_from(&interfaces);
     }
-    let result = tailscale(&interfaces).await;
+    #[cfg(target_os = "android")]
+    let (result, lan_name) = tokio::join!(tailscale(&interfaces), android_lan_name(&interfaces));
+    #[cfg(not(target_os = "android"))]
+    let (result, lan_name) = (tailscale(&interfaces).await, None);
     let mut cache = DNS.lock().unwrap();
     // Another caller may have started discovery for a newer network.
     if cache.interfaces == interfaces {
         (cache.name, cache.vpn_ips) = result;
+        cache.lan_name = lan_name;
     }
 }
 
@@ -151,6 +207,25 @@ async fn tailscale(interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>) {
     let Some(ip) = interfaces.iter().find(|ip| tailscale_ipv4(ip)).copied() else {
         return Default::default();
     };
+    (
+        android_reverse_name(ip)
+            .await
+            .and_then(|name| magic_name(&name)),
+        Vec::new(),
+    )
+}
+
+#[cfg(target_os = "android")]
+async fn android_lan_name(interfaces: &[IpAddr]) -> Option<String> {
+    let ip = interfaces
+        .iter()
+        .copied()
+        .find(|ip| !tailscale_ipv4(ip) && !ip.is_loopback())?;
+    android_reverse_name(ip).await
+}
+
+#[cfg(target_os = "android")]
+async fn android_reverse_name(ip: IpAddr) -> Option<String> {
     let task = tokio::task::spawn_blocking(move || {
         crate::android::java(|env, _| {
             let ip = env.new_string(ip.to_string())?;
@@ -166,17 +241,16 @@ async fn tailscale(interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>) {
                 .call_method(addr, "getCanonicalHostName", "()Ljava/lang/String;", &[])?
                 .l()?;
             let name: String = env.get_string(&name.into())?.into();
-            Ok(magic_name(&name))
+            Ok(super::provider_sync::valid_hostname(&name).then_some(name))
         })
         .ok()
         .flatten()
     });
-    let name = tokio::time::timeout(Duration::from_secs(2), task)
+    tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .ok()
         .and_then(Result::ok)
-        .flatten();
-    (name, Vec::new())
+        .flatten()
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
@@ -184,25 +258,88 @@ async fn tailscale(_interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>) {
     Default::default()
 }
 
+pub(crate) fn normalize_names(input: &str) -> Result<String> {
+    let mut names = Vec::new();
+    for raw in input
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        let name = raw.trim_end_matches('.').to_ascii_lowercase();
+        anyhow::ensure!(
+            super::provider_sync::valid_hostname(&name),
+            "Enter DNS names without ports or URL paths"
+        );
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    anyhow::ensure!(
+        names.len() <= MAX_NAMES,
+        "Enter at most {MAX_NAMES} DNS names"
+    );
+    Ok(names.join(", "))
+}
+
+fn dns_endpoints(port: u16, configured: &str, system: &str, vpn: &str) -> String {
+    let names = configured
+        .split(',')
+        .map(str::trim)
+        .chain([system, vpn])
+        .filter(|name| super::provider_sync::valid_hostname(name))
+        .collect::<Vec<_>>();
+    let exact = names
+        .iter()
+        .map(|name| format!("{name}:{port}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let aliases = names
+        .iter()
+        .filter_map(|name| name.split('.').next())
+        .flat_map(|short| [format!("{short}:{port}"), format!("{short}.local:{port}")])
+        .collect::<Vec<_>>()
+        .join(",");
+    merge(&exact, &aliases)
+}
+
+// Each attempt goes through the paired identity handshake. A short name lets the OS
+// apply the active network's search suffix, even if the originating network changed.
+pub(super) fn dial_order(routes: &str) -> Vec<String> {
+    let merged = merge(routes, "");
+    let (names, ips): (Vec<_>, Vec<_>) = merged
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .partition(|s| s.parse::<SocketAddr>().is_err());
+    let aliases = names
+        .iter()
+        .filter_map(|s| s.rsplit_once(':'))
+        .filter(|(h, _)| super::provider_sync::valid_hostname(h))
+        .flat_map(|(host, port)| {
+            let short = host.split('.').next().unwrap_or(host);
+            [format!("{short}:{port}"), format!("{short}.local:{port}")]
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    merge(&merge(&names.join(","), &aliases), &ips.join(","))
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(super) fn local_endpoints(port: u16, override_name: &str) -> String {
     let ips = super::pair::local_ips();
     let cache = DNS.lock().unwrap();
     let system = if cfg!(target_os = "android") {
-        String::new()
+        cache.lan_name.clone().unwrap_or_default()
     } else {
         super::live::hostname()
     };
-    let names = [
+    let names = dns_endpoints(
+        port,
         override_name,
+        &system,
         cache.name.as_deref().unwrap_or(""),
-        system.as_str(),
-    ];
-    let names = names
-        .into_iter()
-        .filter(|name| super::provider_sync::valid_hostname(name))
-        .map(|name| format!("{name}:{port}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    );
     let prioritized = ips
         .first()
         .into_iter()
@@ -216,7 +353,7 @@ pub(super) fn local_endpoints(port: u16, override_name: &str) -> String {
         .map(|ip| SocketAddr::new(*ip, port).to_string())
         .collect::<Vec<_>>()
         .join(",");
-    merge(&merge(&prioritized, &names), &remaining)
+    merge(&merge(&names, &prioritized), &remaining)
 }
 
 fn key(id: &str) -> String {
@@ -272,6 +409,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dual_stack_listener_respects_existing_ipv4_owner() {
+        let existing = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let occupied_port = existing.local_addr().unwrap().port();
+        assert!(listen(occupied_port).is_err());
+        assert_ne!(
+            listen(0).unwrap().local_addr().unwrap().port(),
+            occupied_port
+        );
+    }
+
+    #[test]
     fn keeps_dns_names_when_ips_change() {
         assert_eq!(
             endpoint(" Mobile.tail-demo.TS.NET.:47613 ", 1).as_deref(),
@@ -286,6 +434,30 @@ mod tests {
         let merged = merge(&ips, "mobile.tail-demo.ts.net:47613");
         assert_eq!(merged.split(',').count(), MAX_IPS + 1);
         assert!(merged.ends_with("mobile.tail-demo.ts.net:47613"));
+    }
+
+    #[test]
+    fn aliases_keep_the_search_name_lan_fqdn_vpn_fqdn_and_fallback_ip() {
+        let names = normalize_names(
+            "Mundell-PC-3.Local., Mundell-PC-3.tail-lab.ts.net. mundell-pc-3.local",
+        )
+        .unwrap();
+        assert_eq!(names, "mundell-pc-3.local, mundell-pc-3.tail-lab.ts.net");
+        assert!(normalize_names("pc.local,http://bad").is_err());
+        assert!(normalize_names("pc:443").is_err());
+        let routes = dns_endpoints(47613, &names, "", "mundell-pc-3.tail-lab.ts.net");
+        let order = dial_order(&format!("192.0.2.9:47613,{routes}"));
+        assert_eq!(
+            order,
+            [
+                "mundell-pc-3.local:47613",
+                "mundell-pc-3.tail-lab.ts.net:47613",
+                "mundell-pc-3:47613",
+                "192.0.2.9:47613"
+            ]
+        );
+        assert!(dial_order("phone:12").contains(&"phone.local:12".into()));
+        assert_eq!(dial_order("localhost:12"), ["localhost:12"]);
     }
 
     #[test]

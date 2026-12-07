@@ -65,33 +65,51 @@ pub(crate) fn accept_preload(state: &State, space: Space) {
 /// Set by a server's live channel when another device published something.
 static WAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// One live-channel watcher per server.
-static WATCHERS: Mutex<Vec<(String, tokio::task::JoinHandle<()>)>> = Mutex::new(Vec::new());
+static WATCHERS: Mutex<Vec<((String,String,String), tokio::task::JoinHandle<()>)>> = Mutex::new(Vec::new());
 
 /// Keep a live connection to each server, so changes arrive within seconds.
-fn watch(client: &Client) {
+pub(crate) fn watch(client: &Client, device:&str) {
     let mut w = WATCHERS.lock().unwrap();
     w.retain(|(_, h)| !h.is_finished());
-    if w.iter().any(|(u, _)| *u == client.base) {
+    let key=(client.base.clone(),client.space.clone(),device.to_owned());
+    if w.iter().any(|(u, _)| *u == key) {
         return;
     }
+    let sender=device.to_owned();
     let c = client.clone();
     let h = tokio::spawn(async move {
-        use futures_util::StreamExt;
+        use futures_util::{SinkExt,StreamExt};
+        let mut outbound=super::thread_live::relays().subscribe();
+        let mut retry=Duration::from_secs(1);
         loop {
             if let Ok(mut ws) = c.live().await {
-                while let Some(Ok(msg)) = ws.next().await {
-                    if msg
-                        .to_text()
-                        .is_ok_and(|t| t.contains("\"records\"") || t.contains("\"record\""))
-                    {
-                        WAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+                retry=Duration::from_secs(1);
+                loop { tokio::select! {
+                    message=ws.next()=>{
+                        let Some(Ok(msg))=message else {break};
+                        let Some(v)=msg.to_text().ok().and_then(|t|serde_json::from_str::<serde_json::Value>(t).ok()) else {continue};
+                        match v["type"].as_str() {
+                            Some("records"|"record")=>WAKE.store(true,std::sync::atomic::Ordering::Relaxed),
+                            Some("relay")=>if let Some(from)=v["from"].as_str() && let Ok(e)=serde_json::from_value(v["payload"]["thread_live"].clone()) {
+                                super::thread_live::receive(from,e);
+                            },
+                            _=>{}
+                        }
+                    }
+                    frame=outbound.recv()=>{
+                        if let Ok((space,to,e))=frame && space==c.space && e.device==sender {
+                            let frame=serde_json::json!({"type":"relay","to":to,"payload":{"thread_live":e}});
+                            if ws.send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string().into())).await.is_err(){break;}
+                        }
                     }
                 }
+                }
             }
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(retry).await;
+            retry=(retry*2).min(Duration::from_secs(30));
         }
     });
-    w.push((client.base.clone(), h));
+    w.push((key, h));
 }
 
 /// The last thing that went wrong before sync was set up here (a failed join).
@@ -177,7 +195,7 @@ static CHANGES: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
 /// Called on every pass of the engine: something that syncs changed here (a reply finished,
 /// a chat renamed or deleted, a setting changed): sync a few seconds later, rather than at
 /// the next background check.
-pub fn notice_changes(state: &mut State, busy: bool) {
+pub fn notice_changes(state: &mut State) {
     let Some(s) = state.space.as_ref() else {
         return;
     };
@@ -193,13 +211,12 @@ pub fn notice_changes(state: &mut State, busy: bool) {
     }
     if fp != g.0 {
         g.0 = fp;
-        g.1 = Some(Instant::now() + Duration::from_secs(3));
+        g.1.get_or_insert_with(||Instant::now() + Duration::from_secs(3));
     }
-    // Not while a reply is still being written: it goes out once it's finished.
-    if !busy && g.1.is_some_and(|t| Instant::now() >= t) {
+    if g.1.is_some_and(|t| Instant::now() >= t) {
         g.1 = None;
         drop(g);
-        want(state, Want::Now);
+        want(state, Want::Activity);
     }
 }
 
@@ -227,11 +244,12 @@ pub fn want(state: &mut State, why: Want) {
     if let Some(s) = state.space.as_mut() {
         let allowed = match why {
             Want::Now => true,
+            Want::Activity => !s.paused && s.switches.background,
             Want::Open => !s.paused && s.switches.on_open && s.project_conversations(state.thread.project.as_deref()),
             Want::Send => !s.paused && s.switches.before_send && s.project_conversations(state.thread.project.as_deref()),
         };
         if allowed && !s.links.is_empty() {
-            s.wanted = Some(why);
+            if why == Want::Activity {s.wanted.get_or_insert(why);} else {s.wanted = Some(why);}
         }
     }
 }
@@ -387,13 +405,11 @@ pub fn add_peer(state: &mut State, addr: &str) -> Result<String> {
 }
 
 pub fn peer_dns(state: &mut State, input: &str) -> Result<String> {
-    let name = input.trim().trim_end_matches('.');
-    anyhow::ensure!(name.is_empty() || super::provider_sync::valid_hostname(name),
-        "Enter a DNS name without a port, or leave it blank for automatic discovery");
+    let names = super::routes::normalize_names(input)?;
     let sync = state.space.as_mut().context("Set up sync first")?;
-    sync.peer_dns = name.to_ascii_lowercase();
+    sync.peer_dns = names;
     sync.wanted = Some(Want::Now);
-    Ok("Sync DNS name saved".into())
+    Ok("Sync DNS names saved".into())
 }
 
 pub fn local_peer_endpoints(port: u16, override_name: &str) -> String {
@@ -529,7 +545,7 @@ pub fn due(state: &State) -> Option<Want> {
         return Some(w);
     }
     if sync.switches.background && WAKE.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        return Some(Want::Now);
+        return Some(Want::Activity);
     }
     // Peer to peer: start listening (the round does it), and sync when another device sent
     // something or showed up.
@@ -755,14 +771,20 @@ async fn run_with(state: &mut State, live: &mut Live, why: Want) -> Option<Strin
         Ok(t) => t,
         Err(e) => return Some(format!("Couldn't sync: {e:#}")),
     };
-    if state
+    let live_enabled = state
         .space
         .as_ref()
-        .is_some_and(|s| s.switches.background && !s.paused)
-    {
+        .is_some_and(|s| s.switches.background && !s.paused);
+    WATCHERS.lock().unwrap().retain(|((base,group,device),watcher)|{
+        let keep=live_enabled && group==&space.id.keys.space && device==&space.id.device.id &&
+            ts.iter().any(|(_,t)|matches!(t,Transport::Hosted(c) if &c.base==base));
+        if !keep {watcher.abort();}
+        keep
+    });
+    if live_enabled {
         for (_, t) in &ts {
             if let Transport::Hosted(c) = t {
-                watch(c);
+                watch(c,&space.id.device.id);
             }
         }
     }
@@ -830,7 +852,8 @@ async fn run_with(state: &mut State, live: &mut Live, why: Want) -> Option<Strin
     if let Some(s) = state.space.as_mut() {
         s.status.syncing = true;
     }
-    match round(state, space, &ts, why != Want::Now).await {
+    let quick = why != Want::Now || !state.queue.is_empty() || !state.requests.is_empty();
+    match round(state, space, &ts, quick).await {
         Ok((r, _)) if r > 0 && notice.is_none() => {
             notice = Some(format!(
                 "Synced {r} change{}",
@@ -954,6 +977,7 @@ pub fn leave(state: &mut State) -> Result<String> {
 
 /// The last step of leaving: forget the space here.
 fn finish_leaving(state: &mut State) {
+    for (_,watcher) in WATCHERS.lock().unwrap().drain(..) {watcher.abort();}
     *LEAVING.lock().unwrap() = None;
     super::peer::stop();
     if let Some(h) = HOST.lock().unwrap().take() {

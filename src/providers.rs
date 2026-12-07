@@ -27,6 +27,12 @@ fn schema_tokens(tools: &[Value]) -> u64 {
 #[derive(Debug)]
 pub(crate) struct PromptTooLong(String);
 
+impl PromptTooLong {
+    pub(crate) fn from_relay() -> Self {
+        Self("The shared model rejected a prompt larger than its available context".into())
+    }
+}
+
 impl std::fmt::Display for PromptTooLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -690,7 +696,9 @@ impl Provider {
         let native_tools = if self.protocol == Protocol::PolyStrata {
             messages.first().filter(|m| m.role == "system").map(Message::offered_tools).unwrap_or_default()
         } else { Vec::new() };
-        let allowance = limits.allowance(obs.window.map(|w| w.saturating_sub(schema_tokens(&native_tools))), messages);
+        ensure!(self.protocol != Protocol::ChatGpt || obs.max_output_tokens.is_none(), "This sign-in provider does not support a caller-specified output limit");
+        let allowance = limits.allowance(obs.window.map(|w| w.saturating_sub(schema_tokens(&native_tools))), messages)
+            .min(obs.max_output_tokens.unwrap_or(u64::MAX));
         let (path, mut body) = match self.protocol {
             Protocol::Responses | Protocol::ChatGpt => (
                 "responses",
@@ -709,11 +717,11 @@ impl Provider {
         if matches!(self.protocol, Protocol::Messages | Protocol::ClaudeConsole) {
             obs.output_budget = Some(allowance);
         }
-        if self.protocol == Protocol::Responses && limits.output.is_some() {
+        if self.protocol == Protocol::Responses && (limits.output.is_some() || obs.max_output_tokens.is_some()) {
             obs.output_budget = Some(allowance);
             body["max_output_tokens"] = json!(allowance);
         }
-        if chat_completions && (local || limits.output.is_some()) {
+        if chat_completions && (local || limits.output.is_some() || obs.max_output_tokens.is_some()) {
             obs.output_budget = Some(allowance);
             if local {
                 body["max_tokens"] = json!(allowance);
@@ -722,6 +730,9 @@ impl Provider {
             }
         }
         apply_tuning(self.protocol, &obs.tuning, &mut body, allowance);
+        if let Some(cap) = obs.max_output_tokens && body["max_tokens"].as_u64().is_some_and(|n|n>cap) {
+            anyhow::bail!("The requested output limit is too low for this model's thinking setting");
+        }
         if !native_tools.is_empty() {
             body["tools"] = Value::Array(native_tools);
             body["parallel_tool_calls"] = json!(false);

@@ -729,7 +729,7 @@ impl Desktop {
         }
         let saved = match action {
             Some("execution") => {
-                self.execution_panel = Some(crate::sync::placement::Scope::Project(project.path.clone()));
+                self.project_execution = Some(project.path.clone());
                 None
             }
             Some("instructions") => {

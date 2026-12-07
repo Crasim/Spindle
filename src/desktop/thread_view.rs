@@ -513,7 +513,7 @@ impl Desktop {
         );
     }
 
-    pub(super) fn thread_list(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn thread_list(&mut self, ui: &mut egui::Ui, scroll_separately: bool) {
         let mut edit = None;
         let mut delete_dialog = None;
         let state = &self.view.state;
@@ -600,302 +600,304 @@ impl Desktop {
         // Chats with work in progress show a spinner instead of their options icon; chats
         // waiting for an approval show a dot.
         let waiting = crate::attention::waiting(&self.view);
-        egui::ScrollArea::vertical()
-            .id_salt("thread-list")
-            .max_height((ui.available_height() - 94.).max(45.))
-            .show(ui, |ui| {
-                for entry in entries {
-                    let (id, pinned, _, _, title, unread, in_project) = match entry {
-                        Entry::ProjectsHeader(count, hidden) => {
-                            ui.add_space(4.);
-                            ui.horizontal(|ui| {
-                                let label = Text::new(if hidden {
-                                    format!("Projects  ·  {count}")
-                                } else {
-                                    "Projects".to_owned()
-                                })
-                                .size(14.)
-                                .strong();
-                                if left_label(ui, label)
-                                    .on_hover_text(if hidden {
-                                        "Show projects"
-                                    } else {
-                                        "Hide projects"
-                                    })
-                                    .clicked()
-                                {
-                                    toggle_projects = true;
-                                }
-                                if small(ui, Icon::New, "Create a project") {
-                                    manage = true;
-                                }
-                            });
-                            continue;
-                        }
-                        Entry::ChatsHeader => {
-                            ui.add_space(4.);
-                            ui.horizontal(|ui| {
-                                left_label_with(ui, Text::new("Chats").size(14.).strong(), 1);
-                                if small(ui, Icon::New, "New chat outside any project (Ctrl+N)") {
-                                    new_chat = true;
-                                }
-                            });
-                            continue;
-                        }
-                        Entry::Heading(text, major) => {
-                            let text = Text::new(text).color(muted());
-                            ui.label(if major {
-                                text.size(12.).strong()
+        let render_rows = |ui: &mut egui::Ui| {
+            for entry in entries {
+                let (id, pinned, _, _, title, unread, in_project) = match entry {
+                    Entry::ProjectsHeader(count, hidden) => {
+                        ui.add_space(4.);
+                        ui.horizontal(|ui| {
+                            let label = Text::new(if hidden {
+                                format!("Projects  ·  {count}")
                             } else {
-                                text.size(11.)
-                            });
-                            continue;
-                        }
-                        Entry::Project(path, name, count, collapsed) => {
-                            ui.push_id(("project", &path), |ui| {
-                                let options = ui
-                                    .horizontal(|ui| {
-                                        let (rect, icon) = ui.allocate_exact_size(
-                                            egui::vec2(18., 18.),
-                                            egui::Sense::click(),
-                                        );
-                                        draw(
-                                            ui,
-                                            Icon::Folder,
-                                            rect,
-                                            if collapsed { muted() } else { accent() },
-                                        );
-                                        if icon
-                                            .on_hover_text(if collapsed {
-                                                "Show chats"
-                                            } else {
-                                                "Hide chats"
-                                            })
-                                            .clicked()
-                                        {
-                                            toggle = Some(path.clone());
-                                        }
-                                        let label = if count == 0 {
-                                            name.clone()
-                                        } else {
-                                            format!("{name}  ·  {count}")
-                                        };
-                                        let row = left_label_with(
-                                            ui,
-                                            Text::new(label).size(14.).strong(),
-                                            2,
-                                        );
-                                        let secondary = row.secondary_clicked();
-                                        if row
-                                            .on_hover_text(projects::display_path(&path))
-                                            .clicked()
-                                        {
-                                            open_home = Some(path.clone());
-                                        }
-                                        if small(ui, Icon::New, "New chat in this project") {
-                                            start_in = Some(path.clone());
-                                        }
-                                        small(ui, Icon::More, "Project options") || secondary
-                                    })
-                                    .inner;
-                                row_options(ui, options, "Project options", |ui| {
-                                    use super::project_view::ProjectMenu as M;
-                                    let mut pick = |m| project_menu = Some((path.clone(), m));
-                                    if menu_item(ui, Icon::New, "New chat in project") {
-                                        pick(M::NewChat);
-                                    }
-                                    if menu_item(ui, Icon::Folder, "Open project page") {
-                                        pick(M::Open);
-                                    }
-                                    if menu_item(
+                                "Projects".to_owned()
+                            })
+                            .size(14.)
+                            .strong();
+                            if left_label(ui, label)
+                                .on_hover_text(if hidden {
+                                    "Show projects"
+                                } else {
+                                    "Hide projects"
+                                })
+                                .clicked()
+                            {
+                                toggle_projects = true;
+                            }
+                            if small(ui, Icon::New, "Create a project") {
+                                manage = true;
+                            }
+                        });
+                        continue;
+                    }
+                    Entry::ChatsHeader => {
+                        ui.add_space(4.);
+                        ui.horizontal(|ui| {
+                            left_label_with(ui, Text::new("Chats").size(14.).strong(), 1);
+                            if small(ui, Icon::New, "New chat outside any project (Ctrl+N)") {
+                                new_chat = true;
+                            }
+                        });
+                        continue;
+                    }
+                    Entry::Heading(text, major) => {
+                        let text = Text::new(text).color(muted());
+                        ui.label(if major {
+                            text.size(12.).strong()
+                        } else {
+                            text.size(11.)
+                        });
+                        continue;
+                    }
+                    Entry::Project(path, name, count, collapsed) => {
+                        ui.push_id(("project", &path), |ui| {
+                            let options = ui
+                                .horizontal(|ui| {
+                                    let (rect, icon) = ui.allocate_exact_size(
+                                        egui::vec2(18., 18.),
+                                        egui::Sense::click(),
+                                    );
+                                    draw(
                                         ui,
-                                        Icon::Chevron,
-                                        if collapsed {
+                                        Icon::Folder,
+                                        rect,
+                                        if collapsed { muted() } else { accent() },
+                                    );
+                                    if icon
+                                        .on_hover_text(if collapsed {
                                             "Show chats"
                                         } else {
                                             "Hide chats"
-                                        },
-                                    ) {
+                                        })
+                                        .clicked()
+                                    {
                                         toggle = Some(path.clone());
                                     }
-                                    ui.separator();
-                                    if menu_item(ui, Icon::Rename, "Rename or edit goal…") {
-                                        pick(M::Rename);
-                                    }
-                                    if menu_item(ui, Icon::Reader, "Instructions…") {
-                                        pick(M::Instructions);
-                                    }
-                                    if menu_item(ui, Icon::Memory, "Memories…") {
-                                        pick(M::Memories);
-                                    }
-                                    if menu_item(ui, Icon::Folder, "Show in folder") {
-                                        pick(M::Folder);
-                                    }
-                                    if menu_item(ui, Icon::Copy, "Copy folder path") {
-                                        ui.ctx().copy_text(projects::display_path(&path));
-                                    }
-                                    #[cfg(not(target_os = "android"))]
-                                    if menu_item(ui, Icon::Archive, "Export project…") {
-                                        pick(M::Export);
-                                    }
-                                    ui.separator();
-                                    if menu_item(ui, Icon::Trash, "Delete project…") {
-                                        pick(M::Delete);
-                                    }
-                                });
-                                if project_menu.is_some() {
-                                    close_row_options(ui);
-                                }
-                            });
-                            continue;
-                        }
-                        Entry::Row(r) => r,
-                    };
-                    let working = self.view.working_in(id)
-                        || families.get(&id).is_some_and(|family| working_families.contains(family));
-                    ui.push_id(id, |ui| {
-                        let options = ui
-                            .horizontal(|ui| {
-                                if in_project.is_some() {
-                                    ui.add_space(18.);
-                                }
-                                unread_dot(ui, unread);
-                                let label = Text::new(&title).size(14.);
-                                let label = if unread {
-                                    label.strong().color(accent())
-                                } else {
-                                    label
-                                };
-                                let width =
-                                    (ui.available_width() - 32. - ui.spacing().item_spacing.x)
-                                        .max(30.);
-                                let r = thread_button(
-                                    ui,
-                                    label,
-                                    egui::vec2(width, 32.),
-                                    id == state.chat_id && self.page == Page::Chat,
-                                )
-                                .on_hover_text(&title);
-                                if r.clicked() {
-                                    self.opening_thread = Some((id, std::time::Instant::now()));
-                                    let _ = self.tx.send(format!("/open {id}"));
-                                    self.page = Page::Chat;
-                                }
-                                let dots = ui
-                                    .add(
-                                        egui::Button::new("")
-                                            .frame(false)
-                                            .min_size(egui::vec2(32., 30.)),
-                                    )
-                                    .on_hover_text(if working {
-                                        "Working · more options"
-                                    } else if waiting.contains_key(&id) {
-                                        "Waiting for your approval · more options"
+                                    let label = if count == 0 {
+                                        name.clone()
                                     } else {
-                                        "More options"
-                                    });
-                                if working {
-                                    ui.put(
-                                        egui::Rect::from_center_size(
-                                            dots.rect.center(),
-                                            egui::vec2(10., 10.),
-                                        ),
-                                        egui::Spinner::new().size(9.).color(accent()),
+                                        format!("{name}  ·  {count}")
+                                    };
+                                    let row = left_label_with(
+                                        ui,
+                                        Text::new(label).size(14.).strong(),
+                                        2,
                                     );
-                                } else if waiting.contains_key(&id) {
-                                    ui.painter().circle_filled(dots.rect.center(), 4., accent());
-                                } else {
-                                    draw(ui, Icon::More, dots.rect.shrink(6.), muted());
-                                }
-                                dots.clicked() || r.secondary_clicked()
-                            })
-                            .inner;
-                        row_options(ui, options, "Conversation options", |ui| {
-                            if menu_item(ui, Icon::Rename, "Rename…") {
-                                edit = Some(id);
-                            }
-                            if menu_item(ui, Icon::Settings, "Conversation settings") {
-                                edit = Some(id);
-                            }
-                            if menu_item(ui, Icon::Star, if pinned { "Unpin" } else { "Pin" }) {
-                                action(&self.tx, id, Action::Pin(!pinned));
-                            }
-                            if menu_item(
-                                ui,
-                                Icon::Chat,
-                                if unread {
-                                    "Mark as read"
-                                } else {
-                                    "Mark as unread"
-                                },
-                            ) {
-                                action(&self.tx, id, Action::Unread(!unread));
-                            }
-                            egui::CollapsingHeader::new("Move to project").show(ui, |ui| {
-                                for (path, name) in &library {
-                                    if in_project.as_ref() == Some(path) {
-                                        continue;
+                                    let secondary = row.secondary_clicked();
+                                    if row
+                                        .on_hover_text(projects::display_path(&path))
+                                        .clicked()
+                                    {
+                                        open_home = Some(path.clone());
                                     }
-                                    if ui.button(name).clicked() {
-                                        action(
-                                            &self.tx,
-                                            id,
-                                            Action::SetProject(Some(path.clone())),
-                                        );
+                                    if small(ui, Icon::New, "New chat in this project") {
+                                        start_in = Some(path.clone());
                                     }
+                                    small(ui, Icon::More, "Project options") || secondary
+                                })
+                                .inner;
+                            row_options(ui, options, "Project options", |ui| {
+                                use super::project_view::ProjectMenu as M;
+                                let mut pick = |m| project_menu = Some((path.clone(), m));
+                                if menu_item(ui, Icon::New, "New chat in project") {
+                                    pick(M::NewChat);
                                 }
-                                if library.is_empty() {
-                                    ui.weak("No projects yet");
+                                if menu_item(ui, Icon::Folder, "Open project page") {
+                                    pick(M::Open);
                                 }
-                                if in_project.is_some() {
-                                    ui.separator();
-                                    if ui.button("Remove from project").clicked() {
-                                        action(&self.tx, id, Action::SetProject(None));
-                                    }
+                                if menu_item(
+                                    ui,
+                                    Icon::Chevron,
+                                    if collapsed {
+                                        "Show chats"
+                                    } else {
+                                        "Hide chats"
+                                    },
+                                ) {
+                                    toggle = Some(path.clone());
+                                }
+                                ui.separator();
+                                if menu_item(ui, Icon::Rename, "Rename or edit goal…") {
+                                    pick(M::Rename);
+                                }
+                                if menu_item(ui, Icon::Reader, "Instructions…") {
+                                    pick(M::Instructions);
+                                }
+                                if menu_item(ui, Icon::Memory, "Memories…") {
+                                    pick(M::Memories);
+                                }
+                                if menu_item(ui, Icon::Folder, "Show in folder") {
+                                    pick(M::Folder);
+                                }
+                                if menu_item(ui, Icon::Copy, "Copy folder path") {
+                                    ui.ctx().copy_text(projects::display_path(&path));
+                                }
+                                #[cfg(not(target_os = "android"))]
+                                if menu_item(ui, Icon::Archive, "Export project…") {
+                                    pick(M::Export);
+                                }
+                                ui.separator();
+                                if menu_item(ui, Icon::Trash, "Delete project…") {
+                                    pick(M::Delete);
                                 }
                             });
-                            ui.separator();
-                            if menu_item(ui, Icon::Swarm, "Branch conversation") {
-                                action(&self.tx, id, Action::Branch);
-                                self.page = Page::Chat;
-                            }
-                            if menu_item(ui, Icon::Reader, "Read conversation") {
-                                self.threads.reader = Some(id);
-                                action(&self.tx, id, Action::Unread(false));
-                            }
-                            if menu_item(ui, Icon::Queue, "Copy conversation") {
-                                if let Some((_, h)) = state.thread_data(id) {
-                                    ui.ctx().copy_text(transcript(&title, h));
-                                }
-                            }
-                            if menu_item(ui, Icon::Reader, "Export conversation…") {
-                                let result = export_transcript(&self.view, id, &self.preview);
-                                let notice = export_message(result);
-                                if !notice.is_empty() { self.notice = notice; }
+                            if project_menu.is_some() {
                                 close_row_options(ui);
                             }
-                            if menu_item(
-                                ui,
-                                Icon::Archive,
-                                if self.threads.archived {
-                                    "Restore"
-                                } else {
-                                    "Archive"
-                                },
-                            ) {
-                                action(&self.tx, id, Action::Archive(!self.threads.archived));
+                        });
+                        continue;
+                    }
+                    Entry::Row(r) => r,
+                };
+                let working = self.view.working_in(id)
+                    || families.get(&id).is_some_and(|family| working_families.contains(family));
+                ui.push_id(id, |ui| {
+                    let options = ui
+                        .horizontal(|ui| {
+                            if in_project.is_some() {
+                                ui.add_space(18.);
                             }
-                            if menu_item(ui, Icon::Trash, "Delete…") {
-                                edit = Some(id);
-                                delete_dialog = Some(id);
+                            unread_dot(ui, unread);
+                            let label = Text::new(&title).size(14.);
+                            let label = if unread {
+                                label.strong().color(accent())
+                            } else {
+                                label
+                            };
+                            let width =
+                                (ui.available_width() - 32. - ui.spacing().item_spacing.x)
+                                    .max(30.);
+                            let r = thread_button(
+                                ui,
+                                label,
+                                egui::vec2(width, 32.),
+                                id == state.chat_id && self.page == Page::Chat,
+                            )
+                            .on_hover_text(&title);
+                            if r.clicked() {
+                                self.opening_thread = Some((id, std::time::Instant::now()));
+                                let _ = self.tx.send(format!("/open {id}"));
+                                self.page = Page::Chat;
+                            }
+                            let dots = ui
+                                .add(
+                                    egui::Button::new("")
+                                        .frame(false)
+                                        .min_size(egui::vec2(32., 30.)),
+                                )
+                                .on_hover_text(if working {
+                                    "Working · more options"
+                                } else if waiting.contains_key(&id) {
+                                    "Waiting for your approval · more options"
+                                } else {
+                                    "More options"
+                                });
+                            if working {
+                                ui.put(
+                                    egui::Rect::from_center_size(
+                                        dots.rect.center(),
+                                        egui::vec2(10., 10.),
+                                    ),
+                                    egui::Spinner::new().size(9.).color(accent()),
+                                );
+                            } else if waiting.contains_key(&id) {
+                                ui.painter().circle_filled(dots.rect.center(), 4., accent());
+                            } else {
+                                draw(ui, Icon::More, dots.rect.shrink(6.), muted());
+                            }
+                            dots.clicked() || r.secondary_clicked()
+                        })
+                        .inner;
+                    row_options(ui, options, "Conversation options", |ui| {
+                        if menu_item(ui, Icon::Rename, "Rename…") {
+                            edit = Some(id);
+                        }
+                        if menu_item(ui, Icon::Settings, "Conversation settings") {
+                            edit = Some(id);
+                        }
+                        if menu_item(ui, Icon::Star, if pinned { "Unpin" } else { "Pin" }) {
+                            action(&self.tx, id, Action::Pin(!pinned));
+                        }
+                        if menu_item(
+                            ui,
+                            Icon::Chat,
+                            if unread {
+                                "Mark as read"
+                            } else {
+                                "Mark as unread"
+                            },
+                        ) {
+                            action(&self.tx, id, Action::Unread(!unread));
+                        }
+                        egui::CollapsingHeader::new("Move to project").show(ui, |ui| {
+                            for (path, name) in &library {
+                                if in_project.as_ref() == Some(path) {
+                                    continue;
+                                }
+                                if ui.button(name).clicked() {
+                                    action(
+                                        &self.tx,
+                                        id,
+                                        Action::SetProject(Some(path.clone())),
+                                    );
+                                }
+                            }
+                            if library.is_empty() {
+                                ui.weak("No projects yet");
+                            }
+                            if in_project.is_some() {
+                                ui.separator();
+                                if ui.button("Remove from project").clicked() {
+                                    action(&self.tx, id, Action::SetProject(None));
+                                }
                             }
                         });
-                        if edit == Some(id) || self.threads.reader == Some(id) {
+                        ui.separator();
+                        if menu_item(ui, Icon::Swarm, "Branch conversation") {
+                            action(&self.tx, id, Action::Branch);
+                            self.page = Page::Chat;
+                        }
+                        if menu_item(ui, Icon::Reader, "Read conversation") {
+                            self.threads.reader = Some(id);
+                            action(&self.tx, id, Action::Unread(false));
+                        }
+                        if menu_item(ui, Icon::Queue, "Copy conversation") {
+                            if let Some((_, h)) = state.thread_data(id) {
+                                ui.ctx().copy_text(transcript(&title, h));
+                            }
+                        }
+                        if menu_item(ui, Icon::Reader, "Export conversation…") {
+                            let result = export_transcript(&self.view, id, &self.preview);
+                            let notice = export_message(result);
+                            if !notice.is_empty() { self.notice = notice; }
                             close_row_options(ui);
                         }
+                        if menu_item(
+                            ui,
+                            Icon::Archive,
+                            if self.threads.archived {
+                                "Restore"
+                            } else {
+                                "Archive"
+                            },
+                        ) {
+                            action(&self.tx, id, Action::Archive(!self.threads.archived));
+                        }
+                        if menu_item(ui, Icon::Trash, "Delete…") {
+                            edit = Some(id);
+                            delete_dialog = Some(id);
+                        }
                     });
-                }
-            });
+                    if edit == Some(id) || self.threads.reader == Some(id) {
+                        close_row_options(ui);
+                    }
+                });
+            }
+        };
+        if scroll_separately {
+            egui::ScrollArea::vertical().id_salt("thread-list").show(ui, render_rows);
+        } else {
+            render_rows(ui);
+        }
         if toggle_projects {
             self.threads.projects_hidden = !self.threads.projects_hidden;
         }

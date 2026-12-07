@@ -333,6 +333,7 @@ pub struct Ollama(
     /// Capabilities reported by /api/tags or /api/show ("vision", "audio", …), by catalog ID.
     Arc<Mutex<HashMap<String, Vec<String>>>>,
     Option<Arc<Binding>>,
+    pub(crate) Arc<Mutex<std::collections::BTreeMap<String, crate::sync::model_relay::Client>>>,
 );
 
 /// A model's thinking levels from /api/show: exact values `think` accepts, in order.
@@ -468,6 +469,7 @@ impl Ollama {
             Default::default(),
             Default::default(),
             None,
+            Default::default(),
         )
     }
 
@@ -666,7 +668,7 @@ impl Ollama {
         let window = Self::planned_window(remote, limits.context, obs.tuning.context);
         let local_context = if remote { None } else { window };
         obs.window = crate::generation::effective_window(window, obs.window);
-        let allowance = limits.allowance(obs.window, messages);
+        let allowance = limits.allowance(obs.window, messages).min(obs.max_output_tokens.unwrap_or(u64::MAX));
         obs.output_budget = Some(allowance);
         let mut options = json!({"num_predict": allowance});
         if let Some(n) = local_context {

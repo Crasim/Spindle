@@ -85,6 +85,8 @@ pub struct Observation {
     pub reviewing_step: bool,
     pub routing_follow_up: bool,
     pub helper_references: usize,
+    /// Optional output limit supplied by an inference client.
+    pub max_output_tokens: Option<u64>,
     pub output_budget: Option<u64>,
     pub output_limited: bool,
     pub rate: Option<f64>,
