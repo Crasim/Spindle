@@ -733,7 +733,7 @@ impl Channel {
                         tokio::task::spawn_blocking(move || {
                             if let Some(e) = e {
                                 use std::io::Write;
-                                if std::fs::create_dir_all(&dir).is_ok()
+                                if let Ok(dir) = super::sync_write_dir(dir.clone())
                                     && let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir)
                                     && serde_json::to_writer(&mut file, &e).is_ok()
                                     && file.flush().is_ok()
@@ -746,7 +746,7 @@ impl Channel {
                                 && file
                                     .metadata()
                                     .is_ok_and(|m| m.len() <= (MAX_FRAME + 4096) as u64)
-                                && let Ok(e) = serde_json::from_reader(file)
+                                && let Ok(e) = serde_json::from_reader(std::io::BufReader::new(file))
                             {
                                 receive(&other, e);
                             }

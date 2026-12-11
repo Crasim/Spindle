@@ -157,8 +157,7 @@ impl Server {
     }
 
     fn save_meta(&self, space: &str, meta: &Meta) -> Result<()> {
-        let dir = self.cfg.data.join(space);
-        std::fs::create_dir_all(&dir)?;
+        let dir = super::sync_write_dir(self.cfg.data.join(space))?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
         serde_json::to_writer(&mut tmp, meta)?;
         tmp.persist(dir.join("meta.json"))?;

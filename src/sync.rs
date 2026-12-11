@@ -37,6 +37,15 @@ use std::{
 const LIMIT: u64 = 16 * 1024 * 1024;
 const CHECK: &[u8] = b"Spindle project sync v1";
 
+fn sync_write_dir(dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
+    fs::create_dir_all(&dir)?;
+    // tempfile passes paths directly to MoveFileExW. Give it an extended-length
+    // directory for both sides of the atomic rename, including on network shares.
+    #[cfg(windows)]
+    let dir = dir.canonicalize()?;
+    Ok(dir)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pairing {
     pub enabled: bool,

@@ -868,8 +868,10 @@ mod tests {
         use crate::sync::{hosted, peer};
         let (host_links, phone_links, server) = match connection {
             Connection::Folder => {
+                // A Windows live frame has two full device IDs in its filename.
+                // A nested sync root must still support atomically replacing it.
                 let place = Place::Folder {
-                    path: dir.path().into(),
+                    path: dir.path().join("shared-workspace".repeat(8)),
                 };
                 (vec![place.clone()], vec![place], None)
             }

@@ -582,15 +582,15 @@ impl Store {
     pub(super) fn save_record_to(&self, id: &str, dir: &std::path::Path) -> Result<()> {
         use std::io::Write;
         let shard = dir.join("records").join(&id[..2]);
-        let path = shard.join(format!("{id}.json"));
+        let filename = format!("{id}.json");
         let data = self.records[id].bytes()?;
-        if std::fs::read(&path).is_ok_and(|old| old == data) {
+        if std::fs::read(shard.join(&filename)).is_ok_and(|old| old == data) {
             return Ok(());
         }
-        std::fs::create_dir_all(&shard)?;
+        let shard = super::sync_write_dir(shard)?;
         let mut file = tempfile::NamedTempFile::new_in(&shard)?;
         file.write_all(&data)?;
-        file.persist(&path).map_err(|e| e.error)?;
+        file.persist(shard.join(filename)).map_err(|e| e.error)?;
         Ok(())
     }
 
