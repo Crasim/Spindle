@@ -112,6 +112,21 @@ struct DnsCache {
     name: Option<String>,
     lan_name: Option<String>,
     vpn_ips: Vec<IpAddr>,
+    vpn: VpnStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum VpnStatus {
+    Running,
+    Stopped,
+    SignedOut,
+    CliMissing,
+    #[default]
+    Unknown,
+}
+
+pub(super) fn vpn_status() -> VpnStatus {
+    DNS.lock().unwrap().vpn
 }
 
 static DNS: Mutex<DnsCache> = Mutex::new(DnsCache {
@@ -120,18 +135,31 @@ static DNS: Mutex<DnsCache> = Mutex::new(DnsCache {
     name: None,
     lan_name: None,
     vpn_ips: Vec::new(),
+    vpn: VpnStatus::Unknown,
 });
 
 /// Refresh discovery off the UI thread. The system/Tailscale name is never inferred from
 /// a Spindle display label, which is free-form and may be different from the DNS name.
 pub(super) async fn refresh_dns() {
+    refresh(false).await;
+}
+
+pub(super) async fn refresh_for_check() {
+    refresh(true).await;
+}
+
+async fn refresh(force: bool) {
     let interfaces = super::pair::local_ips();
+    let started = Instant::now();
     {
         let mut cache = DNS.lock().unwrap();
-        if cache.interfaces == interfaces && cache.last.is_some_and(|t| t.elapsed() < REFRESH) {
+        if !force
+            && cache.interfaces == interfaces
+            && cache.last.is_some_and(|t| t.elapsed() < REFRESH)
+        {
             return;
         }
-        cache.last = Some(Instant::now());
+        cache.last = Some(started);
         cache.interfaces.clone_from(&interfaces);
     }
     #[cfg(target_os = "android")]
@@ -140,8 +168,8 @@ pub(super) async fn refresh_dns() {
     let (result, lan_name) = (tailscale(&interfaces).await, None);
     let mut cache = DNS.lock().unwrap();
     // Another caller may have started discovery for a newer network.
-    if cache.interfaces == interfaces {
-        (cache.name, cache.vpn_ips) = result;
+    if cache.last == Some(started) {
+        (cache.name, cache.vpn_ips, cache.vpn) = result;
         cache.lan_name = lan_name;
     }
 }
@@ -156,9 +184,12 @@ fn tailscale_ipv4(ip: &IpAddr) -> bool {
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
-fn tailscale_status(status: &Value) -> (Option<String>, Vec<IpAddr>) {
-    if status["BackendState"] != "Running" {
-        return (None, Vec::new());
+fn tailscale_status(status: &Value) -> (Option<String>, Vec<IpAddr>, VpnStatus) {
+    match status["BackendState"].as_str() {
+        Some("Running") => {}
+        Some("Stopped") => return (None, vec![], VpnStatus::Stopped),
+        Some("NeedsLogin" | "NeedsMachineAuth") => return (None, vec![], VpnStatus::SignedOut),
+        _ => return Default::default(),
     }
     let me = &status["Self"];
     let name = me["DNSName"].as_str().and_then(magic_name);
@@ -167,13 +198,12 @@ fn tailscale_status(status: &Value) -> (Option<String>, Vec<IpAddr>) {
         .into_iter()
         .flatten()
         .filter_map(|ip| ip.as_str()?.parse::<IpAddr>().ok())
-        .filter(|ip| ip.is_ipv4())
         .collect();
-    (name, ips)
+    (name, ips, VpnStatus::Running)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-async fn tailscale(_interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>) {
+async fn tailscale(_interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>, VpnStatus) {
     #[cfg(windows)]
     let mut cmd = {
         let Some(programs) = std::env::var_os("ProgramFiles") else {
@@ -191,28 +221,29 @@ async fn tailscale(_interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>) {
     let mut cmd = tokio::process::Command::new("tailscale");
     cmd.args(["status", "--json", "--peers=false"])
         .kill_on_drop(true);
-    let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
-        return Default::default();
-    };
-    if result.status.success() {
-        if let Ok(status) = serde_json::from_slice(&result.stdout) {
-            return tailscale_status(&status);
+    let result = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (None, vec![], VpnStatus::CliMissing);
         }
+        _ => return Default::default(),
+    };
+    if let Ok(status) = serde_json::from_slice(&result.stdout) {
+        return tailscale_status(&status);
     }
     Default::default()
 }
 
 #[cfg(target_os = "android")]
-async fn tailscale(interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>) {
+async fn tailscale(interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>, VpnStatus) {
     let Some(ip) = interfaces.iter().find(|ip| tailscale_ipv4(ip)).copied() else {
         return Default::default();
     };
-    (
-        android_reverse_name(ip)
-            .await
-            .and_then(|name| magic_name(&name)),
-        Vec::new(),
-    )
+    let name = android_reverse_name(ip)
+        .await
+        .and_then(|name| magic_name(&name));
+    // Android has no CLI status. A cached reverse DNS name cannot establish tunnel health.
+    (name, Vec::new(), VpnStatus::Unknown)
 }
 
 #[cfg(target_os = "android")]
@@ -254,7 +285,7 @@ async fn android_reverse_name(ip: IpAddr) -> Option<String> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-async fn tailscale(_interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>) {
+async fn tailscale(_interfaces: &[IpAddr]) -> (Option<String>, Vec<IpAddr>, VpnStatus) {
     Default::default()
 }
 
@@ -326,6 +357,38 @@ pub(super) fn dial_order(routes: &str) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn candidates(addrs: &str, paired: bool) -> Vec<String> {
+    if paired {
+        dial_order(addrs)
+    } else {
+        merge(addrs, "")
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+// A hint only: candidates must still be advertised/configured and authenticate on every dial.
+static VERIFIED: Mutex<std::collections::VecDeque<(String, String, String)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+pub(super) fn prefer_verified(space: &str, device: &str, routes: &mut [String]) {
+    let cache = VERIFIED.lock().unwrap();
+    if let Some((_, _, addr)) = cache.iter().find(|(s, d, _)| s == space && d == device)
+        && let Some(index) = routes.iter().position(|a| a == addr)
+    {
+        routes[..=index].rotate_right(1);
+    }
+}
+
+pub(super) fn remember_verified(space: &str, device: &str, addr: &str) {
+    let mut cache = VERIFIED.lock().unwrap();
+    cache.retain(|(s, d, _)| s != space || d != device);
+    cache.push_front((space.into(), device.into(), addr.into()));
+    cache.truncate(64);
+}
+
 pub(super) fn local_endpoints(port: u16, override_name: &str) -> String {
     let ips = super::pair::local_ips();
     let cache = DNS.lock().unwrap();
@@ -343,6 +406,10 @@ pub(super) fn local_endpoints(port: u16, override_name: &str) -> String {
     let prioritized = ips
         .first()
         .into_iter()
+        .chain(
+            ips.iter()
+                .find(|ip| matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000)),
+        )
         .chain(&cache.vpn_ips)
         .chain(ips.iter().filter(|ip| tailscale_ipv4(ip)))
         .map(|ip| SocketAddr::new(*ip, port).to_string())
@@ -437,6 +504,21 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_route_only_reorders_current_candidates_for_its_own_peer_and_space() {
+        let original = candidates("lan:12,10.1.2.3:12", true);
+        remember_verified("test-space", "device-a", "10.1.2.3:12");
+        let mut routes = original.clone();
+        prefer_verified("other-space", "device-a", &mut routes);
+        prefer_verified("test-space", "device-b", &mut routes);
+        assert_eq!(routes, original);
+        prefer_verified("test-space", "device-a", &mut routes);
+        assert_eq!(routes[0], "10.1.2.3:12");
+        let mut changed = candidates("new-lan:12", true);
+        prefer_verified("test-space", "device-a", &mut changed);
+        assert!(!changed.iter().any(|a| a == "10.1.2.3:12"));
+    }
+
+    #[test]
     fn aliases_keep_the_search_name_lan_fqdn_vpn_fqdn_and_fallback_ip() {
         let names = normalize_names(
             "Mundell-PC-3.Local., Mundell-PC-3.tail-lab.ts.net. mundell-pc-3.local",
@@ -462,16 +544,23 @@ mod tests {
 
     #[test]
     fn tailscale_discovery_uses_only_self() {
-        let (name, ips) = tailscale_status(&json!({
+        let (name, ips, state) = tailscale_status(&json!({
             "BackendState": "Running",
             "Self": {"DNSName": "device.tail-demo.ts.net.", "TailscaleIPs": ["100.80.10.3", "fd7a:115c:a1e0::1"]},
             "Peer": {"other": {"DNSName": "other.tail-demo.ts.net."}}
         }));
         assert_eq!(name.as_deref(), Some("device.tail-demo.ts.net"));
-        assert_eq!(ips, vec!["100.80.10.3".parse::<IpAddr>().unwrap()]);
+        assert_eq!(state, VpnStatus::Running);
+        assert_eq!(
+            ips,
+            vec![
+                "100.80.10.3".parse::<IpAddr>().unwrap(),
+                "fd7a:115c:a1e0::1".parse().unwrap()
+            ]
+        );
         assert_eq!(
             tailscale_status(&json!({"BackendState": "Stopped"})),
-            (None, vec![])
+            (None, vec![], VpnStatus::Stopped)
         );
     }
 

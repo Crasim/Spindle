@@ -15,6 +15,7 @@
 
 use super::core::{Envelope, MAX_RECORD, b64, hex, hkdf32, sha256, unb64, verify};
 use super::space::Identity;
+use super::diagnostics::{Failure, Stage};
 use super::transport::{Listing, PAGE_BYTES, Page, valid_id};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -164,6 +165,7 @@ pub fn stop() {
         t.iter().for_each(|t| t.abort());
     }
     *CTX.lock().unwrap() = None;
+    HEARS.store(false, std::sync::atomic::Ordering::Relaxed);
     SEEN.lock().unwrap().clear();
 }
 
@@ -228,25 +230,31 @@ fn udp() -> Result<tokio::net::UdpSocket> {
 /// Announce this device and listen for the others.
 async fn beacon() {
     let mut interfaces = super::pair::local_ips();
-    let sock = udp();
-    HEARS.store(sock.is_ok(), std::sync::atomic::Ordering::Relaxed);
-    if let Err(e) = &sock {
-        note(format!("can't hear other devices' announcements (UDP {BEACON_PORT}): {e}"));
-    }
-    let Ok(sock) = sock else {
-        // Can't hear announcements (the port is taken by something else): announce only.
-        loop {
-            check_interfaces(&mut interfaces);
-            if let Ok(s) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-                let _ = s.set_broadcast(true);
-                if let Some(msg) = announcement() {
-                    let _ = s
-                        .send_to(msg.as_bytes(), ("255.255.255.255", BEACON_PORT))
-                        .await;
-                }
+    let mut first = true;
+    let sock = loop {
+        match udp() {
+            Ok(sock) => {
+                HEARS.store(true, std::sync::atomic::Ordering::Relaxed);
+                WAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+                break sock;
             }
-            tokio::time::sleep(BEACON_EVERY).await;
+            Err(e) if first => {
+                HEARS.store(false, std::sync::atomic::Ordering::Relaxed);
+                note(format!("Discovery port UDP {BEACON_PORT} unavailable ({e}); retrying"));
+                first = false;
+            }
+            Err(_) => {}
         }
+        check_interfaces(&mut interfaces);
+        if let Ok(s) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            let _ = s.set_broadcast(true);
+            if let Some(msg) = announcement() {
+                let _ = s
+                    .send_to(msg.as_bytes(), ("255.255.255.255", BEACON_PORT))
+                    .await;
+            }
+        }
+        tokio::time::sleep(BEACON_EVERY).await;
     };
     let mut buf = vec![0u8; 2048];
     let mut next = Instant::now();
@@ -341,6 +349,9 @@ async fn read_json(s: &mut TcpStream) -> Result<Value> {
 }
 
 impl Conn {
+    pub(super) fn endpoint(&self) -> Option<std::net::SocketAddr> {
+        self.stream.peer_addr().ok()
+    }
     pub async fn send(&mut self, v: &Value) -> Result<()> {
         let aad = self.sent.to_be_bytes();
         self.sent += 1;
@@ -422,7 +433,10 @@ pub struct Me {
 /// known; any member is accepted otherwise (an address typed by hand).
 pub async fn connect(me: &Me, addr: &str, expect: Option<&str>) -> Result<Conn> {
     let local = super::pair::local_ips();
-    let routes = if expect.is_some() { super::routes::dial_order(addr) } else { super::routes::merge(addr,"").split(',').filter(|s|!s.is_empty()).map(str::to_owned).collect() };
+    let mut routes = super::routes::candidates(addr, expect.is_some());
+    if let Some(device) = expect {
+        super::routes::prefer_verified(&me.identity.keys.space, device, &mut routes);
+    }
     let mut tries = FuturesUnordered::new();
     for (index, candidate) in routes.iter().map(String::as_str).enumerate() {
         let local = &local;
@@ -437,54 +451,69 @@ pub async fn connect(me: &Me, addr: &str, expect: Option<&str>) -> Result<Conn> 
     while let Some((a, r)) = tries.next().await {
         note(match &r {
             Ok(c) => format!("→ {a}: connected to {}", short(&c.device)),
-            Err(e) if offline(e) => String::new(),
-            Err(e) => format!("→ {a}: {e:#}"),
+            Err(e) => format!("→ {a}: {}", e.detail),
         });
         match r {
-            Ok(c) => return Ok(c),
-            Err(e) if offline(&e) || e.to_string().starts_with("WRONG_DEVICE") => {}
-            Err(e) => last = Some(e),
+            Ok(c) => {
+                super::routes::remember_verified(&me.identity.keys.space, &c.device, a);
+                return Ok(c);
+            }
+            Err(e) if e.stage == Stage::Handshake => last = Some(anyhow!(e.detail)),
+            Err(_) => {}
         }
     }
     Err(last.unwrap_or_else(|| anyhow!("OFFLINE")))
 }
 
-async fn connect_candidate(
+pub(super) async fn connect_candidate(
     me: &Me,
     addr: &str,
     expect: Option<&str>,
     local: &[std::net::IpAddr],
-) -> Result<Conn> {
+) -> Result<Conn, Failure> {
     let resolved = match tokio::time::timeout(CONNECT, tokio::net::lookup_host(addr)).await {
         Ok(Ok(resolved)) => resolved,
-        Ok(Err(e)) => {
-            note(format!("→ {addr}: couldn't resolve ({e})"));
-            bail!("OFFLINE")
-        }
-        Err(_) => {
-            note(format!("→ {addr}: DNS lookup timed out"));
-            bail!("OFFLINE")
-        }
+        Ok(Err(e)) => return Err(Failure::new(Stage::Dns, format!("DNS lookup failed ({e})"))),
+        Err(_) => return Err(Failure::new(Stage::Dns, "DNS lookup timed out")),
     };
     let mut tries = FuturesUnordered::new();
+    let mut failure = Failure::new(Stage::Dns, "DNS returned no usable addresses");
     for socket in resolved.take(8) {
-        if socket.port() == me.port && (socket.ip().is_loopback() || local.contains(&socket.ip())) {
+        let ip = socket.ip().to_canonical();
+        if socket.port() == me.port && (ip.is_loopback() || local.contains(&ip)) {
+            failure = Failure::new(Stage::SelfAddress, format!("{socket} points to this device"));
             continue;
         }
         tries.push(connect_one(me, socket, expect));
     }
-    let mut last = None;
     while let Some(result) = tries.next().await {
         match result {
             Ok(conn) => return Ok(conn),
-            Err(e) if offline(&e) || e.to_string().starts_with("WRONG_DEVICE") => {}
-            Err(e) => last = Some(e),
+            Err(e) if e.stage >= failure.stage => failure = e,
+            Err(_) => {}
         }
     }
-    Err(last.unwrap_or_else(|| anyhow!("OFFLINE")))
+    Err(failure)
 }
 
-async fn connect_one(me: &Me, addr: std::net::SocketAddr, expect: Option<&str>) -> Result<Conn> {
+async fn connect_one(me: &Me, addr: std::net::SocketAddr, expect: Option<&str>) -> Result<Conn, Failure> {
+    let stream = match tokio::time::timeout(CONNECT, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(Failure::tcp(addr, e)),
+        Err(_) => return Err(Failure::new(Stage::Timeout, format!("TCP timed out at {addr}"))),
+    };
+    match tokio::time::timeout(Duration::from_secs(10), authenticate(me, stream, addr, expect)).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(e)) => {
+            let msg = format!("{e:#}");
+            let stage = if msg.starts_with("WRONG_DEVICE") { Stage::WrongPeer } else { Stage::Handshake };
+            Err(Failure::new(stage, format!("TCP reached {addr}. {}", msg.strip_prefix("WRONG_DEVICE: ").unwrap_or(&msg))))
+        }
+        Err(_) => Err(Failure::new(Stage::Handshake, format!("TCP reached {addr}. Spindle authentication timed out"))),
+    }
+}
+
+async fn authenticate(me: &Me, mut s: TcpStream, addr: std::net::SocketAddr, expect: Option<&str>) -> Result<Conn> {
     let ctx = Ctx {
         tag: tag(&me.identity)?,
         identity: me.identity.clone(),
@@ -492,25 +521,12 @@ async fn connect_one(me: &Me, addr: std::net::SocketAddr, expect: Option<&str>) 
         port: me.port,
         dir: PathBuf::new(),
     };
-    let mut s = match tokio::time::timeout(CONNECT, TcpStream::connect(addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            note(format!("→ {addr}: can't connect ({e})"));
-            bail!("OFFLINE")
-        }
-        Err(_) => {
-            note(format!("→ {addr}: no answer in {}s (asleep, closed, or a firewall)", CONNECT.as_secs()));
-            bail!("OFFLINE")
-        }
-    };
     s.set_nodelay(true).ok();
     let (secret, eph, nonce) = fresh()?;
     let hi = json!({"t": "hi", "v": 1, "tag": ctx.tag, "device": ctx.identity.device.id,
         "eph": eph, "nonce": nonce, "port": ctx.port});
     write_raw(&mut s, hi.to_string().as_bytes()).await?;
-    let reply = tokio::time::timeout(Duration::from_secs(10), read_json(&mut s))
-        .await
-        .map_err(|_| anyhow!("The other device didn't answer"))??;
+    let reply = read_json(&mut s).await?;
     if let Some(e) = reply["error"].as_str() {
         // An old address now used by another Spindle (another person's, or another space).
         if e.starts_with("Not the same") && expect.is_some() {
@@ -730,8 +746,11 @@ fn handle(dir: &Path, req: &Value) -> Result<Value> {
                 if !path.exists() {
                     let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
                     std::io::Write::write_all(&mut tmp, &bytes)?;
-                    let _ = tmp.persist_noclobber(&path);
-                    n += 1;
+                    match tmp.persist_noclobber(&path) {
+                        Ok(_) => n += 1,
+                        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e.error.into()),
+                    }
                 }
             }
             if n > 0 {
@@ -901,6 +920,37 @@ mod tests {
     use super::super::space::tests::join;
     use super::super::transport::{Progress, Transport, sync};
     use super::*;
+
+    #[tokio::test]
+    async fn a_paired_device_carries_records_between_separate_visits_and_repairs_a_lost_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut middle = Space::create("Always on", Some(dir.path().into())).unwrap();
+        let mut sender = join(&middle, "Laptop", true);
+        let mut reader = join(&middle, "Phone", true);
+        middle.add_member(sender.member_entry().unwrap()).unwrap();
+        middle.add_member(reader.member_entry().unwrap()).unwrap();
+        middle.save().unwrap();
+        let members: Vec<_> = middle.members().into_iter().map(|m| m.id).collect();
+        let (addr, server) = loopback(&middle.id, dir.path(), members.clone()).await.unwrap();
+        let link = |id: &Identity| Transport::Peer(Client::new(
+            Me { identity: id.clone(), members: members.clone(), port: 0 }, &addr, Some(&middle.id.device.id),
+        ));
+        sender.put(Kind::Settings, "example", json!("first copy")).unwrap();
+        let mut sent = Progress::default();
+        let t = link(&sender.id);
+        sync(&mut sender, &t, &mut sent).await.unwrap();
+        drop(t);
+        // Simulate restoring yesterday's copy on the middle device. The sender still
+        // remembers its previous upload and must rediscover the missing record.
+        assert!(!take_inbox(dir.path()).is_empty());
+        let t = link(&sender.id);
+        assert!(sync(&mut sender, &t, &mut sent).await.unwrap().sent > 0);
+        drop(t);
+        let t = link(&reader.id);
+        sync(&mut reader, &t, &mut Progress::default()).await.unwrap();
+        assert_eq!(reader.value(Kind::Settings, "example"), Some(json!("first copy")));
+        server.abort();
+    }
 
     /// The listener serves the desktop; the laptop connects as a client. A stranger from
     /// another space and a device holding the keys but not on the list are turned away.

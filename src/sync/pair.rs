@@ -523,8 +523,7 @@ pub(crate) async fn connect_first(list: &str) -> Result<tokio::net::TcpStream, S
 }
 
 /// Every address other devices might reach this one at: the home network first, then any
-/// others (Tailscale's 100.x, a VPN, a second network card). IPv4 only, no loopback or
-/// link-local addresses.
+/// others (VPN, a second network card, or globally routed IPv6).
 pub(crate) fn local_ips() -> Vec<std::net::IpAddr> {
     let mut ips: Vec<std::net::IpAddr> = lan_ip().into_iter().collect();
     for i in if_addrs::get_if_addrs().unwrap_or_default() {
@@ -533,7 +532,7 @@ pub(crate) fn local_ips() -> Vec<std::net::IpAddr> {
             std::net::IpAddr::V4(v4) => {
                 !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()
             }
-            std::net::IpAddr::V6(v6) => v6.is_unique_local(),
+            std::net::IpAddr::V6(v6) => v6.is_unique_local() || v6.segments()[0] & 0xe000 == 0x2000,
         };
         if usable && !ips.contains(&ip) {
             ips.push(ip);

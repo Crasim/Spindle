@@ -34,7 +34,8 @@ pub(super) struct SyncForm {
     rename: Option<String>,
     peer: String,
     /// Check connection: the report, once the check is done.
-    check: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    check: Option<std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::sync::diagnostics::Report>>>>>,
+    router_wan: String,
     /// A branch being read: (chat, branch id).
     pub reading: Option<(u64, String)>,
 }
@@ -187,6 +188,8 @@ impl Desktop {
         let f = &mut self.sync_form;
         let ime = &mut self.android_ime;
         let Some(sync) = state.space.as_ref() else {
+            f.check = None;
+            f.router_wan.clear();
             let device_name = f.name.get_or_insert_with(crate::sync::live::hostname);
             // Not set up: start a space, or join one.
             card(ui, "Sync this Spindle across your devices", |ui| {
@@ -340,22 +343,28 @@ impl Desktop {
                     });
                 }
                 if ui
-                    .button("Check connection")
+                    .add_enabled(!f.check.as_ref().is_some_and(|slot| slot.lock().unwrap().is_none()), egui::Button::new("Check connection"))
                     .on_hover_text("Try each of your other devices now and show what happened")
                     .clicked()
                 {
                     let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
                     f.check = Some(slot.clone());
-                    let st = state.clone();
+                    let check = crate::sync::diagnostics::Check::new(sync);
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
-                        let report = crate::sync::live::check(&st);
-                        // A copy beside the workspace, to send for help (desktop).
+                        let report = check.run();
                         #[cfg(not(target_os = "android"))]
-                        if let Ok(dir) = std::env::current_dir() {
-                            let _ = std::fs::write(dir.join("sync-check.txt"), &report);
-                        }
-                        *slot.lock().unwrap() = Some(report);
+                        let report = {
+                            let mut report = report;
+                            if let Ok(dir) = std::env::current_dir() {
+                                let file = dir.join("sync-check.txt");
+                                if std::fs::write(&file, report.to_string()).is_ok() {
+                                    report.saved_to = Some(file);
+                                }
+                            }
+                            report
+                        };
+                        *slot.lock().unwrap() = Some(std::sync::Arc::new(report));
                         ctx.request_repaint();
                     });
                 }
@@ -379,21 +388,36 @@ impl Desktop {
                         });
                     }
                     Some(r) => {
-                        egui::ScrollArea::both()
+                        egui::ScrollArea::vertical()
                             .id_salt("sync-check")
                             .max_height(320.)
                             .show(ui, |ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&r).monospace().size(11.)).wrap());
+                                for finding in &r.findings {
+                                    ui.add(egui::Label::new(finding).wrap());
+                                }
+                                ui.collapsing("Check router for double NAT or carrier-grade NAT", |ui| {
+                                    ui.label("Enter the WAN IPv4 address from your router’s Internet settings. This check runs locally.");
+                                    ime.field(ui, "sync-router-wan", &mut f.router_wan, Default::default(), |field| field.hint_text("Router WAN IPv4"));
+                                    if !f.router_wan.trim().is_empty() {
+                                        ui.label(crate::sync::diagnostics::wan_advice(&f.router_wan));
+                                    }
+                                });
+                                ui.collapsing("Technical details", |ui| {
+                                    ui.add(egui::Label::new(egui::RichText::new(&r.details).monospace().size(11.)).wrap());
+                                });
                             });
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("Copy").clicked() {
-                                ui.ctx().copy_text(r.clone());
+                                ui.ctx().copy_text(r.to_string());
                             }
                             if crate::widgets::close_button(ui, "Close sync report").clicked() {
                                 f.check = None;
+                                f.router_wan.clear();
                             }
                             #[cfg(not(target_os = "android"))]
-                            ui.weak("Also saved as sync-check.txt in the workspace folder.");
+                            if let Some(path) = &r.saved_to {
+                                ui.weak("Saved to sync-check.txt").on_hover_text(path.display().to_string());
+                            }
                         });
                     }
                 }

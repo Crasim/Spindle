@@ -4,6 +4,7 @@ pub mod placement;
 pub mod chat;
 mod compression;
 pub mod core;
+pub(crate) mod diagnostics;
 pub mod hosted;
 pub mod live;
 pub(crate) mod thread_live;

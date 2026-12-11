@@ -276,6 +276,12 @@ pub async fn sync(space: &mut Space, t: &Transport, p: &mut Progress) -> Result<
             .filter(|id| !wanted.contains(id))
             .take(PAGE_RECORDS),
     );
+    // Peers and folders report their entire inventory. If a device restored an older
+    // backup, it needs those missing records again even if it accepted them last week.
+    // Hosted transports can return only changes since the cursor.
+    if matches!(t, Transport::Peer(_) | Transport::Folder(_)) {
+        p.pushed.clear();
+    }
     p.pushed.extend(listing.ids.iter().cloned());
     let mut outcome = Outcome::default();
     let mut fetched = 0;

@@ -55,4 +55,19 @@ Settings › Sync keeps conversations, projects, settings, skills, memories and 
 - New projects carry a UUID in `.spindle/sync-id.json`. Older projects keep their saved sync IDs. To join a confirmed legacy duplicate, use `/sync link-projects <duplicate ID> <original ID>`. Spindle groups the chats under the original project and keeps both folders on disk. Paired devices learn the link on their next sync.
 - **Unread:** a dot marks a conversation with new messages or branch updates you haven't viewed on this device. Open the conversation to clear it.
 - **Startup and background:** In **Settings › Preferences**, **Keep Spindle running in the tray** keeps the current workspace active when its window closes. **Start Spindle when I sign in** starts sync and schedules at login. **Exit Spindle** in the tray, **Ctrl+Q**, or `spindle service stop` stops the current instance and holds its queued work.
-- Command line: `spindle sync [now | status | devices | create NAME | folder PATH | server URL [ADMIN] | account USER PASSWORD | join-account URL USER DEVICE PASSWORD | pair | pair NUMBER | join LINK-OR-CODE [WHERE] [NAME] | rename NAME | peer ADDRESS | remove DEVICE | switch NAME on|off | project DIR conversations=… files=… hidden=…]`.
+- Command line: `spindle sync [now | status | check | devices | create NAME | folder PATH | server URL [ADMIN] | account USER PASSWORD | join-account URL USER DEVICE PASSWORD | pair | pair NUMBER | join LINK-OR-CODE [WHERE] [NAME] | rename NAME | peer ADDRESS | remove DEVICE | switch NAME on|off | project DIR conversations=… files=… hidden=…]`.
+
+### When a device is waiting
+
+Open **Settings › Sync › Check connection** on the waiting device. Each peer gets a result and a suggested next step. **Technical details** shows the individual address attempts, listener port, recent connections and local interfaces. **Copy** includes those details. A successful identity check confirms that the two Spindle installations can communicate at that moment. The last sync result records whether the data exchange succeeded.
+
+| Finding | What to check |
+| --- | --- |
+| A hostname fails to resolve | Try the peer’s current LAN or VPN address under **Network and servers**. For a Tailscale name, check that both devices are connected to the same tailnet and MagicDNS is available. |
+| The peer has a private address on a different subnet | Connect both devices to the same LAN or a VPN that routes between their addresses. Guest Wi-Fi may isolate devices even on the same network. |
+| TCP is refused or times out | Compare the port with the one shown on the other device. A refusal means something answered the TCP attempt. A timeout can come from a sleeping device, missing route or firewall. |
+| TCP works but Spindle rejects the connection | Check which device answered and whether both devices appear as active members of the same space. |
+
+For off-site IPv4 problems, expand **Check router for double NAT or carrier-grade NAT** and enter the **Internet/WAN IPv4** shown by the router. The check runs locally. A private WAN address suggests an upstream router. An address in `100.64.0.0/10` is consistent with ISP address sharing. A phone or VPN interface can also use that range, so use the router reading. [IETF shared address space](https://www.rfc-editor.org/rfc/rfc6598)
+
+An always-on, paired Spindle device can carry encrypted records between two devices that connect at different times. Each needs a working route to that intermediary. Spindle retries alternate LAN, VPN and IPv6 addresses and gives the last authenticated route a head start. When a peer or shared folder reports its full inventory, Spindle resends records missing after a restore.

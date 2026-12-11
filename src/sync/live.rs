@@ -1037,25 +1037,29 @@ pub fn devices(state: &State) -> Vec<(String, String, bool, bool)> {
     let Some(sync) = state.space.as_ref() else {
         return vec![];
     };
-    let g = LIVE.lock().unwrap();
-    let list = match g.as_ref().and_then(|l| l.space.as_ref()) {
-        Some(space) => space.members(),
+    devices_for(&sync.identity).unwrap_or_default()
+}
+
+pub(super) fn devices_for(identity: &Identity) -> Result<Vec<(String, String, bool, bool)>> {
+    let cached = LIVE.lock().unwrap().as_ref().and_then(|l| l.space.as_ref())
+        .filter(|s| s.id.keys.space == identity.keys.space)
+        .map(Space::members);
+    let list = match cached {
+        Some(members) => members,
         None => Space::open(
-            sync.identity.clone(),
+            identity.clone(),
             Some(store_dir(
                 &crate::runtime::data_dir(),
-                &sync.identity.keys.space,
+                &identity.keys.space,
             )),
-        )
-        .map(|s| s.members())
-        .unwrap_or_default(),
+        )?.members(),
     };
-    list.into_iter()
+    Ok(list.into_iter()
         .map(|m| {
-            let me = m.id == sync.identity.device.id;
+            let me = m.id == identity.device.id;
             (m.id, m.name, me, m.removed.is_some())
         })
-        .collect()
+        .collect())
 }
 
 pub fn set_device_rule(state: &mut State, id: &str, option: &str, on: bool) -> Result<String> {
@@ -1347,184 +1351,44 @@ pub async fn pair_poll(state: &mut State) -> Option<String> {
     None
 }
 
-/// `/sync check`: what this device knows about the others and whether each address answers,
-/// in words someone can paste back for help.
+/// The CLI can be called from the engine runtime. The UI starts its own worker directly.
 pub fn check(state: &State) -> String {
-    let Some(sync) = state.space.as_ref() else {
+    let Some(sync) = &state.space else {
         return "Sync isn't set up on this device.".into();
     };
-    let mut out = vec![format!(
-        "Spindle {} · this device: {} ({})",
-        crate::version(),
-        sync.identity.device.name,
-        super::peer::short(&sync.identity.device.id)
-    )];
-    out.push(format!(
-        "Peer to peer: {}{} · listening on {} · hears announcements: {}",
-        if sync.switches.peers { "on" } else { "off" },
-        if sync.paused { " (paused)" } else { "" },
-        super::peer::port()
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "nothing (not started)".into()),
-        if super::peer::HEARS.load(std::sync::atomic::Ordering::Relaxed) {
-            "yes"
-        } else {
-            "no"
-        }
-    ));
-    out.push(format!(
-        "This device's IP and DNS candidates: {}",
-        super::peer::port().map(|port| local_peer_endpoints(port, &sync.peer_dns).replace(',', ", "))
-            .unwrap_or_else(|| "listener not started".into())
-    ));
-    let members = devices(state);
-    out.push(format!("Devices in this space ({}):", members.len()));
-    for (id, name, me, removed) in &members {
-        out.push(format!(
-            "  {name} ({}){}{}",
-            super::peer::short(id),
-            if *me { " · this one" } else { "" },
-            if *removed { " · removed" } else { "" }
-        ));
-    }
-    let heard = super::peer::discovered();
-    out.push(format!(
-        "Heard on the network just now: {}",
-        if heard.is_empty() {
-            "none".to_string()
-        } else {
-            heard
-                .iter()
-                .map(|(d, a)| format!("{} at {a}", super::peer::short(d)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
-    ));
-    let current: Vec<String> = members
-        .iter()
-        .filter(|m| !m.3)
-        .map(|m| m.0.clone())
-        .collect();
-    let me = super::peer::Me {
-        identity: sync.identity.clone(),
-        members: current,
-        port: super::peer::port().unwrap_or(0),
-    };
-    let peers: Vec<(Option<String>, String)> = sync
-        .links
-        .iter()
-        .filter_map(|l| match &l.place {
-            Place::Peer { device, addr } => Some((device.clone(), addr.clone())),
-            _ => None,
-        })
-        .collect();
-    out.push(format!("Links ({}):", sync.links.len()));
-    for l in &sync.links {
-        out.push(format!(
-            "  {}",
-            match &l.place {
-                Place::Folder { path } => format!("folder {}", path.display()),
-                Place::Hosted { url } => format!("server {url}"),
-                Place::Peer { device, addr } => format!(
-                    "peer {} at {addr}{}",
-                    device
-                        .as_deref()
-                        .map(super::peer::short)
-                        .unwrap_or_else(|| "(not known yet)".into()),
-                    match device {
-                        Some(d) if !members.iter().any(|m| &m.0 == d && !m.3) =>
-                            " · NOT in the device list",
-                        _ => "",
-                    }
-                ),
-            }
-        ));
-    }
-    // Try every address now, each on its own, off the window's thread.
-    let tries = std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return vec!["Couldn't start the check".to_string()];
-        };
-        rt.block_on(async {
-            let mut lines = vec![];
-            for (device, addr) in peers {
-                for a in addr.split(',').map(str::trim).filter(|a| !a.is_empty()) {
-                    let one = super::peer::connect(&me, a, device.as_deref()).await;
-                    lines.push(match one {
-                        Ok(c) => format!("  {a}: OK, {} answered", super::peer::short(&c.device)),
-                        Err(e) if super::peer::offline(&e) => {
-                            format!("  {a}: nothing answered (see below)")
-                        }
-                        Err(e) => format!("  {a}: {e:#}"),
-                    });
-                }
-            }
-            lines
-        })
-    })
-    .join()
-    .unwrap_or_default();
-    if !tries.is_empty() {
-        out.push("Trying each address now:".into());
-        out.extend(tries);
-    }
-    out.push(match (&sync.status.error, sync.status.last_ok) {
-        (Some(e), _) => format!("Last round: {e}"),
-        (None, Some(t)) => format!("Last synced {}", crate::automation::local_time(t)),
-        (None, None) => "Never synced yet".into(),
-    });
-    if !sync.status.waiting.is_empty() {
-        out.push(format!("Waiting for: {}", sync.status.waiting.join(", ")));
-    }
-    #[cfg(windows)]
-    out.push(firewall_report());
-    out.push("Recent connections:".into());
-    let ev = super::peer::events();
-    if ev.is_empty() {
-        out.push("  none since Spindle started".into());
-    }
-    out.extend(ev.into_iter().map(|e| format!("  {e}")));
-    out.push("Activity:".into());
-    out.extend(
-        sync.activity
-            .iter()
-            .rev()
-            .take(8)
-            .map(|a| format!("  {a}")),
-    );
-    out.join("\n")
+    let check = super::diagnostics::Check::new(sync);
+    std::thread::spawn(move || check.run().to_string())
+        .join()
+        .unwrap_or_else(|_| "The connection check stopped unexpectedly.".into())
 }
 
 /// Windows: what the firewall does with Spindle, and which kind of network this is (a
 /// "Public" network blocks other devices from reaching it unless a rule allows it).
 #[cfg(windows)]
 pub fn firewall_report() -> String {
-    use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let script = format!(
-        "$ErrorActionPreference='SilentlyContinue';\
-         Get-NetConnectionProfile | ForEach-Object {{ 'Network: ' + $_.Name + ' (' + $_.InterfaceAlias + ') is ' + $_.NetworkCategory }};\
-         $rules = Get-NetFirewallApplicationFilter | Where-Object {{ $_.Program -ieq '{}' }} | Get-NetFirewallRule;\
-         if (-not $rules) {{ 'Firewall: no rule for this Spindle program' }};\
-         $rules | ForEach-Object {{ 'Firewall rule: ' + $_.DisplayName + ' · ' + $_.Direction + ' ' + $_.Action + ' · profiles ' + $_.Profile + ' · enabled ' + $_.Enabled }}",
+        "$ErrorActionPreference='Stop';\
+         try {{ Get-NetConnectionProfile | ForEach-Object {{ 'Network: ' + $_.Name + ' (' + $_.InterfaceAlias + ') is ' + $_.NetworkCategory }} }} catch {{ 'Windows network profile unavailable: ' + $_.Exception.Message }};\
+         try {{ $rules = Get-NetFirewallApplicationFilter | Where-Object {{ $_.Program -ieq '{}' }} | Get-NetFirewallRule;\
+         if (-not $rules) {{ 'Firewall: no application-specific rule found for Spindle' }};\
+         $rules | ForEach-Object {{ 'Firewall rule: ' + $_.DisplayName + ' · ' + $_.Direction + ' ' + $_.Action + ' · profiles ' + $_.Profile + ' · enabled ' + $_.Enabled }} }} catch {{ 'Firewall rules unavailable: ' + $_.Exception.Message }}",
         exe.replace('\'', "''")
     );
-    match std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(0x0800_0000)
-        .output()
-    {
-        Ok(o) => format!(
-            "Program: {exe}\n{}",
-            String::from_utf8_lossy(&o.stdout).trim_end()
-        ),
-        Err(e) => format!("Couldn't ask Windows about the firewall: {e}"),
-    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .creation_flags(0x0800_0000).kill_on_drop(true);
+            let o = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await??;
+            anyhow::ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr).trim());
+            Ok::<_, anyhow::Error>(format!("Program: {exe}\n{}", String::from_utf8_lossy(&o.stdout).trim_end()))
+        })
+    }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Windows check stopped")))
+      .unwrap_or_else(|e| format!("Windows firewall details unavailable: {e}"))
 }
 
 /// Windows: allow this Spindle through the firewall for your other devices (asks Windows
