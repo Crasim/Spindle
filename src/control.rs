@@ -221,6 +221,16 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
         "ping" => Ok(json!({"ok": true, "version": crate::version(), "root": s.root})),
         "sync" => {
             let line = req["line"].as_str().context("Give the sync command")?;
+            if line.trim() == "/sync check" {
+                // A slow route check can exceed the engine command deadline. This
+                // control connection already has a worker and only needs a snapshot.
+                let check = s.latest()?.state.space.as_ref().map(crate::sync::diagnostics::Check::new);
+                let text = check.map_or_else(
+                    || "Sync isn't set up on this device.".to_owned(),
+                    |check| check.run().to_string(),
+                );
+                return Ok(json!({"text": text}));
+            }
             s.engine(json!({"op": "command", "text": line}))
         }
         "ask" => {

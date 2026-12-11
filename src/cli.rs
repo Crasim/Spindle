@@ -20,7 +20,7 @@ Use the Spindle that owns this folder's workspace (a windowless one starts if ne
   spindle deny ID
   spindle projects
   spindle models
-  spindle sync [now | status | devices | create NAME | folder PATH | server URL [ADMIN]
+  spindle sync [now | status | check | devices | create NAME | folder PATH | server URL [ADMIN]
                | account USER PASSWORD | join-account URL USER DEVICE PASSWORD
                | pair | join LINK-OR-CODE | remove DEVICE | switch NAME on|off
                | project DIR conversations=on|off|global files=… hidden=on|off]
