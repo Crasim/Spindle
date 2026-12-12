@@ -331,12 +331,19 @@ pub(super) struct Brief {
 
 impl Brief {
     pub(super) fn parse(answer: &str) -> Option<Self> {
-        let answer = answer.trim();
-        let answer = answer
-            .strip_prefix("```json\n")
-            .or_else(|| answer.strip_prefix("```\n"))
-            .and_then(|body| body.strip_suffix("```"))
-            .map_or(answer, str::trim);
+        // A cloud response can be a fenced object even when the model
+        // has no structured output mode. Still require exactly one JSON object.
+        let answer = answer.trim().trim_start_matches('\u{feff}').trim();
+        let answer = if let Some(fence) = answer.strip_prefix("```") {
+            let (language, body) = fence.split_once('\n')?;
+            let language = language.trim();
+            if !language.is_empty() && !language.eq_ignore_ascii_case("json") {
+                return None;
+            }
+            body.strip_suffix("```")?.trim()
+        } else {
+            answer
+        };
         let mut parsed: Self = serde_json::from_str(answer).ok()?;
         parsed.brief = parsed.brief.trim().to_owned();
         let text = &parsed.brief;
@@ -512,7 +519,7 @@ pub(super) fn apply(brief: &str, messages: &mut [Message], window: u64) -> bool 
 }
 
 /// A quota, timeout or malformed brief can leave only the answering call available.
-pub(super) fn inline(messages: &mut [Message], window: u64) {
+pub(super) fn inline(messages: &mut [Message], window: u64) -> bool {
     let guidance = "\n\nWhen interpreting the request, fill in useful details appropriate to the subject and prior work. Choose reversible defaults without a clarification round. Verify consequential unknowns or keep them conditional. Answer in the user's requested form and scope.";
     if message_tokens(messages)
         + (guidance.len() as u64).div_ceil(crate::generation::TEXT_BYTES_PER_TOKEN)
@@ -520,8 +527,13 @@ pub(super) fn inline(messages: &mut [Message], window: u64) {
         <= window
     {
         messages[0].content.push_str(guidance);
+        return true;
     }
+    false
 }
+
+#[cfg(test)]
+mod cloud_tests;
 
 #[cfg(test)]
 mod recovery_tests;
@@ -529,6 +541,16 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_briefs_allow_json_fence_variations_but_reject_extra_content() {
+        let brief = r#"{"brief":"Check both items.","workers":["Check A","Check B"]}"#;
+        let fenced = format!("\u{feff}```JSON \r\n{brief}\r\n```");
+        assert_eq!(Brief::parse(&fenced).unwrap().workers.len(), 2);
+        assert!(Brief::parse(&format!("{fenced} extra")).is_none());
+        assert!(Brief::parse(&format!("{brief}\n{brief}")).is_none());
+        assert!(Brief::parse(&fenced.replace("JSON", "html")).is_none());
+    }
 
     #[test]
     fn reuse_ids_only_resolve_to_findings_shown_in_this_revision() {

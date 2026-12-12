@@ -3119,7 +3119,7 @@ impl Desktop {
                                 let width = ui.available_width();
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("Advanced").on_hover_text("Model settings").clicked() {
-                                        self.tuning_editor = Some((m.clone(), self.view.state.tuning.get(m).cloned().unwrap_or_default()));
+                                        self.tuning_editor = Some(ModelEditor::new(&self.view.state, m));
                                     }
                                     let current = crate::trust::model_level(&self.view.state, m);
                                     let level = crate::trust::find(&self.view.state.preferences.trust_levels, &current);
@@ -3178,7 +3178,7 @@ impl Desktop {
 
     /// The advanced settings window for one model, opened only from Settings → Models.
     pub(super) fn tuning_panel(&mut self, ui: &mut egui::Ui) {
-        let Some((model, tuning)) = &mut self.tuning_editor else {
+        let Some(ModelEditor { model, tuning, pending_enhancements }) = &mut self.tuning_editor else {
             return;
         };
         let (provider, name) = route(model);
@@ -3225,6 +3225,13 @@ impl Desktop {
                     "For reasoning models. Others ignore it, and a few may reject the request.",
                 );
                 ThinkingScale::new(self.view.think_levels.get(model)).show(ui, tuning);
+                ui.add_space(8.);
+                let current = self.view.state.preferences.enhancement_workflows;
+                let mut enabled = pending_enhancements.unwrap_or(current);
+                if enhancement_switch(ui, &mut enabled) {
+                    *pending_enhancements = (current != enabled).then_some(enabled);
+                }
+                enhancement_help(ui, enabled, &self.view.state);
                 ui.add_space(8.);
                 ui.label(Text::new("Trust level").strong());
                 let custom = &self.view.state.preferences.trust_levels;
@@ -3321,14 +3328,33 @@ impl Desktop {
             *tuning = Default::default();
         }
         if save || reset {
+            // Model reset must not change the workspace-wide switch. Validate
+            // and save both together when the user explicitly selects Save.
+            let workflows = if save { *pending_enhancements } else { None };
             let _ = self.tx.send(format!(
                 "/model-tuning {}",
-                serde_json::to_string(&(model.clone(), tuning.clone()))
-                    .expect("Serializable tuning")
+                serde_json::to_string(&(model, tuning, workflows)).expect("Serializable tuning")
             ));
         }
         if !open || save || cancel {
             self.tuning_editor = None;
+        }
+    }
+}
+
+pub(super) struct ModelEditor {
+    model: String,
+    tuning: crate::state::Tuning,
+    // Draft only. Enhancements belong to this workspace, never to model tuning.
+    pending_enhancements: Option<bool>,
+}
+
+impl ModelEditor {
+    pub(super) fn new(state: &crate::state::State, model: &str) -> Self {
+        Self {
+            model: model.to_owned(),
+            tuning: state.tuning.get(model).cloned().unwrap_or_default(),
+            pending_enhancements: None,
         }
     }
 }
@@ -3346,14 +3372,22 @@ impl Desktop {
             let index = scale.selected(&tuning);
             (scale.options[index].label.as_str(), index != 0 || enhanced, Icon::Brain)
         } else {
-            ("Enhance", enhanced, Icon::Settings)
+            (if enhanced { "Enhanced" } else { "Enhance" }, enhanced, Icon::Settings)
         };
         let color = if set { accent() } else { muted() };
+        let status = if enhanced { "On" } else { "Off" };
+        let title = if scale.is_some() {
+            format!("Thinking · {current}\nEnhancements · {status}")
+        } else {
+            format!("Enhancements · {status}")
+        };
         let button = if compact {
             control(ui, icon, "", egui::vec2(34., 33.), set)
         } else {
             let button = ui.add(egui::Button::new(
-                Text::new(format!("      {current}")).size(13.).color(color),
+                Text::new(if scale.is_some() && enhanced {
+                    format!("      {current} · Enhanced")
+                } else { format!("      {current}") }).size(13.).color(color),
             ));
             draw(
                 ui,
@@ -3367,11 +3401,15 @@ impl Desktop {
             button
         };
         button.widget_info(|| egui::WidgetInfo::labeled(
-            egui::WidgetType::Button, ui.is_enabled(), format!("Response settings · {current}"),
+            egui::WidgetType::Button, ui.is_enabled(), format!("Response settings · {title}"),
         ));
-        let button = button.on_hover_text("Thinking level and enhancement workflows");
+        let button = button.on_hover_text(title);
         ComposerMenu::ResponseSettings.show(ui, &button, 304., |ui, height| {
+            let previous = enhanced;
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                // Keep the switch reachable with the on-screen keyboard open.
+                let short = height < 150.;
+                if short { enhancement_switch(ui, &mut enhanced); }
                 if let Some(scale) = &scale {
                     ui.label(Text::new("Thinking level").strong());
                     if scale.show(ui, &mut tuning) {
@@ -3379,23 +3417,30 @@ impl Desktop {
                         self.send(format!("/model-tuning {}", serde_json::json!([model, tuning])));
                     }
                 }
-                if enhancement_switch(ui, &mut enhanced) {
-                    self.view.state.preferences.enhancement_workflows = enhanced;
-                    self.send(format!("/enhancement-workflows {enhanced}"));
-                }
+                if !short { enhancement_switch(ui, &mut enhanced); }
+                enhancement_help(ui, enhanced, &self.view.state);
             });
+            if enhanced != previous {
+                self.view.state.preferences.enhancement_workflows = enhanced;
+                self.send(format!("/enhancement-workflows {enhanced}"));
+            }
         });
     }
 }
 
 fn enhancement_switch(ui: &mut egui::Ui, enabled: &mut bool) -> bool {
-    let label = "Enhancements";
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            crate::widgets::switch(ui, enabled, label).changed()
-        }).inner
-    }).inner
+    crate::widgets::switch_row(ui, enabled, "Enhancements").changed()
+}
+
+fn enhancement_help(ui: &mut egui::Ui, enabled: bool, state: &crate::state::State) {
+    ui.weak("All models in this workspace on this device. Spindle can prepare a brief and split independent tasks among helpers. Extra calls use tokens.");
+    if enabled {
+        match state.preferences.run_limits.calls {
+            1 => { ui.label("The one-call limit allows in-prompt guidance only. Change Run limits in Preferences to allow a separate brief."); }
+            2 | 3 => { ui.label("A brief, two helpers and a final answer need at least four model calls. Check Run limits in Preferences."); }
+            _ => {}
+        }
+    }
 }
 
 struct ThinkingOption {

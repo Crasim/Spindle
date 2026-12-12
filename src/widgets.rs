@@ -104,7 +104,23 @@ pub fn close_button(ui: &mut Ui, label: &str) -> Response {
 }
 
 pub fn switch(ui: &mut Ui, enabled: &mut bool, label: &str) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(vec2(48., 24.), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(48., 24.), Sense::click());
+    switch_at(ui, enabled, label, rect, response)
+}
+
+/// Give a labeled switch one hit target and one keyboard focus stop.
+pub fn switch_row(ui: &mut Ui, enabled: &mut bool, label: &str) -> Response {
+    let size = vec2(ui.available_width().max(48.), 34.);
+    let (row, response) = ui.allocate_exact_size(size, Sense::click());
+    let rect = Rect::from_center_size(row.right_center() - vec2(24., 0.), vec2(48., 24.));
+    let mut text = row;
+    text.max.x = rect.left() - 4.;
+    ui.painter().with_clip_rect(text).text(row.left_center(), Align2::LEFT_CENTER, label,
+        egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
+    switch_at(ui, enabled, label, rect, response)
+}
+
+fn switch_at(ui: &Ui, enabled: &mut bool, label: &str, rect: Rect, mut response: Response) -> Response {
     if response.clicked() {
         *enabled = !*enabled;
         response.mark_changed();

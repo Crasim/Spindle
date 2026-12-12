@@ -133,6 +133,7 @@ pub(crate) struct PromptSnapshot {
     pub tokens: u64,
     pub entries: Vec<PromptEntry>,
     pub files: FileContext,
+    pub enhancement: Option<String>,
     pub guidance: Option<SourceGuidance>,
 }
 
@@ -147,6 +148,7 @@ impl PromptSnapshot {
         Self {
             task, step, model: model.into(), window, tokens: generation::message_tokens(messages),
             files: FileContext::default(),
+            enhancement: None,
             guidance: None,
             entries: messages.iter().map(|m| PromptEntry {
                 role: m.role.clone(), text: m.content.clone(), images: m.images.len(),

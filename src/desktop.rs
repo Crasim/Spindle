@@ -432,7 +432,7 @@ pub struct Desktop {
     components: notes::ComponentsPane,
     model_query: String,
     model_provider: Option<String>,
-    tuning_editor: Option<(String, crate::state::Tuning)>,
+    tuning_editor: Option<settings::ModelEditor>,
     provider_setup: settings::ProviderSetup,
     connection: Connection,
     remove_provider: Option<String>,
@@ -3046,6 +3046,8 @@ impl Desktop {
                                 "Waiting for your choice".into()
                             } else if self.view.state.held || t.hold_reason.is_some() {
                                 t.hold_reason.clone().unwrap_or("On hold · Resume when ready".into())
+                            } else if let Some(phase) = self.view.enhancement_phase.get(&t.id) {
+                                format!("{phase} · {secs}s")
                             } else if replying && t.continuation.pending() {
                                 format!("Continuing reply · {secs}s")
                             } else if replying && t.tool_result && !streaming {
@@ -5092,6 +5094,70 @@ mod transcript_tests {
             assert!(visible_text(&draw(vec![]).0, "Download…").is_some(),
                 "More must open its menu at {right}");
         }
+    }
+
+    #[test]
+    fn inkling_enhancements_can_be_toggled_from_advanced_and_short_composer() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        let model = "@ollama-cloud/inkling-2-small:cloud";
+        app.view.state.model = model.into();
+        app.view.models = vec![model.into()];
+        app.view.reasoning.insert(model.into());
+        app.view.state.tuning.entry(model.into()).or_default().thinking = crate::state::Thinking::High;
+        let draw = |app: &mut Desktop, advanced: bool, events| {
+            let size = if advanced { egui::vec2(640., 1300.) } else { egui::vec2(360., 180.) };
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default()
+            }, |ctx| {
+                if advanced {
+                    egui::CentralPanel::default().show(ctx, |ui| app.tuning_panel(ui));
+                } else {
+                    egui::TopBottomPanel::bottom("short-composer").show(ctx, |ui| {
+                        app.response_settings(ui, true);
+                    });
+                }
+            })
+        };
+        let click = |app: &mut Desktop, advanced, pos| {
+            for pressed in [true, false] {
+                draw(app, advanced, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        for action in ["Cancel", "Save"] {
+            app.tuning_editor = Some(settings::ModelEditor::new(&app.view.state, model));
+            let out = draw(&mut app, true, vec![]);
+            assert!(visible_text(&out, "High").is_some());
+            click(&mut app, true, visible_text(&out, "Enhancements").unwrap());
+            let out = draw(&mut app, true, vec![]);
+            assert!(visible_text(&out, "On").is_some());
+            assert!(commands.try_recv().is_err(), "changes stay in the editor before Save");
+            click(&mut app, true, visible_text(&out, action).unwrap());
+            assert!(app.tuning_editor.is_none());
+            if action == "Cancel" { assert!(commands.try_recv().is_err()); }
+        }
+        let command = commands.try_recv().unwrap();
+        let (name, tuned, enabled): (String, crate::state::Tuning, bool) =
+            serde_json::from_str(command.strip_prefix("/model-tuning ").unwrap()).unwrap();
+        assert!(enabled);
+        assert_eq!(name, model);
+        assert_eq!(tuned.thinking, crate::state::Thinking::High);
+
+        // With the software keyboard open the small response menu can scroll.
+        // Its label must remain visible and clickable even at the minimum height.
+        app.view.state.preferences.enhancement_workflows = true;
+        draw(&mut app, false, vec![]);
+        click(&mut app, false, egui::pos2(22., 160.));
+        let out = draw(&mut app, false, vec![]);
+        let label = visible_text(&out, "Enhancements").expect("visible in a short window");
+        click(&mut app, false, label);
+        assert_eq!(commands.try_recv().unwrap(), "/enhancement-workflows false");
+        assert_eq!(app.view.state.tuning[model].thinking, crate::state::Thinking::High);
     }
 
     #[test]

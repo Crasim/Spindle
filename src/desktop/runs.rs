@@ -93,7 +93,13 @@ fn rows(view: &View) -> Vec<Row<'_>> {
                 "Waiting for updates from your other devices.",
             )
         } else if view.reply_in(chat) == Some(q.id) {
-            ("Running", "Waiting for the model.")
+            (
+                "Running",
+                view.enhancement_phase
+                    .get(&q.id)
+                    .copied()
+                    .unwrap_or("Waiting for the model."),
+            )
         } else if crate::engine::preflight::held(q) {
             (
                 "Needs attention",
@@ -255,6 +261,11 @@ fn timeline(ui: &mut egui::Ui, view: &View, row: &Row<'_>) {
                 "Reply"
             };
             ui.strong(format!("{when} · {label} · {}", turn.model));
+            for resource in &turn.prompt_resources {
+                if resource.starts_with("Enhancements · ") {
+                    subtitle(ui, resource);
+                }
+            }
             if let Some(tool) = &turn.tool {
                 ui.label(format!("{} · {}", tool.summary, tool.status));
             }

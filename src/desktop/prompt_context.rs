@@ -78,6 +78,9 @@ pub(super) fn show(ui: &mut egui::Ui, snapshot: Option<&PromptSnapshot>) {
     ui.label(format!("{} · Step {}", request.model, request.step));
     let capacity = request.window.map(|n| format!(" · {n} token window")).unwrap_or_default();
     ui.weak(format!("{} messages · ≈{} text tokens{capacity}", request.entries.len(), request.tokens));
+    if let Some(outcome) = &request.enhancement {
+        ui.label(format!("Enhancements · {outcome}"));
+    }
     if request.files.budget > 0 {
         let files = &request.files;
         ui.weak(format!("Working files ≈{} / {} tokens", files.used, files.budget))

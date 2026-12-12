@@ -48,6 +48,7 @@ pub struct View {
     pub models: Vec<String>,
     pub busy: bool,
     pub follow_up_status: std::collections::BTreeMap<u64, &'static str>,
+    pub enhancement_phase: std::collections::BTreeMap<u64, &'static str>,
     pub replies: std::collections::BTreeMap<u64, (u64, tokio::sync::watch::Receiver<crate::ollama::ReplyPreview>)>,
     pub can_steer: bool,
     pub(crate) remote_threads: std::collections::BTreeMap<u64,crate::sync::thread_live::Watching>,
@@ -1962,9 +1963,16 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 Ok("Budget saved".into())
             }
             "/model-tuning" => {
-                let (model, tuning): (String, crate::state::Tuning) =
+                // The composer sends two fields. The advanced editor may also
+                // submit the workspace preference in the same validated update.
+                #[derive(serde::Deserialize)]
+                struct ModelUpdate(String, crate::state::Tuning, #[serde(default)] Option<bool>);
+                let ModelUpdate(model, tuning, enhancements) =
                     serde_json::from_str(args).context("Use /model-tuning [model, settings]")?;
                 tuning.validate()?;
+                if let Some(enabled) = enhancements {
+                    self.state.preferences.enhancement_workflows = enabled;
+                }
                 if tuning == crate::state::Tuning::default() {
                     self.state.tuning.remove(&model);
                 } else {
@@ -12577,10 +12585,15 @@ impl Engine {
                                     let recovery = enhancement::Recovery::for_step(&self.state, task);
                                     let review_available = matches!(recovery, Some(enhancement::Recovery::Review | enhancement::Recovery::AccessStopped | enhancement::Recovery::NeedsForeground))
                                         && enhancement::Recovery::unused(&self.state, origin);
+                                    let preparation_limit = if model != primary {
+                                        Some("fallback model")
+                                    } else if !run_limits::spare_calls(&self.state, task.run_id(), 1) {
+                                        Some("model call limit")
+                                    } else if !self.state.automation.can_run_helpers(&model, 1) {
+                                        Some("usage limit")
+                                    } else { None };
                                     let can_prepare = (enhance_input || review_available)
-                                        && run_limits::spare_calls(&self.state, task.run_id(), 1)
-                                        && model == primary && !prepared.get(&id).is_some_and(|p| p.attempted)
-                                        && self.state.automation.can_run_helpers(&model, 1);
+                                        && preparation_limit.is_none() && !prepared.get(&id).is_some_and(|p| p.attempted);
                                     let preparation = if let Some(recovery) = recovery.filter(|_| can_prepare && review_available) {
                                         recovery.request(&self.state, task, window)
                                     } else if can_prepare && enhance_input {
@@ -12634,9 +12647,28 @@ impl Engine {
                                         // A steer supersedes the previous brief, even when the new brief was unavailable.
                                         enhancement_brief = Some(String::new());
                                     }
-                                    if enhance_input && !preparing && enhancement_brief.is_none() {
-                                        enhancement::inline(&mut msgs, window);
-                                    }
+                                    // Keep a short, non-sensitive receipt of what the answering
+                                    // model actually received, even when no brief was available.
+                                    let enhancement_used = if !enhance_input || preparing || recovery.is_some() {
+                                        None
+                                    } else if enhancement_brief.as_ref().is_some_and(|b| !b.is_empty()) {
+                                        let findings = prepared.get(&id).map_or(0, |p| p.reports.values().flatten().count());
+                                        Some(match findings {
+                                            0 if !workers.is_empty() => "Task brief used · helpers did not fit the remaining limits".into(),
+                                            0 => "Task brief used".into(),
+                                            1 => "Task brief used · 1 helper finding".into(),
+                                            n => format!("Task brief used · {n} helper findings"),
+                                        })
+                                    } else if enhancement_brief.is_none() && enhancement::inline(&mut msgs, window) {
+                                        let reason = match prepared.get(&id) {
+                                            Some(p) if p.attempted && p.plan.is_none() => "no usable brief",
+                                            Some(p) if p.plan.is_some() => "brief did not fit",
+                                            _ => preparation_limit.unwrap_or("limited context"),
+                                        };
+                                        Some(format!("In-prompt guidance only · {reason}"))
+                                    } else if enhancement_brief.is_none() {
+                                        Some("Skipped · too little context".into())
+                                    } else { None };
                                     if use_history && !preparing {
                                         let task = self.state.queue.front().unwrap();
                                         let tool_chain = task.tool_result;
@@ -12724,6 +12756,7 @@ impl Engine {
                                         let mut snapshot = crate::compaction::PromptSnapshot::capture(
                                             id, task.steps + 1, &model, request_window, &msgs,
                                         );
+                                        snapshot.enhancement = enhancement_used.clone();
                                         snapshot.files = file_context;
                                         snapshot.guidance = source_guidance;
                                         prompts.insert(origin, std::sync::Arc::new(snapshot));
@@ -12757,6 +12790,9 @@ impl Engine {
                                         _ => None,
                                     }).flatten();
                                     let mut prompt_resources = Vec::new();
+                                    if let Some(outcome) = enhancement_used {
+                                        prompt_resources.push(format!("Enhancements · {outcome}"));
+                                    }
                                     if omitted_images > 0 {
                                         notice_chat = Some(origin);
                                         notice = format!("{omitted_images} earlier image(s) omitted for this model. Reattach to share them.");
@@ -12872,6 +12908,8 @@ impl Engine {
                     context: current_window,
                     prompt_context: prompts.get(&self.state.chat_id).cloned(),
                     follow_up_status: follow_ups.statuses(&self.state),
+                    enhancement_phase: active.values().filter(|r| r.preparing).map(|r| (r.task,
+                        if r.consulting { "Working with helpers" } else { "Preparing a brief" })).collect(),
                     state: self.state.clone(),
                     sync_devices: sync_devices.clone(),
                     models: self.models.clone(),
