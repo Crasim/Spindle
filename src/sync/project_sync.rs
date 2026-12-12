@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 
 const SHARING: &str = "project-sharing:";
 const DELETED: &str = "project-deleted:";
+// These markers only live in this device's state. A peer cannot approve deletion
+// of a protected local copy by changing its own sharing preferences.
+const LOCAL_DELETE: &str = "confirmed-here";
+const LOCAL_DELETE_FILES: &str = "confirmed-here-with-files";
+const HELD_DELETE: &str = "held-here";
 
 pub(super) fn resolved<'a>(links: &'a BTreeMap<String, String>, mut id: &'a str) -> &'a str {
     let mut visited = BTreeSet::new();
@@ -244,6 +249,7 @@ pub(super) fn publish(sync: &mut SyncState, space: &mut Space) -> Result<usize> 
     let mut count = 0;
     for (id, files) in sync.project_deletions.clone() {
         let key = format!("{DELETED}{id}");
+        let confirmation = if files { LOCAL_DELETE_FILES } else { LOCAL_DELETE };
         let files = files
             || space
                 .value(Kind::Settings, &key)
@@ -264,6 +270,7 @@ pub(super) fn publish(sync: &mut SyncState, space: &mut Space) -> Result<usize> 
                 }
             }
         }
+        sync.seen.insert(key, confirmation.into());
         sync.project_deletions.remove(&id);
     }
     for p in sync.projects.values_mut() {
@@ -306,10 +313,44 @@ pub(super) fn apply(
         if !applied && let Some(path) = projects_dir.and_then(|root| find_copy(root, id)) {
             paths.insert(path);
         }
+        let decision = sync.seen.get(&marker).map(String::as_str);
+        // A previous peer's request to remove files cannot upgrade a narrower
+        // confirmation on this device.
+        let remove_files = files && decision != Some(LOCAL_DELETE);
+        if !paths.is_empty() && !matches!(decision, Some(LOCAL_DELETE | LOCAL_DELETE_FILES)) {
+            let mut busy = false;
+            let mut protected = decision == Some(HELD_DELETE);
+            for chat in std::iter::once(state.chat_id).chain(state.chats.keys().copied()) {
+                let Some((thread, _)) = state.thread_data(chat) else { continue };
+                let Some(path) = thread.project.as_ref().filter(|path| paths.contains(*path)) else { continue };
+                protected |= !sync.project_conversations(Some(path))
+                    || sync.chats.get(&chat).is_some_and(|gid| sync.seen.contains_key(&format!("chat:held:{gid}")));
+                busy |= state.queue.iter().any(|t| t.origin.unwrap_or(state.chat_id) == chat)
+                    || state.requests.iter().any(|r| r.chat == chat) || !thread.questions.is_empty()
+                    || state.browser_reads.contains_key(&chat) || sync.remote.waiting_in(chat);
+            }
+            if protected {
+                // Do not let re-enabling sync turn a previously deferred deletion
+                // into a silent deletion of work that was never published.
+                if decision != Some(HELD_DELETE) {
+                    sync.seen.insert(marker, HELD_DELETE.into());
+                    if let Some(path) = paths.first() {
+                        sync.log(format!(
+                            "Kept {} because it has local-only chats. It was deleted on another device. Delete it here to confirm removal.",
+                            path.display()
+                        ));
+                    }
+                }
+                continue;
+            }
+            if busy {
+                continue;
+            }
+        }
         sync.remote_projects.remove(id);
         let mut complete = true;
         for path in paths {
-            match remove_local_project(state, sync, &path, id, files) {
+            match remove_local_project(state, sync, &path, id, remove_files) {
                 Ok(removed) => count += usize::from(removed),
                 Err(error) => {
                     complete = false;
@@ -380,7 +421,9 @@ fn remove_local_project(state: &mut State, sync: &mut SyncState, path: &Path, id
         state
             .grants
             .retain(|g| g.holder != crate::policy::Holder::Conversation(chat));
-        sync.chats.remove(&chat);
+        if let Some(gid) = sync.chats.remove(&chat) {
+            sync.seen.remove(&format!("chat:held:{gid}"));
+        }
         sync.branches.remove(&chat);
     }
     state

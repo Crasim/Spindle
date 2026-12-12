@@ -1,6 +1,6 @@
 //! Running code: background work for sandboxed tool runs, setting up Spindle's Python and the
-//! sandbox check. One piece of background work runs at a time; the engine loop waits for it
-//! alongside everything else, so the window stays responsive.
+//! sandbox check. Mutating tools and tools owning UI resources share an exclusive slot.
+//! Independent searches can proceed in other chats without taking that slot.
 
 use crate::engine::Engine;
 use crate::sandbox::{Outcome, Report, Spec};
@@ -95,8 +95,26 @@ pub struct After {
     pub read_only: bool,
 }
 
+/// Keep the request until its worker is joined, including after cancellation.
+/// A failed worker can then report an error to the correct chat.
+pub(crate) struct RunningSearch {
+    pub(crate) pending: Pending,
+    handle: tokio::task::AbortHandle,
+    pub(crate) stopping: bool,
+}
+
+impl RunningSearch {
+    pub(crate) fn summary(&self) -> String {
+        if self.stopping { "Stopping search".into() } else { self.pending.call.call.summary() }
+    }
+}
+
+pub(crate) const MAX_SEARCHES: usize = 3;
+
 #[derive(Default)]
 pub struct Jobs {
+    pub(crate) searches: std::collections::BTreeMap<u64, RunningSearch>,
+    pub(crate) search_tasks: tokio::task::JoinSet<Result<String>>,
     pub catalog_chat: Option<u64>,
     pub tool_action: Option<(u64, u64)>,
     /// Started work the engine loop hasn't picked up yet.
@@ -123,6 +141,20 @@ pub struct Jobs {
 impl Jobs {
     pub(crate) fn owner(&self) -> Option<u64> {
         self.catalog_chat.or_else(|| self.after.as_ref().map(|after| after.chat))
+    }
+
+    pub(crate) fn owns(&self, chat: u64) -> bool {
+        self.owner() == Some(chat) || self.searches.contains_key(&chat)
+    }
+
+    pub(crate) fn can_dispatch(&self, pending: &Pending) -> bool {
+        if !pending.approved || self.owns(pending.chat) {
+            return false;
+        }
+        if pending.remote.is_none() && matches!(pending.call.call, Call::WebSearch { .. }) {
+            return self.searches.len() < MAX_SEARCHES;
+        }
+        !pending.call.call.background() || self.running.is_none()
     }
 
     pub(crate) fn track_tool(&mut self, pending: &Pending) {
@@ -509,6 +541,7 @@ impl Engine {
 
     /// /speak: read text aloud into a file in the chat.
     pub(crate) fn start_user_speech(&mut self, text: &str) -> Result<String> {
+        ensure!(!self.jobs.searches.contains_key(&self.state.chat_id), "Wait for this chat's search to finish");
         ensure!(
             self.jobs.running.is_none(),
             "Spindle is busy: {}",
@@ -522,6 +555,7 @@ impl Engine {
         let chat = self.state.chat_id;
         let folder = crate::artifacts::folder(&self.state.files_root(&self.root, chat), chat)?;
         let path = unused(&folder.join(crate::speech::file_name(text)));
+        self.jobs.catalog_chat = Some(chat);
         self.jobs.running = Some("Reading aloud".into());
         let text = text.trim().to_owned();
         self.jobs.started = Some(tokio::spawn(async move {
@@ -642,6 +676,7 @@ impl Engine {
         let task = options.task.unwrap_or(if source.is_some() { crate::comfy::Task::Edit } else { crate::comfy::Task::New });
         ensure!(!task.prompt() || !prompt.is_empty(), "Describe the image to generate or the change to make");
         ensure!(prompt.len() <= 2000, "Describe the image in fewer words");
+        ensure!(!self.jobs.searches.contains_key(&self.state.chat_id), "Wait for this chat's search to finish");
         ensure!(
             self.jobs.running.is_none(),
             "Spindle is busy: {}",
@@ -761,6 +796,18 @@ impl Engine {
     }
 
     pub(crate) fn start_catalog(&mut self, pending: Pending) {
+        if let Call::WebSearch { query } = &pending.call.call {
+            // Opening a page may use the built-in browser and keeps the exclusive slot.
+            debug_assert!(self.jobs.can_dispatch(&pending));
+            let query = query.clone();
+            let blocked = self.state.preferences.block_web;
+            let handle = self.jobs.search_tasks.spawn(async move {
+                ensure!(!blocked, "{}", crate::engine::WEB_ACCESS_BLOCKED);
+                crate::tool_catalog::web_search(&query).await
+            });
+            self.jobs.searches.insert(pending.chat, RunningSearch { pending, handle, stopping: false });
+            return;
+        }
         let local = match &pending.call.call {
             Call::FindTools { source, query } if source == "local" =>
                 Some(crate::tool_catalog::lookup_local(&self.state, query)),
@@ -852,13 +899,6 @@ impl Engine {
                 Call::FindTools { source, query } => match local {
                     Some(inventory) => Ok(inventory),
                     None => crate::tool_catalog::find(&source, &query).await,
-                },
-                Call::WebSearch { query } => {
-                    if block_web {
-                        Err(anyhow::anyhow!(crate::engine::WEB_ACCESS_BLOCKED))
-                    } else {
-                        crate::tool_catalog::web_search(&query).await
-                    }
                 },
                 Call::WebOpen { url, start, diagnostics } => {
                     open_page(url, start, diagnostics, block_web, &browser_path, cancel, web_policy).await
@@ -979,10 +1019,38 @@ impl Engine {
         }
     }
 
-    pub(crate) fn stop_run(&mut self) -> Result<String> {
-        ensure!(self.jobs.running.is_some(), "Nothing is running");
+    pub(crate) fn stop_run_in(&mut self, chat: u64) -> Result<String> {
+        if let Some(search) = self.jobs.searches.get_mut(&chat) {
+            search.stopping = true;
+            search.handle.abort();
+            return Ok("Stopping search.".into());
+        }
+        ensure!(self.jobs.running.is_some() && self.jobs.owner().is_none_or(|owner| owner == chat),
+            "Nothing is running in this chat");
         self.jobs.cancel.store(true, Ordering::Relaxed);
         Ok("Stopping…".into())
+    }
+
+    pub(crate) fn finish_search(
+        &mut self,
+        done: Result<(tokio::task::Id, Result<String>), tokio::task::JoinError>,
+    ) -> Option<(u64, String)> {
+        let worker = match &done { Ok((id, _)) => *id, Err(error) => error.id() };
+        let (&chat, _) = self.jobs.searches.iter().find(|(_, search)| search.handle.id() == worker)?;
+        let search = self.jobs.searches.remove(&chat)?;
+        let pending = Box::new(search.pending);
+        if self.state.thread_data(chat).is_none() {
+            crate::engine::record_result(&mut self.state, pending.id, "Conversation removed", false);
+            return None;
+        }
+        if search.stopping {
+            // Cancellation can race a result already in the ready queue.
+            self.finish_stopped_tool(chat, pending.id, pending.call.call.summary());
+            return Some((chat, "Stopped by user".into()));
+        }
+        let result = done.context("Search stopped unexpectedly").and_then(|(_, result)| result);
+        let notice = self.apply_job_result(JobDone::Catalog { pending, result });
+        Some((chat, notice))
     }
 
     /// Handle finished background work. Returns a notice for the window.
@@ -1019,6 +1087,12 @@ impl Engine {
                 return "Stopped by user".into();
             }
         }
+        self.apply_job_result(done)
+    }
+
+    // Share audit, diagnostic and continuation handling. Only the owner of the
+    // exclusive slot clears its progress and cancellation state in finish_job.
+    fn apply_job_result(&mut self, done: JobDone) -> String {
         match done {
             JobDone::ModelCall { .. } => unreachable!("converted to a tool result before dispatch"),
             JobDone::Catalog{pending:p,result}=>{
@@ -1567,6 +1641,7 @@ impl Engine {
     }
 
     fn finish_stopped_tool(&mut self, chat: u64, action: u64, summary: String) {
+        crate::automation::cancel_chat_tool(&mut self.state, chat);
         crate::bobbins::finish(&mut self.state, chat, crate::bobbins::Status::Cancelled, "Stopped by you during the tool action.");
         crate::engine::record_outcome(&mut self.state, action, "Stopped by user", false);
         crate::engine::set_tool_note(&mut self.state, chat, summary, "Stopped by user");

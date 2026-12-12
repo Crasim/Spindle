@@ -23,7 +23,7 @@ Use the Spindle that owns this folder's workspace (a windowless one starts if ne
   spindle sync [now | status | check | devices | create NAME | folder PATH | server URL [ADMIN]
                | account USER PASSWORD | join-account URL USER DEVICE PASSWORD
                | pair | join LINK-OR-CODE | remove DEVICE | switch NAME on|off
-               | project DIR conversations=on|off|global files=… hidden=on|off]
+               | project DIR conversations=on|off|global hidden=on|off]
   spindle sync-server --data DIR [--listen ADDR] [--mode store|relay|both]
                       [--mailbox-hours N] [--admin-token T]   (hosted sync server)
   spindle mcp                                        (MCP server on stdio)
@@ -189,6 +189,7 @@ pub fn main(args: &[String]) -> Result<()> {
                     .map(|j| format!(" · {j}"))
                     .unwrap_or_default()
             );
+            print!("{}", crate::control::pending_details(&reply));
             for w in reply["waiting_for_approval"]
                 .as_array()
                 .into_iter()
@@ -286,7 +287,8 @@ fn print_status(s: &Value) {
             w["id"]
         );
     }
-    if state == "idle" {
+    print!("{}", crate::control::pending_details(s));
+    if matches!(state, "idle" | "failed") {
         let answer = s["answer"].as_str().unwrap_or_default();
         if !answer.trim().is_empty() {
             println!("\n{}", answer.trim());
@@ -304,7 +306,7 @@ fn print_status(s: &Value) {
                 s["folder"].as_str().unwrap_or_default()
             );
         }
-    } else {
+    } else if matches!(state, "running" | "queued") {
         println!("Check again with: spindle status {} --wait 120", s["chat"]);
     }
 }

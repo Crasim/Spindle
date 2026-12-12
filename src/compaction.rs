@@ -469,6 +469,7 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub fn add_chat_history(
         &mut self,
         id: u64,
@@ -477,6 +478,19 @@ impl State {
         tool_chain: bool,
         attachments: &[Attachment],
         current_read: Option<&str>,
+    ) -> Result<FileContext> {
+        self.history_for_route(id, window, messages, tool_chain, attachments, current_read, None)
+    }
+
+    pub(crate) fn history_for_route(
+        &mut self,
+        id: u64,
+        window: u64,
+        messages: &mut Vec<Message>,
+        tool_chain: bool,
+        attachments: &[Attachment],
+        current_read: Option<&str>,
+        mut replay: Option<&mut crate::engine::media::Replay<'_>>,
     ) -> Result<FileContext> {
         let defaults = self.default_compaction(id);
         let pressure = self.automation.pressure(self.thread_model(id));
@@ -514,15 +528,21 @@ impl State {
         });
         let fixed = generation::message_tokens(messages) + 64;
         let mut room = input_limit.saturating_sub(fixed);
+        let active_images = active_request.map_or(0, |(_, m)| m.images.len() as u64 * generation::IMAGE_TOKENS);
+        anyhow::ensure!(active_images == 0 || room >= active_images + 48,
+            "The current images no longer fit this model's working context. Choose a larger context or attach fewer images.");
         // A tool result is a continuation of the last real request. Reserve its
         // goal before the summary and the working history compete for space.
         let anchor = if room >= 48 {
             active_request
                 .map(|(index, m)| {
                     let max_bytes =
-                        usize::try_from((room - 12).saturating_mul(3)).unwrap_or(usize::MAX);
+                        usize::try_from((room - 12 - active_images).saturating_mul(3)).unwrap_or(usize::MAX);
                     let original = generation::message_tokens(std::slice::from_ref(m));
-                    let mut m = m.clone();
+                    let mut m = match &mut replay {
+                        Some(route) => route.copy(m, thread.turns.get(&(index + 1))),
+                        None => m.clone(),
+                    };
                     if m.content.len() > max_bytes {
                         m.content = clipped(&m.content, max_bytes);
                     }
@@ -665,11 +685,17 @@ impl State {
             }
             match thread.turns.get(&i).and_then(|t| t.call.as_deref()) {
                 Some(call) if m.role == "assistant" => {
-                    let mut m = m.clone();
+                    let mut m = match &mut replay {
+                        Some(route) => route.copy(m, thread.turns.get(&i)),
+                        None => m.clone(),
+                    };
                     m.content = format!("{}\n\n{call}", m.content.trim_end());
                     recalled.push(m);
                 }
-                _ => recalled.push(m.clone()),
+                _ => recalled.push(match &mut replay {
+                    Some(route) => route.copy(m, thread.turns.get(&(i + 1))),
+                    None => m.clone(),
+                }),
             }
         }
         recalled.extend(file_messages);

@@ -1,9 +1,9 @@
 //! Between Spindle's state and the synced items: what this device publishes, and how merged
 //! items from other devices are applied.
 //!
-//! Each round imports first (so this device builds on what others did), then publishes what
-//! changed here. What is shared follows the switches: "sync conversations" and "sync files"
-//! globally, overridden per project (the project wins), and "Don't show on other devices".
+//! Each round fetches remote records, publishes local changes, then imports the merged view.
+//! Conversation sharing applies in both directions, with local project overrides taking
+//! precedence over the global setting. Project working files stay local.
 
 use super::chat::{self, Turn};
 use super::core::Kind;
@@ -167,6 +167,9 @@ impl BranchInfo {
 /// Everything this device keeps about sync (inside Spindle's encrypted state).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SyncState {
+    /// Membership at the start of an active exchange. Never store a worker's cache on disk.
+    #[serde(skip)]
+    pub(super) exchange_view: Option<std::sync::Arc<super::live::ExchangeView>>,
     #[serde(skip)]
     pub(crate) relay_catalog: super::model_relay::Catalog,
     /// Host-signed catalog revisions for this device, restored from the sync store.
@@ -375,7 +378,7 @@ pub fn disconnect(state: &mut State) {
                 chat_fingerprints: sync
                     .seen
                     .into_iter()
-                    .filter(|(key, _)| key.starts_with("chat:"))
+                    .filter(|(key, _)| key.starts_with("chat:") || key.starts_with("project-deleted:"))
                     .collect(),
                 branches: sync.branches,
                 selected_versions: sync.selected_versions,
@@ -426,6 +429,7 @@ pub fn reconnect(state: &mut State, identity: Identity) -> SyncState {
 impl SyncState {
     pub fn new(identity: Identity) -> Self {
         SyncState {
+            exchange_view: None,
             relay_catalog: Default::default(),
             relay_offers: Default::default(),
             relay_grants: Default::default(),
@@ -572,14 +576,7 @@ impl SyncState {
         }
         Some(Space {
             id: space.id.clone(),
-            store: super::core::Store {
-                records: space.store.records.iter().filter(|(id, _)| admitted.contains(*id))
-                    .map(|(id, record)| (id.clone(), record.clone())).collect(),
-                bodies: space.store.bodies.iter().filter(|(id, _)| admitted.contains(*id))
-                    .map(|(id, body)| (id.clone(), body.clone())).collect(),
-                last: space.store.last.clone(),
-                waiting: Default::default(),
-            },
+            store: space.store.admitting(admitted),
             dir: None,
         })
     }
@@ -590,14 +587,6 @@ impl SyncState {
             Some(p) if p.hidden || p.paused => false,
             Some(p) => p.conversations.unwrap_or(self.switches.conversations),
             None => self.switches.conversations,
-        }
-    }
-
-    pub fn project_files(&self, project: &Path) -> bool {
-        match self.projects.get(project) {
-            Some(p) if p.hidden || p.paused => false,
-            Some(p) => p.files.unwrap_or(self.switches.files),
-            None => self.switches.files,
         }
     }
 }
@@ -1050,6 +1039,11 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             continue;
         }
         if !sync.project_conversations(thread.project.as_deref()) {
+            // A later import must not overwrite private edits before we have had a
+            // chance to publish them alongside the other branches after opt-in.
+            if let Some(gid) = sync.chats.get(&id) {
+                sync.seen.entry(format!("chat:held:{gid}")).or_default();
+            }
             continue;
         }
         // History contains committed turns only. The active reply travels separately.
@@ -1146,6 +1140,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         }
         let f = fingerprint(&value);
         if !resend && !switched && pending_merge.is_none() && sync.seen.get(&key) == Some(&f) {
+            sync.seen.remove(&format!("chat:held:{gid}"));
             continue;
         }
         if resend {
@@ -1225,6 +1220,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         if let Some(tip) = tip && let Some(selected) = sync.selected_versions.get_mut(&gid) {
             *selected = tip;
         }
+        sync.seen.remove(&format!("chat:held:{gid}"));
         if let Some(main) = main { sync.main.insert(gid, main); }
         sync.seen.insert(key, f);
     }
@@ -1314,7 +1310,19 @@ fn publish_chat_updates(
 }
 
 /// Apply what other devices published.
+#[cfg(test)]
 pub fn import(state: &mut State, space: &Space) -> Result<usize> {
+    import_before_sends(state, space, &[])
+}
+
+#[cfg(test)]
+fn import_before_send(state: &mut State, space: &Space, chat_id: u64) -> Result<usize> {
+    import_before_sends(state, space, &[chat_id])
+}
+
+/// The indicated chats can incorporate a clean extension before dispatch. Other
+/// queued chats retain the ordinary busy-chat protection.
+pub(crate) fn import_before_sends(state: &mut State, space: &Space, before_send: &[u64]) -> Result<usize> {
     let Some(sync) = state.space.as_mut() else { return Ok(0) };
     super::model_relay::read_offers(sync,space);
     let n = super::remote::import(sync, space)?;
@@ -1326,8 +1334,12 @@ pub fn import(state: &mut State, space: &Space) -> Result<usize> {
         return Ok(0);
     };
     super::remote::deliver(state,&mut sync);
-    let r = import_with(state, &mut sync, space).map(|count| n + count);
+    let mut conflicts = Vec::new();
+    let r = import_with(state, &mut sync, space, before_send, &mut conflicts).map(|count| n + count);
     state.space = Some(sync);
+    for chat in conflicts {
+        crate::engine::preflight::hold(state, chat, "The shared history changed on another device.");
+    }
     r
 }
 
@@ -1336,7 +1348,25 @@ fn applied(sync: &mut SyncState, key: String, v: &Value) -> bool {
     sync.base.get(&key) != Some(v)
 }
 
-fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result<usize> {
+/// Only the initial prompt can be rebased. Once a request has run, its tool results,
+/// retries and continuations all belong to the history used for that request.
+pub(crate) fn unsent_prompt(state: &State, id: u64) -> bool {
+    let mut tasks = state.queue.iter().filter(|t| t.origin.unwrap_or(state.chat_id) == id);
+    let Some(task) = tasks.next() else { return false };
+    tasks.next().is_none()
+        && matches!(task.mode, crate::state::Mode::Chat | crate::state::Mode::Conversation)
+        && task.actual.is_none() && task.steps == 0 && !task.tool_result
+        && !task.continuation.pending() && !task.queued_follow_up && !task.subagent
+        && task.retry_at.is_none() && task.hold_reason.is_none() && task.schedule.is_none()
+}
+
+fn import_with(
+    state: &mut State,
+    sync: &mut SyncState,
+    space: &Space,
+    before_send: &[u64],
+    conflicts: &mut Vec<u64>,
+) -> Result<usize> {
     let mut n = 0;
     let device = me(sync);
     let names: BTreeMap<String, String> = space
@@ -1446,9 +1476,17 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             .iter()
             .find(|(_, g)| **g == gid)
             .map(|(l, _)| *l);
+        if local.and_then(|id| state.memories.iter().find(|m| m.id == id))
+            .and_then(|m| m.project.as_deref())
+            .is_some_and(|p| !sync.project_conversations(Some(p))
+                || sync.projects.get(p).is_some_and(|settings| policies.blocked(&settings.id)))
+        {
+            continue;
+        }
         if v.as_ref().and_then(|v| v["project"].as_str())
             .map(|p| project_sync::resolved(&sync.project_aliases, p))
-            .is_some_and(|p| policies.blocked(p) || !project_paths.contains_key(p))
+            .is_some_and(|p| policies.blocked(p)
+                || project_paths.get(p).is_none_or(|path| !sync.project_conversations(Some(path))))
         {
             continue;
         }
@@ -1643,9 +1681,8 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             sync.remote_projects.remove(&pid);
             continue;
         };
-        let conversations = v["conversations"]
-            .as_bool()
-            .unwrap_or(sync.switches.conversations);
+        // The other device's default cannot opt this one in.
+        let conversations = sync.switches.conversations && v["conversations"] != false;
         // Only into the folder the person chose (asked on the first sync that brings one).
         if conversations
             && let Some(root) = projects_dir.as_deref()
@@ -1675,17 +1712,33 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
     // Conversations.
     for (gid, v) in space.items(Kind::Chat) {
         let local = sync.chats.iter().find(|(_, g)| **g == gid).map(|(l, _)| *l);
-        if local.is_some_and(|id| state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==id)
-            || state.requests.iter().any(|p|p.chat==id) || state.browser_reads.contains_key(&id)
-            || sync.remote.waiting_in(id) || state.thread_data(id).is_some_and(|(t,_)|!t.questions.is_empty())) {
-            continue;
-        }
-        if local.and_then(|id| state.thread_data(id))
-            .and_then(|(t, _)| t.project.as_ref())
-            .and_then(|path| sync.projects.get(path))
-            .is_some_and(|p| p.paused)
-        {
-            continue;
+        let mut fast_forward = false;
+        if let Some(id) = local {
+            // Tombstones carry no project, and a peer can move a chat. Always check
+            // the current local binding before considering the incoming one.
+            let Some((thread, _)) = state.thread_data(id) else { continue };
+            let path = thread.project.as_deref();
+            if !sync.project_conversations(path) {
+                sync.seen.entry(format!("chat:held:{gid}")).or_default();
+                continue;
+            }
+            if sync.seen.contains_key(&format!("chat:held:{gid}"))
+                || path.and_then(|p| sync.projects.get(p)).is_some_and(|p| policies.blocked(&p.id))
+                || state.requests.iter().any(|p| p.chat == id) || state.browser_reads.contains_key(&id)
+                || sync.remote.waiting_in(id) || !thread.questions.is_empty()
+            {
+                continue;
+            }
+            if state.queue.iter().any(|t| t.origin.unwrap_or(state.chat_id) == id) {
+                if !sync.switches.before_send || !before_send.contains(&id) || !unsent_prompt(state, id) {
+                    continue;
+                }
+                if v.is_none() {
+                    conflicts.push(id);
+                    continue;
+                }
+                fast_forward = true;
+            }
         }
         let Some(v) = v else {
             // Deleted elsewhere: remove here unless work is running in it.
@@ -1705,14 +1758,14 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             continue;
         }
         // In a project waiting for its folder here: wait with it (not loose in Chats).
-        if v["project"].as_str().is_some_and(|p| policies.blocked(project_sync::resolved(&sync.project_aliases, p))) {
+        let remote_project = v["project"].as_str().map(|p| project_sync::resolved(&sync.project_aliases, p));
+        let project = remote_project.and_then(|p| project_paths.get(p));
+        if remote_project.is_some_and(|p| policies.blocked(p))
+            || !sync.project_conversations(project.map(PathBuf::as_path))
+        {
             continue;
         }
-        if local.is_none()
-            && v["project"]
-                .as_str()
-                .is_some_and(|p| sync.remote_projects.contains_key(project_sync::resolved(&sync.project_aliases, p)))
-        {
+        if local.is_none() && remote_project.is_some_and(|p| sync.remote_projects.contains_key(p)) {
             continue;
         }
         // A turn-only part may arrive before the initial metadata.
@@ -1738,6 +1791,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         let transcript = chat::collect(&records);
         let gap_key = format!("chat-gap:{gid}");
         if transcript.has_gaps() {
+            if fast_forward { conflicts.extend(local); }
             if sync.seen.insert(gap_key, String::new()).is_none() {
                 sync.log("Conversation sync is waiting for missing history. You can resend the conversation from a device with the full history.".into());
             }
@@ -1751,6 +1805,19 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
         {
             sync.selected_versions.remove(&gid);
             view = chat::view_transcript(&transcript, &origin, main.as_deref(), &dropped);
+        }
+        if fast_forward {
+            let Some((thread, history)) = local.and_then(|id| state.thread_data(id)) else { continue };
+            if thread.project.as_ref() != project
+                || !history.iter().zip(&view.main).all(|(m, t)| {
+                    m.role == t.turn.role && m.content == t.turn.content && m.images == t.turn.images
+                })
+            {
+                // A divergent edit or move needs an explicit choice before dispatch.
+                conflicts.extend(local);
+                continue;
+            }
+            if history.len() >= view.main.len() { continue; }
         }
         let summary = synced_summary(&records, &view.main);
         let branch_summaries: Vec<_> = view.branches.iter().map(|b| synced_summary(&records, &b.turns)).collect();
@@ -1789,9 +1856,7 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
                 id
             }
         };
-        let project = v["project"]
-            .as_str()
-            .and_then(|p| project_paths.get(project_sync::resolved(&sync.project_aliases, p)).cloned());
+        let project = project.cloned();
         let imported_model = v["model"]
             .as_str()
             .map(|m| local_thread_model(state, m, &v["model_provider"]));
@@ -1823,8 +1888,14 @@ fn import_with(state: &mut State, sync: &mut SyncState, space: &Space) -> Result
             for (i, t) in view.main.iter().enumerate() {
                 restore_turn(i, &t.turn.info, &mut turns, &mut results);
             }
-            for (&index, turn) in thread.turns.range(..shared).filter(|(_, turn)| !turn.permissions.is_empty()) {
-                crate::state::PermissionEvent::merge(&mut turns.entry(index).or_default().permissions, turn.permissions.iter().cloned());
+            for (&index, turn) in thread.turns.range(..shared) {
+                if !turn.permissions.is_empty() || turn.applied.is_some() || !turn.edits.is_empty() {
+                    let restored = turns.entry(index).or_default();
+                    crate::state::PermissionEvent::merge(&mut restored.permissions, turn.permissions.iter().cloned());
+                    // Undo information is local and deliberately omitted on the wire.
+                    restored.applied.clone_from(&turn.applied);
+                    restored.edits.clone_from(&turn.edits);
+                }
             }
             *history = messages.into();
             thread.turns = turns;
@@ -2186,7 +2257,7 @@ pub fn delete_branch(state: &mut State, chat: u64, branch: &str) -> Result<()> {
 }
 
 /// Exchange records with every transport.
-async fn pass(
+pub(super) async fn pass(
     state: &mut State,
     space: &mut Space,
     transports: &[(usize, Transport)],
@@ -2251,6 +2322,7 @@ async fn pass(
 /// One full round. Fetch first (so this device knows what exists), publish what changed here
 /// (measured against what it last published or applied), send that, then apply everything
 /// merged. `quick` limits each transport to a short wait (before sending a message).
+#[cfg(test)]
 pub async fn round(
     state: &mut State,
     space: &mut Space,
@@ -2275,9 +2347,22 @@ pub async fn round(
         more = m2;
     }
     import(state, space)?;
-    let sync = state.space.as_mut().unwrap();
+    record_progress(state, received, sent, errors, away, more, transports.len());
+    Ok((received, sent))
+}
+
+pub(super) fn record_progress(
+    state: &mut State,
+    received: usize,
+    sent: usize,
+    errors: Vec<String>,
+    away: Vec<String>,
+    more: bool,
+    transport_count: usize,
+) {
+    let Some(sync) = state.space.as_mut() else { return };
     sync.status.syncing = more && !sync.paused;
-    if away.is_empty() && (errors.is_empty() || errors.len() < transports.len()) {
+    if away.is_empty() && (errors.is_empty() || errors.len() < transport_count) {
         sync.status.last_ok = Some(crate::automation::now());
     }
     sync.status.error = (!errors.is_empty()).then(|| errors.join("; "));
@@ -2292,7 +2377,6 @@ pub async fn round(
         let e = e.clone();
         sync.log(format!("Couldn't sync: {e}"));
     }
-    Ok((received, sent))
 }
 
 #[cfg(test)]
@@ -2311,6 +2395,176 @@ mod tests {
     fn say(state: &mut State, role: &str, text: &str) {
         state.history.push(Message::new(role, text));
         state.thread.title = "Chat".into();
+    }
+
+    fn queue_prompt(state: &mut State, chat: u64) -> Result<()> {
+        state.serial += 1;
+        state.queue.push_back(serde_json::from_value(json!({
+            "origin": chat, "id": state.serial, "text": "Continue", "mode": "Chat",
+            "model": "local", "context": "", "steering": []
+        }))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn before_send_only_advances_a_clean_unsent_chat() -> Result<()> {
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        say(&mut a, "user", "Original prompt");
+        say(&mut a, "assistant", "Shared answer");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let id = *b.chats.keys().next().unwrap();
+        b.switch_chat(Some(id))?;
+        b.thread.turns.entry(1).or_default().applied = Some(crate::state::Applied::default());
+        queue_prompt(&mut b, id)?;
+        say(&mut a, "user", "Another device continued");
+        say(&mut a, "assistant", "Latest context");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, true).await?;
+        assert_eq!(b.history.len(), 2, "ordinary imports leave queued work alone");
+        import_before_send(&mut b, &phone, id + 1)?;
+        assert_eq!(b.history.len(), 2, "an unrelated send cannot change this chat");
+        b.queue[0].actual = Some("running".into());
+        import_before_send(&mut b, &phone, id)?;
+        b.queue[0].actual = None;
+        b.queue[0].tool_result = true;
+        import_before_send(&mut b, &phone, id)?;
+        b.queue[0].tool_result = false;
+        b.space.as_mut().unwrap().switches.before_send = false;
+        import_before_send(&mut b, &phone, id)?;
+        assert_eq!(b.history.len(), 2);
+
+        b.space.as_mut().unwrap().switches.before_send = true;
+        import_before_send(&mut b, &phone, id)?;
+        assert_eq!(b.history.as_slice(), a.history.as_slice());
+        assert_eq!(b.queue[0].text, "Continue");
+        assert!(b.thread.turns[&1].applied.is_some(), "retain local undo data on the shared prefix");
+        assert!(b.space.as_ref().unwrap().branches.is_empty());
+
+        say(&mut a, "user", "Desktop fork");
+        say(&mut b, "user", "Phone fork");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, true).await?;
+        import_before_send(&mut b, &phone, id)?;
+        assert_eq!(b.history.last().unwrap().content, "Phone fork");
+        assert!(crate::engine::preflight::held(&b.queue[0]));
+        b.queue.clear();
+        import(&mut b, &phone)?;
+        assert_eq!(b.history.last().unwrap().content, "Desktop fork");
+        assert_eq!(b.space.as_ref().unwrap().branches[&id][0].messages.last().unwrap().content, "Phone fork");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opting_out_after_sharing_keeps_local_edits_and_rejoins_as_a_branch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let path = crate::projects::create_described(&root.join("source"), "Notes", "")?.path;
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        b.preferences.projects_dir = root.join("imports").display().to_string();
+        a.thread.project = Some(path.clone());
+        say(&mut a, "user", "Shared prompt");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let id = *b.chats.keys().next().unwrap();
+        let local = b.chats[&id].thread.project.clone().unwrap();
+        b.space.as_mut().unwrap().projects.get_mut(&local).unwrap().conversations = Some(false);
+        b.chats.get_mut(&id).unwrap().history.push(Message::new("assistant", "Local only"));
+        say(&mut a, "assistant", "Desktop addition");
+        a.switch_chat(None)?;
+        a.thread.project = Some(path);
+        say(&mut a, "user", "New shared chat");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut a, &mut desktop, &network, false).await?;
+        assert_eq!(b.chats.len(), 1, "the opted-out project must not import new chats");
+        assert_eq!(b.chats[&id].history.last().unwrap().content, "Local only");
+        assert!(a.space.as_ref().unwrap().branches.is_empty(), "no private edits leaked");
+        b = serde_json::from_value(serde_json::to_value(&b)?)?;
+        let sync = b.space.as_mut().unwrap();
+        sync.switches.conversations = false;
+        sync.projects.get_mut(&local).unwrap().conversations = Some(true);
+        import(&mut b, &phone)?;
+        assert_eq!(b.chats[&id].history.last().unwrap().content, "Local only", "publish before replacing");
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(b.chats.len(), 2, "local project override wins over global off");
+        assert_eq!(b.chats[&id].history.last().unwrap().content, "Desktop addition");
+        assert_eq!(b.space.as_ref().unwrap().branches[&id][0].messages.last().unwrap().content, "Local only");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn global_opt_out_holds_new_chats_and_remote_tombstones() -> Result<()> {
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        say(&mut a, "user", "Shared prompt");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let id = *b.chats.keys().next().unwrap();
+        let gid = b.space.as_ref().unwrap().chats[&id].clone();
+        b.space.as_mut().unwrap().switches.conversations = false;
+        b.chats.get_mut(&id).unwrap().history.push(Message::new("assistant", "Private answer"));
+        desktop.delete(Kind::Chat, &gid)?;
+        a.switch_chat(None)?;
+        say(&mut a, "user", "Second prompt");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert!(phone.value(Kind::Chat, &gid).is_none(), "tombstone received");
+        assert_eq!(b.chats.len(), 1);
+        assert_eq!(b.chats[&id].history.last().unwrap().content, "Private answer");
+        b.space.as_mut().unwrap().switches.conversations = true;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(b.chats[&id].history.last().unwrap().content, "Private answer");
+        assert_eq!(b.chats.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_project_deletion_cannot_remove_an_opted_out_chat_or_its_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let path = crate::projects::create_described(&root.join("source"), "Notes", "")?.path;
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        b.preferences.projects_dir = root.join("imports").display().to_string();
+        a.thread.project = Some(path.clone());
+        say(&mut a, "user", "Shared prompt");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let id = *b.chats.keys().next().unwrap();
+        let local = b.chats[&id].thread.project.clone().unwrap();
+        std::fs::write(local.join("private.txt"), "keep")?;
+        b.space.as_mut().unwrap().projects.get_mut(&local).unwrap().conversations = Some(false);
+        b.chats.get_mut(&id).unwrap().history.push(Message::new("assistant", "My private work"));
+        project_sync::request_delete(&mut a, &path, true)?;
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(b.chats[&id].history.last().unwrap().content, "My private work");
+        b.space.as_mut().unwrap().projects.get_mut(&local).unwrap().conversations = Some(true);
+        round(&mut b, &mut phone, &network, false).await?;
+        assert!(local.join("private.txt").is_file());
+        assert!(b.chats.contains_key(&id));
+        assert!(b.space.as_ref().unwrap().activity.iter().any(|m| m.contains("local-only chats")));
+        project_sync::request_delete(&mut b, &local, false)?;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert!(local.join("private.txt").is_file(), "a peer cannot expand the local confirmation");
+        assert!(crate::projects::existing(&local)?.is_none());
+        assert!(!b.chats.contains_key(&id));
+        Ok(())
     }
 
     #[tokio::test]

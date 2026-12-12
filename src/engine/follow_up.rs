@@ -1,6 +1,6 @@
 use super::{
     Engine, Message, Mode, Observation, RunningReply, State, Task, automation, browser_prompt,
-    enhancement, latest_user_turn, model_reply, record_inference_usage, route,
+    enhancement, latest_user_turn, model_reply, record_inference_usage, route, run_limits,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -289,17 +289,25 @@ impl Router {
                     .select(&model, &[], &[], automation::now())
                     .is_err()
                 || !engine.state.automation.can_run_helpers(&model, 1)
+                || !run_limits::spare_calls(&engine.state, task.run_id(), 1)
             {
                 self.discard(id);
                 continue;
             }
+            let assigned = task.text.clone();
+            let run = task.run_id();
+            let input = run_limits::estimate(&messages, None);
+            let Ok(charge) = run_limits::reserve(&mut engine.state, run, 1, input, automation::now()) else {
+                // Leave the original queued message intact if optional routing cannot run.
+                self.discard(id);
+                continue;
+            };
             let receipt = if classify {
                 None
             } else {
-                let assignment = task.text.clone();
                 match self
                     .activity
-                    .start(&mut engine.state, e.chat, id, &model, &assignment)
+                    .start(&mut engine.state, e.chat, id, &model, &assigned)
                 {
                     Ok(call) => Some(call),
                     Err(_) => {
@@ -320,6 +328,7 @@ impl Router {
             let threshold = engine.state.automation.reported_percent;
             let handle = self.jobs.spawn(async move {
                 let obs = Observation {
+                    run: Some(charge),
                     routing_follow_up: classify,
                     window,
                     tuning,

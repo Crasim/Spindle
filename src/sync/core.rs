@@ -18,6 +18,7 @@ use base64::Engine as _;
 use ring::{digest, hkdf, hmac, signature};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 pub const VERSION: u8 = 1;
 /// The most a single record may hold.
@@ -479,17 +480,83 @@ pub struct Member {
     pub removed: Option<u64>,
 }
 
+/// A fixed prefix of the append-only log of successfully opened record IDs.
+/// Capturing it is constant time. Only creating a new device rule copies the IDs.
+pub(super) struct OpenedIds {
+    ids: Arc<Mutex<Vec<String>>>,
+    len: usize,
+}
+
+impl OpenedIds {
+    pub(super) fn baseline(&self) -> BTreeSet<String> {
+        self.ids.lock().unwrap()[..self.len].iter().cloned().collect()
+    }
+}
+
 /// Every record this device has, by ID, with what it decodes to.
 #[derive(Default)]
 pub struct Store {
     pub records: BTreeMap<String, Envelope>,
     pub bodies: BTreeMap<String, Body>,
+    opened_ids: Arc<Mutex<Vec<String>>>,
+    // The tag is stable across key rotations. Keep record IDs sorted so that
+    // equal clocks preserve the previous deterministic record-ID tie break.
+    by_item: BTreeMap<Kind, BTreeMap<String, BTreeSet<String>>>,
     /// Records that couldn't be opened yet (a newer epoch, or an unknown device).
     pub waiting: BTreeSet<String>,
     pub last: Hlc,
 }
 
 impl Store {
+    pub(super) fn opened_ids(&self) -> OpenedIds {
+        OpenedIds { ids: self.opened_ids.clone(), len: self.bodies.len() }
+    }
+
+    fn insert_body(&mut self, id: String, body: Body) {
+        self.bodies.entry(id).or_insert_with_key(|key| {
+            self.opened_ids.lock().unwrap().push(key.clone());
+            body
+        });
+    }
+
+    fn insert_record(&mut self, id: String, envelope: Envelope) {
+        self.by_item.entry(envelope.kind).or_default()
+            .entry(envelope.item.clone()).or_default().insert(id.clone());
+        self.records.insert(id, envelope);
+    }
+
+    /// Build the per-device policy view without carrying hidden record IDs into its index.
+    pub(super) fn admitting(&self, admitted: &BTreeSet<String>) -> Self {
+        let mut view = Self { last: self.last.clone(), ..Default::default() };
+        for (id, envelope) in &self.records {
+            if admitted.contains(id) {
+                view.insert_record(id.clone(), envelope.clone());
+                if let Some(body) = self.bodies.get(id) {
+                    view.insert_body(id.clone(), body.clone());
+                }
+            }
+        }
+        view
+    }
+
+    pub(super) fn remove(&mut self, id: &str) {
+        if let Some(envelope) = self.records.remove(id)
+            && let Some(items) = self.by_item.get_mut(&envelope.kind)
+            && let Some(ids) = items.get_mut(&envelope.item)
+        {
+            ids.remove(id);
+            if ids.is_empty() {
+                items.remove(&envelope.item);
+            }
+        }
+        if self.bodies.remove(id).is_some() {
+            // A failed persistence attempt rolls back the insertion. Leave prior
+            // snapshots intact, even if this is followed by another insertion.
+            self.opened_ids = Arc::new(Mutex::new(self.bodies.keys().cloned().collect()));
+        }
+        self.waiting.remove(id);
+    }
+
     pub fn insert(&mut self, keys: &SpaceKeys, e: Envelope) -> Result<String> {
         let id = e.id()?;
         if self.records.contains_key(&id) {
@@ -504,13 +571,13 @@ impl Store {
         }
         match open(keys, &e) {
             Ok(b) => {
-                self.bodies.insert(id.clone(), b);
+                self.insert_body(id.clone(), b);
             }
             Err(_) => {
                 self.waiting.insert(id.clone());
             }
         }
-        self.records.insert(id.clone(), e);
+        self.insert_record(id.clone(), e);
         Ok(id)
     }
 
@@ -519,7 +586,7 @@ impl Store {
         for id in std::mem::take(&mut self.waiting) {
             match self.records.get(&id).map(|e| open(keys, e)) {
                 Some(Ok(b)) => {
-                    self.bodies.insert(id, b);
+                    self.insert_body(id, b);
                 }
                 _ => {
                     self.waiting.insert(id);
@@ -528,16 +595,25 @@ impl Store {
         }
     }
 
-    /// The records of one item, oldest first.
-    pub fn item(&self, kind: Kind, tag: &str) -> Vec<(&String, &Envelope, &Body)> {
-        let mut out: Vec<_> = self
-            .records
-            .iter()
-            .filter(|(_, e)| e.kind == kind && e.item == tag)
-            .filter_map(|(id, e)| self.bodies.get(id).map(|b| (id, e, b)))
+    fn opened<'a>(&'a self, ids: &'a BTreeSet<String>) -> Vec<(&'a String, &'a Envelope, &'a Body)> {
+        // A newer key may have arrived since insertion. Unopened records become
+        // visible automatically when retry() validates and decodes their body.
+        let mut out: Vec<_> = ids.iter()
+            .filter_map(|id| Some((id, self.records.get(id)?, self.bodies.get(id)?)))
             .collect();
         out.sort_by(|a, b| a.1.clock.cmp(&b.1.clock));
         out
+    }
+
+    /// The records of one item, oldest first.
+    pub fn item(&self, kind: Kind, tag: &str) -> Vec<(&String, &Envelope, &Body)> {
+        self.by_item.get(&kind).and_then(|items| items.get(tag))
+            .map(|ids| self.opened(ids)).unwrap_or_default()
+    }
+
+    pub(super) fn grouped(&self, kind: Kind) -> impl Iterator<Item = Vec<(&String, &Envelope, &Body)>> {
+        self.by_item.get(&kind).into_iter().flat_map(|tags| tags.values())
+            .map(move |ids| self.opened(ids))
     }
 
     /// The newest records of an item: the ones no other record names as a parent.
@@ -805,6 +881,41 @@ mod tests {
         let mut phone = keys.clone();
         phone.secrets.clear();
         assert!(open(&phone, &e).is_err());
+    }
+
+    #[test]
+    fn item_index_tracks_locked_records_filters_and_rollback() -> Result<()> {
+        let keys = SpaceKeys::generate()?;
+        let mut locked = keys.clone();
+        locked.secrets.clear();
+        let dev = Device::generate("Desktop")?;
+        let mut store = Store::default();
+        let body = Body { id: "profile".into(), value: json!({"example": 1}), ..Default::default() };
+        let record = seal(&keys, &dev, Kind::Secret, &body, vec![], Hlc::default(), false)?;
+        let tag = record.item.clone();
+        let id = store.insert(&locked, record.clone())?;
+        assert!(store.item(Kind::Secret, &tag).is_empty());
+        let locked_ids = store.opened_ids();
+        store.retry(&keys);
+        store.insert(&keys, record.clone())?;
+        assert!(locked_ids.baseline().is_empty());
+        let visible = store.opened_ids();
+        assert_eq!(visible.baseline(), BTreeSet::from([id.clone()]));
+        assert_eq!(store.item(Kind::Secret, &tag).len(), 1);
+        assert!(store.item(Kind::Settings, &tag).is_empty());
+        let allowed = store.admitting(&BTreeSet::from([id.clone()]));
+        assert_eq!(allowed.item(Kind::Secret, &tag)[0].2, &body);
+        assert_eq!(allowed.opened_ids().baseline(), visible.baseline());
+        let blocked = store.admitting(&BTreeSet::new());
+        assert_eq!(blocked.grouped(Kind::Secret).count(), 0);
+        assert!(blocked.opened_ids().baseline().is_empty());
+        store.remove(&id);
+        assert!(store.opened_ids().baseline().is_empty());
+        assert_eq!(visible.baseline(), BTreeSet::from([id.clone()]));
+        assert_eq!(store.grouped(Kind::Secret).count(), 0);
+        store.insert(&keys, record)?;
+        assert_eq!(store.heads(Kind::Secret, &tag), vec![id]);
+        Ok(())
     }
 
     #[test]

@@ -167,6 +167,7 @@ impl State {
         self.queue
             .retain(|t| t.origin.unwrap_or(self.chat_id) != id);
         self.automation.schedules.retain(|s| s.chat != id);
+        self.automation.runs.retain(|_, run| run.chat != id);
         if self.automation.wake.as_ref().is_some_and(|wake| !self.queue.iter().any(|q| q.id == wake.task)) {
             self.automation.wake = None;
             self.held = false;

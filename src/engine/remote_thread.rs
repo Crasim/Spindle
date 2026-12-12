@@ -9,7 +9,7 @@ pub(super) struct Live {
     leases: BTreeMap<u64, (u64, String)>,
     pub watching: BTreeMap<u64, Watching>,
     forms: BTreeMap<String, u64>,
-    pub delivered: Option<(u64, bool)>,
+    pub delivered: Vec<(u64, bool, String)>,
 }
 
 fn limited(text: &str, bytes: usize) -> String {
@@ -44,8 +44,9 @@ impl Live {
     }
     pub fn clear(&mut self) {
         if !self.space.is_empty() {
-            self.delivered = self.forms.values().next().map(|id| (*id, false));
-            self.forms.clear();
+            for form in std::mem::take(&mut self.forms).into_values() {
+                self.delivered.push((form, false, "Sharing stopped. Check the conversation before resending.".into()));
+            }
             self.channel.reset();
             self.leases.clear();
             self.watching.clear();
@@ -145,6 +146,9 @@ impl Live {
                 "",
             ));
             entry.2 = job.clone();
+        }
+        for (&chat, search) in &e.jobs.searches {
+            local.insert(chat, (search.pending.id, &search.pending.model, search.summary(), ""));
         }
         for (id, t) in e
             .state
@@ -258,7 +262,7 @@ impl Live {
         let (incoming, messages) = self.channel.drain(&e.state, members, &work);
         for (id, ok, message) in messages {
             if let Some(form) = self.forms.remove(&id) {
-                self.delivered = Some((form, ok));
+                self.delivered.push((form, ok, message.clone()));
             }
             *notice = message;
         }
@@ -339,7 +343,7 @@ fn start_received(e: &mut Engine, chat: u64, from: &str, input: &Input, active: 
             "The project folder is missing on this host. Open or restore the project here before resending.");
     }
     ensure!(!active.contains_key(&chat) && !e.state.queue.iter().any(|t| t.origin.unwrap_or(e.state.chat_id) == chat)
-        && !e.state.requests.iter().any(|r| r.chat == chat) && e.jobs.owner() != Some(chat),
+        && !e.state.requests.iter().any(|r| r.chat == chat) && !e.jobs.owns(chat),
         "This chat already has work on the host. Wait for its activity to appear before resending.");
     ensure!(e.state.placement.host(chat).is_none(), "This host has assigned that conversation to another device");
     let model = if requested.model.is_empty() {
@@ -434,18 +438,7 @@ fn apply_with_model(e: &mut Engine, chat: u64, task: u64, from: &str, input: &In
             );
             let model = model.to_owned();
             if !images.is_empty() {
-                ensure!(
-                    images.len() <= 4
-                        && images
-                            .iter()
-                            .all(|i| !i.is_empty() && i.len() <= 8 * 1024 * 1024),
-                    "Attach up to four images under 6 MB each"
-                );
-                ensure!(
-                    e.models_with("vision", Provider::sees, crate::providers::vision_name)
-                        .contains(&model),
-                    "The model on the running device cannot see images"
-                );
+                e.validate_attachment_images(&model, images)?;
             }
             let (text, pastes) = if files.is_empty() {
                 (
@@ -461,17 +454,24 @@ fn apply_with_model(e: &mut Engine, chat: u64, task: u64, from: &str, input: &In
                 e.prepare_pastes(crate::pastes::Submission {
                     thread: chat,
                     model: model.clone(),
-                    prompt: prompt.clone(),
+                    prompt: if prompt.trim().is_empty() && !images.is_empty() {
+                        "Review the attached files and images.".into()
+                    } else {
+                        prompt.clone()
+                    },
                     names,
                     pastes,
+                    images: vec![],
                 })?
             };
+            let vision = (!images.is_empty()).then(|| e.models_with(
+                "vision", Provider::sees, crate::providers::vision_name));
             let chain = e
                 .state
                 .automation
                 .chain
                 .iter()
-                .filter(|m| route(m).0 == route(&model).0)
+                .filter(|m| media::same_provider(m, &model) && vision.as_ref().is_none_or(|v| v.contains(*m)))
                 .cloned()
                 .collect();
             e.queue_message(chat, model, &text, Mode::Chat, String::new(), chain);
@@ -500,11 +500,10 @@ fn apply_with_model(e: &mut Engine, chat: u64, task: u64, from: &str, input: &In
             Ok("Steering received on the running device".into())
         }
         Action::Stop => {
-            if active.get(&chat).is_none()
-                && e.jobs.owner() == Some(chat)
-                && e.jobs.running.is_some()
-            {
-                return e.stop_run();
+            if !active.contains_key(&chat) && e.jobs.owns(chat) {
+                ensure!(e.jobs.searches.get(&chat).is_none_or(|search| search.pending.id == task),
+                    "The running search changed");
+                return e.stop_run_in(chat);
             }
             let message = e.cancel_reply(chat, task)?;
             if let Some(r) = active.remove(&chat) {
@@ -523,6 +522,45 @@ mod tests {
         space::{Space, tests::joined},
     };
     use std::time::Duration;
+    #[test]
+    fn disabling_sharing_returns_all_pending_drafts() {
+        let mut live = Live::default();
+        live.space = "space".into();
+        live.forms.insert("a".into(), 10);
+        live.forms.insert("b".into(), 11);
+        live.clear();
+        live.clear();
+        assert_eq!(live.delivered.iter().map(|(id, accepted, _)| (*id, *accepted)).collect::<Vec<_>>(),
+            [(10, false), (11, false)]);
+    }
+
+    #[test]
+    fn remote_queue_and_stale_answers_keep_the_visible_question_open() -> Result<()> {
+        let mut e = super::super::tests::fixture(Path::new("."));
+        let chat = e.state.chat_id;
+        e.state.thread.questions.push(ChatQuestion {
+            id: 19, row: 0, model: "one".into(), prompt: "Which model?".into(),
+            choices: vec!["Sol".into(), "Luna".into()],
+        });
+        let input = |action| Input {
+            id: "receipt".into(), chat: "chat".into(), run: "run".into(), action,
+        };
+        let mut active = BTreeMap::new();
+        apply(&mut e, chat, 19, "phone", &input(Action::Queue("2".into())), &mut active)?;
+        for (id, choice) in [(18, 1), (19, 8)] {
+            let stale = input(Action::Answer(id, serde_json::json!(choice)));
+            assert!(apply(&mut e, chat, 19, "phone", &stale, &mut active).is_err());
+        }
+        assert_eq!(e.state.thread.questions[0].id, 19);
+        assert_eq!(e.state.queue.len(), 1);
+        assert_eq!(e.state.queue[0].text, "2");
+        let answer = input(Action::Answer(19, serde_json::json!(1)));
+        apply(&mut e, chat, 19, "phone", &answer, &mut active)?;
+        assert!(e.state.thread.questions.is_empty());
+        assert!(e.state.queue.back().unwrap().text.contains("2. Luna"));
+        Ok(())
+    }
+
     enum Connection {
         Folder,
         Peer,
@@ -786,11 +824,11 @@ mod tests {
                 loop {
                     receiver.tick(&mut host, &members(&host_id), &mut active, &mut notice);
                     sender.tick(&mut phone, &members(&phone_id), &mut active, &mut notice);
-                    if sender.delivered.is_some_and(|(id, _)| id == form) { break; }
+                    if sender.delivered.iter().any(|(id, _, _)| *id == form) { break; }
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
             }).await?;
-            assert_eq!(sender.delivered.take(), Some((form, allow)), "{notice}");
+            assert_eq!(sender.delivered.pop().map(|(id, ok, _)| (id, ok)), Some((form, allow)), "{notice}");
             assert_eq!(host.state.queue.len(), usize::from(allow));
             assert!(phone.state.queue.is_empty());
         }
@@ -956,7 +994,7 @@ mod tests {
                     )?;
                     submitted = true;
                 }
-                if !attached && phone_live.delivered == Some((21, true)) {
+                if !attached && phone_live.delivered.iter().any(|(id, ok, _)| *id == 21 && *ok) {
                     let run = phone_live.watching[&viewer].work.run.clone();
                     phone_live.send(
                         viewer,
@@ -971,10 +1009,10 @@ mod tests {
                     )?;
                     attached = true;
                 }
-                if phone_live.delivered == Some((22, true)) {
+                if phone_live.delivered.iter().any(|(id, ok, _)| *id == 22 && *ok) {
                     break;
                 }
-                if matches!(phone_live.delivered, Some((_, false))) {
+                if phone_live.delivered.iter().any(|(_, ok, _)| !ok) {
                     bail!("Delivery failed: {notice}");
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

@@ -8,9 +8,9 @@ pub(crate) struct Timing(&'static str, std::time::Instant);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SlowOperation {
-    time: i64,
-    phase: String,
-    millis: u64,
+    pub(crate) time: i64,
+    pub(crate) phase: String,
+    pub(crate) millis: u64,
 }
 
 static SLOW: std::sync::Mutex<VecDeque<SlowOperation>> = std::sync::Mutex::new(VecDeque::new());

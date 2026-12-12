@@ -1251,7 +1251,7 @@ mod tests {
                 }
                 if !started
                     || view.busy
-                    || view.job.is_some()
+                    || view.job.is_some() || !view.searches.is_empty()
                     || !view.state.requests.is_empty()
                     || !view.state.queue.is_empty()
                 {

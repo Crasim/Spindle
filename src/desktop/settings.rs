@@ -1136,6 +1136,25 @@ impl Desktop {
                 changed |= ui.add(egui::DragValue::new(&mut prefs.tool_steps.bobbins)
                     .range(1..=u32::MAX)).changed();
             });
+            ui.add_space(14.);
+            ui.heading("Run limits");
+            ui.weak("Set a limit for each conversation request or Bobbin run. Zero means unlimited.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Model calls");
+                changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.calls)
+                    .range(0..=u32::MAX)).changed();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Input and output tokens");
+                changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.tokens)
+                    .speed(100.).range(0..=1_000_000_000_u64)).changed();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Elapsed minutes");
+                changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.minutes)
+                    .range(0..=525_600)).changed();
+            });
+            ui.weak("Calls include retries and helpers. Time starts with the first model call and includes waits. Token use is estimated when unavailable. A provider may exceed the estimate on the last call.");
             #[cfg(windows)]
             {
                 ui.add_space(14.);
@@ -2072,7 +2091,7 @@ impl Desktop {
                         ui.label(reason);
                     } else {
                         ui.label("Continue in your regular browser. Spindle will request access to that tab.");
-                        let ready = self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none();
+                        let ready = self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !self.view.searches.contains_key(&self.view.state.chat_id);
                         if ui.add_enabled(ready, egui::Button::new("Use regular browser")).clicked() {
                             self.send(format!("/browser-link fallback {id}"));
                         }
@@ -2398,7 +2417,7 @@ impl Desktop {
                 || !self.paste_drafts.files.is_empty()
                 || !self.image_drafts.is_empty()
                 || self.images_by_thread.values().any(|images| !images.is_empty());
-            let submitting = self.awaiting_submission();
+            let submitting = self.any_submission_pending();
             if self.updates.show(ui, has_drafts, submitting)
                 && let Err(error) = self.shutdown.request_update_restart(&self.tx)
             {

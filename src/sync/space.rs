@@ -179,21 +179,16 @@ impl Space {
     /// Every item of a kind: (id, merged value or None when deleted).
     pub fn items(&self, kind: Kind) -> Vec<(String, Option<Value>)> {
         let members = self.members();
-        let mut ids: BTreeSet<String> = BTreeSet::new();
-        for (rid, e) in &self.store.records {
-            if e.kind == kind
-                && ensure_member(&members, e).is_ok()
-                && let Some(b) = self.store.bodies.get(rid)
-            {
-                ids.insert(b.id.clone());
+        let mut values = Vec::new();
+        for mut records in self.store.grouped(kind) {
+            records.retain(|r| ensure_member(&members, r.1).is_ok());
+            if let Some((_, _, body)) = records.first() {
+                values.push((body.id.clone(), lww(&records)));
             }
         }
-        ids.into_iter()
-            .map(|id| {
-                let v = self.value(kind, &id);
-                (id, v)
-            })
-            .collect()
+        // Preserve decoded item order even though the index uses encrypted tags.
+        values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        values
     }
 
     fn publish_raw(
@@ -228,9 +223,7 @@ impl Space {
         if let Some(dir) = &self.dir
             && let Err(error) = self.store.save_record_to(id, dir)
         {
-            self.store.records.remove(id);
-            self.store.bodies.remove(id);
-            self.store.waiting.remove(id);
+            self.store.remove(id);
             return Err(error);
         }
         Ok(())
@@ -562,6 +555,49 @@ pub(crate) mod tests {
 
     fn knows(a: &Space, b: &Space) -> bool {
         a.is_member(&b.id.device.id)
+    }
+
+    #[test]
+    fn indexed_enumeration_preserves_order_visibility_and_deletions() -> Result<()> {
+        let mut pc = Space::create("PC", None)?;
+        pc.put(Kind::Chat, "z", json!({"title":"last"}))?;
+        pc.put(Kind::Chat, "a", json!({"title":"first"}))?;
+        pc.put(Kind::Chat, "a", json!({"title":"latest"}))?;
+        pc.put(Kind::Settings, "a", json!({"title":"other kind"}))?;
+        pc.delete(Kind::Chat, "z")?;
+        let mut other = join(&pc, "Unpaired", false);
+        other.put(Kind::Chat, "not-a-member", json!({"title":"ignore"}))?;
+        other.put(Kind::Chat, "a", json!({"title":"ignore"}))?;
+        exchange(&mut pc, &mut other);
+        assert_eq!(pc.items(Kind::Chat), vec![
+            ("a".into(), Some(json!({"title":"latest"}))),
+            ("z".into(), None),
+        ]);
+        for (id, value) in pc.items(Kind::Chat) {
+            assert_eq!(value, pc.value(Kind::Chat, &id));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "measures in-memory enumeration of up to 1000 synthetic chats"]
+    fn review_scale_sync_items() -> Result<()> {
+        let mut space = Space::create("Test", None)?;
+        for i in 1..=1_000 {
+            space.put(Kind::Chat, &format!("chat-{i}"), json!({"title":"test"}))?;
+            if [100, 500, 1_000].contains(&i) {
+                let mut times = Vec::new();
+                for _ in 0..7 {
+                    let start = std::time::Instant::now();
+                    let items = std::hint::black_box(space.items(Kind::Chat));
+                    times.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert_eq!(items.len(), i);
+                }
+                times.sort_by(f64::total_cmp);
+                println!("Enumerate {i} chats (one record each) median {:.3} ms", times[3]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

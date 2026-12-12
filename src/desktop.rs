@@ -36,6 +36,8 @@ mod prompt_context;
 mod reply_files;
 mod sync_view;
 mod tasks;
+mod runs;
+mod health;
 mod thread_view;
 mod tool_activity;
 mod helper_activity;
@@ -411,6 +413,7 @@ pub struct Desktop {
     /// Tool-step groups the user opened, by (chat, first message).
     open_steps: std::collections::HashSet<(u64, usize)>,
     transcript_scroll_to: Option<(u64, f32)>,
+    run_result: Option<(u64, u64)>,
     review_approval_in: Option<u64>,
     /// The notice shown as a toast, and when it appeared.
     toast: Option<(String, std::time::Instant)>,
@@ -1405,6 +1408,7 @@ impl Desktop {
             work_started: None,
             open_steps: Default::default(),
             transcript_scroll_to: None,
+            run_result: None,
             review_approval_in: None,
             toast: None,
             chat_selection: Default::default(),
@@ -1597,8 +1601,9 @@ impl Desktop {
             self.page = Page::Automations;
             self.tasks.tab = 2;
         }
-        if text.trim() == "/automation" {
+        if matches!(text.trim(), "/automation" | "/runs") {
             self.page = Page::Automations;
+            self.tasks.tab = if text.trim() == "/runs" { 3 } else { 0 };
             return Dispatch::Handled;
         }
         if text.trim() == "/bobbins" {
@@ -1957,6 +1962,7 @@ impl Desktop {
     }
 
     fn composer_contents(&mut self, ui: &mut egui::Ui) {
+                use submission::Intent;
                 let context = ui.ctx().clone();
                 let ctx = &context;
                 let chat = self.view.state.chat_id;
@@ -2069,9 +2075,12 @@ impl Desktop {
                     && !self.followup_needs_attachments();
                 let key_submission = (!menu_open && ui.memory(|memory| memory.has_focus(id)))
                     .then(|| ui.input_mut(|input| composer_enter(input, active, plain, prefs))).flatten();
-                let mut submit = key_submission.is_some();
-                let mut steer = key_submission == Some(true);
+                let mut intent = key_submission.map(|steer| {
+                    if steer { Intent::Steer } else if active && plain { Intent::Queue } else { Intent::Send }
+                });
                 let automatic = plain && self.automatic_followups();
+                let enter_sends = prefs.enter_sends;
+                let enter_steers = prefs.enter_steers;
                 let queue_hint = if prefs.enter_steers { "Queue · Ctrl+Enter" } else { "Queue · Enter" };
                 let steer_hint = if prefs.enter_steers { "Steer · Enter" } else { "Steer · Ctrl+Enter" };
                 let follow_hint = if prefs.enter_steers { "Send follow-up · Enter" } else { "Send follow-up · Ctrl+Enter" };
@@ -2107,8 +2116,13 @@ impl Desktop {
                         // Allocate the message controls before optional toolbar items can take their space.
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 33.),
                             egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if automatic {
+                            let answer = plain && matches!(self.composer_choice(), Ok(Some(_)));
+                            let label = if answer {
+                                "Answer question"
+                            } else if automatic {
                                 "Send follow-up"
+                            } else if active && plain {
+                                "Steer"
                             } else if !has_pastes && self.image_drafts.is_empty() && self.draft.trim_start().starts_with('/') {
                                 "Send command"
                             } else if active || self.view.state.held {
@@ -2147,26 +2161,28 @@ impl Desktop {
                                     label,
                                 )
                             });
-                            let hint = if automatic { follow_hint } else if label == "Queue" && active { queue_hint } else { label };
+                            let hint = match label {
+                                "Send follow-up" => follow_hint,
+                                "Steer" => steer_hint,
+                                "Answer question" if active && !enter_steers => "Answer question · Ctrl+Enter",
+                                "Answer question" if active || enter_sends => "Answer question · Enter",
+                                "Send" if !enter_sends => "Send · Ctrl+Enter",
+                                "Send" => "Send · Enter",
+                                "Queue" if active => "Queue · Enter",
+                                _ => label,
+                            };
                             if ready && res.on_hover_text(hint).clicked() {
-                                submit = true;
-                                steer = automatic;
+                                intent = Some(if active && plain { Intent::Steer } else { Intent::Send });
                             }
                             if let Some(target) = self.view.stop {
                                 if small(ui, Icon::Stop, "Stop the running task") {
                                     self.send(target.command());
                                 }
-                            } else if (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && (t.hold_reason.as_deref() == Some(crate::engine::CHAT_PAUSED) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
+                            } else if (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && !crate::engine::preflight::held(t) && (crate::automation::manual_hold(t) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
                                 self.send("/resume");
                             }
-                            if automatic {
-                                if ui.add_enabled_ui(ready, |ui| small(ui, Icon::Queue, queue_hint)).inner {
-                                    submit = true;
-                                    steer = false;
-                                }
-                            } else if active {
-                                steer |= ui.add_enabled_ui(!self.awaiting_submission() && plain && !self.draft.trim().is_empty(),
-                                    |ui| small(ui, Icon::Steer, steer_hint)).inner;
+                            if active && plain && ui.add_enabled_ui(ready, |ui| small(ui, Icon::Queue, queue_hint)).inner {
+                                intent = Some(Intent::Queue);
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center)
                                 .with_main_wrap(compact), |ui| {
@@ -2221,8 +2237,25 @@ impl Desktop {
                                 }
                                 self.run_on_button(ui, compact || ui.available_width() < 280.);
                             });
-                        });
+                            hint
+                        }).inner
                     });
+                // Touch users cannot hover the arrow. Keep its action and target visible.
+                if !self.awaiting_submission() && (active || has_pastes || !self.image_drafts.is_empty()
+                    || !self.draft.is_empty() || self.view.state.placement.host(chat).is_some()) {
+                    let destination = if matches!(self.draft.trim(), "/run-on" | "/settings" | "/new" | "/model" | "/copy") {
+                        crate::sync::placement::LOCAL_DEVICE
+                    } else {
+                        self.composer_destination()
+                    };
+                    let caption = if active && plain {
+                        format!("{}  ·  {destination}    {queue_hint}", composer.inner)
+                    } else {
+                        format!("{}  ·  {destination}", composer.inner)
+                    };
+                    ui.add(egui::Label::new(Text::new(&caption).size(12.).color(muted())).truncate())
+                        .on_hover_text(caption);
+                }
                 if !commands.is_empty() {
                     let rows = commands.len().min(8);
                     ui.horizontal(|ui| {
@@ -2301,10 +2334,10 @@ impl Desktop {
                     ui.memory_mut(|m| m.request_focus(id));
                     self.command_index = 0;
                 }
-                if (submit || steer) && (!self.draft.trim().is_empty() || has_pastes || !self.image_drafts.is_empty()) {
-                    self.submit_chat(steer);
+                if let Some(intent) = intent && (!self.draft.trim().is_empty() || has_pastes || !self.image_drafts.is_empty()) {
+                    self.submit_chat(intent);
                 }
-                if let Some((owner, message)) = &self.submissions.remote_notice && *owner == self.view.state.chat_id {
+                if let Some(message) = self.submissions.remote_notice.get(&self.view.state.chat_id) {
                     ui.label(message);
                 }
                 if self.view.state.preferences.nerd_stats {
@@ -2410,6 +2443,13 @@ impl Desktop {
         let chat = self.view.state.chat_id;
         self.transcript.open(ui, &self.view.state);
         let gutter = self.transcript.rail.gutter(ui);
+        // A chat switch is asynchronous. Resolve the run in the destination
+        // transcript after it opens so that earlier edits cannot shift the target.
+        if let Some((destination, run)) = self.run_result && destination == chat {
+            self.run_result = None;
+            self.transcript.rail.jump = self.view.state.thread.turns.iter().rev()
+                .find(|(_, turn)| turn.run_id == Some(run)).map(|(&index, _)| index);
+        }
         let jump = self.transcript.rail.jump.take();
         let mut visible_position = None;
         let review_approval = self.review_approval_in == Some(chat);
@@ -2423,7 +2463,13 @@ impl Desktop {
         let history = egui::Frame::new().inner_margin(egui::Margin { left: gutter, ..egui::Margin::ZERO })
             .show(ui, |ui| scroll.show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if self.view.state.history.is_empty() && self.view.state.queue.is_empty() {
+                if self.view.state.history.is_empty()
+                    && !self.view.state.queue.iter().any(|task| task.origin.unwrap_or(chat) == chat)
+                    && !self.view.working_in(chat)
+                    && !self.awaiting_submission()
+                    && self.view.state.thread.questions.is_empty()
+                    && !self.view.state.requests.iter().any(|request| request.chat == chat)
+                {
                     if self.browser_access_card(ui) {
                         return;
                     }
@@ -2815,6 +2861,15 @@ impl Desktop {
                 let mut decision=None;
                 if let Some(c)=trust_settings::switch_bar(ui,state) {decision=Some(c);}
                 let approval_start = ui.cursor().min;
+                for task in state.queue.iter().filter(|q| q.origin.unwrap_or(state.chat_id) == state.chat_id && crate::engine::preflight::held(q)) {
+                    ui.push_id(("history-check",task.id), |ui| {
+                        ui.label(task.hold_reason.as_deref().unwrap_or_default());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Check again").clicked() { decision = Some(format!("/sync-message {} retry",task.id)); }
+                            if ui.button("Send with local history").clicked() { decision = Some(format!("/sync-message {} local",task.id)); }
+                        });
+                    });
+                }
                 for q in &state.thread.questions {
                     if let Some(c) = notes::question_card(ui, state, q) { decision = Some(c); }
                 }
@@ -2829,7 +2884,7 @@ impl Desktop {
                     || state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
                 let changes: &[String]=if live {&[]} else {&state.thread.sandbox_changes};
                 let image_progress = self.view.image_progress.as_ref()
-                    .filter(|_| self.view.job_in(state.chat_id).is_some()).map(|progress| progress.borrow().clone());
+                    .filter(|_| self.view.job_chat == Some(state.chat_id)).map(|progress| progress.borrow().clone());
                 if let Some(c)=notes::sandbox_bar(ui,changes,self.view.job_in(state.chat_id),image_progress.as_ref(),state.chat_id,applying,&mut self.discarding) {decision=Some(c);}
                 self.browser_access_card(ui);
                 if review_approval {
@@ -2985,7 +3040,11 @@ impl Desktop {
                         };
                         let secs = started.elapsed().as_secs();
                         ui.label(
-                            Text::new(if self.view.state.held {
+                            Text::new(if self.view.sync_waiting.contains(&t.id) {
+                                "Checking for newer history…".into()
+                            } else if crate::engine::preflight::held(t) {
+                                "Waiting for your choice".into()
+                            } else if self.view.state.held || t.hold_reason.is_some() {
                                 t.hold_reason.clone().unwrap_or("On hold · Resume when ready".into())
                             } else if replying && t.continuation.pending() {
                                 format!("Continuing reply · {secs}s")
@@ -3103,7 +3162,9 @@ impl Desktop {
         if self.view.state.queue.is_empty() {
             ui.label("No outstanding tasks.");
         }
-        for t in self.view.state.queue.clone() {
+        // Keep large file and image payloads borrowed while drawing the queue.
+        let mut action = None;
+        for t in &self.view.state.queue {
             let chat = t.origin.unwrap_or(self.view.state.chat_id);
             let running = self.view.reply_in(chat) == Some(t.id);
             let status = if running { "Running" } else {
@@ -3115,8 +3176,11 @@ impl Desktop {
                         .strong()
                         .color(accent()),
                 );
-                ui.label(t.text);
-                if let Mode::Swarm(workers) | Mode::Council(workers) = t.mode {
+                ui.label(&t.text);
+                if !t.pastes.is_empty() || !t.images.is_empty() {
+                    ui.weak(format!("Attached files · {}    Images · {}", t.pastes.len(), t.images.len()));
+                }
+                if let Mode::Swarm(workers) | Mode::Council(workers) = &t.mode {
                     for w in workers {
                         ui.label(format!(
                             "{} · {} · {}",
@@ -3133,24 +3197,28 @@ impl Desktop {
                 ui.horizontal(|ui| {
                     if running {
                         if small(ui, Icon::Stop, "Stop the running task") {
-                            self.send(format!("/queue stop {}", t.id));
+                            action = Some(format!("/queue stop {}", t.id));
                         }
                     } else {
                         if ui.button("Remove").clicked() {
-                            self.send(format!("/queue remove {}", t.id));
+                            action = Some(format!("/queue remove {}", t.id));
                         }
                         if chat == self.view.state.chat_id && self.view.reply_in(chat).is_some()
+                            && t.can_steer_as_text()
                             && small(
                                 ui,
                                 Icon::Steer,
                                 "Use this queued message to steer the running task",
                             )
                         {
-                            self.send(format!("/queue steer {}", t.id));
+                            action = Some(format!("/queue steer {}", t.id));
                         }
                     }
                 });
             });
+        }
+        if let Some(command) = action {
+            self.send(command);
         }
         self.remote_jobs(ui);
     }
@@ -3734,8 +3802,8 @@ impl eframe::App for Desktop {
         }
         self.background(ctx, frame);
         let selected = self.view.state.preferences.accent;
-        if self.awaiting_submission() && self.tx.is_closed() {
-            self.reject_submission();
+        if self.any_submission_pending() && self.tx.is_closed() {
+            self.reject_all_submissions();
             self.notice = "Session engine stopped. Your draft was kept.".into();
         }
         crate::widgets::set_accent(selected);
@@ -3922,11 +3990,11 @@ impl eframe::App for Desktop {
                 self.view.browser_fallbacks.as_slice()
             } else { &[] };
             let browser_chat = (self.view.state.chat_id, fallbacks,
-                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !prefs.block_web);
+                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !self.view.searches.contains_key(&self.view.state.chat_id) && !prefs.block_web);
             let was_showing_plan = self.reader.showing_plan();
             self.reader.show(ctx, frame, &self.root, &mut attachment, plan,
                 &self.view.state, browser_chat,
-                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && self.view.state.requests.is_empty());
+                self.view.reply_in(self.view.state.chat_id).is_none() && self.view.job.is_none() && !self.view.searches.contains_key(&self.view.state.chat_id) && self.view.state.requests.is_empty());
             if was_showing_plan && !self.reader.open {
                 chat_layout::dismiss_plan(ctx, self.view.state.chat_id);
             }
@@ -4489,6 +4557,41 @@ mod transcript_tests {
         })
     }
 
+    #[test]
+    fn run_dashboard_shows_one_record_across_tool_steps_and_renders_at_phone_width() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(tmp.path(), 4);
+        let s = &mut app.view.state;
+        let now = crate::automation::now();
+        s.run_usage.insert(42, crate::state::RunUsage { started_at: now, calls: 2, ..Default::default() });
+        for row in [1, 3] {
+            s.thread.turns.insert(row, crate::state::Turn {
+                run_id: Some(42), reply_at: Some(now), model: "one".into(), ..Default::default()
+            });
+        }
+        s.automation.runs.insert(42, crate::automation::ScheduleRun {
+            id: 42, schedule: 6, chat: s.chat_id, title: "Daily check".into(), model: "one".into(),
+            due: now - 5, started: now, finished: Some(now), status: crate::automation::RunStatus::Done,
+            detail: "Saved the answer".into(),
+        });
+        app.tasks.tab = 3;
+        assert_eq!(runs::record_count(&app.view), 1);
+        for width in [390., 1100.] {
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 790.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.automations_page(ui);
+                    assert!(ui.min_rect().width() <= width);
+                });
+            });
+            for label in ["Runs", "Health", "Daily check", "Timeline", "View result in chat"] {
+                assert!(visible_text(&output, label).is_some(), "missing {label} at {width}");
+            }
+        }
+    }
+
     fn visible_text(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
         visible_text_rect(output, label).map(|rect| rect.center())
     }
@@ -4505,6 +4608,18 @@ mod transcript_tests {
             }
         }
         output.shapes.iter().find_map(|shape| find(&shape.shape, shape.clip_rect, label))
+    }
+
+    #[test]
+    fn narrow_empty_remote_chat_shows_progress_and_stop_instead_of_starters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        app.view.remote_threads.insert(app.view.state.chat_id, submission::tests::watched_chat());
+        draw_at_width(&ctx, &mut app, 0, vec![], 390.);
+        let output = draw_at_width(&ctx, &mut app, 1, vec![], 390.);
+        assert!(visible_text(&output, "Responding · Office PC").is_some());
+        assert!(visible_text(&output, "Stop").is_some());
+        assert!(visible_text(&output, "Plan a task").is_none());
     }
 
     #[test]
@@ -5729,6 +5844,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/defer ", "Pause this task until a date and time"),
     ("/usage", "Usage and limits"),
     ("/automation", "Schedules and automations"),
+    ("/runs", "View work in progress and recent results"),
     ("/bobbins", "Open Bobbins"),
     ("/threads", "List conversations"),
     ("/status", "Model, queue and work status"),

@@ -59,10 +59,10 @@ fn select(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[(String
             }
         });
 }
-fn subtitle(ui: &mut egui::Ui, s: &str) {
+pub(super) fn subtitle(ui: &mut egui::Ui, s: &str) {
     ui.label(Text::new(s).color(muted()).size(14.));
 }
-fn tile(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn tile(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(panel())
         .inner_margin(14)
@@ -76,7 +76,7 @@ fn tile(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 impl Desktop {
     pub(super) fn automations_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["Schedules", "Model fallback", "Usage limits", "Activity"]
+            for (i, label) in ["Schedules", "Model fallback", "Usage limits", "Runs", "Health"]
                 .iter()
                 .enumerate()
             {
@@ -84,6 +84,14 @@ impl Desktop {
             }
         });
         ui.separator();
+        if self.tasks.tab == 3 {
+            self.runs_page(ui);
+            return;
+        }
+        if self.tasks.tab == 4 {
+            self.workspace_health(ui);
+            return;
+        }
         let options = self
             .view
             .models
@@ -99,34 +107,23 @@ impl Desktop {
         match self.tasks.tab {
             0 => self.schedule_controls(ui, &options),
             1 => self.fallback_controls(ui, &options),
-            2 => self.usage_controls(ui, &options),
-            _ => {
-                ui.heading("Recent activity");
-                if self.view.state.automation.events.is_empty() {
-                    subtitle(
-                        ui,
-                        "Scheduled runs, quota holds and model changes appear here.",
-                    );
-                }
-                for item in self.view.state.automation.events.iter().rev() {
-                    ui.label(item);
-                    ui.separator();
-                }
-            }
+            _ => self.usage_controls(ui, &options),
         }
         if self.notice.starts_with("Error:") {
             ui.colored_label(accent(), &self.notice);
         }
     }
     fn schedule_controls(&mut self, ui: &mut egui::Ui, options: &[(String, String)]) {
-        let auto = self.view.state.automation.clone();
+        let auto = &self.view.state.automation;
+        let mut background = auto.background;
         if let Some(w) = &auto.wake {
             tile(ui, |ui| {
                 ui.strong(format!("Task #{} resumes {}", w.task, local_time(w.at)));
                 subtitle(ui, &w.reason);
             });
         }
-        for s in auto.schedules.iter() {
+        let schedules = auto.schedules.clone();
+        for s in &schedules {
             tile(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(&s.title);
@@ -247,7 +244,6 @@ impl Desktop {
         }
         ui.separator();
         if cfg!(not(target_os = "android")) {
-            let mut background = auto.background;
             if ui.checkbox(&mut background, "Run due tasks while Spindle is closed").changed() {
                 self.send(format!("/automation background {}", if background { "on" } else { "off" }));
             }

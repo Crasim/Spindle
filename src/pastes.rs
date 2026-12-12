@@ -23,6 +23,9 @@ pub struct Submission {
     /// File names for attached files, "" for pasted text. Missing for older drafts.
     #[serde(default)]
     pub names: Vec<String>,
+    /// Files and screenshots belong to the same task and approval scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// The text of a file the user attached: documents (Word, PDF, spreadsheets) as their text,
@@ -126,7 +129,22 @@ fn save(root: &Path, thread: u64, text: &str, wanted: Option<String>) -> Result<
 }
 
 impl Engine {
-    pub fn submit_pastes(&mut self, input: Submission) -> Result<String> {
+    pub(crate) fn validate_attachment_images(&self, model: &str, images: &[String]) -> Result<()> {
+        ensure!(
+            (1..=4).contains(&images.len())
+                && images.iter().all(|image| !image.is_empty() && image.len() <= 8 * 1024 * 1024),
+            "Attach one to four images up to 6 MB each"
+        );
+        ensure!(
+            self.models_with("vision", crate::providers::Provider::sees, crate::providers::vision_name)
+                .contains(model),
+            "{} can't see images. Pick a model with the eye icon.",
+            route(model).1
+        );
+        Ok(())
+    }
+
+    pub fn submit_pastes(&mut self, mut input: Submission) -> Result<String> {
         ensure!(
             self.state.chat_id == input.thread && self.state.model == input.model,
             "Thread or model changed. Review your draft and send again"
@@ -137,11 +155,23 @@ impl Engine {
         );
         let model=input.model.clone();
         let thread=input.thread;
+        let images = std::mem::take(&mut input.images);
+        if !images.is_empty() {
+            // Check capabilities before prepare_pastes writes any files.
+            self.validate_attachment_images(&model, &images)?;
+            if input.prompt.trim().is_empty() {
+                input.prompt = "Review the attached files and images.".into();
+            }
+        }
         let (text,files)=self.prepare_pastes(input)?;
+        let vision = (!images.is_empty()).then(|| self.models_with(
+            "vision", crate::providers::Provider::sees, crate::providers::vision_name));
         self.enqueue(&text, crate::state::Mode::Chat, String::new())?;
         let task = self.state.queue.back_mut().context("Missing submitted task")?;
-        task.chain.retain(|m| route(m).0 == route(&model).0);
+        task.chain.retain(|m| crate::engine::media::same_provider(m, &model)
+            && vision.as_ref().is_none_or(|models| models.contains(m)));
         task.pastes = files;
+        task.images = images;
         Ok(format!("Pasted files queued for thread #{thread} · task #{}", task.id))
     }
 
@@ -201,6 +231,37 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_attachments_validate_before_writing_and_restrict_fallbacks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?;
+        crate::projects::create(&path, "Mixed attachments")?;
+        let mut engine = Engine {
+            root: path.clone(), state: Default::default(), store: None, jobs: Default::default(),
+            api: crate::ollama::Ollama::new()?, models: vec!["text-only".into(), "llava:13b".into()],
+        };
+        engine.state.automation.chain = vec!["llava:13b".into(), "@other/gpt-4o".into()];
+        let command = |model: &str, images: Vec<&str>| format!("/send-pastes {}", serde_json::json!({
+            "thread": 0, "model": model, "prompt": "Review both", "pastes": ["log contents"],
+            "names": ["trace.log"], "images": images
+        }));
+        engine.state.model = "text-only".into();
+        assert!(engine.command(&command("text-only", vec!["AQID"]), false).is_err());
+        engine.state.model = "llava:13b".into();
+        assert!(engine.command(&command("llava:13b", vec!["AQID"; 5]), false).is_err());
+        assert!(engine.command(&command("llava:13b", vec![""]), false).is_err());
+        assert!(engine.state.queue.is_empty());
+        assert!(!path.join("artifacts/trace.log").exists());
+        engine.command(&command("llava:13b", vec!["AQID"]), false)?;
+        assert_eq!(engine.state.queue.len(), 1);
+        let task = &engine.state.queue[0];
+        assert_eq!(task.images, ["AQID"]);
+        assert_eq!(task.pastes[0].text, "log contents");
+        assert_eq!(task.chain, ["llava:13b"]);
+        assert_eq!(fs::read_to_string(path.join("artifacts/trace.log"))?, "log contents");
+        Ok(())
+    }
+
     #[test]
     fn pasted_text_is_saved_exactly() {
         assert!(!large("short string"));

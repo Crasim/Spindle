@@ -153,6 +153,13 @@ impl Engine {
             let at = self.state.queue.len();
             queue_followup_at(&mut self.state, chat, &model, 0, message, at);
             self.state.queue[at].tool_result = false;
+            if let Some(run_id) = self.state.thread_data(chat).and_then(|(t,_)| t.turns.get(&row)).and_then(|turn| turn.run_id) {
+                self.state.queue[at].run_id = Some(run_id);
+                self.state.queue[at].schedule = self.state.automation.schedule_for(run_id, chat);
+                let (chain, disconnected) = run_limits::continuation(&self.state.run_usage, run_id, &model);
+                self.state.queue[at].chain = chain;
+                self.state.queue[at].disconnected = disconnected;
+            }
             self.state.queue[at].coordinating_swarm = self.state.thread_data(chat).and_then(|(t,_)| t.turns.get(&row))
                 .and_then(|turn| turn.coordinating_swarm.clone());
         }

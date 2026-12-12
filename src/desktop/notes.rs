@@ -327,7 +327,7 @@ pub(super) fn reply_notes(
     action
 }
 
-fn permission_label(event: &crate::state::PermissionEvent) -> String {
+pub(super) fn permission_label(event: &crate::state::PermissionEvent) -> String {
     use crate::{policy::Level, state::PermissionDecision};
     let decision = match &event.decision {
         PermissionDecision::Requested => "Permission requested",
@@ -2823,11 +2823,11 @@ mod tests {
             assert_eq!(app.draft, "Build a release");
         }
 
-        app.submit_chat(false);
+        app.submit_chat(submission::Intent::Send);
         let first = commands.try_recv().unwrap();
         assert!(first.contains("/on-host") && first.contains("Build a release") && first.contains("laptop"));
         assert!(app.view.state.queue.is_empty());
-        app.reject_submission();
+        app.reject_all_submissions();
         assert_eq!(app.draft, "Build a release");
         app.open_settings();
         app.sync_tab = true;

@@ -993,7 +993,7 @@ fn main() -> Result<()> {
             // one-shot UI receipts and send a fresh snapshot when the activity returns.
             #[cfg(target_os = "android")]
             if !android_background::activity().visible
-                && view.composer_receipt.is_none()
+                && view.composer_receipts.is_empty()
                 && (delivered_notice == view.notice
                     || (view.notice != "Plan revision queued" && !view.notice.starts_with("Scheduled #")))
             {

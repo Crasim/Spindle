@@ -523,6 +523,7 @@ fn queue(
     );
     state.serial += 1;
     state.queue.push_back(Task {
+        run_id: Some(state.serial),
         parent_model: None,
         helper_conversation: None,
         coordinating_swarm: None,
@@ -632,7 +633,7 @@ pub fn next(state: &State) -> Option<i64> {
 }
 
 pub fn due(state: &mut State, models: &[String], now: i64) -> Option<String> {
-    if cfg!(target_os = "android") || state.held || !state.queue.is_empty() {
+    if cfg!(target_os = "android") || state.held {
         return None;
     }
     let (bobbin, assignment, schedule) = state.bobbins.next_schedule()?;
@@ -679,7 +680,14 @@ pub fn due(state: &mut State, models: &[String], now: i64) -> Option<String> {
         saved.next = when + (missed + 1) * saved.interval;
     }
     match result {
-        Ok(Some(chat)) => Some(format!("Bobbin run queued in chat #{chat}")),
+        Ok(Some(chat)) => {
+            // A background invocation may have deferred tasks in other chats.
+            // Admit only the assignment created by this occurrence.
+            let task = state.queue.pop_back().expect("new Bobbin assignment");
+            debug_assert_eq!(task.origin, Some(chat));
+            state.queue.push_front(task);
+            Some(format!("Bobbin run queued in chat #{chat}"))
+        }
         Ok(None) => Some("Skipped a missed Bobbin run".into()),
         Err(e) => Some(format!("Bobbin schedule paused: {e:#}")),
     }
@@ -816,10 +824,8 @@ impl crate::engine::Engine {
             .map(|task| task.id);
         self.state.queue.retain(|task| task.origin != Some(chat));
         self.state.requests.retain(|pending| pending.chat != chat);
-        if self.jobs.catalog_chat == Some(chat) {
-            self.jobs
-                .cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.jobs.owns(chat) {
+            self.stop_run_in(chat)?;
         }
         if front.is_some()
             && self

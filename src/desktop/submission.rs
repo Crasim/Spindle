@@ -1,6 +1,7 @@
 use super::*;
 use crate::pastes::Submission;
 use base64::Engine as _;
+use std::collections::BTreeMap;
 
 pub(super) type ImageDraft = (String, Vec<u8>, Option<egui::TextureHandle>);
 
@@ -8,6 +9,13 @@ pub(super) enum Dispatch {
     Handled,
     Sent,
     Rejected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Intent {
+    Send,
+    Steer,
+    Queue,
 }
 
 enum Destination {
@@ -26,8 +34,8 @@ struct Draft {
 #[derive(Default)]
 pub(super) struct Submissions {
     next: u64,
-    pending: Option<(u64, Draft, crate::diagnostics::Timing)>,
-    pub(super) remote_notice: Option<(u64, String)>,
+    pending: BTreeMap<u64, (Draft, crate::diagnostics::Timing)>,
+    pub(super) remote_notice: BTreeMap<u64, String>,
 }
 
 fn restore_text(target: &mut String, mut original: String) {
@@ -41,62 +49,82 @@ fn restore_text(target: &mut String, mut original: String) {
 }
 
 impl Desktop {
+    pub(super) fn any_submission_pending(&self) -> bool {
+        !self.submissions.pending.is_empty()
+    }
+
     pub(super) fn awaiting_submission(&self) -> bool {
-        self.submissions.pending.is_some()
+        self.submissions.pending.values().any(|(draft, _)| match &draft.destination {
+            Destination::Chat(id) | Destination::ImageEditor(id) =>
+                self.page != Page::Project && *id == self.view.state.chat_id,
+            Destination::Project(path) => self.page == Page::Project
+                && self.projects.home.as_ref().is_some_and(|project| &project.path == path),
+        })
     }
 
     pub(super) fn followup_needs_attachments(&self) -> bool {
         let state = &self.view.state;
-        state.preferences.enhancement_workflows
-            && (state.attachment.is_some() || self.page == Page::Notes || state.thread.note.is_some()
-                || state.thread.project.as_ref().and_then(|path| state.project_notes.get(path))
-                    .is_some_and(|notes| !notes.is_empty()))
+        // Steering only carries text. Keep approved files and note snapshots
+        // with the next task even when enhancements are disabled.
+        state.attachment.is_some() || self.page == Page::Notes || state.thread.note.is_some()
+            || state.thread.project.as_ref().and_then(|path| state.project_notes.get(path))
+                .is_some_and(|notes| !notes.is_empty())
     }
 
     pub(super) fn automatic_followups(&self) -> bool {
         let state = &self.view.state;
         self.view.can_steer && state.preferences.enhancement_workflows
+            && !self.view.remote_threads.contains_key(&state.chat_id)
             && !state.bobbins.runs.contains_key(&state.chat_id)
             && self.view.reply_in(state.chat_id)
                 .and_then(|id| state.queue.iter().find(|task| task.id == id))
                 .is_none_or(|task| matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_)))
     }
 
-    pub(super) fn submit_chat(&mut self, steer: bool) {
+    /// Only an unambiguous number answers a question from the composer.
+    /// Free-text replies belong on the question card, on either device.
+    pub(super) fn composer_choice(&self) -> Result<Option<(u64, usize)>, &'static str> {
+        let state = &self.view.state;
+        let questions = match self.view.remote_threads.get(&state.chat_id) {
+            Some(remote) if remote.same_branch && !remote.ambiguous && !remote.reconnecting => &remote.work.questions,
+            Some(_) => return Ok(None),
+            None if state.placement.host(state.chat_id).is_some() => return Ok(None),
+            None => &state.thread.questions,
+        };
+        match questions.as_slice() {
+            [question] => Ok(question.choice_index(&self.draft).map(|index| (question.id, index))),
+            _ if questions.iter().any(|q| q.choice_index(&self.draft).is_some()) =>
+                Err("Several questions are open. Choose a number on the question you want to answer."),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn composer_destination(&self) -> &str {
+        let state = &self.view.state;
+        if let Some(remote) = self.view.remote_threads.get(&state.chat_id) {
+            &remote.name
+        } else if let Some(host) = state.placement.host(state.chat_id) {
+            self.view.sync_devices.iter().find(|device| device.0 == host)
+                .map_or("Paired device", |device| device.1.as_str())
+        } else {
+            crate::sync::placement::LOCAL_DEVICE
+        }
+    }
+
+    pub(super) fn submit_chat(&mut self, intent: Intent) {
         if self.awaiting_submission() {
             return;
         }
         let thread = self.view.state.chat_id;
         let watching = self.view.remote_threads.get(&thread);
         let host = watching.map(|remote| remote.host.as_str()).or(self.view.state.placement.host(thread));
-        if let Some(host) = host.filter(|_| !matches!(self.draft.trim(), "/run-on" | "/settings" | "/new" | "/model" | "/copy")) {
-            use crate::sync::thread_live::Action;
-            let run = watching.map_or("", |remote| remote.work.run.as_str()).to_owned();
-            let host = host.to_owned();
-            let attached = self.note_evidence();
-            let images=std::mem::take(&mut self.image_drafts);
-            let files=self.paste_drafts.files.remove(&thread).unwrap_or_default();
-            let text=std::mem::take(&mut self.draft);
-            let action=if !images.is_empty() || !files.is_empty() || !attached.is_empty() {
-                Action::Attach{prompt:text.clone(),files:files.iter().chain(&attached).map(|f|(f.name.clone(),f.body.clone())).collect(),
-                    images:images.iter().map(|(_,bytes,_)|base64::engine::general_purpose::STANDARD.encode(bytes)).collect()}
-            }else if text.trim()=="/cancel" { Action::Stop }
-                else if let Some(message)=text.strip_prefix("/queue add ") {Action::Queue(message.to_owned())}
-                else if let Some(message)=text.strip_prefix("/steer ") {Action::Steer(message.to_owned())}
-                else if let Some([q])=watching.map(|r| r.work.questions.as_slice()) { Action::Answer(q.id,serde_json::json!(text)) }
-                else if steer && watching.is_some() {Action::Steer(text.clone())} else {Action::Queue(text.clone())};
-            let command=format!("/on-host {}",serde_json::json!([thread,host,run,action]));
-            self.start_submission(command,Draft{destination:Destination::Chat(thread),text,files,images});
-            self.focus=true;
-            return;
-        }
         let is_command = self.draft.trim_start().starts_with('/');
-        let steer = steer && !is_command && !self.followup_needs_attachments();
+        let steer = intent == Intent::Steer && !is_command && !self.followup_needs_attachments();
         let has_files = self.paste_drafts.files.contains_key(&thread);
-        let note_files = if !steer && self.image_drafts.is_empty() && !is_command {
+        let note_files = if !steer && !is_command {
             self.note_evidence()
         } else { Vec::new() };
-        if !note_files.is_empty() {
+        if has_files || !note_files.is_empty() {
             let stored = self.paste_drafts.files.get(&thread).into_iter().flatten();
             let all = stored.chain(&note_files);
             if all.clone().count() > crate::pastes::MAX_FILES
@@ -106,6 +134,12 @@ impl Desktop {
                 return;
             }
         }
+        if has_files && !self.image_drafts.is_empty()
+            && self.draft.split_whitespace().next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/image"))
+        {
+            self.notice = "Image editing takes one image. Remove the other files or send a normal message to review everything together.".into();
+            return;
+        }
         if steer && (has_files || !self.image_drafts.is_empty()) {
             self.notice = "Send attachments as a new message.".into();
             return;
@@ -113,32 +147,45 @@ impl Desktop {
         // Bind a bare choice to the question visible when the user pressed Send.
         // The engine rejects stale question IDs if it has since been answered.
         let mut choice = None;
-        if !has_files && note_files.is_empty() && self.image_drafts.is_empty() {
-            let questions = &self.view.state.thread.questions;
-            if let [question] = questions.as_slice() {
-                choice = question.choice_index(&self.draft).map(|index|
-                    format!("/answer-question {thread} {} {index}", question.id));
-            } else if questions.iter().any(|q| q.choice_index(&self.draft).is_some()) {
-                self.notice = "Several questions are open. Choose a number on the question you want to answer.".into();
-                return;
-            }
+        if intent != Intent::Queue && !has_files && note_files.is_empty() && self.image_drafts.is_empty()
+            && self.view.state.attachment.is_none() {
+            choice = match self.composer_choice() {
+                Ok(value) => value,
+                Err(message) => {
+                    self.notice = message.into();
+                    return;
+                }
+            };
         }
         let text = std::mem::take(&mut self.draft);
         let images = std::mem::take(&mut self.image_drafts);
-        let files = if images.is_empty() {
-            self.paste_drafts.files.remove(&thread).unwrap_or_default()
-        } else {
-            vec![]
-        };
-        let command = if !images.is_empty() {
-            let encoded: Vec<_> = images
-                .iter()
-                .map(|(_, bytes, _)| base64::engine::general_purpose::STANDARD.encode(bytes))
-                .collect();
-            format!(
-                "/send-images {}",
-                serde_json::json!({"prompt": text, "images": encoded})
-            )
+        let files = self.paste_drafts.files.remove(&thread).unwrap_or_default();
+        let encoded: Vec<_> = images.iter()
+            .map(|(_, bytes, _)| base64::engine::general_purpose::STANDARD.encode(bytes))
+            .collect();
+        let command = if let Some(host) = host.filter(|_| !matches!(text.trim(), "/run-on" | "/settings" | "/new" | "/model" | "/copy")) {
+            use crate::sync::thread_live::Action;
+            let run = watching.map_or("", |remote| remote.work.run.as_str());
+            let action = if !images.is_empty() || !files.is_empty() || !note_files.is_empty() {
+                Action::Attach {
+                    prompt: text.clone(),
+                    files: files.iter().chain(&note_files).map(|f| (f.name.clone(), f.body.clone())).collect(),
+                    images: encoded,
+                }
+            } else if text.trim() == "/cancel" {
+                Action::Stop
+            } else if let Some(message) = text.strip_prefix("/queue add ") {
+                Action::Queue(message.to_owned())
+            } else if let Some(message) = text.strip_prefix("/steer ") {
+                Action::Steer(message.to_owned())
+            } else if let Some((id, index)) = choice {
+                Action::Answer(id, serde_json::json!(index))
+            } else if steer && watching.is_some() {
+                Action::Steer(text.clone())
+            } else {
+                Action::Queue(text.clone())
+            };
+            format!("/on-host {}", serde_json::to_string(&(thread, host, run, action)).expect("Serializable remote draft"))
         } else if !files.is_empty() || !note_files.is_empty() {
             let submission = Submission {
                 thread,
@@ -146,13 +193,19 @@ impl Desktop {
                 prompt: text.clone(),
                 names: files.iter().chain(&note_files).map(|file| file.name.clone()).collect(),
                 pastes: files.iter().chain(&note_files).map(|file| file.body.clone()).collect(),
+                images: encoded,
             };
             format!(
                 "/send-pastes {}",
                 serde_json::to_string(&submission).expect("Serializable draft")
             )
-        } else if let Some(command) = choice {
-            command
+        } else if !images.is_empty() {
+            format!(
+                "/send-images {}",
+                serde_json::json!({"thread":thread, "model":self.view.state.model, "prompt":text, "images":encoded})
+            )
+        } else if let Some((id, index)) = choice {
+            format!("/answer-question {thread} {id} {index}")
         } else if steer && self.automatic_followups() {
             format!("/follow-up {text}")
         } else if steer {
@@ -197,27 +250,38 @@ impl Desktop {
     }
 
     fn start_submission(&mut self, command: String, draft: Draft) {
-        self.submissions.remote_notice = match &draft.destination {
-            Destination::Chat(chat) if command.starts_with("/on-host ") =>
-                Some((*chat, "Waiting for the other device to receive your message…".into())),
-            _ => None,
-        };
+        if let Destination::Chat(chat) = &draft.destination {
+            self.submissions.remote_notice.remove(chat);
+            if command.starts_with("/on-host ") {
+                let message = format!("Waiting for {} to receive your message.", self.composer_destination());
+                self.submissions.remote_notice.insert(*chat, message);
+            }
+        }
         self.submissions.next += 1;
         let id = self.submissions.next;
-        self.submissions.pending = Some((id, draft, crate::diagnostics::Timing::start("Composer submission acknowledgment")));
+        self.submissions.pending.insert(id, (draft, crate::diagnostics::Timing::start("Composer submission acknowledgment")));
         match self.dispatch(command, Some(id)) {
             Dispatch::Handled => {
-                self.submissions.pending = None;
+                self.submissions.pending.remove(&id);
             }
-            Dispatch::Rejected => self.reject_submission(),
+            Dispatch::Rejected => {
+                if let Some((draft, _)) = self.submissions.pending.remove(&id) {
+                    self.submissions.remote_notice.remove(&self.view.state.chat_id);
+                    self.restore_draft(draft);
+                }
+            }
             Dispatch::Sent => {}
         }
     }
 
-    pub(super) fn reject_submission(&mut self) {
-        let Some((_, mut draft, _)) = self.submissions.pending.take() else {
-            return;
-        };
+    pub(super) fn reject_all_submissions(&mut self) {
+        self.submissions.remote_notice.clear();
+        for (draft, _) in std::mem::take(&mut self.submissions.pending).into_values() {
+            self.restore_draft(draft);
+        }
+    }
+
+    fn restore_draft(&mut self, mut draft: Draft) {
         match draft.destination {
             Destination::Chat(thread) => {
                 if thread == self.view.state.chat_id {
@@ -244,20 +308,27 @@ impl Desktop {
     }
 
     pub(super) fn observe_submission(&mut self, view: &View) {
-        let Some((id, accepted)) = view.composer_receipt else {
-            return;
-        };
-        if self
-            .submissions
-            .pending
-            .as_ref()
-            .is_none_or(|(pending, ..)| *pending != id)
-        {
-            return;
-        }
-        if accepted {
-            self.submissions.remote_notice = None;
-            let (_, draft, _) = self.submissions.pending.take().unwrap();
+        for (id, accepted, message) in &view.composer_receipts {
+            let Some((draft, _)) = self.submissions.pending.remove(id) else {
+                continue;
+            };
+            if let Destination::Chat(chat) = &draft.destination {
+                if *accepted {
+                    self.submissions.remote_notice.remove(chat);
+                } else if let Some(notice) = self.submissions.remote_notice.get_mut(chat) {
+                    notice.clone_from(message);
+                }
+            }
+            if !*accepted {
+                if let Destination::ImageEditor(chat) = &draft.destination
+                    && let Some(dialog) = &mut self.image_task
+                    && dialog.chat == *chat
+                {
+                    dialog.error.clone_from(message);
+                }
+                self.restore_draft(draft);
+                continue;
+            }
             match draft.destination {
                 Destination::Project(path) if self.page == Page::Project
                     && self.projects.home.as_ref().is_some_and(|p| p.path == path) => {
@@ -270,24 +341,118 @@ impl Desktop {
                 }
                 _ => {}
             }
-        } else {
-            if let Some((_, message)) = self.submissions.remote_notice.as_mut() {
-                message.clone_from(&view.notice);
-            }
-            if matches!(self.submissions.pending.as_ref().map(|(_, draft, _)| &draft.destination),
-                Some(Destination::ImageEditor(chat)) if self.image_task.as_ref().is_some_and(|dialog| dialog.chat == *chat))
-                && let Some(dialog) = &mut self.image_task
-            {
-                dialog.error.clone_from(&view.notice);
-            }
-            self.reject_submission();
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::desktop) fn watched_chat() -> crate::sync::thread_live::Watching {
+        use crate::sync::thread_live::{Watching, Work};
+        Watching {
+            host: "workstation".into(), name: "Office PC".into(),
+            same_branch: true, ambiguous: false, reconnecting: false,
+            work: Work {
+                chat: "chat".into(), run: "run".into(), anchor: String::new(),
+                model: "lead".into(), status: "Responding".into(),
+                prompt: "Read the host file".into(), preview: "Working remotely".into(),
+                steered: vec![], queued: vec![], questions: vec![],
+                permission: None, can_decide: false,
+            },
+        }
+    }
+
+    #[test]
+    fn screenshot_and_log_share_one_message_and_retry_together() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
+        app.draft = "Compare these".into();
+        app.attach_text("trace.log".into(), "event".into());
+        app.image_drafts.push(("screen.png".into(), vec![1, 2, 3], None));
+        for (id, ok) in [(1, false), (2, true)] {
+            app.submit_chat(Intent::Send);
+            let command = commands.try_recv().unwrap();
+            let payload: Submission = serde_json::from_str(command.split_once("/send-pastes ").unwrap().1).unwrap();
+            assert_eq!(payload.prompt, "Compare these");
+            assert_eq!(payload.names, ["trace.log"]);
+            assert_eq!(payload.pastes, ["event"]);
+            assert_eq!(payload.images, ["AQID"]);
+            app.observe_submission(&View { composer_receipts: vec![(id, ok, String::new())], ..View::default() });
+        }
+        assert!(app.paste_drafts.files.is_empty() && app.image_drafts.is_empty());
+        app.draft = "Next".into();
+        app.submit_chat(Intent::Send);
+        assert_eq!(commands.try_recv().unwrap(), "/ui-submit 3 0 Next");
+    }
+
+    #[test]
+    fn remote_questions_respect_queue_and_steer_intent() {
+        use crate::sync::thread_live::Action;
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
+        let mut remote = watched_chat();
+        remote.work.questions.push(crate::state::ChatQuestion {
+            id: 19, row: 0, model: "lead".into(), prompt: "Which model?".into(),
+            choices: vec!["Sol".into(), "Luna".into()],
+        });
+        app.view.remote_threads.insert(0, remote);
+        app.view.can_steer = true;
+        let mut send = |text: &str, intent| {
+            app.draft = text.into();
+            app.submit_chat(intent);
+            let command = commands.try_recv().unwrap();
+            let (_, _, _, action): (u64, String, String, Action) =
+                serde_json::from_str(command.split_once("/on-host ").unwrap().1).unwrap();
+            let id = app.submissions.next;
+            app.observe_submission(&View { composer_receipts: vec![(id, true, String::new())], ..View::default() });
+            action
+        };
+        assert!(matches!(send("Review the logs", Intent::Queue), Action::Queue(text) if text == "Review the logs"));
+        assert!(matches!(send("Use Celsius", Intent::Steer), Action::Steer(text) if text == "Use Celsius"));
+        assert!(matches!(send("2", Intent::Queue), Action::Queue(text) if text == "2"));
+        assert!(matches!(send("2", Intent::Steer), Action::Answer(19, value) if value == 1));
+    }
+
+    #[test]
+    fn remote_send_does_not_block_another_chat_and_batched_receipts_reach_both() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_views, rx) = std::sync::mpsc::channel();
+        let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Desktop::new(&cc, root.path().into(), tx, rx, preview, Accent::Blue);
+        app.view.remote_threads.insert(0, watched_chat());
+        app.draft = "Remote draft".into();
+        app.submit_chat(Intent::Send);
+        assert!(commands.try_recv().unwrap().contains("/on-host"));
+        assert!(app.awaiting_submission());
+        assert!(app.submissions.remote_notice[&0].contains("Office PC"));
+        app.view.state.chat_id = 1;
+        assert!(!app.awaiting_submission());
+        assert!(app.any_submission_pending());
+        app.draft = "Local draft".into();
+        app.submit_chat(Intent::Send);
+        assert_eq!(commands.try_recv().unwrap(), "/ui-submit 2 1 Local draft");
+        app.draft = "New local draft".into();
+        app.observe_submission(&View {
+            composer_receipts: vec![(2, true, String::new()), (1, false, "Remote offline".into())],
+            ..View::default()
+        });
+        assert!(!app.any_submission_pending());
+        assert_eq!(app.draft, "New local draft");
+        assert_eq!(app.drafts_by_thread[&0], "Remote draft");
+        assert_eq!(app.submissions.remote_notice[&0], "Remote offline");
+    }
 
     #[test]
     fn enter_and_control_enter_swap_steering_and_queueing() {
@@ -330,13 +495,13 @@ mod tests {
         app.view.can_steer = true;
         app.view.state.preferences.enhancement_workflows = true;
         app.draft = "2".into();
-        app.submit_chat(true);
+        app.submit_chat(Intent::Steer);
         let id = app.submissions.next;
         assert_eq!(commands.try_recv().unwrap(), format!("/ui-submit {id} {chat} /answer-question {chat} 19 1"));
-        app.observe_submission(&View { composer_receipt: Some((id, true)), ..View::default() });
+        app.observe_submission(&View { composer_receipts: vec![(id, true, String::new())], ..View::default() });
         app.view.state.thread.questions.push(crate::state::ChatQuestion { id: 20, ..question });
         app.draft = "1".into();
-        app.submit_chat(false);
+        app.submit_chat(Intent::Send);
         assert!(commands.try_recv().is_err());
         assert_eq!(app.draft, "1");
     }
@@ -361,10 +526,10 @@ mod tests {
             app.view.can_steer = busy;
             app.view.state.preferences.enhancement_workflows = enhanced;
             app.draft = draft.into();
-            app.submit_chat(follow);
+            app.submit_chat(if follow { Intent::Steer } else { Intent::Send });
             let id = app.submissions.next;
             assert_eq!(commands.try_recv().unwrap(), format!("/ui-submit {id} 0 {expected}"));
-            app.observe_submission(&View { composer_receipt: Some((id, true)), ..View::default() });
+            app.observe_submission(&View { composer_receipts: vec![(id, true, String::new())], ..View::default() });
         }
         app.view.can_steer = true;
         app.view.state.preferences.enhancement_workflows = true;
@@ -374,14 +539,14 @@ mod tests {
             path: "Requirements.md".into(), text: "Use Celsius".into(),
         }]);
         app.draft = "Apply the project requirements".into();
-        app.submit_chat(true);
+        app.submit_chat(Intent::Steer);
         let id = app.submissions.next;
         assert_eq!(commands.try_recv().unwrap(), format!("/ui-submit {id} 0 /queue add Apply the project requirements"));
-        app.observe_submission(&View { composer_receipt: Some((id, true)), ..View::default() });
+        app.observe_submission(&View { composer_receipts: vec![(id, true, String::new())], ..View::default() });
 
         app.attach_text("Units.md".into(), "Use Celsius".into());
         app.draft = "Check this note".into();
-        app.submit_chat(false);
+        app.submit_chat(Intent::Send);
         let command = commands.try_recv().unwrap();
         let (_, payload) = command.split_once("/send-pastes ").unwrap();
         let submission: Submission = serde_json::from_str(payload).unwrap();
@@ -402,7 +567,7 @@ mod tests {
         app.draft = "  First line\nsecond line  ".into();
         app.image_drafts
             .push(("sample.png".into(), vec![10, 20], None));
-        app.submit_chat(false);
+        app.submit_chat(Intent::Send);
         assert!(
             commands
                 .try_recv()
@@ -410,7 +575,7 @@ mod tests {
                 .starts_with("/ui-submit 1 0 /send-images ")
         );
         app.observe_submission(&View {
-            composer_receipt: Some((44, false)),
+            composer_receipts: vec![(44, false, String::new())],
             ..View::default()
         });
         assert!(app.awaiting_submission());
@@ -418,7 +583,7 @@ mod tests {
         app.view.state.chat_id = 1;
         app.draft = "Unrelated draft".into();
         app.observe_submission(&View {
-            composer_receipt: Some((1, false)),
+            composer_receipts: vec![(1, false, String::new())],
             ..View::default()
         });
         assert_eq!(
@@ -427,14 +592,14 @@ mod tests {
         );
         assert_eq!(app.images_by_thread[&0][0].1, [10, 20]);
         assert_eq!(app.draft, "Unrelated draft");
-        app.submit_chat(false);
+        app.submit_chat(Intent::Send);
         assert_eq!(
             commands.try_recv().unwrap(),
             "/ui-submit 2 1 Unrelated draft"
         );
         app.draft = "Next draft".into();
         app.observe_submission(&View {
-            composer_receipt: Some((2, true)),
+            composer_receipts: vec![(2, true, String::new())],
             ..View::default()
         });
         assert_eq!(app.draft, "Next draft");
@@ -453,13 +618,13 @@ mod tests {
         for draft in ["/preview missing.html", "Please keep this draft"] {
             app.draft = draft.into();
             if draft.starts_with('/') {
-                app.submit_chat(false);
+                app.submit_chat(Intent::Send);
                 assert_eq!(app.draft, draft);
                 assert!(!app.awaiting_submission());
                 continue;
             }
             drop(commands);
-            app.submit_chat(false);
+            app.submit_chat(Intent::Send);
             assert_eq!(app.draft, draft);
             assert!(!app.awaiting_submission());
             break;

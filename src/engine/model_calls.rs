@@ -199,6 +199,7 @@ impl Engine {
                 if let Some(worker) = waiting.workers.iter_mut().find(|w| w.role == waiting.blocked_role) { worker.answer = Some(answer); }
                 self.helper_result(p, "Resumed swarm", waiting.brief);
                 let task = self.state.queue.iter_mut().find(|q| q.id == self.state.serial).context("Missing resumed swarm task")?;
+                task.chain.clear();
                 task.mode = Mode::Swarm(waiting.workers);
                 return Ok(());
             }
@@ -225,6 +226,7 @@ impl Engine {
             continue_tool(&mut self.state, p, assignment.clone(), false);
             let id = self.state.serial;
             let task = self.state.queue.iter_mut().find(|q| q.id == id).context("Could not queue the swarm")?;
+            task.chain.clear();
             task.mode = Mode::Swarm(roster);
             record_outcome(&mut self.state, p.id, "Queued swarm", true);
             set_tool_note(&mut self.state, p.chat, p.call.call.summary(), "Queued swarm");
@@ -312,6 +314,10 @@ impl Engine {
         messages[0].content.push_str(" When blocked, start with NEEDS_LEAD: followed by the exact missing input or check. Otherwise begin with your result. For new or corrected files return the full contents in fenced blocks with filename=RELATIVE_PATH on each opening fence. The lead stages and tests the files and can send further messages.");
         let quoted_level = serde_json::to_string(&run_level)?;
         messages[0].content.push_str(&format!(" Your trust ceiling for this assignment is {quoted_level}. Return any action needing more access to the lead for user approval."));
+        let charge = if let Some(run) = run_limits::pending_id(&self.state, p) {
+            let input = run_limits::estimate(&messages, None);
+            Some(run_limits::reserve(&mut self.state, run, 1, input, automation::now())?)
+        } else { None };
         let id = self.state.start_helper_from(p.chat, p.id, &p.model, model, assignment, run_level)?;
         let cli_model = cli.map(|_| cli_model.as_deref().unwrap_or("default").to_owned());
         if cli_model.is_some() {
@@ -339,6 +345,7 @@ impl Engine {
             .cloned();
         let threshold = self.state.automation.reported_percent;
         let usage = Observation {
+            run: charge,
             tuning: self.state.tuning.get(&model).cloned().unwrap_or_default(),
             ..Default::default()
         };
@@ -355,9 +362,17 @@ impl Engine {
                     helper_session::replay(messages, &history, shared.as_deref(), window.await.unwrap_or(Ollama::DEFAULT_CONTEXT))
                 };
                 let shared_input = shared.and_then(|_| messages.last().map(|m| m.content.clone()));
+                let mut usage = usage;
+                if let Some(charge) = &mut usage.run
+                    && let Err(e) = charge.include_replay(run_limits::estimate(&messages, provider.as_ref())) {
+                    return (usage, Err(e), shared_input);
+                }
                 let (usage, answer) = if let Some(cli) = cli {
-                    let mut usage = usage;
-                    let answer = cli_helpers::run(cli, cli_model.as_deref(), &messages, &api, &mut usage, &mut work_log, &mut reported_model).await;
+                    let call = cli_helpers::run(cli, cli_model.as_deref(), &messages, &api, &mut usage, &mut work_log, &mut reported_model);
+                    let answer = run_limits::until_deadline(charge, call).await;
+                    if let Some(charge) = &mut usage.run && let Ok(text) = &answer {
+                        charge.fallback_output = (text.len() as u64).div_ceil(crate::generation::TEXT_BYTES_PER_TOKEN);
+                    }
                     (usage, answer)
                 } else {
                     model_reply(&api, &model, provider.as_ref(), &messages, threshold, usage).await

@@ -226,7 +226,7 @@ pub fn main(args: &[String]) -> Result<()> {
                     notes = now_notes;
                 }
                 let working = v.busy
-                    || v.job.is_some()
+                    || v.job.is_some() || !v.searches.is_empty()
                     || !v.state.queue.is_empty()
                     || v.state.requests.iter().any(|r| !r.approved);
                 seen_work |= working || !v.state.history.is_empty();
@@ -243,7 +243,7 @@ pub fn main(args: &[String]) -> Result<()> {
         if verify_chain && Instant::now() >= next_progress && let Some(v) = &last {
             next_progress = Instant::now() + Duration::from_secs(60);
             println!("Chat #{} · {} · generating={} · tool running={} · queued={} · waiting approvals={} · held={}",
-                v.state.chat_id, v.state.model, v.busy, v.job.is_some(), v.state.queue.len(),
+                v.state.chat_id, v.state.model, v.busy, v.job.is_some() || !v.searches.is_empty(), v.state.queue.len(),
                 v.state.requests.iter().filter(|r| !r.approved).count(), v.state.held);
         }
         if seen_work && idle_since.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {

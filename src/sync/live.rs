@@ -2,7 +2,7 @@
 //! and work that needs the network (registering with a server, saving an account, joining,
 //! removing a device), done between rounds so the engine never waits on it in a command.
 
-use super::adapter::{Link, Place, SyncState, Want, round, store_dir};
+use super::adapter::{Link, Place, SyncState, Want, store_dir};
 use super::core::Device;
 use super::hosted::Client;
 use super::space::{Identity, Space};
@@ -11,6 +11,7 @@ use crate::state::State;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Network work waiting for the next round.
@@ -39,6 +40,21 @@ struct Live {
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// The worker owns the full store while it exchanges records. Readers can use
+/// this small local view without reopening a partially updated store on disk.
+#[derive(Default)]
+pub(super) struct ExchangeView {
+    members: OnceLock<Vec<super::core::Member>>,
+    baseline: OnceLock<super::core::OpenedIds>,
+}
+
+impl ExchangeView {
+    fn capture(&self, space: &Space) {
+        self.baseline.get_or_init(|| space.store.opened_ids());
+        self.members.get_or_init(|| space.members());
+    }
+}
 
 /// Decrypt the saved space once, off the window's command loop. Pairing can
 /// install a newer space while the read runs, so only fill an empty cache.
@@ -249,7 +265,12 @@ pub fn want(state: &mut State, why: Want) {
             Want::Send => !s.paused && s.switches.before_send && s.project_conversations(state.thread.project.as_deref()),
         };
         if allowed && !s.links.is_empty() {
-            if why == Want::Activity {s.wanted.get_or_insert(why);} else {s.wanted = Some(why);}
+            // Navigation and periodic sync must not demote a pending send check.
+            if why == Want::Activity || s.wanted == Some(Want::Send) {
+                s.wanted.get_or_insert(why);
+            } else {
+                s.wanted = Some(why);
+            }
         }
     }
 }
@@ -572,24 +593,123 @@ pub fn due(state: &State) -> Option<Want> {
     }
 }
 
-/// Run one round. Returns a notice for the window, if any.
-pub async fn run(state: &mut State, why: Want) -> Option<String> {
-    let mut live = {
-        let mut g = LIVE.lock().unwrap();
-        g.take().unwrap_or(Live {
-            root: crate::runtime::data_dir(),
-            space: None,
-            jobs: vec![],
-            next: None,
-        })
-    };
-    let notice = run_with(state, &mut live, why).await;
-    if std::env::var_os("SPINDLE_DEBUG_SYNC").is_some() {
-        eprintln!(
-            "sync round ({why:?}): {} · links {}",
-            notice.as_deref().unwrap_or("-"),
-            state.space.as_ref().map(|s| s.links.len()).unwrap_or(0)
-        );
+/// Only routing information goes to the transport worker. Project files,
+/// conversations, settings and queued work remain under the engine's ownership.
+pub(crate) struct Exchange {
+    live: Live,
+    routing: State,
+    original: Option<(String, String, Vec<Place>)>,
+    notice: Option<String>,
+    leaving: bool,
+    ready: bool,
+}
+
+fn routing_state(state: &State) -> State {
+    let mut routing = State::default();
+    routing.space = state.space.as_ref().map(|s| {
+        let mut r = SyncState::new(s.identity.clone());
+        r.exchange_view.clone_from(&s.exchange_view);
+        r.links = s.links.clone();
+        r.switches = s.switches.clone();
+        r.paused = s.paused;
+        r.peer_dns = s.peer_dns.clone();
+        r.pending_removals = s.pending_removals.clone();
+        r.device_rules = s.device_rules.clone();
+        r.status.last_ok = s.status.last_ok;
+        r
+    });
+    routing
+}
+
+pub(crate) fn start(state: &mut State, why: Want) -> tokio::task::JoinHandle<Exchange> {
+    let mut live = LIVE.lock().unwrap().take().unwrap_or_else(|| Live {
+        root: crate::runtime::data_dir(), space: None, jobs: vec![], next: None,
+    });
+    let original = state.space.as_mut().map(|s| {
+        let view = Arc::new(ExchangeView::default());
+        if let Some(space) = live.space.as_ref() {
+            view.capture(space);
+        }
+        s.exchange_view = Some(view);
+        s.wanted = None;
+        s.status.syncing = true;
+        (s.identity.keys.space.clone(), s.identity.device.id.clone(),
+            s.links.iter().map(|l| l.place.clone()).collect())
+    });
+    let mut routing = routing_state(state);
+    let quick = why != Want::Now || !state.queue.is_empty() || !state.requests.is_empty();
+    let leaving = LEAVING.lock().unwrap().is_some();
+    let rt = tokio::runtime::Handle::current();
+    // A folder may reside on a stalled network share. Run even the synchronous
+    // portions of the exchange on a blocking thread, outside the command loop.
+    tokio::task::spawn_blocking(move || {
+        let _time = crate::diagnostics::Timing::start("Device sync transport");
+        let mut ready = false;
+        let notice = rt.block_on(run_with(&mut routing, &mut live, quick, &mut ready));
+        Exchange { live, routing, original, notice, leaving, ready }
+    })
+}
+
+/// A navigation, new message, permission change or device removal can arrive
+/// while a transport is pending. Only apply incoming records to the current state.
+pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -> Option<String> {
+    let Exchange { mut live, mut routing, original, mut notice, leaving, ready } = result;
+    let changed_space = original.as_ref().map(|(s,d,_)| (s,d)) !=
+        state.space.as_ref().map(|s| (&s.identity.keys.space, &s.identity.device.id));
+    if changed_space { return None; }
+    if let Some(s) = state.space.as_mut() { s.exchange_view = None; }
+    let replaced = LIVE.lock().unwrap().as_ref().is_some_and(|l| l.space.is_some());
+    if replaced || leaving != LEAVING.lock().unwrap().is_some() {
+        // Membership was changed locally. Re-open the current keys and any
+        // received records from disk on the next round.
+        let mut cache = LIVE.lock().unwrap();
+        if let Some(other) = cache.as_mut() { other.space = None; }
+        if let Some(s) = state.space.as_mut() {
+            s.status.syncing = false;
+            s.wanted.get_or_insert(Want::Now);
+        }
+        return None;
+    }
+    if let Some(mut updated) = routing.space.take() {
+        if original.is_none() {
+            let joined = super::adapter::reconnect(state, updated.identity.clone());
+            state.space = Some(joined);
+        }
+        if let Some(s) = state.space.as_mut() {
+            let unchanged = original.as_ref().is_none_or(|(_, _, links)|
+                s.links.iter().map(|l| &l.place).eq(links.iter()));
+            if unchanged {
+                s.links = std::mem::take(&mut updated.links);
+                s.pending_removals = updated.pending_removals;
+            }
+            s.identity = updated.identity;
+            s.status = updated.status;
+            if !ready { s.status.error = notice.clone(); s.status.syncing = false; }
+            for entry in updated.activity { s.log(entry); }
+        }
+        if ready && !leaving && state.space.as_ref().is_some_and(|s| !s.paused)
+            && let Some(space) = live.space.as_mut()
+        {
+            let _time = crate::diagnostics::Timing::start("Apply sync results");
+            let merge = (|| -> Result<usize> {
+                let published = super::adapter::export(state, space)?;
+                super::adapter::import_before_sends(state, space, before_send)?;
+                Ok(published)
+            })();
+            if let Some(s) = state.space.as_mut() {
+                match merge {
+                    // A follow-up transport pass sends newly committed records.
+                    // It is independent of the pre-send wait for received history.
+                    Ok(n) if n > 0 && !s.links.is_empty() => { s.wanted.get_or_insert(Want::Activity); }
+                    Err(err) => {
+                        s.status.error = Some(format!("{err:#}"));
+                        s.status.syncing = false;
+                        notice = Some(format!("Sync pending · {err:#}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     changes_seen(state);
     // A device that left (or was removed) during that round: drop its address now rather
@@ -613,7 +733,7 @@ pub async fn run(state: &mut State, why: Want) -> Option<String> {
     });
     live.next = Some(Instant::now() + Duration::from_secs(if soon { 20 } else { 120 }));
     if let Some(s) = state.space.as_mut() {
-        s.wanted = s.status.syncing.then_some(Want::Now);
+        if s.status.syncing && !s.paused { s.wanted.get_or_insert(Want::Now); }
     }
     {
         let mut g = LIVE.lock().unwrap();
@@ -632,11 +752,10 @@ pub async fn run(state: &mut State, why: Want) -> Option<String> {
         *g = Some(live);
     }
     // Leaving: the goodbye went out with that round (or couldn't): stop now.
-    if LEAVING.lock().unwrap().is_some() && state.space.is_some() {
-        let told = state
-            .space
-            .as_ref()
-            .is_some_and(|s| s.status.error.is_none());
+    if leaving && state.space.is_some() {
+        let told = ready && state.space.as_ref().is_some_and(|s| {
+            s.status.error.is_none() && !s.status.syncing && s.status.waiting.is_empty() && !s.links.is_empty()
+        });
         finish_leaving(state);
         return Some(if told {
             "This device no longer syncs; your other devices have been told. Its chats and settings stay here.".into()
@@ -647,7 +766,85 @@ pub async fn run(state: &mut State, why: Want) -> Option<String> {
     notice
 }
 
-async fn run_with(state: &mut State, live: &mut Live, why: Want) -> Option<String> {
+/// A worker panic or cancellation does not return an Exchange to finish().
+pub(crate) fn exchange_failed(sync: &mut SyncState) {
+    sync.exchange_view = None;
+    sync.status.syncing = false;
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+    use crate::sync::{adapter, core::Kind, space::tests::joined};
+    use serde_json::json;
+
+    #[test]
+    fn a_late_exchange_cannot_restore_a_disconnected_workspace() -> Result<()> {
+        let mut state = State::default();
+        let space = Space::create("First", None)?;
+        let original = Some((space.id.keys.space.clone(), space.id.device.id.clone(), Vec::new()));
+        state.space = Some(SyncState::new(space.id.clone()));
+        state.history.push(crate::ollama::Message::new("user", "Local work"));
+        state.goal = "Private goal".into();
+        let routing = routing_state(&state);
+        assert!(routing.history.is_empty() && routing.goal.is_empty());
+        let result = Exchange {
+            live: Live { root: PathBuf::new(), space: Some(space), jobs: vec![], next: None },
+            routing, original, notice: Some("Old exchange".into()), leaving: false, ready: true,
+        };
+        let current = Space::create("Second", None)?;
+        state.space = Some(SyncState::new(current.id.clone()));
+        state.history.push(crate::ollama::Message::new("user", "Typed during sync"));
+        assert_eq!(finish(&mut state, result, &[]), None);
+        assert_eq!(state.space.unwrap().identity.keys.space, current.id.keys.space);
+        assert_eq!(state.history.last().unwrap().content, "Typed during sync");
+        Ok(())
+    }
+
+    #[test]
+    fn a_rule_set_mid_exchange_only_keeps_previously_opened_records() -> Result<()> {
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let source = desktop.id.device.id.clone();
+        let transfer = |from: &Space, to: &mut Space| -> Result<()> {
+            let records = from.store.records.values().map(|r| r.bytes()).collect::<Result<_>>()?;
+            to.receive(records)?;
+            Ok(())
+        };
+        desktop.put(Kind::Skill, "notes", json!({"text":"Already visible"}))?;
+        transfer(&desktop, &mut phone)?;
+        let mut state = State::default();
+        state.space = Some(SyncState::new(phone.id.clone()));
+        adapter::import(&mut state, &phone)?;
+        let view = Arc::new(ExchangeView::default());
+        view.capture(&phone);
+        state.space.as_mut().unwrap().exchange_view = Some(view);
+        let routing = routing_state(&state);
+
+        // The worker has now received updates, but the engine has not applied them.
+        desktop.rename("New name")?;
+        desktop.put(Kind::Skill, "notes", json!({"text":"Arriving now"}))?;
+        desktop.put(Kind::Skill, "new", json!({"text":"Not visible yet"}))?;
+        transfer(&desktop, &mut phone)?;
+        routing.space.unwrap().exchange_view.unwrap().capture(&phone);
+        assert!(devices(&state).iter().any(|(id, name, _, _)| id == &source && name == "Desktop"));
+        set_device_rule(&mut state, &source, "skills", false)?;
+        adapter::import(&mut state, &phone)?;
+        assert_eq!(state.skills["notes"], "Already visible");
+        assert!(!state.skills.contains_key("new"));
+        set_device_rule(&mut state, &source, "skills", true)?;
+        adapter::import(&mut state, &phone)?;
+        assert_eq!(state.skills["notes"], "Arriving now");
+        assert!(state.skills.contains_key("new"));
+        let sync = state.space.as_mut().unwrap();
+        assert!(serde_json::to_value(&*sync)?.get("exchange_view").is_none());
+        exchange_failed(sync);
+        assert!(sync.exchange_view.is_none());
+        Ok(())
+    }
+}
+
+async fn run_with(state: &mut State, live: &mut Live, quick: bool, ready: &mut bool) -> Option<String> {
     let mut notice = None;
     // Joining comes first: there's no space here yet.
     if let Some(i) = live.jobs.iter().position(|j| matches!(j, Job::Join { .. })) {
@@ -709,6 +906,9 @@ async fn run_with(state: &mut State, live: &mut Live, why: Want) -> Option<Strin
     let space = live.space.as_mut().unwrap();
     // Keep the identity in step with the space (new keys after a device was removed).
     if let Some(s) = state.space.as_mut() {
+        // Snapshot only the already-opened records before processing the inbox
+        // or any transport. The owner may block a device during this exchange.
+        if let Some(view) = &s.exchange_view { view.capture(space); }
         s.identity = space.id.clone();
     }
     // Peer to peer: listen with the current device list, take in what peers sent, and
@@ -761,11 +961,10 @@ async fn run_with(state: &mut State, live: &mut Live, why: Want) -> Option<Strin
         }
         s.status.local_endpoints = addresses;
     }
-    if let Some(dir) = space.dir.clone() {
-        let arrived = super::peer::take_inbox(&dir);
-        if !arrived.is_empty() {
-            let _ = space.receive(arrived);
-        }
+    if let Some(dir) = space.dir.clone()
+        && let Err(err) = super::peer::drain_inbox(&dir, space)
+    {
+        return Some(format!("Peer records are pending · {err:#}"));
     }
     let ts = match transports(state.space.as_ref().unwrap(), &members) {
         Ok(t) => t,
@@ -852,21 +1051,15 @@ async fn run_with(state: &mut State, live: &mut Live, why: Want) -> Option<Strin
     if let Some(s) = state.space.as_mut() {
         s.status.syncing = true;
     }
-    let quick = why != Want::Now || !state.queue.is_empty() || !state.requests.is_empty();
-    match round(state, space, &ts, quick).await {
-        Ok((r, _)) if r > 0 && notice.is_none() => {
-            notice = Some(format!(
-                "Synced {r} change{}",
-                if r == 1 { "" } else { "s" }
-            ))
-        }
-        Ok(_) => {}
-        Err(e) => {
-            if let Some(s) = state.space.as_mut() {
-                s.status.syncing = false;
-                s.status.error = Some(format!("{e:#}"));
-            }
-        }
+    if let Err(e) = space.advertise_deflate() {
+        return Some(format!("Could not prepare sync · {e:#}"));
+    }
+    let deadline = quick.then(|| tokio::time::Instant::now() + Duration::from_secs(3));
+    let (received, sent, errors, away, more) = super::adapter::pass(state, space, &ts, deadline).await;
+    super::adapter::record_progress(state, received, sent, errors, away, more, ts.len());
+    *ready = true;
+    if received > 0 && notice.is_none() {
+        notice = Some(format!("Synced {received} change{}", if received == 1 { "" } else { "s" }));
     }
     if let Some(s) = state.space.as_mut() {
         s.identity = space.id.clone();
@@ -1037,6 +1230,9 @@ pub fn devices(state: &State) -> Vec<(String, String, bool, bool)> {
     let Some(sync) = state.space.as_ref() else {
         return vec![];
     };
+    if let Some(view) = &sync.exchange_view {
+        return device_rows(&sync.identity, view.members.get().cloned().unwrap_or_default());
+    }
     devices_for(&sync.identity).unwrap_or_default()
 }
 
@@ -1054,19 +1250,27 @@ pub(super) fn devices_for(identity: &Identity) -> Result<Vec<(String, String, bo
             )),
         )?.members(),
     };
-    Ok(list.into_iter()
+    Ok(device_rows(identity, list))
+}
+
+fn device_rows(identity: &Identity, list: Vec<super::core::Member>) -> Vec<(String, String, bool, bool)> {
+    list.into_iter()
         .map(|m| {
             let me = m.id == identity.device.id;
             (m.id, m.name, me, m.removed.is_some())
         })
-        .collect())
+        .collect()
 }
 
 pub fn set_device_rule(state: &mut State, id: &str, option: &str, on: bool) -> Result<String> {
     anyhow::ensure!(devices(state).iter().any(|(device, _, me, removed)| device == id && !me && !removed), "Choose a paired device");
     let sync = state.space.as_mut().context("Set up sync first")?;
     let mut baseline = std::collections::BTreeSet::new();
-    if sync.device_rules.is_empty() && !on {
+    if sync.device_rules.is_empty() && !on && let Some(view) = &sync.exchange_view {
+        // Disk may already contain newly downloaded records, which must respect
+        // the new rule. Only previously visible records are grandfathered.
+        baseline = view.baseline.get().context("The device list is still loading")?.baseline();
+    } else if sync.device_rules.is_empty() && !on {
         let guard = LIVE.lock().unwrap();
         if let Some(space) = guard.as_ref().and_then(|live| live.space.as_ref()) {
             baseline.extend(space.store.bodies.keys().cloned());

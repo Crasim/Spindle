@@ -10,6 +10,7 @@ pub(crate) enum Decision {
     Question(u64),
     Browser(u64),
     Website,
+    History(u64),
     Location(u64),
 }
 
@@ -18,6 +19,7 @@ impl Decision {
         match self {
             Self::Tool(_) => "Tool approval",
             Self::Question(_) => "Question for you",
+            Self::History(_) => "Check shared history",
             Self::Browser(_) | Self::Website => "Browser access",
             Self::Location(_) => "Location choice",
         }
@@ -29,9 +31,22 @@ pub(crate) fn waiting(view: &View) -> BTreeMap<u64, Vec<Decision>> {
     let mut waiting = BTreeMap::<u64, Vec<Decision>>::new();
     let mut add = |chat, decision| {
         if state.thread_data(chat).is_some() {
-            waiting.entry(chat).or_default().push(decision);
+            let choices = waiting.entry(chat).or_default();
+            if !choices.contains(&decision) { choices.push(decision); }
         }
     };
+    for q in &state.queue {
+        if crate::engine::preflight::held(q) {
+            add(q.origin.unwrap_or(state.chat_id), Decision::History(q.id));
+        }
+    }
+    for (&chat, remote) in &view.remote_threads {
+        if !remote.same_branch || remote.ambiguous || remote.reconnecting { continue; }
+        for question in &remote.work.questions { add(chat, Decision::Question(question.id)); }
+        if remote.work.can_decide && let Some((id, _)) = &remote.work.permission {
+            add(chat, Decision::Tool(*id));
+        }
+    }
     for request in &state.requests {
         if !request.approved {
             add(request.chat, Decision::Tool(request.id));

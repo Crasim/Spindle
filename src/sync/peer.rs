@@ -781,19 +781,41 @@ fn list_dir(dir: &Path) -> Vec<String> {
     ids
 }
 
-/// Records other devices sent since the last round: taken out of the inbox for the space to
-/// check and keep.
-pub fn take_inbox(dir: &Path) -> Vec<Vec<u8>> {
-    let mut out = vec![];
+/// Only retire an acknowledged mailbox entry after the local store has accepted
+/// the batch. Partial failures are safe to retry because record IDs are stable.
+pub(super) fn drain_inbox(dir: &Path, space: &mut super::space::Space) -> Result<usize> {
     let root = inbox(dir);
-    for id in list_dir(&root) {
+    let ids = list_dir(&root);
+    let mut batch = Vec::new();
+    let mut paths = Vec::new();
+    let mut size = 0;
+    for id in ids.iter().take(128) {
         let path = root.join(&id[..2]).join(format!("{id}.json"));
-        if let Ok(b) = std::fs::read(&path) {
-            out.push(b);
-        }
-        let _ = std::fs::remove_file(&path);
+        let bytes = std::fs::read(&path).context("Read a pending peer record")?;
+        size += bytes.len();
+        batch.push(bytes);
+        paths.push(path);
+        if size >= 8 * 1024 * 1024 { break; }
     }
-    out
+    let received = space.receive(batch)?;
+    if paths.len() < ids.len() {
+        WAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    for path in paths {
+        std::fs::remove_file(path).context("Retire a saved peer record")?;
+    }
+    Ok(received)
+}
+
+#[cfg(test)]
+#[test]
+fn failed_mailbox_read_preserves_the_pending_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let mut space = super::space::Space::create("Local", None).unwrap();
+    let path = inbox(root.path()).join("aa").join(format!("{}.json", "a".repeat(64)));
+    std::fs::create_dir_all(&path).unwrap();
+    assert!(drain_inbox(root.path(), &mut space).is_err());
+    assert!(path.exists());
 }
 
 // ------------------------------------------------------------------ as a transport
@@ -942,7 +964,7 @@ mod tests {
         drop(t);
         // Simulate restoring yesterday's copy on the middle device. The sender still
         // remembers its previous upload and must rediscover the missing record.
-        assert!(!take_inbox(dir.path()).is_empty());
+        assert!(!list_dir(&inbox(dir.path())).is_empty());
         let t = link(&sender.id);
         assert!(sync(&mut sender, &t, &mut sent).await.unwrap().sent > 0);
         drop(t);
@@ -986,14 +1008,12 @@ mod tests {
         let o = sync(&mut lap, &t, &mut p).await.unwrap();
         assert!(o.sent > 0);
         assert!(WAKE.load(std::sync::atomic::Ordering::Relaxed));
-        let arrived = take_inbox(&desk_dir);
-        assert!(!arrived.is_empty());
-        desk.receive(arrived).unwrap();
+        assert!(drain_inbox(&desk_dir, &mut desk).unwrap() > 0);
         assert_eq!(
             desk.value(Kind::Settings, "prefs").unwrap()["theme"],
             "light"
         );
-        assert!(take_inbox(&desk_dir).is_empty());
+        assert!(list_dir(&inbox(&desk_dir)).is_empty());
 
         // Expecting a different device at that address: the wrong place, not an error (an
         // old address after a restart); with a good address after it, that one is used.

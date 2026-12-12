@@ -31,7 +31,7 @@ fn tools() -> Value {
         ),
         tool(
             "spindle_status",
-            "A chat's state (running, queued, waiting_for_approval, idle), steps, answer and files; or, with no chat, what Spindle is doing overall.",
+            "A chat's state (running, queued, held, waiting_for_input, waiting_for_approval, failed, idle), steps, answer and files; or, with no chat, what Spindle is doing overall.",
             json!({"chat": n("Chat id (optional)"), "wait_seconds": n("Wait up to this long for the chat to finish")}),
             &[]
         ),
@@ -85,12 +85,14 @@ fn describe(s: &Value) -> String {
             w["id"], w["what"].as_str().unwrap_or_default(), w["risk"].as_str().unwrap_or_default(), w["id"]
         ));
     }
-    if s["state"] == "idle" {
+    out.push_str(&crate::control::pending_details(s));
+    if s["state"] == "idle" || s["state"] == "failed" {
         let answer = s["answer"].as_str().unwrap_or_default().trim();
         if !answer.is_empty() {
-            out.push_str(&format!("\nAnswer:\n{answer}\n"));
+            let label = if s["state"] == "failed" { "Failure" } else { "Answer" };
+            out.push_str(&format!("\n{label}\n{answer}\n"));
         }
-    } else if s["state"] != "waiting_for_approval" {
+    } else if s["state"] == "running" || s["state"] == "queued" {
         out.push_str("Not finished yet: call spindle_status with this chat id and wait_seconds.\n");
     }
     let files: Vec<&str> = s["files"]

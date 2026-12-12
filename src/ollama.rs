@@ -544,6 +544,11 @@ impl Ollama {
         self.5.lock().unwrap().clone()
     }
 
+    /// Query one capability during prompt dispatch without cloning the catalog.
+    pub(crate) fn capability(&self, model: &str, name: &str) -> Option<bool> {
+        self.5.lock().unwrap().get(model).map(|caps| caps.iter().any(|c| c == name))
+    }
+
     /// Thinking levels learned from /api/show so far.
     pub fn think_levels(&self) -> HashMap<String, ThinkInfo> {
         self.4.lock().unwrap().clone()

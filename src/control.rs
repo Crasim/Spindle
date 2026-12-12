@@ -170,10 +170,8 @@ impl Shared {
         std::thread::sleep(Duration::from_millis(400));
         loop {
             let v = self.latest()?;
-            let s = status(&v, &self.root, chat)?;
-            let state = s["state"].as_str().unwrap_or_default();
-            if state == "idle" || state == "waiting_for_approval" || Instant::now() >= until {
-                return Ok(s);
+            if !matches!(chat_state(&v, chat)?, "queued" | "running") || Instant::now() >= until {
+                return status(&v, &self.root, chat);
             }
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -262,7 +260,9 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
                 Some(chat) if wait > 0 => s.wait(chat, wait),
                 Some(chat) => status(&v, &s.root, chat),
                 None => Ok(json!({
-                    "busy": v.busy,
+                    "busy": v.busy || v.job.is_some() || !v.searches.is_empty(),
+                    "waiting_for_input": all_questions(&v),
+                    "remote_approvals": remote_approvals(&v, None),
                     "job": v.job,
                     "queued": v.state.queue.len(),
                     "waiting_for_approval": v.state.requests.iter().filter(|r| !r.approved).map(|r| json!({"id": r.id, "chat": r.chat, "what": r.call.call.summary()})).collect::<Vec<_>>(),
@@ -274,34 +274,25 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
             let st = &v.state;
             let limit = req["limit"].as_u64().unwrap_or(30) as usize;
             let project = req["project"].as_str().map(PathBuf::from);
-            let mut rows: Vec<(u64, Value)> = std::iter::once(st.chat_id)
-                .chain(st.chats.keys().copied())
-                .filter_map(|id| {
-                    let (t, h) = st.thread_data(id)?;
-                    if h.is_empty() && !t.started {
-                        return None;
-                    }
-                    if project.as_ref().is_some_and(|p| t.project.as_ref() != Some(p)) {
-                        return None;
-                    }
-                    let state = status(&v, &s.root, id).ok()?["state"].clone();
-                    Some((id, json!({
-                        "chat": id,
-                        "title": t.label(h).chars().take(80).collect::<String>(),
-                        "model": if id == st.chat_id { st.model.clone() } else { t.model.clone() },
-                        "project": t.project,
-                        "messages": h.len(),
-                        "state": state,
-                    })))
-                })
-                .collect();
-            rows.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
-            Ok(json!(
-                rows.into_iter()
-                    .take(limit)
-                    .map(|(_, r)| r)
-                    .collect::<Vec<_>>()
-            ))
+            // The open conversation is stored separately. Only materialize the visible rows.
+            let mut ids: Vec<_> = std::iter::once(st.chat_id)
+                .chain(st.chats.keys().copied()).collect();
+            ids.sort_unstable_by_key(|&id| std::cmp::Reverse(id));
+            let rows = ids.into_iter().filter_map(|id| {
+                let (t, h) = st.thread_data(id)?;
+                if (h.is_empty() && !t.started) || project.as_ref().is_some_and(|p| t.project.as_ref() != Some(p)) {
+                    return None;
+                }
+                Some(json!({
+                    "chat": id,
+                    "title": t.label(h).chars().take(80).collect::<String>(),
+                    "model": if id == st.chat_id { &st.model } else { &t.model },
+                    "project": t.project,
+                    "messages": h.len(),
+                    "state": chat_state(&v, id).ok()?,
+                }))
+            }).take(limit).collect();
+            Ok(Value::Array(rows))
         }
         "show" => {
             let v = s.latest()?;
@@ -371,7 +362,9 @@ pub fn hand_over(root: &Path) -> Result<()> {
 }
 
 pub(crate) fn can_hand_over(v: &View) -> bool {
-    !v.busy && v.job.is_none() && v.state.requests.is_empty()
+    // A pending human decision is durable, so the desktop may take over to display it.
+    !v.busy && v.job.is_none() && v.searches.is_empty()
+        && v.state.requests.iter().all(|r| !r.approved)
         && v.state.local_helper_runs.is_empty()
         && (v.state.held || v.state.queue.iter().all(|task| task.hold_reason.is_some()))
 }
@@ -379,7 +372,7 @@ pub(crate) fn can_hand_over(v: &View) -> bool {
 /// No work running, queued or waiting anywhere: the windowless owner may stop.
 pub fn idle(s: &Shared) -> bool {
     s.latest().is_ok_and(|v| {
-        !v.busy && v.job.is_none() && v.state.queue.is_empty() && v.state.requests.is_empty()
+        !v.busy && v.job.is_none() && v.searches.is_empty() && v.state.queue.is_empty() && v.state.requests.is_empty()
     })
 }
 
@@ -390,6 +383,80 @@ fn chat_folder(v: &View, root: &Path, chat: u64) -> Option<PathBuf> {
         Some(p) => Some(p.clone()),
         None => crate::artifacts::folder(&v.state.files_root(root, chat), chat).ok(),
     }
+}
+
+// Remote IDs belong to a different engine. Keep them separate from IDs the
+// local approve command can actually act on.
+fn remote_approvals(v: &View, chat: Option<u64>) -> Vec<Value> {
+    v.remote_threads.iter().filter_map(|(&id, w)| {
+        if chat.is_some_and(|c| c != id) || !w.same_branch || w.ambiguous || w.reconnecting || !w.work.can_decide {
+            return None;
+        }
+        let (request, what) = w.work.permission.as_ref()?;
+        Some(json!({"chat": id, "device": w.name, "id": request, "what": what}))
+    }).collect()
+}
+
+fn questions(v: &View, chat: u64) -> &[crate::state::ChatQuestion] {
+    if let Some(remote) = v.remote_threads.get(&chat).filter(|w| w.same_branch && !w.ambiguous && !w.reconnecting) {
+        return &remote.work.questions;
+    }
+    v.state.thread_data(chat).map_or(&[], |(t, _)| t.questions.as_slice())
+}
+
+fn question_rows(v: &View, chat: u64) -> impl Iterator<Item = Value> + '_ {
+    questions(v, chat).iter().map(move |q| json!({
+        "chat": chat, "id": q.id, "prompt": q.prompt, "choices": q.choices
+    }))
+}
+
+fn all_questions(v: &View) -> Vec<Value> {
+    std::iter::once(v.state.chat_id).chain(v.state.chats.keys().copied())
+        .flat_map(|chat| question_rows(v, chat)).collect()
+}
+
+/// This also backs polling and the chat list. Do not read files or copy replies here.
+pub(crate) fn chat_state(v: &View, chat: u64) -> Result<&'static str> {
+    let st = &v.state;
+    let (thread, _) = st.thread_data(chat).context("No such chat")?;
+    Ok(if st.requests.iter().any(|r| r.chat == chat && !r.approved)
+        || v.remote_threads.get(&chat).is_some_and(|w| w.same_branch && !w.ambiguous && !w.reconnecting
+            && w.work.permission.is_some() && w.work.can_decide) {
+        "waiting_for_approval"
+    } else if !questions(v, chat).is_empty() {
+        "waiting_for_input"
+    } else if v.working_in(chat) {
+        "running"
+    } else if let Some(task) = st.queue.iter().find(|q| q.origin.unwrap_or(st.chat_id) == chat) {
+        if st.held || task.hold_reason.is_some() || task.retry_at.is_some() { "held" } else { "queued" }
+    } else if thread.turns.values().next_back().is_some_and(|t| t.failed) {
+        "failed"
+    } else {
+        "idle"
+    })
+}
+
+pub(crate) fn pending_details(s: &Value) -> String {
+    let mut out = String::new();
+    for a in s["remote_approvals"].as_array().into_iter().flatten() {
+        out.push_str(&format!("Chat {} · Review the request on {} in Spindle · {}
+",
+            a["chat"], a["device"].as_str().unwrap_or("another device"), a["what"].as_str().unwrap_or_default()));
+    }
+    for q in s["waiting_for_input"].as_array().into_iter().flatten() {
+        out.push_str(&format!("Chat {} · Question #{} · {}\n", q["chat"], q["id"], q["prompt"].as_str().unwrap_or_default()));
+        for (i, choice) in q["choices"].as_array().into_iter().flatten().enumerate() {
+            out.push_str(&format!("  {}. {}\n", i + 1, choice.as_str().unwrap_or_default()));
+        }
+    }
+    if s["state"] == "held" {
+        out.push_str(s["hold_reason"].as_str().unwrap_or("Work is on hold. Open this chat to review it."));
+        if let Some(at) = s["retry_at"].as_i64() {
+            out.push_str(&format!(" · Next attempt {}", crate::automation::local_time(at)));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// A chat's state for another program: what it's doing, what it's waiting for, its last
@@ -405,15 +472,7 @@ pub fn status(v: &View, root: &Path, chat: u64) -> Result<Value> {
         .filter(|r| r.chat == chat && !r.approved)
         .map(|r| json!({"id": r.id, "what": r.call.call.summary(), "risk": r.risk.label()}))
         .collect();
-    let state = if !waiting.is_empty() {
-        "waiting_for_approval"
-    } else if v.working_in(chat) {
-        "running"
-    } else if let Some(task) = queued {
-        if st.held || task.hold_reason.is_some() { "held" } else { "queued" }
-    } else {
-        "idle"
-    };
+    let state = chat_state(v, chat)?;
     // The steps since the user's last message, and the last answer.
     let last_user = h
         .iter()
@@ -444,6 +503,11 @@ pub fn status(v: &View, root: &Path, chat: u64) -> Result<Value> {
         "title": t.label(h).chars().take(80).collect::<String>(),
         "state": state,
         "waiting_for_approval": waiting,
+        "remote_approvals": remote_approvals(v, Some(chat)),
+        "waiting_for_input": question_rows(v, chat).collect::<Vec<_>>(),
+        "hold_reason": queued.and_then(|q| q.hold_reason.as_deref()),
+        "retry_at": queued.and_then(|q| q.retry_at),
+        "run_id": queued.map(|q| q.run_id()).or_else(|| t.turns.values().next_back()?.run_id),
         "steps": steps,
         "answer": answer,
         "files": files,
@@ -607,4 +671,27 @@ fn start_owner(root: &Path) -> Result<()> {
         std::thread::sleep(Duration::from_millis(150));
     }
     bail!("Spindle didn't start within 20 seconds (is the workspace open somewhere else?)")
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn questions_and_failures_are_distinct_from_completed_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = View::default();
+        v.state.thread.questions.push(crate::state::ChatQuestion {
+            id: 9, row: 0, model: "one".into(), prompt: "Which folder?".into(), choices: vec!["Reports".into()],
+        });
+        let chat = v.state.chat_id;
+        v.state.switch_chat(None).unwrap();
+        let s = status(&v, dir.path(), chat).unwrap();
+        assert_eq!(s["state"], "waiting_for_input");
+        assert_eq!(all_questions(&v)[0]["id"], 9);
+        assert!(pending_details(&s).contains("1. Reports"));
+        assert_eq!(chat_state(&v, v.state.chat_id).unwrap(), "idle");
+        v.state.thread.turns.insert(0, crate::state::Turn { failed: true, ..Default::default() });
+        assert_eq!(chat_state(&v, v.state.chat_id).unwrap(), "failed");
+    }
 }

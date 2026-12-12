@@ -341,7 +341,7 @@ impl Desktop {
     pub(super) fn image_task_panel(&mut self, ui: &mut egui::Ui) {
         let chat = self.view.state.chat_id;
         let waiting = self.awaiting_submission();
-        let busy = self.view.job.is_some();
+        let busy = self.view.job.is_some() || self.view.searches.contains_key(&chat);
         let prefs = &self.view.state.preferences;
         let Some(dialog) = &mut self.image_task else {
             return;

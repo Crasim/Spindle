@@ -24,6 +24,25 @@ Anything that needs approval waits for you in the Spindle window, or at a termin
 `spindle approve`. Scripts and agents can't approve (the command refuses without a terminal,
 and MCP has no approve tool).
 
+### Check progress or find a blocker
+
+Run `spindle status` for a workspace overview. For one chat, use
+`spindle status 12 --wait 120` or call `spindle_status` with `{"chat":12,"wait_seconds":120}`.
+These wait while the chat is queued or running and return as soon as it needs a decision,
+goes on hold or finishes. If the wait expires, check again with the same chat ID.
+
+| Chat state | Next step |
+| --- | --- |
+| `queued`, `running` | Check again later. An earlier answer can still be visible. |
+| `waiting_for_input` | Read the question and choices, then answer in the chat. |
+| `waiting_for_approval` | Review the proposed action in Spindle or at an interactive terminal. |
+| `held` | Check the reason and next attempt time. Open the chat to resume manually if needed. |
+| `failed`, `idle` | Review the last response, steps and files before retrying or using the result. |
+
+For scripts, `spindle status 12 --json` includes `state`, `run_id`, `waiting_for_input`,
+`waiting_for_approval`, `hold_reason` and `retry_at` (Unix seconds). The run ID, reason
+and retry time can be null.
+
 ### MCP (Claude Code, Codex, VS Code, other agents)
 
 `spindle mcp --dir WORKSPACE` is an MCP server on stdio with eight tools: `spindle_ask`,

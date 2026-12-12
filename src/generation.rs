@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const TEXT_BYTES_PER_TOKEN: u64 = 3;
+/// Approximate vision cost. Exact patch counts depend on the provider and resolution.
+pub(crate) const IMAGE_TOKENS: u64 = 1024;
 
 /// Use a configured window when available, bounded by the provider's reported capacity.
 pub(crate) fn effective_window(reported: Option<u64>, configured: Option<u64>) -> Option<u64> {
@@ -16,7 +18,7 @@ pub(crate) fn effective_window(reported: Option<u64>, configured: Option<u64>) -
 pub fn message_tokens(messages: &[Message]) -> u64 {
     messages
         .iter()
-        .map(|m| (m.content.len() as u64).div_ceil(TEXT_BYTES_PER_TOKEN) + 12)
+        .map(|m| (m.content.len() as u64).div_ceil(TEXT_BYTES_PER_TOKEN) + 12 + m.images.len() as u64 * IMAGE_TOKENS)
         .sum()
 }
 

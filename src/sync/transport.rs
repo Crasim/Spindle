@@ -215,8 +215,7 @@ impl Transport {
                 let dir = Self::folder(root, space);
                 for (id, b) in records {
                     ensure!(valid_id(id), "Invalid record ID");
-                    let shard = dir.join(&id[..2]);
-                    std::fs::create_dir_all(&shard)?;
+                    let shard = super::sync_write_dir(dir.join(&id[..2]))?;
                     let path = shard.join(format!("{id}.json"));
                     if path.exists() {
                         continue;

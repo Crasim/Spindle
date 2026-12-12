@@ -1,0 +1,346 @@
+//! One local ledger per root request, independent of the number of task IDs it uses.
+use super::*;
+
+const RECENT: usize = 100;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Charge {
+    id: u64,
+    input: u64,
+    replay: u64,
+    pub(super) fallback_output: u64,
+    pub(super) output: Option<u64>,
+    pub(super) deadline: Option<i64>,
+}
+
+impl Charge {
+    pub(super) fn with_input(mut self, input: u64) -> Self {
+        self.input = input;
+        self
+    }
+
+    // A delegated helper's historical context is assembled after its model
+    // window is known. Check it before delivering the final messages.
+    pub(super) fn include_replay(&mut self, full_input: u64) -> Result<()> {
+        let extra = full_input.saturating_sub(self.input);
+        if let Some(output) = &mut self.output {
+            ensure!(
+                *output > extra,
+                "Helper history does not fit the remaining run token limit."
+            );
+            *output -= extra;
+        }
+        self.replay = extra;
+        Ok(())
+    }
+}
+
+pub(super) fn pending_id(state: &State, p: &Pending) -> Option<u64> {
+    let thread = state.thread_data(p.chat)?.0;
+    match p.permission_row {
+        Some(row) => thread.turns.get(&row)?.run_id,
+        None => thread.turns.values().next_back()?.run_id,
+    }
+}
+
+/// A new provider has not been approved to receive the tool's results.
+pub(super) fn continuation(
+    runs: &std::collections::BTreeMap<u64, RunUsage>,
+    id: u64,
+    model: &str,
+) -> (Vec<String>, Vec<String>) {
+    let Some(run) = runs.get(&id) else {
+        return Default::default();
+    };
+    let chain = run
+        .chain
+        .iter()
+        .filter(|m| m.as_str() != model && media::same_provider(m, model))
+        .cloned()
+        .collect();
+    (chain, run.disconnected.clone())
+}
+
+fn trim(state: &mut State) {
+    if state.run_usage.len() <= RECENT {
+        return;
+    }
+    let mut keep: std::collections::BTreeSet<_> = state.queue.iter().map(Task::run_id).collect();
+    keep.extend(state.requests.iter().filter_map(|p| pending_id(state, p)));
+    // Tools can have left the approval queue while their model is waiting.
+    for t in state
+        .chats
+        .values()
+        .map(|c| &c.thread)
+        .chain([&state.thread])
+    {
+        if let Some((_, turn)) = t.turns.last_key_value()
+            && (turn.call.is_some() || !t.questions.is_empty())
+            && let Some(id) = turn.run_id
+        {
+            keep.insert(id);
+        }
+    }
+    keep.extend(state.run_usage.keys().rev().take(RECENT).copied());
+    state.run_usage.retain(|id, _| keep.contains(id));
+}
+
+pub(super) fn estimate(messages: &[Message], provider: Option<&Provider>) -> u64 {
+    let schema = provider
+        .zip(messages.first())
+        .map_or(0, |(p, m)| p.protocol.tool_prompt_tokens(m));
+    crate::generation::message_tokens(messages).saturating_add(schema)
+}
+
+fn deadline(limits: RunLimits, used: &RunUsage) -> Option<i64> {
+    (limits.minutes > 0).then(|| {
+        used.started_at
+            .saturating_add(i64::from(limits.minutes) * 60)
+    })
+}
+
+pub(super) fn expired(state: &State, id: u64, now: i64) -> Option<String> {
+    let used = state.run_usage.get(&id)?;
+    let limits = state.preferences.run_limits;
+    deadline(limits, used).filter(|&at| at <= now).map(|_| {
+        format!(
+            "Run #{id} reached its elapsed time limit ({} min). Start a new request to continue.",
+            limits.minutes
+        )
+    })
+}
+
+pub(super) fn spare_calls(state: &State, id: u64, extra: usize) -> bool {
+    let limits = state.preferences.run_limits;
+    let used = state.run_usage.get(&id).map_or(0, |u| u.calls);
+    limits.calls == 0 || used.saturating_add(extra as u32) < limits.calls
+}
+
+/// Debit before dispatch, including cancelled attempts. Parallel helpers divide
+/// the output allowance after reserving every prompt in their batch.
+pub(super) fn reserve(
+    state: &mut State,
+    id: u64,
+    calls: u32,
+    input: u64,
+    now: i64,
+) -> Result<Charge> {
+    if !state.run_usage.contains_key(&id) {
+        let chain = state
+            .queue
+            .iter()
+            .find(|q| q.run_id() == id)
+            .map(|q| q.chain.clone())
+            .unwrap_or_default();
+        state.run_usage.insert(
+            id,
+            RunUsage {
+                started_at: now,
+                chain,
+                ..Default::default()
+            },
+        );
+        trim(state);
+    }
+    let elapsed = expired(state, id, now);
+    let limits = state.preferences.run_limits;
+    let used = state
+        .run_usage
+        .get_mut(&id)
+        .context("Run no longer available")?;
+    let tokens = used.tokens.saturating_add(input);
+    let reason = if let Some(reason) = elapsed {
+        Some(reason)
+    } else if limits.calls > 0 && used.calls.saturating_add(calls) > limits.calls {
+        Some(format!(
+            "Run #{id} reached its model call limit ({} of {}). Start a new request to continue.",
+            used.calls, limits.calls
+        ))
+    } else if limits.tokens > 0 && tokens.saturating_add(u64::from(calls)) > limits.tokens {
+        Some(format!(
+            "Run #{id} cannot fit another reply in its token limit ({} used, {input} estimated input, {} allowed). Shorten the context or raise the limit in Settings.",
+            used.tokens, limits.tokens
+        ))
+    } else {
+        None
+    };
+    used.reason = reason.clone();
+    if let Some(message) = reason {
+        bail!(message);
+    }
+    used.calls = used.calls.saturating_add(calls);
+    used.tokens = tokens;
+    let output = (limits.tokens > 0).then(|| (limits.tokens - tokens) / u64::from(calls.max(1)));
+    Ok(Charge {
+        id,
+        input,
+        replay: 0,
+        fallback_output: 0,
+        output,
+        deadline: deadline(limits, used),
+    })
+}
+
+pub(super) fn reconcile(state: &mut State, obs: &Observation) {
+    let Some(charge) = obs.run else { return };
+    if let Some(reason) = expired(state, charge.id, automation::now())
+        && let Some(usage) = state.run_usage.get_mut(&charge.id)
+    {
+        usage.reason = Some(reason);
+    }
+    if let Some(used) = state.run_usage.get_mut(&charge.id) {
+        if obs.input > 0 {
+            used.tokens = used
+                .tokens
+                .saturating_sub(charge.input)
+                .saturating_add(obs.input);
+        } else {
+            used.tokens = used.tokens.saturating_add(charge.replay);
+        }
+        used.tokens = used.tokens.saturating_add(if obs.output > 0 {
+            obs.output
+        } else {
+            charge.fallback_output
+        });
+    }
+}
+
+pub(super) async fn until_deadline<T>(
+    charge: Option<Charge>,
+    request: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(at) = charge.and_then(|c| c.deadline) else {
+        return request.await;
+    };
+    let seconds = at.saturating_sub(automation::now());
+    let message = "Run reached its elapsed time limit. Start a new request to continue.";
+    ensure!(seconds > 0, "{message}");
+    tokio::time::timeout(std::time::Duration::from_secs(seconds as u64), request)
+        .await
+        .context(message)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_delayed_tool_keeps_its_original_budget_and_approved_fallbacks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = super::super::tests::fixture(tmp.path());
+        engine.state.preferences.run_limits.calls = 1;
+        engine.state.automation.chain = vec!["two".into(), "@foreign/other".into()];
+        engine.command("Inspect the attached project", false)?;
+        let s = &mut engine.state;
+        let first = s.queue[0].run_id();
+        assert!(!spare_calls(s, first, 1));
+        reserve(s, first, 1, 40, 10)?;
+        s.queue.pop_front();
+        let chat = s.chat_id;
+        s.thread.turns.insert(
+            1,
+            Turn {
+                run_id: Some(first),
+                ..Default::default()
+            },
+        );
+        s.thread.turns.insert(
+            3,
+            Turn {
+                run_id: Some(500),
+                ..Default::default()
+            },
+        );
+        continue_tool_at(
+            s,
+            chat,
+            "one",
+            0,
+            false,
+            Some(1),
+            "Tool result".into(),
+            false,
+        );
+        let next = s.queue[0].run_id();
+        assert_eq!(next, first);
+        assert_ne!(s.queue[0].id, first);
+        assert_eq!(s.queue[0].chain, ["two"]);
+        assert!(reserve(s, next, 1, 30, 20).is_err());
+        assert_eq!(s.run_usage[&first].tokens, 40);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_never_polls_the_provider() -> Result<()> {
+        let mut state = State::default();
+        state.preferences.run_limits.minutes = 1;
+        let expired = reserve(&mut state, 1, 1, 4, automation::now() - 61)?;
+        let mut polled = false;
+        let result = until_deadline(Some(expired), async {
+            polled = true;
+            Ok(())
+        })
+        .await;
+        assert!(result.is_err() && !polled);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_and_parallel_calls_share_one_ledger() -> Result<()> {
+        let mut s = State::default();
+        s.preferences.run_limits = RunLimits {
+            calls: 3,
+            tokens: 100,
+            minutes: 0,
+        };
+        let first = reserve(&mut s, 7, 1, 10, 42)?;
+        reconcile(
+            &mut s,
+            &Observation {
+                run: Some(first),
+                input: 12,
+                output: 8,
+                ..Default::default()
+            },
+        );
+        let pair = reserve(&mut s, 7, 2, 30, 43)?;
+        assert_eq!(pair.output, Some(25));
+        assert_eq!(s.run_usage[&7].tokens, 50);
+        assert!(
+            reserve(&mut s, 7, 1, 1, 43)
+                .unwrap_err()
+                .to_string()
+                .contains("model call limit")
+        );
+        assert_eq!(s.run_usage[&7].calls, 3);
+        assert_eq!(reserve(&mut s, 8, 1, 99, 43)?.output, Some(1));
+        assert!(
+            reserve(&mut s, 8, 1, 1, 43)
+                .unwrap_err()
+                .to_string()
+                .contains("token limit")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn elapsed_limit_and_usage_survive_reopen() -> Result<()> {
+        let mut s = State::default();
+        s.preferences.run_limits.minutes = 1;
+        reserve(&mut s, 1, 1, 10, 20)?;
+        let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s)?)?;
+        assert!(expired(&s, 1, 79).is_none());
+        assert!(
+            reserve(&mut s, 1, 1, 10, 80)
+                .unwrap_err()
+                .to_string()
+                .contains("elapsed time")
+        );
+        for id in 2..=110 {
+            reserve(&mut s, id, 1, 5, 81)?;
+        }
+        assert_eq!(s.run_usage.len(), RECENT);
+        assert!(!s.run_usage.contains_key(&1));
+        Ok(())
+    }
+}

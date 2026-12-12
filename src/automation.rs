@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, path::Path};
 
 pub const FIVE_HOURS: i64 = 18000;
 pub const WEEK: i64 = 604800;
+pub(crate) const DISCONNECTED: &str = "All eligible models disconnected during this request";
 pub fn now() -> i64 {
     Utc::now().timestamp()
 }
@@ -43,6 +44,56 @@ pub struct Schedule {
     pub enabled: bool,
     pub chat: u64,
     pub chain: Vec<String>,
+}
+
+/// A schedule can repeat. Each admitted occurrence gets its own ID, while each
+/// model or tool step can have a different queue ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    WaitingApproval,
+    WaitingInput,
+    Held,
+    Done,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl RunStatus {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::WaitingApproval | Self::WaitingInput | Self::Held)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::WaitingApproval => "Waiting for approval",
+            Self::WaitingInput => "Waiting for input",
+            Self::Held => "Held",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::Interrupted => "Interrupted",
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    pub id: u64,
+    pub schedule: u64,
+    pub chat: u64,
+    pub title: String,
+    pub model: String,
+    pub due: i64,
+    pub started: i64,
+    pub finished: Option<i64>,
+    pub status: RunStatus,
+    pub detail: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Rule {
@@ -79,6 +130,7 @@ pub struct Meter {
 }
 #[derive(Default)]
 pub struct Observation {
+    pub(crate) run: Option<crate::engine::run_limits::Charge>,
     pub prompt_resources: Vec<String>,
     /// Only the preparatory call requests a structured task brief on supporting providers.
     pub preparing_brief: bool,
@@ -131,6 +183,8 @@ pub struct Automation {
     pub activity: BTreeMap<String, Vec<(i64, u64, u64)>>,
     pub meters: BTreeMap<String, Meter>,
     pub schedules: Vec<Schedule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runs: BTreeMap<u64, ScheduleRun>,
     pub chain: Vec<String>,
     pub fallback_on_disconnect: bool,
     pub rules: Vec<Rule>,
@@ -149,6 +203,7 @@ impl Default for Automation {
             activity: Default::default(),
             meters: BTreeMap::new(),
             schedules: vec![],
+            runs: BTreeMap::new(),
             chain: vec![],
             fallback_on_disconnect: false,
             rules: vec![],
@@ -162,6 +217,29 @@ impl Default for Automation {
 }
 
 impl Automation {
+    pub(crate) fn schedule_for(&self, id: u64, chat: u64) -> Option<u64> {
+        self.runs.get(&id).filter(|r| r.chat == chat && r.status.active()).map(|r| r.schedule)
+    }
+
+    pub(crate) fn update_run(&mut self, id: u64, status: RunStatus, detail: &str) {
+        let Some(run) = self.runs.get_mut(&id).filter(|r| r.status.active()) else { return };
+        if run.status == status && run.detail == detail { return; }
+        run.status = status;
+        run.detail = detail.chars().take(360).collect();
+        if !status.active() {
+            run.finished = Some(now());
+            let outcome = if status == RunStatus::Done { "Finished" } else { status.label() };
+            let event = format!("{outcome} schedule #{} in chat #{} with {} (run #{id})",
+                run.schedule, run.chat, run.model);
+            self.record(event);
+            // Bound history without ever losing a run that can still resume.
+            while self.runs.len() > 100 {
+                let Some(old) = self.runs.values().find(|r| !r.status.active()).map(|r| r.id) else { break };
+                self.runs.remove(&old);
+            }
+        }
+    }
+
     /// How much of the tightest configured usage budget for this model is spent, 0.0 to 1.0.
     pub fn pressure(&self, model: &str) -> Option<f64> {
         self.rules
@@ -233,7 +311,7 @@ impl Automation {
         Err(blocks
             .into_iter()
             .min_by_key(|l| l.reset.unwrap_or(i64::MAX))
-            .unwrap_or_else(|| Limit {reset: None, reason: "All eligible models disconnected during this request".into()}))
+            .unwrap_or_else(|| Limit {reset: None, reason: DISCONNECTED.into()}))
     }
     pub fn debit(&mut self, model: &str) {
         self.meters.entry(model.into()).or_default().attempts += 1;
@@ -253,7 +331,133 @@ impl Automation {
     }
 }
 
+const PROVIDER_HOLD: &str = "Provider hold: ";
+
+pub(crate) fn manual_hold(task: &Task) -> bool {
+    task.hold_reason.as_deref().is_some_and(|reason|
+        reason == crate::engine::CHAT_PAUSED || reason.starts_with(PROVIDER_HOLD) || crate::engine::preflight::held(task))
+}
+
+/// An unknown reset has no timer. Keep the actual request and its continuation
+/// intact until the user clears the provider hold and resumes this chat.
+pub(crate) fn hold_provider(state: &mut State, reason: &str) -> String {
+    let task = state.queue.front_mut().expect("selected task");
+    let notice = format!("{PROVIDER_HOLD}{reason}. Clear the hold in Usage limits and resume this chat.");
+    task.hold_reason = Some(notice.clone());
+    task.retry_at = None;
+    let id = task.run_id();
+    state.automation.update_run(id, RunStatus::Held, &notice);
+    state.automation.record(&notice);
+    notice
+}
+
+pub(crate) fn cancel_chat_tool(state: &mut State, chat: u64) {
+    if let Some(id) = state.automation.runs.values().find(|r| r.chat == chat && r.status.active()).map(|r| r.id) {
+        state.automation.update_run(id, RunStatus::Cancelled, "Stopped during the tool action.");
+    }
+}
+
+/// A stored queue is normally held after a restart. An explicit timer, an
+/// individual hold, or a persisted tool result awaiting its first model call
+/// is safe to handle independently. Never replay an in-flight tool.
+pub(crate) fn recover_runs(state: &mut State) {
+    // Older sessions stored the schedule on the queued task only. Preserve its
+    // identity on manual resume without inventing a successful past result.
+    for q in &state.queue {
+        let Some(schedule) = q.schedule else { continue };
+        let chat = q.origin.unwrap_or(state.chat_id);
+        let id = q.run_id();
+        if state.automation.runs.contains_key(&id) { continue; }
+        let started = q.queued_at.unwrap_or_else(now);
+        let title = state.automation.schedules.iter().find(|s| s.id == schedule && s.chat == chat)
+            .map(|s| s.title.clone()).unwrap_or_else(|| format!("Schedule #{schedule}"));
+        state.automation.runs.insert(id, ScheduleRun {
+            id, schedule, chat, title, model: q.model.clone(), due: started, started,
+            finished: None, status: RunStatus::Held, detail: "Recovered scheduled task.".into(),
+        });
+    }
+    if state.held && !state.queue.is_empty() && state.queue.iter().all(|q| {
+        q.retry_at.is_some() || manual_hold(q) ||
+            (q.tool_result && q.hold_reason.is_none() && state.automation.runs.get(&q.run_id())
+                .is_some_and(|r| r.status == RunStatus::Queued && q.origin == Some(r.chat) && q.schedule == Some(r.schedule)))
+    }) {
+        state.held = false;
+    }
+    reconcile(state, |_| false);
+}
+
+/// Resolve non-terminal state after asynchronous tool completions, permission
+/// decisions and restart. An empty queue alone never implies success.
+pub(crate) fn reconcile(state: &mut State, working: impl Fn(u64) -> bool) {
+    if state.automation.runs.is_empty() { return; }
+    let active: Vec<_> = state.automation.runs.values().filter(|r| r.status.active())
+        .map(|r| (r.id, r.chat)).collect();
+    for (id, chat) in active {
+        let (status, detail) = if let Some(task) = state.queue.iter().find(|q| q.run_id() == id && q.origin == Some(chat)) {
+            if let Some(reason) = task.hold_reason.as_deref() {
+                (RunStatus::Held, reason)
+            } else if state.held {
+                (RunStatus::Held, "Review interrupted work before resuming.")
+            } else if working(chat) {
+                (RunStatus::Running, "Waiting for the model.")
+            } else {
+                (RunStatus::Queued, "Waiting for the next model step.")
+            }
+        } else if let Some(p) = state.requests.iter().find(|p| p.chat == chat) {
+            if p.approved {
+                (RunStatus::Running, "Waiting for a tool.")
+            } else {
+                (RunStatus::WaitingApproval, "Review the tool request in this chat.")
+            }
+        } else if working(chat) || state.space.as_ref().is_some_and(|s| s.remote.waiting_in(chat)) {
+            (RunStatus::Running, "Waiting for a tool.")
+        } else if state.browser_reads.contains_key(&chat)
+            || state.thread_data(chat).is_some_and(|(thread, _)| !thread.questions.is_empty()) {
+            (RunStatus::WaitingInput, "Open the chat to continue.")
+        } else {
+            (RunStatus::Interrupted, "No final response was saved. Review this chat before retrying.")
+        };
+        state.automation.update_run(id, status, detail);
+    }
+}
+
+fn available_chat(state: &State, chat: u64) -> bool {
+    !state.queue.iter().any(|q| q.origin.unwrap_or(state.chat_id) == chat)
+        && !state.requests.iter().any(|p| p.chat == chat)
+        && !state.browser_reads.contains_key(&chat)
+        && !state.automation.runs.values().any(|r| r.chat == chat && r.status.active())
+        && !state.space.as_ref().is_some_and(|s| s.remote.waiting_in(chat))
+        && state.thread_data(chat).is_some_and(|(thread, _)| thread.questions.is_empty())
+}
+
 pub fn due(state: &mut State, t: i64) -> bool {
+    due_when(state, t, |_| true)
+}
+
+/// One invocation of --run-due owns a single occurrence, including all its
+/// follow-ups. Never promote a different manual request in the same chat.
+pub(crate) fn background_run(state: &mut State, models: &[String], time: i64) -> Option<(u64, u64)> {
+    let resume = (!state.held).then(|| state.queue.iter().position(|q| {
+        q.tool_result && q.hold_reason.is_none() && q.retry_at.is_none()
+            && state.automation.runs.get(&q.run_id()).is_some_and(|r| {
+                r.status == RunStatus::Queued && q.origin == Some(r.chat) && q.schedule == Some(r.schedule)
+                    && !state.requests.iter().any(|p| p.chat == r.chat)
+            })
+    })).flatten();
+    if let Some(index) = resume {
+        let task = state.queue.remove(index)?;
+        state.queue.push_front(task);
+    } else if !due(state, time) {
+        let before = state.serial;
+        let message = crate::bobbins::due(state, models, time)?;
+        state.automation.record(message);
+        if state.queue.front().is_none_or(|q| q.id <= before) { return None; }
+    }
+    let task = state.queue.front()?;
+    Some((task.run_id(), task.origin.unwrap_or(state.chat_id)))
+}
+
+pub(crate) fn due_when(state: &mut State, t: i64, available: impl Fn(u64) -> bool) -> bool {
     if let Some(w) = &state.automation.wake {
         if state.queue.front().map(|q| q.id) != Some(w.task) {
             state.automation.wake = None;
@@ -267,39 +471,52 @@ pub fn due(state: &mut State, t: i64) -> bool {
     // Preserve FIFO within its chat even if another chat occupies the queue head.
     let mut seen = std::collections::BTreeSet::new();
     if let Some(index) = state.queue.iter().position(|q| {
-        seen.insert(q.origin.unwrap_or(state.chat_id)) && q.retry_at.is_some_and(|at| at <= t)
-            && q.hold_reason.as_deref() != Some(crate::engine::CHAT_PAUSED)
+        let chat = q.origin.unwrap_or(state.chat_id);
+        seen.insert(chat) && q.retry_at.is_some_and(|at| at <= t) && available(chat)
+            && !manual_hold(q) && !state.requests.iter().any(|p| p.chat == chat)
+            && !state.browser_reads.contains_key(&chat)
+            && !state.space.as_ref().is_some_and(|s| s.remote.waiting_in(chat))
     }) {
         let task = state.queue.remove(index).expect("queued task");
         state.queue.push_front(task);
         state.held = false;
         return true;
     }
-    if !state.queue.is_empty() || state.held {
+    if state.held {
         return false;
     }
-    let Some(s) = state
+    let Some(index) = state
         .automation
         .schedules
-        .iter_mut()
-        .filter(|s| s.enabled && s.next <= t)
-        .min_by_key(|s| (s.next, s.id))
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.enabled && s.next <= t && available(s.chat) && available_chat(state, s.chat))
+        .min_by_key(|(_, s)| (s.next, s.id))
+        .map(|(index, _)| index)
     else {
         return false;
     };
+    let s = &mut state.automation.schedules[index];
+    let due = if s.interval == 0 { s.next } else { t - (t - s.next) % s.interval };
     if s.interval == 0 {
         s.enabled = false;
     } else {
         s.next += ((t - s.next) / s.interval + 1) * s.interval;
     }
     state.serial += 1;
-    state.queue.push_back(Task {
+    state.automation.runs.insert(state.serial, ScheduleRun {
+        id: state.serial, schedule: s.id, chat: s.chat, title: s.title.clone(),
+        model: s.model.clone(), due, started: t, finished: None,
+        status: RunStatus::Queued, detail: "Waiting for the first model step.".into(),
+    });
+    state.queue.push_front(Task {
+        run_id: Some(state.serial),
         parent_model: None,
         helper_conversation: None,
         coordinating_swarm: None,
         subagent: false,
         queued_follow_up: false,
-        queued_at: Some(now()),
+        queued_at: Some(t),
         steps: 0,
         tool_result: false,
         pastes: vec![],
@@ -324,11 +541,8 @@ pub fn due(state: &mut State, t: i64) -> bool {
         schedule: Some(s.id),
         actual: None,
     });
-    state.automation.record(format!(
-        "Started scheduled task #{} ({})",
-        state.serial,
-        state.queue.back().unwrap().model
-    ));
+    let event = format!("Started schedule #{} in chat #{} with {} (run #{})", s.id, s.chat, s.model, state.serial);
+    state.automation.record(event);
     true
 }
 
@@ -344,10 +558,10 @@ pub fn next_tick(state: &State, t: i64) -> std::time::Duration {
                 .automation
                 .schedules
                 .iter()
-                .filter(|s| s.enabled && state.queue.is_empty() && !state.held)
+                .filter(|s| s.enabled && !state.held && available_chat(state, s.chat))
                 .map(|s| s.next),
         )
-        .chain((state.queue.is_empty() && !state.held).then(|| crate::bobbins::next(state)).flatten())
+        .chain((!state.held).then(|| crate::bobbins::next(state)).flatten())
         .min();
     std::time::Duration::from_secs(
         next.map(|n| n.saturating_sub(t).clamp(1, 60) as u64)

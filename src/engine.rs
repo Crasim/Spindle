@@ -1,4 +1,4 @@
-use crate::automation::{self, Observation, Wake};
+use crate::automation::{self, Observation};
 use crate::providers::{Connection, Provider, route};
 use crate::{
     ollama::{Message, Ollama},
@@ -14,11 +14,14 @@ use tokio::{sync::mpsc as channel, task::JoinHandle};
 
 pub(crate) mod cli_helpers;
 mod enhancement;
+pub(crate) mod run_limits;
+pub(crate) mod media;
 mod follow_up;
 pub(crate) mod helper_activity;
 mod skill_guidance;
 pub(crate) mod model_calls;
 mod questions;
+pub(crate) mod preflight;
 mod swarm;
 mod helper_session;
 mod remote_thread;
@@ -55,6 +58,9 @@ pub struct View {
     /// Background work in progress, such as a sandboxed test run.
     pub job: Option<String>,
     pub job_chat: Option<u64>,
+    /// Independent lookups by chat, with their action ID and current status.
+    pub searches: std::collections::BTreeMap<u64, (u64, String)>,
+    pub sync_waiting: std::collections::BTreeSet<u64>,
     pub image_progress: Option<tokio::sync::watch::Receiver<crate::comfy::Progress>>,
     pub browser_check: Option<(String, String)>,
     pub browser_pairing: Option<(u64, bool)>,
@@ -65,7 +71,8 @@ pub struct View {
     pub browser_panel: Option<crate::execution::BrowserPanel>,
     pub browser_fallbacks: Vec<(u64, String)>,
     pub web_region_prompt: Option<(u64, crate::location::WebRegionPrompt)>,
-    pub composer_receipt: Option<(u64, bool)>,
+    /// Each input carries its own result, even when several devices reply in one tick.
+    pub composer_receipts: Vec<(u64, bool, String)>,
     pub import_panel: Option<String>,
     pub import_request_pending: bool,
     #[cfg(windows)]
@@ -124,6 +131,7 @@ impl View {
 
     pub(crate) fn job_in(&self, chat: u64) -> Option<&str> {
         self.job.as_deref().filter(|_| self.job_chat == Some(chat))
+            .or_else(|| self.searches.get(&chat).map(|(_, summary)| summary.as_str()))
     }
 
     pub(crate) fn working_in(&self, chat: u64) -> bool {
@@ -174,6 +182,17 @@ enum InferenceReply {
     Helpers(Vec<(String, Observation, Result<String>)>),
 }
 
+#[cfg(test)]
+mod scheduler_tests;
+
+#[cfg(test)]
+std::thread_local! {
+    // Current-thread test runtimes can script a provider without a network
+    // listener. A parallel test gets its own empty slot.
+    static TEST_MODEL: std::cell::Cell<Option<fn(&str, &[Message], &mut Observation) -> Result<String>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(crate) async fn model_reply(
     api: &Ollama,
     model: &str,
@@ -184,19 +203,34 @@ pub(crate) async fn model_reply(
 ) -> (Observation, Result<String>) {
     let started = std::time::Instant::now();
     let (id, tag) = route(model);
-    let result = if let Some(host) = id.strip_prefix("relay-") {
-        let client = api.7.lock().unwrap().get(host).cloned();
-        match client {
-            Some(client) => client.inference(api,tag,messages,&mut obs).await,
-            None => Err(anyhow::anyhow!("The paired model host is offline or has stopped sharing. Check Settings › Sync › Devices.")),
+    // Sign-in ChatGPT manages its own output length. Account for actual usage
+    // after the call and enforce the balance before sending another prompt.
+    if let Some(cap) = obs.run.and_then(|r| r.output)
+        && !provider.is_some_and(|p| p.protocol == crate::providers::Protocol::ChatGpt) {
+        obs.max_output_tokens = Some(cap.min(obs.max_output_tokens.unwrap_or(u64::MAX)));
+    }
+    let result = run_limits::until_deadline(obs.run, async {
+        #[cfg(test)]
+        if let Some(reply) = TEST_MODEL.get() {
+            return reply(model, messages, &mut obs);
         }
-    } else if matches!(id, "ollama" | "ollama-cloud") {
-        api.chat_metered(model, messages, threshold, &mut obs).await
-    } else if let Some(p) = provider {
-        p.chat(api, tag, messages, threshold, &mut obs).await
-    } else {
-        Err(anyhow::anyhow!("Provider disconnected"))
-    };
+        if let Some(host) = id.strip_prefix("relay-") {
+            let client = api.7.lock().unwrap().get(host).cloned();
+            match client {
+                Some(client) => client.inference(api, tag, messages, &mut obs).await,
+                None => Err(anyhow::anyhow!("The paired model host is offline or has stopped sharing. Check Settings › Sync › Devices.")),
+            }
+        } else if matches!(id, "ollama" | "ollama-cloud") {
+            api.chat_metered(model, messages, threshold, &mut obs).await
+        } else if let Some(p) = provider {
+            p.chat(api, tag, messages, threshold, &mut obs).await
+        } else {
+            Err(anyhow::anyhow!("Provider disconnected"))
+        }
+    }).await;
+    if let Some(charge) = obs.run.as_mut() && let Ok(text) = &result {
+        charge.fallback_output = (text.len() as u64).div_ceil(crate::generation::TEXT_BYTES_PER_TOKEN);
+    }
     if obs.rate.is_none() && obs.output > 0 {
         obs.rate = Some(obs.output as f64 / started.elapsed().as_secs_f64().max(0.001));
     }
@@ -204,6 +238,7 @@ pub(crate) async fn model_reply(
 }
 
 pub(crate) fn record_inference_usage(state: &mut State, model: &str, obs: &Observation) {
+    run_limits::reconcile(state, obs);
     let meter = state.automation.meters.entry(model.to_owned()).or_default();
     if !obs.headers.is_empty() {
         state.automation.provider_stats.insert(
@@ -282,7 +317,7 @@ impl Engine {
         self.state.queue.iter().filter(|task| {
             let chat = task.origin.unwrap_or(self.state.chat_id);
             seen.insert(chat) && !active.contains_key(&chat) && !waiting(task.id)
-                && task.hold_reason.as_deref() != Some(CHAT_PAUSED)
+                && !automation::manual_hold(task)
                 && !task.retry_at.is_some_and(|at| at > now)
                 && !self.awaiting_tool(chat)
                 && self.web_region_for(task).is_none()
@@ -296,7 +331,9 @@ impl Engine {
         if self.state.bobbins.runs.contains_key(&chat) {
             return self.bobbin_command(&serde_json::json!({"action":"cancel","chat":chat}).to_string());
         }
-        self.state.queue.remove(index);
+        if let Some(item) = self.state.queue.remove(index) {
+            self.state.automation.update_run(item.run_id(), automation::RunStatus::Cancelled, "Stopped by you.");
+        }
         for queued in &mut self.state.queue {
             if queued.origin.unwrap_or(self.state.chat_id) == chat { queued.hold_reason = Some(CHAT_PAUSED.into()); }
         }
@@ -517,6 +554,7 @@ impl Engine {
                     c.thread.started = true;
                 }
                 self.state.queue.push_back(Task {
+                    run_id: Some(id),
                     parent_model: None,
                     helper_conversation: None,
                     coordinating_swarm: None,
@@ -573,7 +611,7 @@ impl Engine {
                 ensure!(
                     workers
                         .iter()
-                        .all(|w| route(&w.model).0 == route(&self.state.model).0),
+                        .all(|w| media::same_provider(&w.model, &self.state.model)),
                     "Attachment approval covers the selected provider. Choose workers on that provider or clear the attachment."
                 );
             }
@@ -595,7 +633,7 @@ impl Engine {
             .iter()
             .filter(|m| {
                 !matches!(mode, Mode::Council(_) | Mode::Swarm(_))
-                    && (self.state.attachment.is_none() || route(m).0 == route(&self.state.model).0)
+                    && (self.state.attachment.is_none() || media::same_provider(m, &self.state.model))
             })
             .cloned()
             .collect();
@@ -621,6 +659,7 @@ impl Engine {
         self.state.serial += 1;
         let id = self.state.serial;
         self.state.queue.push_back(Task {
+            run_id: Some(id),
             parent_model: None,
             helper_conversation: None,
             coordinating_swarm: None,
@@ -660,6 +699,11 @@ impl Engine {
         let at = self.state.queue.iter().position(|q| q.origin.unwrap_or(chat) == chat)
             .unwrap_or(self.state.queue.len());
         let previous = crate::plan::checklist(&self.state.thread.steps);
+        ensure!(!self.state.queue.iter().any(|q| q.origin.unwrap_or(chat) == chat
+            && matches!(q.mode, Mode::Plan(_)) && q.schedule.is_none()
+            && (!q.images.is_empty() || !q.pastes.is_empty() || q.context.contains("\nUser-attached evidence from "))
+            && !media::same_provider(&q.model, &self.state.model)),
+            "This plan has attachments approved for another provider. Switch back to that provider or start a new plan and attach the files again.");
         let previous = if previous.is_empty() {
             self.state.plan.as_ref().map(|(_, s)| s.as_str()).unwrap_or("")
         } else { &previous };
@@ -825,7 +869,7 @@ impl Engine {
                 let selection = serde_json::from_str::<Selection>(args)?;
                 if let Selection::ChatDevice { chat, .. } = &selection {
                     ensure!(!self.state.queue.iter().any(|t| t.origin.unwrap_or(self.state.chat_id) == *chat)
-                        && !self.state.requests.iter().any(|r| r.chat == *chat) && self.jobs.owner() != Some(*chat),
+                        && !self.state.requests.iter().any(|r| r.chat == *chat) && !self.jobs.owns(*chat),
                         "Finish or stop the current run before changing devices");
                 }
                 selection.apply(&mut self.state)?;
@@ -945,10 +989,19 @@ impl Engine {
                     prompt: String,
                     images: Vec<String>,
                     #[serde(default)]
+                    thread: Option<u64>,
+                    #[serde(default)]
+                    model: Option<String>,
+                    #[serde(default)]
                     edit: Option<crate::comfy::EditorEdit>,
                 }
                 let p: Payload =
                     serde_json::from_str(args).context("Use /send-images {prompt, images}")?;
+                ensure!(
+                    p.thread.is_none_or(|chat| chat == self.state.chat_id)
+                        && p.model.as_ref().is_none_or(|model| model == &self.state.model),
+                    "Thread or model changed. Review your draft and send again"
+                );
                 ensure!(
                     (1..=4).contains(&p.images.len()),
                     "Attach one to four images"
@@ -995,7 +1048,7 @@ impl Engine {
                     .back_mut()
                     .context("Missing submitted task")?;
                 // Images go only to the chosen provider; fallbacks elsewhere may not see them.
-                task.chain.retain(|m| route(m).0 == route(&model).0);
+                task.chain.retain(|m| media::same_provider(m, &model) && vision.contains(m));
                 task.images = p.images;
                 Ok(format!("{} image(s) queued", task.images.len()))
             }
@@ -1203,6 +1256,13 @@ impl Engine {
                     },
                 );
                 if matches!(p.call.call, crate::tools::Call::Apply {}) {
+                    if p.call.id == "apply-project" && let Some(id) = run_limits::pending_id(&self.state, &p) {
+                        self.state.automation.update_run(id, automation::RunStatus::Cancelled,
+                            "Merge declined. The edits are still in the sandbox.");
+                    }
+                    if self.state.requests.iter().any(|next| next.chat == p.chat && next.approved) {
+                        self.dispatch_ready(busy)?;
+                    }
                     return Ok("Merge declined. The edits are still in the sandbox.".into());
                 }
                 set_tool_note(&mut self.state, p.chat, summary.clone(), "Denied by you");
@@ -1216,6 +1276,9 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     ),
                     busy,
                 );
+                if self.state.requests.iter().any(|next| next.chat == p.chat && next.approved) {
+                    self.dispatch_ready(busy)?;
+                }
                 Ok("Denied".into())
             }
             "/revoke" => {
@@ -1320,7 +1383,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
             "/browser-preview-read" => {
                 let (id, page): (u64, crate::browser::VisiblePage) = serde_json::from_str(args)?;
                 let chat = self.state.chat_id;
-                ensure!(!busy && self.jobs.running.is_none(), "Wait for the current work to finish");
+                ensure!(!busy && self.jobs.running.is_none() && !self.jobs.searches.contains_key(&chat), "Wait for the current work to finish");
                 ensure!(!self.state.preferences.block_web, "{WEB_ACCESS_BLOCKED}");
                 ensure!(self.state.preferences.web_access.mode == crate::public_web::Mode::PublicOnly,
                     "Use web_open to read using the current built-in browser policy");
@@ -1344,7 +1407,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 _ if args.starts_with("fallback ") => {
                     let id: u64 = args["fallback ".len()..].parse().context("Missing browser request")?;
                     let chat = self.state.chat_id;
-                    ensure!(!busy && self.jobs.running.is_none(), "Wait for the current work to finish");
+                    ensure!(!busy && self.jobs.running.is_none() && !self.jobs.searches.contains_key(&chat), "Wait for the current work to finish");
                     ensure!(!self.state.browser_reads.contains_key(&chat), "This chat already has a browser request");
                     if let Some(reason) = browser_access_blocker(&self.state) { bail!("{reason}"); }
                     let at = self.browser_retry_index(id)?;
@@ -1479,11 +1542,11 @@ The user denied this action. Continue with other work or explain the denial. Do 
             }
             "/stop-run" => {
                 if !args.is_empty() {
-                    ensure!(args.parse::<u64>().ok() == self.jobs.owner()
-                        && self.jobs.owner() == Some(self.state.chat_id), "The running task changed");
+                    ensure!(args.parse::<u64>().ok() == Some(self.state.chat_id)
+                        && self.jobs.owns(self.state.chat_id), "The running task changed");
                 }
                 crate::computer_use::stop(Some(self.state.chat_id));
-                self.stop_run()
+                self.stop_run_in(self.state.chat_id)
             }
             "/install-packages" => {
                 let specs: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
@@ -2152,7 +2215,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     "Unknown worker model"
                 );
                 ensure!(
-                    self.state.attachment.is_none() || route(&self.state.model).0 == route(model).0,
+                    self.state.attachment.is_none() || media::same_provider(&self.state.model, model),
                     "Approve the attachment for the worker’s provider first"
                 );
                 let conversation = crate::sync::core::hex(&crate::vault::random::<16>()?);
@@ -2338,15 +2401,16 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     let item = &self.state.queue[idx];
                     ensure!(item.origin.unwrap_or(self.state.chat_id) == self.state.chat_id,
                         "Open the queued message's conversation to steer it");
-                    ensure!(
-                        matches!(item.mode, Mode::Chat | Mode::Conversation) && item.context.is_empty(),
-                        "Only plain follow-ups can steer"
-                    );
+                    ensure!(item.can_steer_as_text(),
+                        "Only plain follow-ups can steer. This message remains queued with its context.");
                     let correction = item.text.clone();
                     self.steer(&correction)?;
                 }
-                if let Some(chat) = self.state.queue.remove(idx).and_then(|task| task.origin) {
-                    crate::bobbins::finish(&mut self.state, chat, crate::bobbins::Status::Cancelled, "Removed from the queue.");
+                if let Some(item) = self.state.queue.remove(idx) {
+                    self.state.automation.update_run(item.run_id(), automation::RunStatus::Cancelled, "Removed from the queue.");
+                    if let Some(chat) = item.origin {
+                        crate::bobbins::finish(&mut self.state, chat, crate::bobbins::Status::Cancelled, "Removed from the queue.");
+                    }
                 }
                 if self.state.queue.is_empty() {
                     self.state.held = false;
@@ -2384,19 +2448,40 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     StopTarget::Reply { .. } => self.command("/cancel", busy),
                     StopTarget::Tool { chat, .. } => {
                         crate::computer_use::stop(Some(chat));
-                        self.stop_run()
+                        self.stop_run_in(chat)
                     }
                 }
             }
+            "/sync-message" => preflight::choose(&mut self.state, args),
+            "/resume-run" => {
+                // The run list is a snapshot. Never release another chat, a quota
+                // pause or a different task if the queue changed after rendering.
+                let (chat, task) = args.split_once(' ').context("Choose a paused run")?;
+                let chat = chat.parse::<u64>()?;
+                let task = task.parse::<u64>()?;
+                ensure!(!self.state.held && !self.jobs.owns(chat)
+                    && !self.state.requests.iter().any(|p| p.chat == chat)
+                    && self.state.thread_data(chat).is_some_and(|(t,_)| t.questions.is_empty())
+                    && !self.state.browser_reads.contains_key(&chat),
+                    "Review this chat before resuming.");
+                let q = self.state.queue.iter_mut().find(|q| q.origin.unwrap_or(self.state.chat_id) == chat)
+                    .context("The paused run is no longer queued.")?;
+                ensure!(q.id == task && q.hold_reason.as_deref() == Some(CHAT_PAUSED) && q.retry_at.is_none(),
+                    "The run has changed. Review it before resuming.");
+                q.hold_reason = None;
+                Ok(format!("Resumed task #{task}"))
+            }
             "/resume" => {
                 let chat = self.state.chat_id;
+                ensure!(!self.state.queue.iter().any(|q| q.origin.unwrap_or(chat)==chat && preflight::held(q)),
+                    "Choose Check again or Send with local history in this chat.");
                 let checkpoint = self.state.thread.turns.get(&self.state.history.len().saturating_sub(1))
                     .filter(|t| t.stopped_at_tool_limit && !t.subagent);
                 if let Some(stopped) = checkpoint
                     && !self.state.bobbins.runs.contains_key(&chat)
                     && !self.state.queue.iter().any(|t| t.origin.unwrap_or(chat) == chat)
                     && !self.state.requests.iter().any(|p| p.chat == chat)
-                    && self.jobs.owner() != Some(chat) {
+                    && !self.jobs.owns(chat) {
                     let model = self.state.model.clone();
                     let next = stopped.tool.as_ref().map_or("Tool call", |n| n.summary.as_str());
                     let mut note = format!("Spindle note · Tool budget resumed by the user. The last proposed action ({next}) did not run. Continue the original request from the observed results. Recheck only missing evidence. If all checks passed, finish.");
@@ -2430,7 +2515,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 }
                 self.state.automation.wake = None;
                 if self.state.held {
-                    if let Some(task) = self.state.queue.front_mut() {
+                    if let Some(task) = self.state.queue.front_mut().filter(|q| !preflight::held(q)) {
                         task.hold_reason = None;
                         if task.continuation.pending() {
                             task.continuation.segments = 1;
@@ -2589,8 +2674,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
     }
 
     fn awaiting_tool(&self, chat: u64) -> bool {
-        self.jobs.catalog_chat == Some(chat)
-            || self.jobs.after.as_ref().is_some_and(|after| after.chat == chat)
+        self.jobs.owns(chat)
             || self.jobs.import_request.as_ref().is_some_and(|request| request.chat == chat)
             || self.state.browser_reads.contains_key(&chat)
             || self.state.space.as_ref().is_some_and(|sync| sync.remote.waiting_in(chat))
@@ -2612,6 +2696,9 @@ The user denied this action. Continue with other work or explain the denial. Do 
         let chat = self.state.chat_id;
         if self.inference_in_chat(chat, busy) {
             return self.state.queue.front().map(|task| StopTarget::Reply { chat, task: task.id });
+        }
+        if let Some(search) = self.jobs.searches.get(&chat) {
+            return (!search.stopping).then_some(StopTarget::Tool { chat, action: search.pending.id });
         }
         if self.jobs.running.is_none() || self.jobs.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
@@ -3807,6 +3894,12 @@ pub(crate) fn auto_apply(state: &mut State, chat: u64) {
     {
         turn.applied = Some(note);
     }
+    if !ok && let Some(run) = state.thread_data(chat)
+        .and_then(|(thread, _)| thread.turns.get(&last)).and_then(|turn| turn.run_id)
+    {
+        state.automation.update_run(run, automation::RunStatus::Failed,
+            "The final response was saved, but the sandbox changes could not be applied.");
+    }
     refresh_changes(state, chat);
 }
 
@@ -4367,6 +4460,10 @@ pub(crate) fn continue_with(
         && planner.origin.unwrap_or(state.chat_id) == chat && matches!(planner.mode, Mode::Plan(_)) {
         at += 1;
     }
+    // Keep earlier tool results in front of a later completion from this chat.
+    if let Some(prior) = state.queue.iter().rposition(|q| q.tool_result && q.origin == Some(chat)) {
+        at = at.max(prior + 1);
+    }
     queue_followup_at(state, chat, model, steps, text, at);
 }
 
@@ -4389,9 +4486,15 @@ pub(crate) fn continue_tool(state: &mut State, pending: &Pending, text: String, 
 pub(crate) fn continue_tool_at(state: &mut State, chat: u64, model: &str, steps: u32, read_only: bool, row: Option<usize>, text: String, busy: bool) {
     continue_tool_result(state, chat, model, steps, read_only, text, busy);
     let origin = row.and_then(|row| state.thread_data(chat)?.0.turns.get(&row))
-        .map(|turn| (turn.subagent, turn.parent_model.clone(), turn.helper_conversation.clone(), turn.coordinating_swarm.clone()));
-    if let Some((subagent, parent, conversation, swarm)) = origin
+        .map(|turn| (turn.run_id, turn.subagent, turn.parent_model.clone(), turn.helper_conversation.clone(), turn.coordinating_swarm.clone()));
+    if let Some((run_id, subagent, parent, conversation, swarm)) = origin
         && let Some(task) = state.queue.iter_mut().find(|t| t.id == state.serial) {
+        let earlier = task.run_id;
+        task.run_id = run_id.or(Some(task.id));
+        if task.run_id != earlier {
+            (task.chain, task.disconnected) = run_limits::continuation(&state.run_usage, task.run_id(), model);
+        }
+        task.schedule = state.automation.schedule_for(task.run_id(), chat);
         task.subagent = subagent;
         task.parent_model = parent;
         task.helper_conversation = conversation;
@@ -4415,11 +4518,14 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
         else { state.chats.get_mut(&chat).map(|conversation| &mut conversation.thread) };
     let subagent = thread.as_ref().and_then(|t| t.turns.values().next_back()).is_some_and(|turn| turn.subagent);
     let previous = thread.as_ref().and_then(|t| t.turns.values().next_back());
+    let run_id = previous.and_then(|turn| turn.run_id).filter(|_| steps > 0).unwrap_or(state.serial);
+    let (chain, disconnected) = run_limits::continuation(&state.run_usage, run_id, model);
     let parent_model = previous.and_then(|turn| turn.parent_model.clone());
     let helper_conversation = previous.and_then(|turn| turn.helper_conversation.clone());
     let coordinating_swarm = previous.and_then(|turn| turn.coordinating_swarm.clone());
     let steering = thread.map_or_else(Vec::new, |thread| std::mem::take(&mut thread.pending_steering));
     let task = Task {
+        run_id: Some(run_id),
         subagent,
         parent_model,
         helper_conversation,
@@ -4433,10 +4539,10 @@ fn queue_followup_at(state: &mut State, chat: u64, model: &str, steps: u32, text
         continuation: Default::default(),
         hold_reason: None,
         retry_at: None,
-        chain: vec![],
-        disconnected: vec![],
+        chain,
+        disconnected,
         origin: Some(chat),
-        schedule: None,
+        schedule: state.automation.schedule_for(run_id, chat),
         actual: None,
         id: state.serial,
         text,
@@ -5632,18 +5738,36 @@ impl Engine {
     }
 
     pub(crate) fn dispatch_ready(&mut self, busy: bool) -> Result<()> {
-        while let Some(at) =
+        self.dispatch_admitted(busy, None)
+    }
+
+    fn dispatch_admitted(&mut self, busy: bool, admitted: Option<(u64, u64)>) -> Result<()> {
+        while let Some(at) = {
+            // Skip a blocked chat, but never let a later tool in that chat overtake it.
+            let mut seen = std::collections::BTreeSet::new();
             self.state.requests.iter().position(|p| {
-                p.approved && !(p.call.call.background() && self.jobs.running.is_some())
-                    && self.jobs.owner() != Some(p.chat)
+                admitted.is_none_or(|(run, chat)| p.chat == chat && run_limits::pending_id(&self.state, p) == Some(run))
                     && !helper_session::awaiting_reply(&self.state, p)
+                    && seen.insert(p.chat) && self.jobs.can_dispatch(p)
             })
-        {
+        } {
             #[cfg(target_os = "android")]
             if !crate::android_background::activity().can_work() {
                 break;
             }
             let mut p = self.state.requests.remove(at);
+            if self.state.thread_data(p.chat).is_none() {
+                continue;
+            }
+            // A final merge is a separate user decision, even after a run expires.
+            if !matches!(p.call.call, crate::tools::Call::Apply {})
+                && let Some(id) = run_limits::pending_id(&self.state, &p)
+                && let Some(reason) = run_limits::expired(&self.state, id, automation::now()) {
+                if let Some(usage) = self.state.run_usage.get_mut(&id) { usage.reason = Some(reason.clone()); }
+                set_tool_note(&mut self.state, p.chat, p.call.call.summary(), &reason);
+                continue_tool(&mut self.state, &p, reason, busy);
+                continue;
+            }
             let scope = crate::bobbins::authorize(&self.state, p.chat, &p.call.call).and_then(|access| {
                 if let Some(access @ (crate::bobbins::Access::Project | crate::bobbins::Access::Output)) = access {
                     let (root, _) = bobbin_folder(&self.state, p.chat, Some(&self.root), access).context("The approved folder is unavailable.")?;
@@ -5719,6 +5843,10 @@ impl Engine {
                     }, false),
                 };
                 record_outcome(&mut self.state, p.id, &note.summary, ok);
+                if p.call.id == "apply-project" && let Some(id) = run_limits::pending_id(&self.state, &p) {
+                    self.state.automation.update_run(id, if ok { automation::RunStatus::Done }
+                        else { automation::RunStatus::Failed }, &note.summary);
+                }
                 if let Some(index) = p.permission_row.or_else(|| permission_row(&self.state, p.chat))
                     && let Some(turn) = thread_of(&mut self.state, p.chat).and_then(|t| t.turns.get_mut(&index))
                 {
@@ -6148,6 +6276,9 @@ fn fallback_after_disconnect(state: &mut State, model: &str, error: &anyhow::Err
         return None;
     }
     task.disconnected.push(model.into());
+    if let Some(usage) = state.run_usage.get_mut(&task.run_id()) {
+        usage.disconnected = task.disconnected.clone();
+    }
     let chat = task.origin.unwrap_or(state.chat_id);
     let notice = format!("Task #{} lost contact with {model}. Checking the configured fallback order.", task.id);
     crate::diagnostics::log(state, chat, model, "model_request", crate::diagnostics::Reason::classify(&format!("{error:#}")), false);
@@ -6164,6 +6295,8 @@ fn stop_failed_task(state: &mut State, reason: &str) -> String {
     let Some(task) = state.queue.pop_front() else {
         return notice;
     };
+    let run_id = task.run_id();
+    state.automation.update_run(run_id, automation::RunStatus::Failed, reason);
     crate::diagnostics::log(state, task.origin.unwrap_or(state.chat_id), task.actual.as_deref().unwrap_or(&task.model),
         "model_request", crate::diagnostics::Reason::classify(reason), false);
     let fallback_from = task.actual.as_deref().and_then(|actual| task.fallback_from(actual)).map(str::to_owned);
@@ -6201,6 +6334,7 @@ fn stop_failed_task(state: &mut State, reason: &str) -> String {
         }
         let model_selection = thread.take_model_selection(&task.model);
         thread.turns.insert(history.len(), Turn {
+            run_id: Some(run_id),
             request_at: task.queued_at,
             reply_at: Some(automation::now()),
             failed: true,
@@ -6308,6 +6442,7 @@ fn finish_turn(
         _ => answer,
     };
     let task = state.queue.pop_front().unwrap();
+    turn.run_id = Some(task.run_id());
     turn.subagent = task.subagent;
     turn.parent_model.clone_from(&task.parent_model);
     turn.helper_conversation.clone_from(&task.helper_conversation);
@@ -6836,12 +6971,26 @@ fn finish_turn(
             crate::bobbins::finish(state, origin, status, description);
         }
     }
-    if let Some(id) = task.schedule {
-        state.automation.record(format!(
-            "Finished schedule #{id} in chat #{} with {}",
-            task.origin.unwrap_or(state.chat_id),
-            task.actual.as_deref().unwrap_or(&task.model)
-        ));
+    if task.schedule.is_some() {
+        let id = task.run_id.unwrap_or(task.id);
+        if let Some(run) = state.automation.runs.get_mut(&id) {
+            run.model = task.actual.unwrap_or(task.model);
+        }
+        // An assistant turn may have only requested a tool, a decision, or more
+        // model work. These are part of this occurrence, not a finished run.
+        if !state.queue.iter().any(|q| q.run_id() == id)
+            && !state.requests.iter().any(|p| p.chat == origin)
+            && !state.browser_reads.contains_key(&origin)
+            && !state.space.as_ref().is_some_and(|s| s.remote.waiting_in(origin))
+            && state.thread_data(origin).is_some_and(|(thread, _)| thread.questions.is_empty())
+        {
+            if !attempted_tool && !repeated && !answer.trim().is_empty()
+                && !answer.starts_with(crate::generation::LOOPED) {
+                state.automation.update_run(id, automation::RunStatus::Done, "Final response saved in the chat.");
+            } else {
+                state.automation.update_run(id, automation::RunStatus::Interrupted, "The run ended without a final response.");
+            }
+        }
     }
     Ok(answer)
 }
@@ -7058,7 +7207,8 @@ impl Engine {
                 let s = &mut sync.switches;
                 match name {
                     "conversations" => s.conversations = on,
-                    "files" => s.files = on,
+                    "files" if on => bail!("Project files stay on the original device. Use project export to transfer a copy."),
+                    "files" => s.files = false,
                     "skills" => s.skills = on,
                     "local-providers" => s.local_providers = on,
                     "background" => s.background = on,
@@ -7066,7 +7216,7 @@ impl Engine {
                     "before-send" => s.before_send = on,
                     "peers" => s.peers = on,
                     _ => bail!(
-                        "Switches: conversations, files, skills, local-providers, background, on-open, before-send, peers"
+                        "Switches: conversations, skills, local-providers, background, on-open, before-send, peers"
                     ),
                 }
                 sync.wanted = Some(adapter::Want::Now);
@@ -7096,43 +7246,43 @@ impl Engine {
                 Ok("Project deletion queued for the sync pool".into())
             }
             "project" => {
-                // /sync project <path> conversations=on|off|global files=… hidden=on|off
+                // /sync project <path> conversations=on|off|global hidden=on|off
                 let mut words: Vec<&str> = rest.split_whitespace().collect();
                 let settings: Vec<&str> =
                     words.iter().filter(|w| w.contains('=')).copied().collect();
                 words.retain(|w| !w.contains('='));
                 let path = std::path::PathBuf::from(words.join(" "))
                     .canonicalize()
-                    .context("Use /sync project <project folder> conversations=on|off|global files=… hidden=on|off")?;
+                    .context("Use /sync project <project folder> conversations=on|off|global hidden=on|off")?;
                 ensure!(
                     crate::projects::existing(&path)?.is_some(),
                     "That folder isn't a Spindle project"
                 );
                 let sync = self.state.space.as_mut().context("Set up sync first")?;
-                crate::sync::project_sync::project_id(sync, &path)?;
-                let p = sync.projects.get_mut(&path).unwrap();
+                // Validate the entire edit before changing the project's sharing policy.
+                let mut p = sync.projects.get(&path).cloned().unwrap_or_default();
                 for kv in settings {
                     let (k, v) = kv.split_once('=').unwrap();
                     match k {
                         "conversations" => p.conversations = live::on_off(v)?,
-                        "files" => p.files = live::on_off(v)?,
+                        "files" | "download" => {
+                            let setting = live::on_off(v)?;
+                            ensure!(setting != Some(true), "Ordinary files stay on their original device. Use project export to transfer a copy.");
+                            if k == "files" { p.files = setting; } else { p.download = setting; }
+                        }
                         "hidden" => p.hidden = live::on_off(v)?.unwrap_or(false),
-                        "download" => p.download = live::on_off(v)?,
-                        _ => bail!("Project settings: conversations, files, hidden, download"),
+                        _ => bail!("Project settings: conversations, hidden"),
                     }
                 }
+                crate::sync::project_sync::project_id(sync, &path)?;
+                let project = sync.projects.get_mut(&path).unwrap();
+                project.conversations = p.conversations;
+                project.files = p.files;
+                project.hidden = p.hidden;
+                project.download = p.download;
                 let summary = format!(
-                    "Conversations {} · files {}{}",
-                    if sync.project_conversations(Some(&path)) {
-                        "sync"
-                    } else {
-                        "stay here"
-                    },
-                    if sync.project_files(&path) {
-                        "sync"
-                    } else {
-                        "stay here"
-                    },
+                    "Conversations {} · project files stay on this device{}",
+                    if sync.project_conversations(Some(&path)) { "sync" } else { "stay here" },
                     if sync.projects[&path].hidden {
                         " · not shown on other devices"
                     } else {
@@ -7222,7 +7372,7 @@ impl Engine {
         lines.push(format!(
             "Conversations {} · files {} · background {} · on open {} · before sending {} · network {}",
             if s.conversations { "on" } else { "off" },
-            if s.files { "on" } else { "off" },
+            "stay on the original device",
             if s.background { "on" } else { "off" },
             if s.on_open { "on" } else { "off" },
             if s.before_send { "on" } else { "off" },
@@ -7255,6 +7405,47 @@ mod tests {
             api: Ollama::new().unwrap(),
             jobs: Default::default(),
         }
+    }
+
+    #[test]
+    fn run_resume_checks_the_exact_chat_task_and_pause_reason() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut e = fixture(tmp.path());
+        e.command("First", false)?;
+        let chat = e.state.chat_id;
+        let id = e.state.queue[0].id;
+        e.state.queue[0].hold_reason = Some(CHAT_PAUSED.into());
+        e.command("/new", false)?;
+        e.command("Second", false)?;
+        e.state.queue[1].hold_reason = Some(CHAT_PAUSED.into());
+        let resume = format!("/resume-run {chat} {id}");
+        assert!(e.command(&format!("/resume-run {chat} {}", id+1), false).is_err());
+        e.state.queue[0].retry_at = Some(automation::now()+600);
+        assert!(e.command(&resume, false).is_err());
+        e.state.queue[0].retry_at = None;
+        e.command(&resume, false)?;
+        assert!(e.state.queue[0].hold_reason.is_none());
+        assert_eq!(e.state.queue[1].hold_reason.as_deref(), Some(CHAT_PAUSED));
+        assert!(e.command(&resume, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_sync_file_switches_leave_project_policy_unchanged() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut e = fixture(tmp.path());
+        crate::projects::create(tmp.path(), "Local work")?;
+        let id = crate::sync::space::Space::create("Desktop", None)?.id;
+        e.state.space = Some(crate::sync::adapter::SyncState::new(id));
+        assert!(e.sync_command("switch files on").is_err());
+        let project = format!("project {} conversations=off", tmp.path().display());
+        for key in ["files", "download"] {
+            let error = e.sync_command(&format!("{project} {key}=on")).unwrap_err();
+            assert!(error.to_string().contains("project export"));
+            assert!(e.state.space.as_ref().unwrap().projects.is_empty());
+        }
+        assert!(e.sync_command(&project)?.contains("project files stay on this device"));
+        Ok(())
     }
 
     fn bobbin_action(engine: &mut Engine, value: serde_json::Value) -> Result<String> {
@@ -8453,6 +8644,14 @@ mod tests {
         assert_eq!(engine.state.bobbins.runs[&chat].status, Status::Cancelled);
         assert_eq!(bobbins::next(&engine.state), Some(first + 14_400));
         assert!(bobbins::due(&mut engine.state, &engine.models, first + 10_820).is_none());
+        engine.command("An unrelated deferred request", false)?;
+        let deferred = engine.state.queue[0].id;
+        engine.state.queue[0].retry_at = Some(first + 86_400);
+        let (run, owner) = automation::background_run(&mut engine.state, &engine.models, first + 14_400)
+            .context("A deferred chat must not block a Bobbin")?;
+        assert_eq!(engine.state.queue[0].run_id(), run);
+        assert_eq!(engine.state.bobbins.runs[&owner].status, Status::Queued);
+        assert_eq!(engine.state.queue[1].id, deferred);
         Ok(())
     }
 
@@ -10414,6 +10613,106 @@ mod tests {
         Ok(())
     }
 
+    fn queue_test_search(e: &mut Engine, root: &Path) -> Result<u64> {
+        e.command("Find the framework documentation", false)?;
+        let call = r#"{"name":"web_search","args":{"query":"desktop framework documentation"}}"#;
+        finish_turn(&mut e.state, call.into(), Turn::default(), Some(root))?;
+        assert!(e.state.requests.last().unwrap().approved);
+        Ok(e.state.chat_id)
+    }
+
+    #[tokio::test]
+    async fn web_searches_are_bounded_and_independent_of_the_image_slot() -> Result<()> {
+        use crate::execution::MAX_SEARCHES;
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        let image_chat = e.state.chat_id;
+        let mut chats = Vec::new();
+        for _ in 0..=MAX_SEARCHES {
+            e.command("/new", false)?;
+            chats.push(queue_test_search(&mut e, root.path())?);
+        }
+        // Simulate an image in progress. Block the web after approval so no
+        // worker accesses the network, including the one waiting for capacity.
+        e.jobs.running = Some("Generating an image".into());
+        e.jobs.catalog_chat = Some(image_chat);
+        e.jobs.tool_action = Some((image_chat, 999));
+        e.state.preferences.block_web = true;
+        e.dispatch_ready(false)?;
+        assert_eq!(e.jobs.searches.len(), MAX_SEARCHES);
+        assert_eq!(e.state.requests.len(), 1);
+        assert_eq!(Some(&e.state.requests[0].chat), chats.last());
+        assert!(chats.iter().all(|&chat| e.awaiting_tool(chat)));
+        assert!(e.jobs.started.is_none());
+        while let Some(done) = e.jobs.search_tasks.join_next_with_id().await {
+            let (chat, _) = e.finish_search(done).unwrap();
+            assert!(e.state.queue.iter().any(|q| q.tool_result && q.origin == Some(chat)
+                && q.text.contains(WEB_ACCESS_BLOCKED)));
+            e.dispatch_ready(false)?;
+        }
+        assert!(e.jobs.searches.is_empty() && e.state.requests.is_empty());
+        assert_eq!(e.state.queue.len(), chats.len());
+        assert_eq!(e.jobs.owner(), Some(image_chat));
+        assert_eq!(e.jobs.tool_action, Some((image_chat, 999)));
+        assert_eq!(e.jobs.running.as_deref(), Some("Generating an image"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_search_stop_is_chat_scoped_and_discards_a_ready_result() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        let chat = queue_test_search(&mut e, root.path())?;
+        let mut pending = e.state.requests[0].clone();
+        pending.approved = false;
+        assert!(!e.jobs.can_dispatch(&pending));
+        pending.approved = true;
+        e.state.preferences.block_web = true;
+        e.dispatch_ready(false)?;
+        assert!(!e.jobs.can_dispatch(&pending));
+        let target = e.stop_target(false).unwrap();
+        let done = e.jobs.search_tasks.join_next_with_id().await.unwrap();
+        e.command("/new", false)?;
+        assert!(e.command(&target.command(), false).is_err());
+        e.state.switch_chat(Some(chat))?;
+        e.command(&target.command(), false)?;
+        assert!(e.stop_target(false).is_none());
+        assert_eq!(e.finish_search(done).unwrap().1, "Stopped by user");
+        assert!(e.state.queue.is_empty() && !e.awaiting_tool(chat));
+        assert!(!e.jobs.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_search_cannot_pass_an_approval_or_revive_a_deleted_chat() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        let first = queue_test_search(&mut e, root.path())?;
+        let mut approval = e.state.requests[0].clone();
+        approval.approved = false;
+        e.state.serial += 1;
+        approval.id = e.state.serial;
+        let deny = format!("/deny {}", approval.id);
+        e.state.requests.insert(0, approval);
+        e.command("/new", false)?;
+        let second = queue_test_search(&mut e, root.path())?;
+        e.state.preferences.block_web = true;
+        e.dispatch_ready(false)?;
+        assert!(!e.jobs.owns(first) && e.jobs.owns(second));
+        assert_eq!(e.state.requests.len(), 2);
+        e.state.forget_thread(second)?;
+        let done = e.jobs.search_tasks.join_next_with_id().await.unwrap();
+        assert!(e.finish_search(done).is_none());
+        assert!(e.jobs.searches.is_empty() && e.state.queue.is_empty());
+        e.command(&deny, false)?;
+        assert!(e.jobs.owns(first));
+        let done = e.jobs.search_tasks.join_next_with_id().await.unwrap();
+        assert_eq!(e.finish_search(done).unwrap().0, first);
+        assert!(e.state.queue[0].text.contains("denied"));
+        assert!(e.state.queue[1].text.contains(WEB_ACCESS_BLOCKED));
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "queries the public web using the real Cowork dispatcher"]
     async fn web_search_returns_sources_to_the_requesting_conversation() {
@@ -10423,8 +10722,8 @@ mod tests {
         let call = serde_json::json!({"name":"web_search","args":{"query":"Tauri desktop framework official documentation"}});
         finish_turn(&mut e.state, call.to_string(), Turn::default(), Some(root.path())).unwrap();
         e.dispatch_ready(false).unwrap();
-        let done = e.jobs.started.take().unwrap().await.unwrap();
-        e.finish_job(done);
+        let done = e.jobs.search_tasks.join_next_with_id().await.unwrap();
+        e.finish_search(done).unwrap();
         let followup = &e.state.queue[0];
         assert!(followup.tool_result && followup.origin == Some(e.state.chat_id));
         let (_, messages) = request(&e.state, followup).unwrap();
@@ -11124,6 +11423,27 @@ mod tests {
     }
 
     #[test]
+    fn queued_steer_preserves_attachments_instead_of_sending_only_the_text() {
+        let mut e = fixture(Path::new("."));
+        e.command("Keep working", false).unwrap();
+        e.command("See attached", true).unwrap();
+        let item = &mut e.state.queue[1];
+        item.images.push("AQID".into());
+        item.pastes.push(Attachment { path: "log.txt".into(), text: "line".into() });
+        for _ in 0..2 {
+            assert!(e.command("/queue steer 2", true).is_err());
+            assert_eq!(e.state.queue.len(), 2);
+            assert!(e.state.queue[0].steering.is_empty());
+            assert_eq!(e.state.queue[1].pastes[0].text, "line");
+            e.state.queue[1].images.clear();
+        }
+        e.state.queue[1].pastes.clear();
+        e.state.queue[1].images.push("AQID".into());
+        assert!(e.command("/queue steer 2", true).is_err());
+        assert_eq!(e.state.queue[1].images, ["AQID"]);
+    }
+
+    #[test]
     fn queued_steer_is_applied_once_and_cancel_holds_followups() {
         let mut e = fixture(Path::new("."));
         for text in ["task", "keep the signature", "release notes"] {
@@ -11720,8 +12040,12 @@ impl Engine {
 
     /// Whether a model accepts images.
     pub(crate) fn sees(&self, model: &str) -> bool {
-        self.models_with("vision", Provider::sees, crate::providers::vision_name)
-            .contains(model)
+        if !self.models.iter().any(|m| m == model) { return false; }
+        if let Some(vision) = self.api.capability(model, "vision") { return vision; }
+        if let Some(remote) = crate::sync::model_relay::spec(&self.state, model) { return remote.vision; }
+        let (scope, tag) = route(model);
+        crate::providers::vision_name(model)
+            || self.state.providers.iter().any(|p| p.id == scope && p.sees(tag))
     }
 
     /// Models with an input capability: Ollama's report when it has one for the model,
@@ -11771,6 +12095,17 @@ impl Engine {
     fn saved_ollama_models(&self, endpoint: &str) -> Vec<String> {
         self.state.ollama_catalog.as_ref().filter(|(saved, _)| saved == endpoint)
             .map(|(_, models)| models.clone()).unwrap_or_default()
+    }
+
+    fn discover_ollama(&self) -> JoinHandle<(String, Result<Vec<String>>)> {
+        let endpoint = crate::ollama::endpoint();
+        let api = self.api.clone();
+        tokio::spawn(async move {
+            let _time = crate::diagnostics::Timing::start("Ollama catalog discovery");
+            let models = tokio::time::timeout(std::time::Duration::from_secs(10), api.models())
+                .await.unwrap_or_else(|_| Err(anyhow::anyhow!("Ollama catalog timed out. Check the server and retry.")));
+            (endpoint, models)
+        })
     }
 
     async fn refresh_ollama(&mut self) -> Result<()> {
@@ -11842,10 +12177,11 @@ impl Engine {
         let mut prompts = std::collections::BTreeMap::<u64, std::sync::Arc<crate::compaction::PromptSnapshot>>::new();
         // Resolve legacy unbound tasks once, before the user navigates elsewhere.
         for task in &mut self.state.queue { task.origin.get_or_insert(self.state.chat_id); }
+        automation::recover_runs(&mut self.state);
         let mut notice_chat = None;
         let mut job: Option<tokio::task::JoinHandle<crate::execution::JobDone>> = None;
         let mut connecting: Option<(String, JoinHandle<Result<Provider>>)> = None;
-        let mut composer_receipt = None;
+        let mut composer_receipts = Vec::new();
         crate::ollama::configure(
             self.state.preferences.ollama_on,
             &self.state.preferences.ollama,
@@ -11858,11 +12194,7 @@ impl Engine {
             self.models = self.saved_ollama_models(&endpoint);
             self.sync_catalog();
             self.default_model();
-            let api = self.api.clone();
-            startup_catalog = Some(tokio::spawn(async move {
-                let _time = crate::diagnostics::Timing::start("Ollama startup discovery");
-                (endpoint, api.models().await)
-            }));
+            startup_catalog = Some(self.discover_ollama());
             "Checking Ollama models…".into()
         } else { match self.refresh_ollama().await {
             Ok(()) => {
@@ -11876,25 +12208,18 @@ impl Engine {
             }
             Err(err) => format!("{err:#}. Use /model to retry the catalog."),
         }};
-        let (admitted, admitted_bobbin) = if background {
-            let time = automation::now();
-            let normal = automation::due(&mut self.state, time);
-            let bobbin = (!normal).then(|| crate::bobbins::due(&mut self.state, &self.models, time)).flatten();
-            if let Some(message) = bobbin { notice = message; }
-            if self.state.queue.is_empty() || self.state.held || (!normal && self.state.queue.front().is_some_and(|task|
-                !task.origin.is_some_and(|chat| self.state.bobbins.runs.get(&chat).is_some_and(|run| run.assignment.is_some()))))
-            {
+        let admitted = if background {
+            let Some(run) = automation::background_run(&mut self.state, &self.models, automation::now()) else {
                 if let Some(store) = &self.store { store.save(&self.state)?; }
                 return Ok(());
-            }
-            let first = self.state.queue.front();
-            (first.map(|q| q.id), first.and_then(|q| q.origin).filter(|chat| self.state.bobbins.runs.contains_key(chat)))
-        } else { (None, None) };
+            };
+            Some(run)
+        } else { None };
         // Older builds kept errors on the queue and required a manual resume. Finish
         // those requests on reopen and keep explicitly scheduled holds.
         if self.state.held
             && self.state.automation.wake.is_none()
-            && let Some(reason) = self.state.queue.front().filter(|q| q.retry_at.is_none() && q.hold_reason.as_deref() != Some(CHAT_PAUSED)).and_then(|q| q.hold_reason.clone())
+            && let Some(reason) = self.state.queue.front().filter(|q| q.retry_at.is_none() && !automation::manual_hold(q)).and_then(|q| q.hold_reason.clone())
         {
             notice = stop_failed_task(&mut self.state, &reason);
             self.state.held = false;
@@ -11929,6 +12254,10 @@ impl Engine {
         let mut next_sync_devices = next_sync;
         let mut preload = if mode == SessionMode::Window { crate::sync::live::preload(&self.state) } else { None };
         let mut first_view = mode == SessionMode::Window;
+        let mut exchange: Option<JoinHandle<crate::sync::live::Exchange>> = None;
+        let mut preflight = preflight::Pending::default();
+        let mut revision = 0u64;
+        let mut inbox_only = false;
         #[cfg(target_os = "android")]
         let mut android = crate::android_background::subscribe();
         #[cfg(target_os = "android")]
@@ -11957,9 +12286,10 @@ impl Engine {
                     inference.abort_all();
                     active.clear();
                 }
-                cpu.set(!active.is_empty() || self.jobs.running.is_some() || model_relay.busy());
+                cpu.set(!active.is_empty() || self.jobs.running.is_some() || !self.jobs.searches.is_empty() || model_relay.busy());
             }
             let time = automation::now();
+            let idle_poll = std::mem::take(&mut inbox_only);
             let endpoint = crate::ollama::endpoint();
             if window_endpoint != endpoint {
                 windows = ModelWindows::default();
@@ -12017,6 +12347,7 @@ impl Engine {
                 if let Some(store) = &self.store {
                     match crate::threads::receive(store, &mut self.state) {
                         Ok(n) if n > 0 => {
+                            revision = revision.wrapping_add(1);
                             notice_chat = None;
                             notice = format!("Received {n} project thread(s)");
                         }
@@ -12051,31 +12382,17 @@ impl Engine {
             }
             // Display the saved chat immediately and coalesce sync requests while browsing chats.
             let browsing_chats = !background && tokio::time::Instant::now() < sync_after_open;
-            if may_work && !first_view && preload.is_none() && !background
-                && !browsing_chats
-                && let Some(why) = crate::sync::live::due(&self.state)
-            {
-                #[cfg(target_os = "android")]
-                cpu.set(true);
-                let previous_ollama = (self.state.preferences.ollama_on, self.state.preferences.ollama.clone());
-                let _time = crate::diagnostics::Timing::start("Device sync on command loop");
-                if let Some(n) = crate::sync::live::run(&mut self.state, why).await
-                    && !notice.starts_with("ext:")
-                {
-                    // (A reply to the CLI or MCP rides on the notice; don't replace it.)
-                    notice_chat = None;
-                    notice = n;
+            if may_work && !background {
+                if let Some(msg) = preflight.track(&mut self.state) {
+                    self.state.automation.record(&msg);
+                    if !notice.starts_with("ext:") { notice_chat = None; notice = msg; }
                 }
-                if previous_ollama.0 != self.state.preferences.ollama_on
-                    || previous_ollama.1 != self.state.preferences.ollama
+                if !first_view && preload.is_none() && exchange.is_none() && !browsing_chats
+                    && let Some(why) = crate::sync::live::due(&self.state)
                 {
-                    crate::ollama::configure(self.state.preferences.ollama_on, &self.state.preferences.ollama);
-                    if let Some(fetch) = startup_catalog.take() { fetch.abort(); }
-                    let _ = self.refresh_ollama().await;
+                    preflight.begin();
+                    exchange = Some(crate::sync::live::start(&mut self.state, why));
                 }
-                self.sync_catalog();
-                self.default_model();
-                next_sync_devices = std::time::Instant::now();
             }
             active.retain(|chat, reply| {
                 let queued = self.state.queue.iter().any(|q| q.id == reply.task && q.origin == Some(*chat));
@@ -12131,6 +12448,7 @@ impl Engine {
                 notice = format!("Browser access: {error:#}");
             }
             if self.jobs.running.is_none() && let Some(chat) = self.jobs.browser_link.as_ref().map(|link| link.chat)
+                && !self.jobs.searches.contains_key(&chat)
                 && !self.state.browser_reads.contains_key(&chat)
                 && !self.state.requests.iter().any(|pending| pending.chat == chat)
                 && !self.state.queue.iter().any(|task| task.origin.unwrap_or(self.state.chat_id) == chat)
@@ -12138,18 +12456,21 @@ impl Engine {
                 self.close_browser_link();
             }
             self.state.automation.recover(time);
-            if may_work && !background && active.is_empty() {
-                if !automation::due(&mut self.state, time) && self.jobs.running.is_none()
+            automation::reconcile(&mut self.state, |chat| active.contains_key(&chat) || self.jobs.owns(chat)
+                || self.jobs.import_request.as_ref().is_some_and(|p| p.chat == chat));
+            if may_work && !background {
+                if !automation::due_when(&mut self.state, time, |chat| !active.contains_key(&chat)
+                    && !self.jobs.owns(chat) && !self.jobs.import_request.as_ref().is_some_and(|p| p.chat == chat))
                     && let Some(message) = crate::bobbins::due(&mut self.state, &self.models, time)
                 {
                     notice_chat = None;
                     notice = message;
                 }
             }
-            let front = self.state.queue.front();
-            let admitted_front = admitted_bobbin.map_or_else(|| front.map(|q| q.id) == admitted,
-                |chat| front.and_then(|q| q.origin) == Some(chat));
-            let admitted_job = admitted_bobbin.is_some_and(|chat| self.jobs.catalog_chat == Some(chat));
+            let is_admitted = |q: &Task| admitted.is_some_and(|(run, chat)| q.run_id() == run && q.origin == Some(chat))
+                && !automation::manual_hold(q) && q.retry_at.is_none_or(|at| at <= time);
+            let admitted_front = self.state.queue.front().is_some_and(is_admitted);
+            let admitted_job = admitted.is_some_and(|(_, chat)| self.jobs.owns(chat));
             if background && (self.state.held || (!admitted_front && !admitted_job))
             {
                 if let Some(s) = &self.store {
@@ -12162,19 +12483,23 @@ impl Engine {
             let web_region_prompt = if may_work && !background && !active.contains_key(&self.state.chat_id) {
                 self.web_region_prompt()
             } else { None };
-            let awaiting_sync = preload.is_some()
-                && self.state.space.as_ref().is_some_and(|s| s.wanted == Some(crate::sync::adapter::Want::Send));
             let route_follow_ups = may_work && !background && !self.state.held;
             follow_ups.pump(&mut self, &active, route_follow_ups);
-            while may_work && !awaiting_sync && !self.state.held && active.len() < if background { 1 } else { 4 } {
+            while may_work && !self.state.held && active.len() < if background { 1 } else { 4 } {
                 let next = if background {
-                    self.state.queue.front().filter(|q| admitted_front && active.is_empty() &&
+                    self.state.queue.front().filter(|q| is_admitted(q) && active.is_empty() &&
                         !self.awaiting_tool(q.origin.unwrap_or(self.state.chat_id))).map(|q| q.id)
                 } else {
-                    self.next_reply_task(&active, usage_fetch.is_some(), time, |id| waiting_windows.contains_key(&id) || follow_ups.blocked(id))
+                    self.next_reply_task(&active, usage_fetch.is_some(), time, |id| preflight.waiting(id) || waiting_windows.contains_key(&id) || follow_ups.blocked(id))
                 };
                 let Some(id) = next else { break };
                 keep_active_first(&mut self.state, Some(id));
+                if let Err(error) = media::prepare(&mut self) {
+                    notice_chat = self.state.queue.front().and_then(|q| q.origin);
+                    notice = stop_failed_task(&mut self.state, &error.to_string());
+                    if background { break; }
+                    continue;
+                }
                 if let Some(task) = self.state.queue.front_mut() {
                     if task.retry_at.take().is_some() { task.hold_reason = None; }
                 }
@@ -12191,10 +12516,6 @@ impl Engine {
                                 Err(block) => {
                                     notice_chat = Some(origin);
                                     if let Some(at) = block.reset {
-                                        if background {
-                                            self.state.held = true;
-                                            self.state.automation.wake = Some(Wake { at, task: task.id, reason: block.reason.clone() });
-                                        }
                                         notice = format!(
                                             "Task #{} held · {} · {}",
                                             task.id,
@@ -12205,6 +12526,8 @@ impl Engine {
                                             Some(notice.clone());
                                         self.state.automation.record(&notice);
                                         self.state.queue.front_mut().unwrap().retry_at = Some(at.max(time + 1));
+                                    } else if block.reason != automation::DISCONNECTED {
+                                        notice = automation::hold_provider(&mut self.state, &block.reason);
                                     } else {
                                         notice = stop_failed_task(&mut self.state, &block.reason);
                                     }
@@ -12235,6 +12558,7 @@ impl Engine {
                                         current_window.or(discovered)
                                     } else { discovered };
                                     let mut file_context = crate::compaction::FileContext::default();
+                                    let mut omitted_images = 0;
                                     let mut source_guidance = None;
                                     let mut request_window = known_window;
                                     if use_history {
@@ -12254,6 +12578,7 @@ impl Engine {
                                     let review_available = matches!(recovery, Some(enhancement::Recovery::Review | enhancement::Recovery::AccessStopped | enhancement::Recovery::NeedsForeground))
                                         && enhancement::Recovery::unused(&self.state, origin);
                                     let can_prepare = (enhance_input || review_available)
+                                        && run_limits::spare_calls(&self.state, task.run_id(), 1)
                                         && model == primary && !prepared.get(&id).is_some_and(|p| p.attempted)
                                         && self.state.automation.can_run_helpers(&model, 1);
                                     let preparation = if let Some(recovery) = recovery.filter(|_| can_prepare && review_available) {
@@ -12265,6 +12590,7 @@ impl Engine {
                                         prepared.get(&id).map(|p| p.pending()).unwrap_or_default()
                                     } else { Vec::new() };
                                     let consulting = !workers.is_empty() && self.state.automation.can_run_helpers(&model, workers.len() as u32)
+                                        && run_limits::spare_calls(&self.state, task.run_id(), workers.len())
                                         && enhancement::workers_fit(&workers, self.state.preferences.over_18, window);
                                     let preparing = preparation.is_some() || consulting;
                                     let mut enhancement_brief = None;
@@ -12337,12 +12663,50 @@ impl Engine {
                                             // the model's configured context and thinking settings.
                                             history_window -= (history_window / 4).min(crate::generation::DEFAULT_OUTPUT);
                                         }
-                                        let context = self.state.add_chat_history(origin, history_window, &mut msgs, tool_chain, &pastes, read.as_deref());
+                                        let mut replay = media::Replay { model: &model, vision: self.sees(&model), omitted: 0 };
+                                        let context = self.state.history_for_route(origin, history_window, &mut msgs, tool_chain, &pastes, read.as_deref(), Some(&mut replay));
                                         self.state.queue.front_mut().unwrap().pastes = pastes;
-                                        file_context = context?;
+                                        omitted_images = replay.omitted;
+                                        file_context = match context {
+                                            Ok(context) => context,
+                                            Err(error) => {
+                                                notice_chat = Some(origin);
+                                                notice = stop_failed_task(&mut self.state, &error.to_string());
+                                                if background { break; }
+                                                continue;
+                                            }
+                                        };
+                                        if msgs.iter().any(|m| !m.images.is_empty()) && (!replay.vision ||
+                                            crate::generation::message_tokens(&msgs).saturating_add(64) >= history_window) {
+                                            notice_chat = Some(origin);
+                                            notice = stop_failed_task(&mut self.state, "The selected model cannot fit the images and text in this request. Choose a vision model with a larger context or attach fewer images.");
+                                            if background { break; }
+                                            continue;
+                                        }
                                     }
+                                    let run = self.state.queue.front().unwrap().run_id();
+                                    let (calls, input) = if consulting {
+                                        let total = workers.iter().map(|w| {
+                                            let prompt = enhancement::worker_messages(w, self.state.preferences.over_18);
+                                            run_limits::estimate(&prompt, provider.as_ref())
+                                        }).sum();
+                                        (workers.len() as u32, total)
+                                    } else { (1, run_limits::estimate(&msgs, provider.as_ref())) };
+                                    let charge = match run_limits::reserve(&mut self.state, run, calls, input, automation::now()) {
+                                        Ok(charge) => charge,
+                                        Err(error) => {
+                                            notice_chat = Some(origin);
+                                            notice = stop_failed_task(&mut self.state, &error.to_string());
+                                            if background { break; }
+                                            continue;
+                                        }
+                                    };
                                     self.state.queue.front_mut().unwrap().actual =
                                         Some(model.clone());
+                                    if let Some(schedule) = self.state.automation.runs.get_mut(&run) {
+                                        schedule.model.clone_from(&model);
+                                    }
+                                    self.state.automation.update_run(run, automation::RunStatus::Running, "Waiting for the model.");
                                     crate::bobbins::start(&mut self.state, origin, &model);
                                     for _ in 0..if consulting { workers.len() } else { 1 } {
                                         self.state.automation.debit(&model);
@@ -12393,6 +12757,11 @@ impl Engine {
                                         _ => None,
                                     }).flatten();
                                     let mut prompt_resources = Vec::new();
+                                    if omitted_images > 0 {
+                                        notice_chat = Some(origin);
+                                        notice = format!("{omitted_images} earlier image(s) omitted for this model. Reattach to share them.");
+                                        prompt_resources.push(notice.clone());
+                                    }
                                     if !preparing && review_available {
                                         prompt_resources.push(enhancement::RECOVERY_RESOURCE.into());
                                     }
@@ -12420,13 +12789,14 @@ impl Engine {
                                         Ok((assignment, call, worker_api))
                                     }).collect::<Result<Vec<_>>>()?;
                                     let handle = inference.spawn(async move {
-                                        let observation = || Observation { tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting,
+                                        let observation = || Observation { run: Some(charge), tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting,
                                             reviewing_step: preparing && recovery.is_some(), helper_references, prompt_resources: prompt_resources.clone(), ..Default::default() };
                                         let result = if consulting {
                                             let run = |(assignment, receipt, worker_api): (String, helper_activity::Call, Ollama)| {
-                                                let (model, provider, obs) = (&model, provider.as_ref(), observation());
+                                                let (model, provider, mut obs) = (&model, provider.as_ref(), observation());
                                                 async move {
                                                     let messages = enhancement::worker_messages(&assignment, over_18);
+                                                    obs.run = Some(charge.with_input(run_limits::estimate(&messages, provider)));
                                                     let (obs, result) = model_reply(&worker_api, model, provider, &messages, threshold, obs).await;
                                                     receipt.finish(&obs, &result);
                                                     (assignment, obs, result)
@@ -12458,7 +12828,10 @@ impl Engine {
             if let Some((chat, _)) = completed_reply.take() {
                 crate::android_background::reply_ready(chat);
             }
-            if background && self.state.held {
+            if background && active.is_empty() && !admitted_job && waiting_windows.is_empty() {
+                // Provider/step failures and manual or timed holds have no
+                // inference future to wake this windowless process.
+                automation::reconcile(&mut self.state, |_| false);
                 break;
             }
             let speech = self.speech();
@@ -12466,7 +12839,7 @@ impl Engine {
                 !speech.tts_model.is_empty(),
                 !speech.stt_model.is_empty(),
             );
-            if !first_view && preload.is_none() && std::time::Instant::now() >= next_sync_devices {
+            if !first_view && preload.is_none() && exchange.is_none() && std::time::Instant::now() >= next_sync_devices {
                 sync_devices = crate::sync::live::devices(&self.state);
                 next_sync_devices = std::time::Instant::now() + std::time::Duration::from_secs(8);
             }
@@ -12480,7 +12853,7 @@ impl Engine {
                 }
                 next_live = tokio::time::Instant::now() + remote.interval();
             } else if !live_enabled { remote.clear(); }
-            if let Some(delivered)=remote.delivered.take(){composer_receipt=Some(delivered);}
+            composer_receipts.append(&mut remote.delivered);
             if output
                 .send(View {
                     reasoning: self.reasoning_models(),
@@ -12513,6 +12886,9 @@ impl Engine {
                     connecting: connecting.is_some(),
                     job: self.jobs.running.clone(),
                     job_chat: self.jobs.owner(),
+                    searches: self.jobs.searches.iter()
+                        .map(|(&chat, search)| (chat, (search.pending.id, search.summary()))).collect(),
+                    sync_waiting: preflight.ids(),
                     image_progress: self.jobs.image_progress.clone(),
                     browser_check: self.jobs.browser_check.clone(),
                     browser_pairing: self.jobs.browser_link.as_ref().map(|link| (link.chat, self.state.browser_session.is_some())),
@@ -12526,7 +12902,7 @@ impl Engine {
                             && latest_user_turn(&self.state, r.chat) == Some(r.message))
                         .map(|r| (r.id, r.address.clone())).collect(),
                     web_region_prompt,
-                    composer_receipt: composer_receipt.take(),
+                    composer_receipts: std::mem::take(&mut composer_receipts),
                     import_panel: self.jobs.import_panel.take(),
                     import_request_pending: self.jobs.import_request.is_some(),
                     #[cfg(windows)]
@@ -12537,17 +12913,31 @@ impl Engine {
                 break;
             }
             first_view = false;
-            if let Some(store) = &self.store
-                && (!browsing_chats || !active.is_empty() || job.is_some())
+            // Skip the unchanged four-second wake in a quiescent workspace. Every
+            // input, completion and active interval otherwise advances the revision.
+            if !idle_poll || !active.is_empty() || job.is_some() || !self.jobs.searches.is_empty()
+                || !self.state.queue.is_empty() || !self.state.requests.is_empty()
+                || syncing || exchange.is_some() || self.state.space.as_ref().is_some_and(|s| s.wanted.is_some())
+                || !follow_ups.jobs.is_empty() || !self.state.browser_reads.is_empty()
+                || self.jobs.browser_link.is_some() || connecting.is_some()
             {
-                store.save(&self.state)?;
+                revision = revision.wrapping_add(1);
+            }
+            if let Some(store) = &self.store
+                && (!browsing_chats || !active.is_empty() || job.is_some() || !self.jobs.searches.is_empty())
+                && let Err(e) = store.checkpoint(&self.state, revision)
+            {
+                let warning = format!("Session save failed · {e:#}. Spindle will retry.");
+                self.state.automation.record(&warning);
+                notice_chat = None;
+                notice = warning;
             }
             if may_work && !background && job.is_none() && self.jobs.started.is_none() { self.start_remote()?; }
             if job.is_none() {
                 job = self.jobs.started.take();
             }
             #[cfg(target_os = "android")]
-            cpu.set(!active.is_empty() || job.is_some() || !follow_ups.jobs.is_empty() || model_relay.busy());
+            cpu.set(exchange.is_some() || !active.is_empty() || job.is_some() || !self.jobs.searches.is_empty() || !follow_ups.jobs.is_empty() || model_relay.busy());
             tokio::select! {
                 biased;
                 Some(event) = model_relay.rx.recv() => model_relay.handle(&mut self,&sync_devices,event),
@@ -12561,14 +12951,57 @@ impl Engine {
                     preload = None;
                     if let Ok(Ok(space)) = result { crate::sync::live::accept_preload(&self.state, space); }
                 }
+                _ = preflight.deadline(), if may_work && !background => {}
+                result = async { exchange.as_mut().unwrap().await }, if exchange.is_some() => {
+                    exchange = None;
+                    let eligible = preflight.finish(&self.state);
+                    let previous = (self.state.preferences.ollama_on, self.state.preferences.ollama.clone());
+                    let message = match result {
+                        Ok(done) => crate::sync::live::finish(&mut self.state, done, &eligible),
+                        Err(e) => {
+                            if let Some(s) = self.state.space.as_mut() {
+                                crate::sync::live::exchange_failed(s);
+                                s.status.error = Some(e.to_string());
+                            }
+                            Some(format!("Sync interrupted · {e}"))
+                        }
+                    };
+                    if self.state.space.as_ref().is_some_and(|s| s.status.error.is_some() || s.status.syncing
+                        || (!s.status.waiting.is_empty() && s.status.waiting.len() >= s.links.len())) {
+                        for chat in eligible {
+                            preflight::hold(&mut self.state, chat, "The latest history could not be confirmed.");
+                        }
+                    }
+                    if let Some(n) = message && !notice.starts_with("ext:") { notice_chat = None; notice = n; }
+                    if previous.0 != self.state.preferences.ollama_on || previous.1 != self.state.preferences.ollama {
+                        crate::ollama::configure(self.state.preferences.ollama_on, &self.state.preferences.ollama);
+                        if let Some(fetch) = startup_catalog.take() { fetch.abort(); }
+                        self.models = self.saved_ollama_models(&crate::ollama::endpoint());
+                        if crate::ollama::enabled() { startup_catalog = Some(self.discover_ollama()); }
+                        else { self.models.clear(); }
+                    }
+                    self.sync_catalog();
+                    self.default_model();
+                    next_sync_devices = std::time::Instant::now();
+                }
                 result = async { startup_catalog.as_mut().unwrap().await }, if startup_catalog.is_some() => {
                     startup_catalog = None;
                     if let Ok((endpoint, result)) = result
                         && crate::ollama::enabled() && endpoint == crate::ollama::endpoint() {
                         let status = self.apply_ollama_catalog(result);
-                        if notice == "Checking Ollama models…" {
-                            notice = status.map_or_else(|e| format!("{e:#}. Use /model to retry the catalog."), |_| "Ollama connected".into());
+                        if notice == "Checking Ollama models." || notice == "Refreshing Ollama models." {
+                            notice = status.map_or_else(|e| format!("{e:#}. Use /model to retry the catalog."),
+                                |_| format!("Connected to Ollama · {} models available", self.models.len()));
                         }
+                    }
+                }
+                Some(done) = self.jobs.search_tasks.join_next_with_id(), if !self.jobs.search_tasks.is_empty() => {
+                    if let Some((chat, message)) = self.finish_search(done) {
+                        notice_chat = Some(chat);
+                        notice = message;
+                    }
+                    if let Err(err) = self.dispatch_admitted(false, admitted) {
+                        notice = format!("A tool action didn't run: {err:#}");
                     }
                 }
                 done = async { job.as_mut().unwrap().await }, if job.is_some() => {
@@ -12586,11 +13019,11 @@ impl Engine {
                             format!("Background work stopped unexpectedly: {e}")
                         }
                     };
-                    if let Err(err) = self.dispatch_ready(false) {
+                    if let Err(err) = self.dispatch_admitted(false, admitted) {
                         notice = format!("A tool action didn't run: {err:#}");
                     }
                 }
-                _=tokio::time::sleep_until(next_inbox),if may_work && !background=>{}
+                _=tokio::time::sleep_until(next_inbox),if may_work && !background=>{ inbox_only = true; }
                 _=tokio::time::sleep_until(next_live),if live_enabled=>{}
                 _=tokio::time::sleep_until(next_usage),if may_work && !background && usage_fetch.is_none()=>{}
                 Some((key, window)) = windows.fetches.next(), if !windows.fetches.is_empty() => {
@@ -12608,7 +13041,7 @@ impl Engine {
                 }
                 _=tokio::time::sleep_until(next_sync.into()),if may_work && syncing=>{}
                 _=tokio::time::sleep_until(sync_after_open),if browsing_chats=>{}
-                _=tokio::time::sleep(automation::next_tick(&self.state,time)),if may_work && active.is_empty() && !background=>{}
+                _=tokio::time::sleep(automation::next_tick(&self.state,time)),if may_work && !background=>{}
                 line = input.recv() => {
                     let Some(input) = line else {break};
                     let (tag, line) = split(&input);
@@ -12618,7 +13051,7 @@ impl Engine {
                         let Ok(id) = id.parse::<u64>() else { continue };
                         if thread.parse::<u64>().ok() != Some(self.state.chat_id) {
                             notice = "Error: The conversation changed. Your draft was kept.".into();
-                            composer_receipt = Some((id, false));
+                            composer_receipts.push((id, false, notice.clone()));
                             continue;
                         }
                         (Some(id), command)
@@ -12692,11 +13125,14 @@ impl Engine {
                             connecting=Some((p.id.clone(), tokio::spawn(async move{p.refresh_catalog(&client,&p.access(&client).await?).await?;Ok(p)})));
                             return Ok("Refreshing provider models…".into());
                         }
-                        if line=="/model" || line=="/refresh ollama" {
+                        if line == "/model" || line == "/refresh ollama" {
                             if let Some(fetch) = startup_catalog.take() { fetch.abort(); }
-                            self.refresh_ollama().await?;
-                            if cmd=="/refresh" {
-                                return Ok(if crate::ollama::enabled(){format!("Ollama at {} · {} models",crate::ollama::endpoint(),self.models.len())}else{"Ollama removed".into()});
+                            if crate::ollama::enabled() {
+                                startup_catalog = Some(self.discover_ollama());
+                                if cmd == "/refresh" { return Ok("Refreshing Ollama models.".into()); }
+                            } else {
+                                self.apply_ollama_catalog(Ok(Vec::new()))?;
+                                if cmd == "/refresh" { return Ok("Ollama removed".into()); }
                             }
                         }
                         if cmd=="/reauth" {
@@ -12766,7 +13202,8 @@ impl Engine {
                         }
                         if cmd == "/ollama-key" {
                             if let Some(fetch) = startup_catalog.take() { fetch.abort(); }
-                            self.refresh_ollama().await?;
+                            if crate::ollama::enabled() { startup_catalog = Some(self.discover_ollama()); }
+                            else { self.apply_ollama_catalog(Ok(Vec::new()))?; }
                         }
                         let changed_plan = matches!(cmd.to_ascii_lowercase().as_str(), "/plan-steps" | "/plan" | "/goal")
                             && self.state.queue.front().map(|q| q.id) != current;
@@ -12784,8 +13221,11 @@ impl Engine {
                         }
                         Ok(message)
                     }.await;
-                    composer_receipt = submission.filter(|_|result.is_err() || !line.starts_with("/on-host ")).map(|id| (id, result.is_ok()));
+                    let accepted = result.is_ok();
                     notice = result.unwrap_or_else(|err| format!("Error: {err:#}"));
+                    if let Some(id) = submission.filter(|_| !accepted || !line.starts_with("/on-host ")) {
+                        composer_receipts.push((id, accepted, if accepted { String::new() } else { notice.clone() }));
+                    }
                 }
 
                 result=async{(&mut connecting.as_mut().unwrap().1).await},if connecting.is_some()=>{
@@ -12907,13 +13347,14 @@ impl Engine {
                             notice = stop_failed_task(&mut self.state, &reason);
                         }
                     }
-                    if let Err(err) = self.dispatch_ready(false) {
+                    if let Err(err) = self.dispatch_admitted(false, admitted) {
                         notice = format!("A tool action didn't run: {err:#}");
                     }
                 }
             }
         }
         inference.shutdown().await;
+        self.jobs.search_tasks.shutdown().await;
         follow_ups.jobs.shutdown().await;
         follow_ups.activity.drain(&mut self.state);
         self.state.recover_helpers();

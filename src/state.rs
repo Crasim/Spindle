@@ -1,5 +1,6 @@
 use crate::ollama::Message;
 mod helpers;
+mod writer;
 pub use helpers::{HelperBadge, HelperRun, HelperStatus};
 
 pub const MAX_SWARM_MEMBERS: usize = 8;
@@ -26,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -119,6 +120,9 @@ pub enum Mode {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Task {
+    /// The initial request ID survives tool continuations and delayed approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinating_swarm: Option<String>,
     /// A user explicitly assigned this turn to a subagent.
@@ -422,6 +426,9 @@ pub struct BrowserRead {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    /// Local counters survive restarts and retries. Never send them to a provider.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub run_usage: BTreeMap<u64, RunUsage>,
     /// Opt-ins for native CLI helpers installed on this device. Excluded from sync settings.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) cli_helpers: std::collections::BTreeSet<String>,
@@ -643,6 +650,26 @@ pub struct ToolStepLimits {
     pub bobbins: u32,
 }
 
+/// Zero leaves that particular limit disabled.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunLimits {
+    pub calls: u32,
+    pub tokens: u64,
+    pub minutes: u32,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunUsage {
+    pub started_at: i64,
+    pub calls: u32,
+    pub tokens: u64,
+    pub reason: Option<String>,
+    pub(crate) chain: Vec<String>,
+    pub(crate) disconnected: Vec<String>,
+}
+
 impl Default for ToolStepLimits {
     fn default() -> Self {
         Self { conversation: 30, bobbins: 12 }
@@ -686,6 +713,8 @@ pub struct Preferences {
     pub enhancement_workflows: bool,
     #[serde(default)]
     pub tool_steps: ToolStepLimits,
+    #[serde(default)]
+    pub run_limits: RunLimits,
     /// Approval thresholds are local to this device and workspace.
     #[serde(default)]
     pub approvals: crate::policy::ApprovalPreferences,
@@ -854,6 +883,7 @@ impl Default for Preferences {
             enter_steers: true,
             enhancement_workflows: false,
             tool_steps: ToolStepLimits::default(),
+            run_limits: RunLimits::default(),
             approvals: Default::default(),
             trust_levels: Vec::new(),
             project_trust: BTreeMap::new(),
@@ -1049,6 +1079,9 @@ pub(crate) struct HelperFileReceipt {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    /// Local execution provenance. Never grants permission to dispatch a tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) helper_file_receipt: Option<HelperFileReceipt>,
     /// An explicit /resume may start a fresh tool budget for this ordinary chat request.
@@ -1185,6 +1218,20 @@ impl ThreadInfo {
 }
 
 impl Task {
+    /// Steering forwards only the message text and removes the waiting task.
+    /// Never offer it for work that would lose attachments or execution state.
+    pub(crate) fn can_steer_as_text(&self) -> bool {
+        matches!(self.mode, Mode::Chat | Mode::Conversation)
+            && self.context.is_empty() && self.images.is_empty() && self.pastes.is_empty()
+            && self.steering.is_empty() && self.skill.is_none() && self.schedule.is_none()
+            && !self.tool_result && !self.subagent && !self.continuation.pending()
+            && self.helper_conversation.is_none() && self.coordinating_swarm.is_none()
+    }
+
+    pub fn run_id(&self) -> u64 {
+        self.run_id.unwrap_or(self.id)
+    }
+
     pub fn fallback_from(&self, actual: &str) -> Option<&str> {
         (actual != self.model && self.chain.iter().any(|model| model == actual))
             .then_some(self.model.as_str())
@@ -1377,6 +1424,8 @@ impl State {
         if self.queue.iter().any(|t| t.origin == Some(self.chat_id))
             || self.sync.as_ref().is_some_and(|p| p.tracks(self.chat_id))
             || !previous.history.is_empty()
+            || !previous.thread.questions.is_empty()
+            || self.requests.iter().any(|p| p.chat == self.chat_id)
             || !previous.goal.is_empty()
             || previous.thread.started
             || !previous.thread.steps.is_empty()
@@ -1405,8 +1454,9 @@ impl State {
 
 pub struct Store {
     path: PathBuf,
+    // Drain and join the writer before releasing the workspace lock.
+    writer: writer::SessionWriter,
     _lock: File,
-    digest: std::cell::Cell<Option<[u8; 32]>>,
 }
 
 const SESSION_MAGIC: &[u8] = b"SPINDLE-SESSION-1\0";
@@ -1533,9 +1583,9 @@ impl Store {
         crate::trust::migrate(&mut state);
         state.held |= !state.queue.is_empty();
         let store = Self {
+            writer: writer::SessionWriter::new(path.clone(), saved_digest)?,
             path,
             _lock: lock,
-            digest: std::cell::Cell::new(saved_digest),
         };
         if migrate {
             store.save(&state)?;
@@ -1543,24 +1593,15 @@ impl Store {
         Ok((store, state))
     }
 
+    /// Pre-action barriers, imports and shutdown always wait for durable storage.
     pub fn save(&self, state: &State) -> Result<()> {
-        let _time = crate::diagnostics::Timing::start("Session save");
-        let plain = serde_json::to_vec(state)?;
-        let hash: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, &plain)
-            .as_ref()
-            .try_into()?;
-        if self.digest.get() == Some(hash) {
-            return Ok(());
-        }
-        let sealed = crate::vault::local(&plain, true)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
-        tmp.write_all(SESSION_MAGIC)?;
-        tmp.write_all(&sealed)?;
-        tmp.flush()?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&self.path)?;
-        self.digest.set(Some(hash));
-        Ok(())
+        self.writer.save(state)
+    }
+
+    /// The command loop advances its revision on events that can change saved state.
+    /// Pure timer wakes reuse a revision, avoiding even a snapshot clone.
+    pub(crate) fn checkpoint(&self, state: &State, revision: u64) -> Result<()> {
+        self.writer.checkpoint(state, revision)
     }
 }
 
@@ -1606,6 +1647,9 @@ pub const COMMANDS: &[&str] = &[
     "preview",
     "providers",
     "automation",
+    "runs",
+    "resume-run",
+    "sync-message",
     "fallback",
     "quota",
     "defer",

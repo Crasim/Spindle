@@ -1650,8 +1650,20 @@ mod tests {
                 json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"system_stats\"}"}}]},"finish_reason":"tool_calls"}]}).to_string(),
                 "[DONE]".to_string(),
             ];
+            // If the client is denied loopback access, join must still terminate.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let server = std::thread::spawn(move || loop {
-                let (mut stream, _) = listener.accept().unwrap();
+                let (mut stream, _) = loop {
+                    assert!(std::time::Instant::now() < deadline, "Test provider never received the expected request");
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                        Err(e) => panic!("Test provider could not accept a connection: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut input = BufReader::new(&stream);
                 let mut headers = String::new();
                 while !headers.ends_with("\r\n\r\n") { assert!(input.read_line(&mut headers).unwrap() > 0); }

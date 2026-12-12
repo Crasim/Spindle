@@ -106,9 +106,9 @@ mod tests {
         assert_eq!(app.draft, "short");
         assert_eq!(app.paste_drafts.files[&0].len(), 1);
         assert!(!root.path().join("artifacts").exists());
-        app.submit_chat(false);
+        app.submit_chat(submission::Intent::Send);
         assert!(app.draft.is_empty());
-        app.reject_submission();
+        app.reject_all_submissions();
         assert_eq!(app.draft, "short");
         assert_eq!(app.paste_drafts.files[&0][0].body.len(), 6000);
     }
