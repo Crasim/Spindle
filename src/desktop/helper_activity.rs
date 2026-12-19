@@ -135,15 +135,10 @@ pub(super) fn show(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Option<S
     let mut selected = None;
     egui::CollapsingHeader::new(title)
         .id_salt(("helper-activity", chat))
-        .default_open(running > 0)
+        .default_open(true)
         .show_unindented(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("helper-list", chat))
-                .max_height((ui.available_height() * 0.36).clamp(48., 320.))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    selected = roster(ui, &groups);
-                });
+            // The overview already bounds the roster and owns vertical swipes.
+            selected = roster(ui, &groups);
         });
     selected
 }

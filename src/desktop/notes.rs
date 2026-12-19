@@ -2845,12 +2845,30 @@ mod tests {
         assert!(labels.contains_key(&format!("Run on · {laptop}")));
         assert_eq!(app.draft, "Build a release");
 
-        // Click the drawn composer control at each size, including the icon-only layout.
-        for size in [egui::vec2(360., 640.), egui::vec2(940., 720.)] {
-            run_at(&mut app, &ctx, vec![], size);
-            run_at(&mut app, &ctx, vec![], size);
-            let button = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("run-on-hit-target"))).unwrap();
-            let menu = click_at_size(&mut app, &ctx, button.center(), size);
+        // The chat selector and the compact tools shortcut open the same device list.
+        for size in [egui::vec2(300., 350.), egui::vec2(360., 640.), egui::vec2(940., 720.)] {
+            let open_devices = |app: &mut Desktop| {
+                let picker = egui::Id::new("run-on-hit-target");
+                ctx.data_mut(|data| data.remove::<egui::Rect>(picker));
+                run_at(app, &ctx, vec![], size);
+                run_at(app, &ctx, vec![], size);
+                let button = ctx.data(|data| data.get_temp::<egui::Rect>(picker)).unwrap();
+                assert!(button.top() >= 50. && button.bottom() <= 130., "{button:?}");
+                assert!(button.left() >= 0. && button.right() <= size.x && button.width() >= 34.);
+                let menu = if size.x == 360. {
+                    let plus = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("composer-tools-hit-target"))).unwrap();
+                    let tools = click_at_size(app, &ctx, plus.center(), size);
+                    click_at_size(app, &ctx, tools["Run on"], size);
+                    run_at(app, &ctx, vec![], size)
+                } else {
+                    click_at_size(app, &ctx, button.center(), size)
+                };
+                assert!(menu["Run on"].y > button.bottom());
+                assert!(menu[local].y > menu["Run on"].y + 20., "first device overlaps title");
+                assert!(menu[laptop].y > menu[local].y + 20.);
+                menu
+            };
+            let menu = open_devices(&mut app);
             assert!(app.page == Page::Chat);
             assert!(egui::Rect::from_min_size(Pos2::ZERO, size).contains(menu[local]));
             assert!(menu.contains_key(laptop) && !menu.contains_key("Default device"));
@@ -2860,9 +2878,7 @@ mod tests {
             assert_eq!(app.view.state.placement.host(app.view.state.chat_id), None);
             assert!(settings::ComposerMenu::current(&ctx).is_none() && app.page == Page::Chat);
 
-            run_at(&mut app, &ctx, vec![], size);
-            let button = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("run-on-hit-target"))).unwrap();
-            let menu = click_at_size(&mut app, &ctx, button.center(), size);
+            let menu = open_devices(&mut app);
             click_at_size(&mut app, &ctx, menu[laptop], size);
             let selected = commands.try_recv().unwrap();
             serde_json::from_str::<Selection>(selected.strip_prefix("/run-on ").unwrap()).unwrap().apply(&mut app.view.state).unwrap();
@@ -3181,10 +3197,23 @@ mod tests {
         for (kept, removed) in [(members[0], members[1]), (members[1], members[0])] {
             app.view.state.council = vec![kept.into(), removed.into()];
             run_at(&mut app, &ctx, vec![], phone);
-            let labels = run_at(&mut app, &ctx, vec![], phone);
+            // The preferences above the council can grow. Scroll the section into view
+            // before checking that both actions fit horizontally at the largest text size.
+            run_at(&mut app, &ctx, vec![
+                Event::PointerMoved(egui::pos2(160., 300.)),
+                Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., -600.), modifiers: Default::default() },
+            ], phone);
+            let mut labels = run_at(&mut app, &ctx, vec![], phone);
+            for _ in 0..30 {
+                let next = run_at(&mut app, &ctx, vec![], phone);
+                let settled = labels.get("Remove") == next.get("Remove");
+                labels = next;
+                if settled && labels.contains_key("Remove") { break; }
+            }
             let pos = labels["Remove"];
             assert!(pos.x > 230. && pos.x < 288., "{pos:?}");
-            assert!(labels.keys().any(|label| label.ends_with("Add a model…")));
+            let add = labels.iter().find(|(label, _)| label.ends_with("Add a model…")).unwrap().1;
+            assert!(add.x > 0. && add.x < phone.x && add.y > pos.y && add.y < phone.y, "{add:?}");
             for pressed in [true, false] {
                 run_at(&mut app, &ctx, vec![
                     Event::PointerMoved(pos),
@@ -3377,6 +3406,8 @@ mod tests {
         app.page = Page::Chat;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
+        assert!(!labels.contains_key("Branch from Laptop"));
+        let labels = click(&mut app, &ctx, labels["Overview"]);
         assert!(
             labels.contains_key("Branch from Laptop"),
             "{:?}",
@@ -3411,7 +3442,22 @@ mod tests {
             }
             run_at(app,&ctx,vec![],phone)
         };
-        run_at(&mut app,&ctx,vec![],phone);
+        app.view.state.thread.started = true;
+        for width in [300., phone.x] {
+            let size = egui::vec2(width, phone.y);
+            run_at(&mut app, &ctx, vec![], size);
+            let labels = run_at(&mut app, &ctx, vec![], size);
+            let picker = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("run-on-hit-target"))).unwrap();
+            assert!(picker.width() >= 40. && picker.right() <= width);
+            assert!((labels["Overview"].y - picker.center().y).abs() < 4., "Overview at {width}");
+            assert!(labels["Overview"].x < picker.left());
+            for label in ["Branches · 7", "Summary"] {
+                assert!(labels[label].y > picker.bottom(), "{label} at {width}");
+                assert!(labels[label].x < width);
+            }
+        }
+        // Starting the thread to show Summary also reports it as the viewed chat.
+        assert_eq!(commands.try_recv().unwrap(), format!("/view-thread {chat}"));
         let labels=run_at(&mut app,&ctx,vec![],phone);
         let options=tap(&mut app,labels["Branches · 7"]);
         for index in 2..=6 {
@@ -3420,6 +3466,87 @@ mod tests {
         let last=options.iter().find(|(label,_)|label.ends_with(". Alternative 6")).unwrap().1;
         tap(&mut app,*last);
         assert_eq!(commands.try_recv().unwrap(),format!("/branch version {chat} b6"));
+    }
+
+    #[test]
+    fn focus_mode_keeps_the_chat_and_draft_on_phone_and_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        for size in [egui::vec2(300., 670.), egui::vec2(1280., 850.)] {
+            let (ctx, mut app) = transcript_tests::fixture(dir.path(), 0);
+            app.view.state.history.push(crate::ollama::Message::new("assistant", "Visible reply"));
+            app.draft = "Keep this draft".into();
+            let button = |name| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(name))).unwrap().center();
+            run_at(&mut app, &ctx, vec![], size);
+            let labels = run_at(&mut app, &ctx, vec![], size);
+            assert!(labels.contains_key("Overview"));
+            let focused = click_at_size(&mut app, &ctx, button("focus-mode-button"), size);
+            assert!(app.focus_mode.is_some());
+            assert!(focused.contains_key("Visible reply"));
+            assert!(!focused.contains_key("Overview") && !focused.contains_key("Settings"));
+            assert!(!focused.keys().any(|s| s.starts_with("Run on ·")));
+            let normal = click_at_size(&mut app, &ctx, button("exit-focus-button"), size);
+            assert!(normal.contains_key("Overview"));
+            assert!(app.focus_mode.is_none());
+            click_at_size(&mut app, &ctx, button("focus-mode-button"), size);
+            app.go_back(&ctx);
+            assert!(app.focus_mode.is_none());
+            assert_eq!(app.draft, "Keep this draft");
+            if size.x > 1000. {
+                app.reader.open = true;
+                let shortcut = Event::Key { key: egui::Key::Space, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT };
+                run_at(&mut app, &ctx, vec![shortcut], size);
+                assert!(app.focus_mode.is_some() && !app.reader.open);
+                let escape = Event::Key { key: egui::Key::Escape, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+                run_at(&mut app, &ctx, vec![escape], size);
+                assert!(app.focus_mode.is_none() && app.reader.open);
+            }
+        }
+    }
+
+    #[test]
+    fn message_menu_retries_the_user_prompt_and_keeps_editing_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = transcript_tests::fixture(dir.path(), 0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        app.draft = "Unsent text".into();
+        let chat = app.view.state.chat_id;
+        for (role, text) in [("user","Actual prompt"), ("assistant",""), ("user","Tool result · Example"), ("assistant","Finished")] {
+            app.view.state.history.push(crate::ollama::Message::new(role, text));
+        }
+        app.view.state.thread.turns.entry(1).or_default().tool = Some(crate::state::ToolNote {
+            summary: "Search".into(), status: "Done".into()
+        });
+        app.view.state.thread.tool_results.insert(2);
+        let size = egui::vec2(360., 800.);
+        let menu = |index: usize| ctx.data(|d| d.get_temp::<egui::Rect>(
+            egui::Id::new(("message-menu", chat, index)))).unwrap().center();
+        run_at(&mut app, &ctx, vec![], size);
+        run_at(&mut app, &ctx, vec![], size);
+        let actions = click_at_size(&mut app, &ctx, menu(3), size);
+        assert!(actions.contains_key("Copy message") && actions.contains_key("Read aloud"));
+        assert!(!actions.contains_key("Edit message"));
+        click_at_size(&mut app, &ctx, actions["Retry in new version"], size);
+        let expected = crate::threads::Action::Resend {
+            index: 0, original: "Actual prompt".into(), replacement: "Actual prompt".into()
+        };
+        assert_eq!(rx.try_recv().unwrap(), format!("/thread {chat} {}", serde_json::to_string(&expected).unwrap()));
+        let user = click_at_size(&mut app, &ctx, menu(0), size);
+        assert!(!user.contains_key("Read aloud"));
+        click_at_size(&mut app, &ctx, user["Branch full chat"], size);
+        assert_eq!(rx.try_recv().unwrap(), format!("/thread {chat} {}", serde_json::to_string(&crate::threads::Action::Branch).unwrap()));
+        let user = click_at_size(&mut app, &ctx, menu(0), size);
+        click_at_size(&mut app, &ctx, user["Edit message"], size);
+        assert_eq!(app.message_editors.editing_row(chat), Some(0));
+        assert_eq!(app.draft, "Unsent text");
+        assert!(rx.try_recv().is_err());
+        click_at_size(&mut app, &ctx, menu(3), size);
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        app.page = Page::Settings;
+        run_at(&mut app, &ctx, vec![], size);
+        assert!(!ctx.memory(|m| m.any_popup_open()));
     }
 
     #[test]

@@ -111,10 +111,11 @@ impl ComposerIme {
         key: egui::Id,
         text: &mut String,
         hint: &str,
+        rows: usize,
     ) -> egui::Response {
         self.show(ui, id, key, text, None, |text| {
             egui::TextEdit::multiline(text)
-                .desired_rows(2)
+                .desired_rows(rows)
                 .desired_width(f32::INFINITY)
                 .frame(false)
                 .hint_text(hint)

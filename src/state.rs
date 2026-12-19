@@ -849,6 +849,9 @@ pub struct Preferences {
     pub reply_notifications: ReplyNotifications,
     #[serde(default)]
     pub nerd_stats: bool,
+    /// Keep secondary message actions in the tools menu even on a wide display.
+    #[serde(default)]
+    pub compact_composer: bool,
     #[serde(default)]
     pub over_18: bool,
     pub text_size: u8,
@@ -1008,6 +1011,7 @@ impl Default for Preferences {
             trust_migrated: true,
             reply_notifications: ReplyNotifications::default(),
             nerd_stats: false,
+            compact_composer: false,
             over_18: false,
             text_size: 16,
             zoom: 100,

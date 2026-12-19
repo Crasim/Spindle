@@ -440,7 +440,7 @@ impl Desktop {
             };
             let id = ui.make_persistent_id(("image-editor-prompt", chat));
             #[cfg(target_os = "android")]
-            self.android_ime.edit(ui, id, id, &mut dialog.prompt, hint);
+            self.android_ime.edit(ui, id, id, &mut dialog.prompt, hint, 2);
             #[cfg(not(target_os = "android"))]
             ui.add(
                 egui::TextEdit::multiline(&mut dialog.prompt)

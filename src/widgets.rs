@@ -278,6 +278,7 @@ pub fn hover() -> Color32 {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Focus,
     Copy,
     Stop,
     Steer,
@@ -493,6 +494,12 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
                 (4., 20.),
             ]);
             path(&[(14., 6.), (18., 10.)]);
+        }
+        Icon::Focus => {
+            path(&[(4., 10.), (4., 4.), (10., 4.)]);
+            path(&[(14., 4.), (20., 4.), (20., 10.)]);
+            path(&[(20., 14.), (20., 20.), (14., 20.)]);
+            path(&[(10., 20.), (4., 20.), (4., 14.)]);
         }
         Icon::More => {
             for x in [5., 12., 19.] {

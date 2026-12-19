@@ -613,6 +613,7 @@ const LOCAL_PREFS: &[&str] = &[
     "compact_sidebar",
     "text_size",
     "nerd_stats",
+    "compact_composer",
     "over_18",
     "enhancement_workflows",
     "background",
@@ -2969,6 +2970,7 @@ mod tests {
         let mut a = device_state(&sa);
         let mut b = device_state(&sb);
         a.preferences.enter_sends = false;
+        a.preferences.compact_composer = true;
         a.preferences.zoom = 150;
         a.preferences.web_country = "US".into();
         b.preferences.web_country = "CA".into();
@@ -2992,6 +2994,7 @@ mod tests {
         round(&mut a, &mut sa, &ts, false).await.unwrap();
         round(&mut b, &mut sb, &ts, false).await.unwrap();
         assert!(!b.preferences.enter_sends);
+        assert!(!b.preferences.compact_composer);
         assert_eq!(b.preferences.zoom, 100, "zoom stays per device");
         assert_eq!(b.preferences.web_country, "CA", "country consent stays per device");
         assert_eq!(b.preferences.use_os_location, Some(false), "OS permission stays per device");

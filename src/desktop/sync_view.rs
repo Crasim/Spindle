@@ -1360,8 +1360,8 @@ impl Desktop {
 
 
 
-    /// Branches from other devices and the ways to resolve them.
-    pub(super) fn branch_bar(&mut self, ui: &mut egui::Ui) {
+    /// Compact branch selector for the conversation toolbar.
+    pub(super) fn branch_picker(&self, ui: &mut egui::Ui) {
         let state = &self.view.state;
         let chat = state.chat_id;
         let mut family = vec![chat];
@@ -1422,9 +1422,14 @@ impl Desktop {
             if let Some((id, branch)) = choice {
                 if id != chat { let _ = self.tx.send(format!("/open {id}")); }
                 if let Some(branch) = branch { let _ = self.tx.send(format!("/branch version {id} {branch}")); }
-                return;
             }
         }
+    }
+
+    /// Keep conflict details and merge actions below the toolbar at full chat width.
+    pub(super) fn branch_conflicts(&mut self, ui: &mut egui::Ui) {
+        let state = &self.view.state;
+        let chat = state.chat_id;
         let Some(list) = state
             .space
             .as_ref()

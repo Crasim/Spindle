@@ -992,20 +992,41 @@ impl super::Desktop {
         }
     }
 
-    pub(super) fn attachment_menu(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn attachment_menu(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use super::composer_tools::tool_row;
         use super::settings::ComposerMenu;
         let menu = ComposerMenu::Attachments;
-        let button = crate::widgets::small_control(ui, Icon::Attach, "Attach files, notes, or a conversation", ComposerMenu::current(ui.ctx()) == Some(menu));
+        let open = ComposerMenu::current(ui.ctx());
+        let button = if compact {
+            let button = crate::widgets::small_control_sized(
+                ui, Icon::New, "Message tools", open.is_some_and(|m| !matches!(m, ComposerMenu::Models | ComposerMenu::RunOn)),
+                egui::vec2(38., 38.),
+            );
+            #[cfg(test)]
+            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("composer-tools-hit-target"), button.interact_rect));
+            if self.compact_tool_popup(ui, &button) { return; }
+            button
+        } else {
+            crate::widgets::small_control(ui, Icon::Attach, "Attach files, notes, or a conversation", open == Some(menu))
+        };
         if button.clicked() { self.attachment_picker.tab = AttachmentTab::Sources; self.attachment_picker.filter.clear(); }
         let mut files = false;
         let mut note = None;
         let mut chat = None;
-        menu.show(ui, &button, 400., |ui, height| {
+        let tools = compact && matches!(self.attachment_picker.tab, AttachmentTab::Sources);
+        let title = if tools { "Message tools" } else { "Attach to message" };
+        menu.show_named(ui, &button, title, if tools { 268. } else { 400. }, |ui, height| {
             match self.attachment_picker.tab {
                 AttachmentTab::Sources => {
-                    files = super::thread_view::menu_item(ui, Icon::Folder, "Files");
-                    if super::thread_view::menu_item(ui, Icon::Memory, "Notes") { self.attachment_picker.tab = AttachmentTab::Notes; }
-                    if super::thread_view::menu_item(ui, Icon::Chat, "Another conversation") { self.attachment_picker.tab = AttachmentTab::Conversations; }
+                    // Show a scroll thumb when the keyboard leaves only a few rows visible.
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        files = tool_row(ui, Icon::Folder, "Files");
+                        if tool_row(ui, Icon::Memory, "Notes") { self.attachment_picker.tab = AttachmentTab::Notes; }
+                        if tool_row(ui, Icon::Chat, "Another conversation") { self.attachment_picker.tab = AttachmentTab::Conversations; }
+                        if compact { self.more_message_tools(ui); }
+                    });
                 }
                 AttachmentTab::Notes => note = self.attachment_picker.notes(ui, &mut self.android_ime, height - 70.),
                 AttachmentTab::Conversations => {

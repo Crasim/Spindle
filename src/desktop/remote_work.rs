@@ -68,8 +68,61 @@ fn paired_devices(state: &crate::state::State, kind: Kind) -> Vec<(Target, Strin
     devices
 }
 
+/// Reserve space for the screen and chevron even with a long device name.
+fn device_button(ui: &mut egui::Ui, device: &str, remote: bool) -> egui::Response {
+    let title = format!("Run on · {device}");
+    let available = ui.available_width().clamp(1., 270.);
+    let compact = available < 205.;
+    let label = if compact { device } else { &title };
+    let mut job = egui::text::LayoutJob::simple(
+        label.into(),
+        egui::FontId::proportional(if compact { 13. } else { 14. }),
+        ink(),
+        (available - 48.).max(1.),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let text = ui.fonts(|fonts| fonts.layout_job(job));
+    let show_name = available >= 82.;
+    let width = if show_name { text.size().x + 48. } else { 44. }.min(available);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.), egui::Sense::click());
+    let open = settings::ComposerMenu::current(ui.ctx()) == Some(settings::ComposerMenu::RunOn);
+    let fill = if open {
+        highlight()
+    } else if response.hovered() || response.has_focus() {
+        hover()
+    } else {
+        raised()
+    };
+    let paint = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    paint.rect_filled(rect, 9, fill);
+    let center = rect.left_center() + egui::vec2(14., 0.);
+    draw_with(
+        &paint,
+        Icon::Screen,
+        egui::Rect::from_center_size(center, egui::Vec2::splat(17.)),
+        if remote || open { accent() } else { muted() },
+    );
+    if show_name {
+        paint.galley(center + egui::vec2(12., -text.size().y * 0.5), text, ink());
+    }
+    draw_with(
+        &paint,
+        Icon::Chevron,
+        egui::Rect::from_center_size(
+            rect.right_center() - egui::vec2(12., 0.),
+            egui::Vec2::splat(15.),
+        ),
+        muted(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &title));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(title)
+}
+
 impl Desktop {
-    pub(super) fn run_on_button(&mut self, ui: &mut egui::Ui, compact: bool) {
+    pub(super) fn run_on_picker(&mut self, ui: &mut egui::Ui) {
         use settings::ComposerMenu;
         let state = &self.view.state;
         let chat = state.chat_id;
@@ -80,62 +133,49 @@ impl Desktop {
             .map(|r| r.host.as_str())
             .or(state.placement.host(chat));
         let members = &self.view.sync_devices;
-        let label = selected.map_or_else(
-            || LOCAL_DEVICE.to_owned(),
-            |id| {
-                members
-                    .iter()
-                    .find(|m| m.0 == id)
-                    .map(|m| m.1.clone())
-                    .unwrap_or_else(|| target_label(state, Some(&Target::Device(id.into()))))
-            },
-        );
+        let label = self.composer_destination();
         let busy = self.awaiting_submission()
             || self.view.working_in(chat)
             || state.requests.iter().any(|p| p.chat == chat);
-        let title = format!("Run on · {label}");
-        let button = if compact {
-            crate::widgets::small_control(
-                ui,
-                Icon::Screen,
-                &title,
-                ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::RunOn),
-            )
-        } else {
-            ui.add(egui::Button::new(&title).small().truncate())
-                .on_hover_text(&title)
-        };
+        let button = device_button(ui, label, selected.is_some());
         #[cfg(test)]
         ui.ctx().data_mut(|data| {
             data.insert_temp(egui::Id::new("run-on-hit-target"), button.interact_rect)
         });
         let menu = ComposerMenu::RunOn;
-        menu.open_if_requested(ui, &button, &mut self.requested_composer_menu);
+        // The composer is drawn first. Let the tap on its shortcut finish before
+        // opening the list, or the outside-click handler will close it immediately.
+        if !ui.input(|i| i.pointer.any_click()) {
+            menu.open_if_requested(ui, &button, &mut self.requested_composer_menu);
+        }
         let mut pick = None;
         menu.show(ui, &button, 280., |ui, height| {
-            // The popup may have last opened before any other devices were paired.
-            ui.set_max_height(height);
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                egui::SelectableLabel::new(selected.is_none(), LOCAL_DEVICE),
-                            )
-                            .clicked()
-                        {
-                            pick = Some(Target::Local);
-                        }
-                        let mut paired: Vec<_> = members.iter().filter(|m| !m.2 && !m.3).collect();
-                        paired.sort_by_cached_key(|m| m.1.to_lowercase());
-                        for (id, name, _, _) in paired {
-                            let allowed = crate::sync::thread_live::permitted(state, id, chat);
-                            let row =
-                                egui::SelectableLabel::new(selected == Some(id.as_str()), name);
-                            let row = ui.add_enabled(!busy && allowed, row);
-                            if row
+            // Size the list in a child UI. Resetting the parent height would move the
+            // first device back over the menu title when the list grows after pairing.
+            ui.vertical(|ui| {
+                ui.set_max_height(height);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::SelectableLabel::new(selected.is_none(), LOCAL_DEVICE),
+                                )
+                                .clicked()
+                            {
+                                pick = Some(Target::Local);
+                            }
+                            let mut paired: Vec<_> =
+                                members.iter().filter(|m| !m.2 && !m.3).collect();
+                            paired.sort_by_cached_key(|m| m.1.to_lowercase());
+                            for (id, name, _, _) in paired {
+                                let allowed = crate::sync::thread_live::permitted(state, id, chat);
+                                let row =
+                                    egui::SelectableLabel::new(selected == Some(id.as_str()), name);
+                                let row = ui.add_enabled(!busy && allowed, row);
+                                if row
                                 .on_disabled_hover_text(if busy {
                                     "Wait for the current turn to finish before switching hosts."
                                 } else {
@@ -145,15 +185,17 @@ impl Desktop {
                             {
                                 pick = Some(Target::Device(id.clone()));
                             }
-                        }
+                            }
+                        });
                     });
-                });
+            });
         });
         if let Some(device) = pick {
             self.save_execution_selection(Selection::ChatDevice { chat, device });
             ComposerMenu::dismiss(ui.ctx());
         }
     }
+
 
     fn save_execution_selection(&mut self, selection: Selection) {
         self.send(format!(

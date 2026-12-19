@@ -527,7 +527,7 @@ impl Desktop {
                     #[cfg(target_os = "android")]
                     let r = {
                         let id = ui.make_persistent_id(("project-composer", &project.path));
-                        ime.edit(ui, id, id, draft, &format!("New chat in {}", project.name))
+                        ime.edit(ui, id, id, draft, &format!("New chat in {}", project.name), 2)
                     };
                     let enter = r.has_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);

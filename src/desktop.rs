@@ -11,6 +11,8 @@ mod audio;
 mod attachments;
 mod chat_selection;
 mod chat_layout;
+mod composer_tools;
+mod conversation_ui;
 mod audio_settings;
 mod html_preview;
 mod images;
@@ -379,6 +381,8 @@ pub struct Desktop {
     work_started: Option<(u64, std::time::Instant)>,
     /// Tool-step groups the user opened, by (chat, first message).
     open_steps: std::collections::HashSet<(u64, usize)>,
+    overview: Option<u64>,
+    focus_mode: Option<(u64, bool)>,
     transcript_scroll_to: Option<(u64, f32)>,
     run_result: Option<(u64, u64)>,
     review_approval_in: Option<u64>,
@@ -520,7 +524,7 @@ struct TranscriptRows {
 
 type ArtifactMetadata = (String, Option<egui::ColorImage>);
 const TRANSCRIPT_BLOCK: usize = crate::state::pages::ROWS;
-const TOOL_GROUP_TOP_GAP: f32 = 12.;
+const TOOL_GROUP_TOP_GAP: f32 = 5.;
 const TOOL_GROUP_HEADER_HEIGHT: f32 = 32.;
 const TOOL_GROUP_BOTTOM_PADDING: f32 = 4.;
 
@@ -940,8 +944,7 @@ impl TranscriptRows {
             let mut estimate = self.estimates[i];
             if let Some(group) = self.groups[i] {
                 if self.expanded_groups.contains(&group) { return None; }
-                let msg = &state.history[i];
-                let progress = msg.progress();
+                let progress = visible_folded_progress(state, i);
                 if group == i {
                     estimate = folded_height(gap, progress, estimate);
                 } else if !progress {
@@ -1029,6 +1032,14 @@ impl TranscriptRows {
         }
         false
     }
+}
+
+// Keep the latest update while a run is waiting for a result or its final
+// answer. Use the same rule in the paged height index and in the renderer.
+fn visible_folded_progress(state: &crate::state::State, index: usize) -> bool {
+    let remaining = state.history.len() - index - 1;
+    (remaining == 0 || (remaining == 1 && state.thread.tool_results.contains(&(index + 1))))
+        && state.history[index].progress()
 }
 
 fn folded_height(gap: f32, progress: bool, estimate: f32) -> f32 {
@@ -1134,18 +1145,16 @@ fn steps_header(
         .take(3)
         .map(|s| s.chars().take(40).collect())
         .collect();
-    let color = if working { accent() } else { muted() };
+    let color = if working { accent() } else if failed > 0 { ui.visuals().warn_fg_color } else { muted() };
+    let issues = if failed > 0 { format!(" · {failed} failed") } else { String::new() };
     let text = if working {
         let latest = steps.last().map(|(_, turn)| format!("{} · {}", tool_activity::title(turn), tool_activity::status(turn))).unwrap_or_default();
-        format!("Working · step {} · {latest}", steps.len())
+        format!("Working · step {}{issues} · {latest}", steps.len())
     } else {
-        let mut text = format!("Worked · {} step{} · {}", steps.len(),
+        let mut text = format!("Worked · {} step{}{issues} · {}", steps.len(),
             if steps.len() == 1 { "" } else { "s" }, shown.join(", "));
         if names.len() > 3 {
             text.push_str(&format!(", +{} more", names.len() - 3));
-        }
-        if failed > 0 {
-            text.push_str(&format!(" · {failed} didn't work"));
         }
         text
     };
@@ -1164,7 +1173,7 @@ fn steps_header(
     let action = ui.interact(rect, id, egui::Sense::click());
     action.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
     action
-        .on_hover_text(if open { "Hide tool activity" } else { "Show tool activity" })
+        .on_hover_text(if open { "Hide activity" } else { "Show tools, results and progress updates" })
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
@@ -1431,6 +1440,8 @@ impl Desktop {
             pending_copy: None,
             work_started: None,
             open_steps: Default::default(),
+            overview: None,
+            focus_mode: None,
             transcript_scroll_to: None,
             run_result: None,
             review_approval_in: None,
@@ -1937,7 +1948,7 @@ impl Desktop {
                         {
                             self.edit_thread(self.view.state.chat_id);
                         }
-                        if small(ui, Icon::Clock, "Session details") {
+                        if self.page != Page::Chat && small(ui, Icon::Clock, "Session details") {
                             self.details = true;
                         }
                     if phone {
@@ -1984,9 +1995,10 @@ impl Desktop {
     }
 
     fn composer(&mut self, ctx: &egui::Context, lane: egui::Rangef) {
+        let compact = self.compact_composer(lane.span());
         egui::TopBottomPanel::bottom("composer")
             .min_height(0.)
-            .frame(egui::Frame::new().fill(surface()).inner_margin(egui::Margin::symmetric(chat_layout::margin(ctx), 16)))
+            .frame(egui::Frame::new().fill(surface()).inner_margin(egui::Margin::symmetric(chat_layout::margin(ctx), if compact { 8 } else { 16 })))
             .show(ctx, |ui| chat_layout::column(ui, lane, |ui| self.composer_contents(ui)));
     }
 
@@ -2053,7 +2065,8 @@ impl Desktop {
                     ui.label(format!("Attached for next task: {}", file.path));
                 }
                 let id = ui.make_persistent_id("prompt");
-                let menu_open = settings::ComposerMenu::current(ctx).is_some() || self.requested_composer_menu.is_some();
+                let menu_open = settings::ComposerMenu::current(ctx).is_some() || self.requested_composer_menu.is_some()
+                    || ctx.memory(|mem| mem.any_popup_open());
                 if !menu_open && (std::mem::take(&mut self.focus) || typing_into_chat(ui, id)) {
                     ui.memory_mut(|m| m.request_focus(id));
                 }
@@ -2113,18 +2126,20 @@ impl Desktop {
                 let queue_hint = if prefs.enter_steers { "Queue · Ctrl+Enter" } else { "Queue · Enter" };
                 let steer_hint = if prefs.enter_steers { "Steer · Enter" } else { "Steer · Ctrl+Enter" };
                 let follow_hint = if prefs.enter_steers { "Send follow-up · Enter" } else { "Send follow-up · Ctrl+Enter" };
-                let hint = "Message Spindle…   / for commands";
+                let compact = self.compact_composer(ui.available_width());
+                let hint = if ui.available_width() < 380. { "Message Spindle…" } else { "Message Spindle…   / for commands" };
+                let rows = if compact { 1 } else { 2 };
                 let composer = egui::Frame::new()
                     .fill(raised())
                     .stroke(egui::Stroke::new(1.0_f32, line()))
                     .corner_radius(14)
-                    .inner_margin(12)
+                    .inner_margin(if compact { 10 } else { 12 })
                     .show(ui, |ui| {
                         #[cfg(not(target_os = "android"))]
                         let response = ui.add(
                             egui::TextEdit::multiline(&mut self.draft)
                                 .id(id)
-                                .desired_rows(2)
+                                .desired_rows(rows)
                                 .desired_width(f32::INFINITY)
                                 .frame(false)
                                 .hint_text(hint),
@@ -2132,7 +2147,7 @@ impl Desktop {
                         #[cfg(target_os = "android")]
                         let response = self.android_ime.edit(
                             ui, id, id.with(self.view.state.chat_id), &mut self.draft,
-                            hint,
+                            hint, rows,
                         );
                         if response.clicked() && self.reader.open {
                             if self.reader.tab == side_tabs::Tab::Browser {
@@ -2141,10 +2156,10 @@ impl Desktop {
                                 self.reader.preview.focus_chat();
                             }
                         }
-                        let compact = narrow(ctx) || ui.available_width() < 520.;
                         // Allocate the message controls before optional toolbar items can take their space.
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 33.),
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), if compact { 38. } else { 34. }),
                             egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.;
                             let answer = plain && matches!(self.composer_choice(), Ok(Some(_)));
                             let label = if answer {
                                 "Answer question"
@@ -2160,7 +2175,7 @@ impl Desktop {
                                 "Send"
                             };
                             let (r, res) = ui.allocate_exact_size(
-                                egui::vec2(39., 33.),
+                                egui::vec2(39., if compact { 38. } else { 33. }),
                                 egui::Sense::click(),
                             );
                             let ready = !self.awaiting_submission()
@@ -2213,75 +2228,21 @@ impl Desktop {
                             if active && plain && ui.add_enabled_ui(ready, |ui| small(ui, Icon::Queue, queue_hint)).inner {
                                 intent = Some(Intent::Queue);
                             }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center)
-                                .with_main_wrap(compact), |ui| {
-                                self.model_picker(ui, compact);
-                                if !compact {
-                                    let current = self.view.state.model.clone();
-                                    self.capability_icons(ui, &current, 16., false);
-                                }
-                                self.response_settings(ui, compact);
-                                if !compact || (!active && !self.view.state.held
-                                    && self.voice.recording().is_none() && ui.available_width() >= 202.)
-                                {
-                                    self.usage_rings(ui);
-                                } else if matches!(settings::ComposerMenu::current(ctx), Some(settings::ComposerMenu::PlanUsage | settings::ComposerMenu::Budget)) {
-                                    settings::ComposerMenu::dismiss(ctx);
-                                }
-                                if !compact {
-                                    ui.separator();
-                                }
-                                self.attachment_menu(ui);
-                                if let Some(elapsed) = self.voice.recording() {
-                                    let secs = elapsed.as_secs();
-                                    if small(ui, Icon::Stop, "Stop and write down what you said") {
-                                        let settings = self.speech_settings();
-                                        self.voice.stop_recording(ui.ctx(), settings);
-                                    }
-                                    let cancel = if compact {
-                                        ui.small_button("Cancel").clicked()
-                                    } else {
-                                        ui.label(
-                                            Text::new(format!("● {}:{:02}", secs / 60, secs % 60))
-                                                .color(Color::from_rgb(220, 60, 60)),
-                                        );
-                                        ui.small_button("Cancel").clicked()
-                                    };
-                                    if cancel {
-                                        self.voice.cancel_recording();
-                                    }
-                                } else if self.voice.transcribing() {
-                                    ui.add(egui::Spinner::new().size(14.));
-                                    if !compact {
-                                        ui.weak("Writing it down…");
-                                    }
-                                } else if small(ui, Icon::Mic, "Dictate: record from your microphone") {
-                                    self.voice.system_dictation = crate::local_speech::system_dictation(&self.speech_settings());
-                                    if let Err(e) = self.voice.start_recording() {
-                                        self.notice = format!("{e:#}");
-                                    }
-                                }
-                                if !compact && small(ui, Icon::Swarm, "Choose swarm workers") {
-                                    self.show_swarm();
-                                }
-                                if !self.view.state.history.is_empty() && !self.view.state.bobbins.runs.contains_key(&self.view.state.chat_id)
-                                    && small(ui, Icon::Undo, "Recover conversation or tracked files") {
-                                    self.begin_recovery(None);
-                                }
-                                self.run_on_button(ui, compact || ui.available_width() < 280.);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                self.composer_tools(ui, compact);
                             });
-                            hint
+                            if cfg!(target_os = "android") { label } else { hint }
                         }).inner
                     });
                 // Touch users cannot hover the arrow. Keep its action and target visible.
                 if !self.awaiting_submission() && (active || has_pastes || !self.image_drafts.is_empty()
-                    || !self.draft.is_empty() || self.view.state.placement.host(chat).is_some()) {
+                    || !self.draft.is_empty()) {
                     let destination = if matches!(self.draft.trim(), "/run-on" | "/settings" | "/new" | "/model" | "/copy") {
                         crate::sync::placement::LOCAL_DEVICE
                     } else {
                         self.composer_destination()
                     };
-                    let caption = if active && plain {
+                    let caption = if active && plain && !cfg!(target_os = "android") {
                         format!("{}  ·  {destination}    {queue_hint}", composer.inner)
                     } else {
                         format!("{}  ·  {destination}", composer.inner)
@@ -2416,60 +2377,49 @@ impl Desktop {
     }
 
     fn model_divider(&self, ui: &mut egui::Ui, from: &str, to: &str, fallback: bool) {
+        let width = ui.available_width();
+        let height = 32.;
+        if TranscriptRows::skip(ui, height + ui.spacing().item_spacing.y) { return; }
         let (old_provider, old_name) = route(from);
         let (new_provider, new_name) = route(to);
-        let label = if old_name == new_name {
-            format!("Model changed from {old_name} ({}) to {new_name} ({})",
-                self.provider_name(old_provider), self.provider_name(new_provider))
+        let (old, new) = if old_name == new_name {
+            (self.provider_name(old_provider), self.provider_name(new_provider))
         } else {
-            format!("Model changed from {old_name} to {new_name}")
+            (old_name, new_name)
         };
-        let width = ui.available_width();
-        let sides = (width * 0.09).clamp(8., 40.);
-        let mut job = egui::text::LayoutJob::simple(label.clone(), egui::FontId::proportional(12.),
-            muted(), (width - 2. * sides - 40.).max(20.));
-        job.wrap.break_anywhere = true;
-        let galley = ui.fonts(|fonts| fonts.layout_job(job));
-        let height = galley.size().y.max(14.) + 18.;
-        if TranscriptRows::skip(ui, height + ui.spacing().item_spacing.y) { return; }
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-        let left = rect.center().x - (galley.size().x + 22.) * 0.5;
-        let right = left + galley.size().x + 22.;
+        let galley = conversation_ui::model_label(ui, old, new, fallback, (width - 42.).max(1.));
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        let left = rect.center().x - (galley.size().x + 20.) * 0.5;
+        let right = left + galley.size().x + 20.;
         let y = rect.center().y;
         let stroke = egui::Stroke::new(1_f32, line());
         let painter = ui.painter();
-        painter.hline(rect.left()..=(left - 8.), y, stroke);
-        painter.hline((right + 8.)..=rect.right(), y, stroke);
+        if left > rect.left() + 6. {
+            painter.hline(rect.left()..=(left - 6.), y, stroke);
+            painter.hline((right + 6.)..=rect.right(), y, stroke);
+        }
         draw(ui, Icon::Chip, egui::Rect::from_center_size(egui::pos2(left + 7., y), egui::vec2(14., 14.)), muted());
-        let text_y = y - galley.size().y * 0.5;
-        painter.galley(egui::pos2(left + 22., text_y), galley, muted());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
-        response.on_hover_text(if fallback { "Spindle used a configured fallback model for this request." }
-            else { "The new model was selected for this conversation." });
+        painter.galley(egui::pos2(left + 20., y - galley.size().y * 0.5), galley, muted());
+        let title = if fallback { "Fallback model" } else { "Model changed" };
+        let detail = format!("{title}\n{from}\n→ {to}");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &detail));
+        let id = response.id.with(("model-change", from, to));
+        if response.clicked() { ui.memory_mut(|mem| mem.toggle_popup(id)); }
+        conversation_ui::popup(ui, id, &response, width - 20., |ui| {
+            ui.strong(title);
+            ui.label(format!("From  {from}"));
+            ui.label(format!("To  {to}"));
+        });
+        response.on_hover_text(detail).on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+
 
     fn conversation(&mut self, ui: &mut egui::Ui, left_edge: f32) {
         if let Some(error) = self.view.state.storage_error.message() {
             ui.colored_label(ui.visuals().error_fg_color, error);
             return;
         }
-        // Branches from other devices, above the conversation.
-        self.branch_bar(ui);
-        if !chat_layout::Layout::room_for_plan(ui.ctx()) && !self.reader.open && self.view.state.thread.started {
-            ui.horizontal(|ui| {
-                if ui.small_button("Summary").on_hover_text("Show this session’s plan and activity").clicked() {
-                    self.reader.open = true;
-                    self.reader.tab = side_tabs::Tab::Plan;
-                }
-                if let Some(step) = self.view.state.thread.steps.iter().find(|s| !s.done) {
-                    ui.add(egui::Label::new(&step.text).truncate()).on_hover_text(&step.text);
-                }
-            });
-        }
-        self.build_outputs(ui);
-        if let Some(id) = helper_activity::show(ui, self.view.state.chat_id, &self.view.state.thread.helper_runs) {
-            self.reader.open_helper(self.view.state.chat_id, id);
-        }
+        self.conversation_overview(ui);
         let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
             let copy = ui.small_button("Copy selection");
             let add = ui.small_button("Add to Note");
@@ -2479,7 +2429,7 @@ impl Desktop {
         let mut chat_text = chat_selection::ChatText::collecting();
         let chat = self.view.state.chat_id;
         self.transcript.open(ui, &self.view.state);
-        let gutter = self.transcript.rail.gutter(ui);
+        let gutter = if self.focus_mode.is_some() { 0 } else { self.transcript.rail.gutter(ui) };
         // A chat switch is asynchronous. Resolve the run in the destination
         // transcript after it opens so that earlier edits cannot shift the target.
         if let Some((destination, run)) = self.run_result && destination == chat {
@@ -2488,6 +2438,12 @@ impl Desktop {
                 .find(|(_, turn)| turn.run_id == Some(run)).map(|(&index, _)| index);
         }
         let jump = self.chat_search.take_jump(chat).or_else(||self.transcript.rail.jump.take());
+        if let Some(index) = jump {
+            extend_step_groups(&self.view.state, &mut self.transcript.groups);
+            if let Some(&Some(start)) = self.transcript.groups.get(index) {
+                self.open_steps.insert((chat, start));
+            }
+        }
         let mut visible_position = None;
         let review_approval = self.review_approval_in == Some(chat);
         if review_approval { self.review_approval_in = None; }
@@ -2507,7 +2463,7 @@ impl Desktop {
                     && self.view.state.thread.questions.is_empty()
                     && !self.view.state.requests.iter().any(|request| request.chat == chat)
                 {
-                    if self.browser_access_card(ui) {
+                    if self.browser_access_card(ui) || self.focus_mode.is_some() {
                         return;
                     }
                     ui.add_space((ui.available_height() * 0.15).clamp(12., 85.));
@@ -2675,7 +2631,7 @@ impl Desktop {
                     let mut expanded_step = None;
                     if let Some(start)=groups[index] {
                         let open=self.open_steps.contains(&(state.chat_id,start));
-                        let has_progress = message.role == "assistant" && !message.content.trim().is_empty();
+                        let has_progress = if open { message.progress() } else { visible_folded_progress(state, index) };
                         if start==index {
                             estimate = folded_height(ui.spacing().item_spacing.y, has_progress, estimate);
                             if !open && !copy_row && index + 1 < state.history.len()
@@ -2758,14 +2714,18 @@ impl Desktop {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(inset,0)).show(ui,|ui| {
                     message_row(ui,user,|ui|{
                     let failed=turn.is_some_and(|turn|turn.failed);
+                    let previous = index.checked_sub(1).and_then(|i| groups[i])
+                        .filter(|&start| !self.open_steps.contains(&(state.chat_id, start)))
+                        .unwrap_or(index);
                     let speaker = transcript_speaker(state, index)
-                        .filter(|&speaker| Some(speaker) != previous_transcript_speaker(state, index));
+                        .filter(|&speaker| Some(speaker) != previous_transcript_speaker(state, previous));
                     if user {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(speaker) = speaker { ui.label(Text::new(speaker.label()).strong().color(muted())); }
                             message_edit::versions(ui, state, index, &self.tx);
                             if state.thread.edited_messages.contains(&index) { ui.weak("Edited"); }
-                            if self.message_editors.toolbar(ui, state.chat_id, index, message) {
+                            if let Some(message_edit::MessageAction::Copied) =
+                                self.message_editors.actions(ui, state, index, &self.tx, false, false) {
                                 self.notice = "Message text copied".into();
                             }
                         });
@@ -2828,17 +2788,17 @@ impl Desktop {
                     if !user {
                         ui.spacing_mut().item_spacing.x = 4.;
                         ui.horizontal_wrapped(|ui| {
-                            if self.message_editors.toolbar(ui, state.chat_id, index, message) {
-                                self.notice = "Message text copied".into();
+                            let at = (state.chat_id, index);
+                            let playing = self.voice.playing == Some(at);
+                            let making = self.voice.busy_with(at);
+                            match self.message_editors.actions(ui, state, index, &self.tx, can_undo_edits, !playing && !making) {
+                                Some(message_edit::MessageAction::Copied) => self.notice = "Message text copied".into(),
+                                Some(message_edit::MessageAction::Read) => listen = Some((at, message.content.clone())),
+                                None => {}
                             }
                             if !message.content.trim().is_empty() {
-                                let at = (state.chat_id, index);
-                                if audio::listen_button(ui, self.voice.playing == Some(at), self.voice.busy_with(at)) {
+                                if (playing || making) && audio::listen_button(ui, playing, making) {
                                     listen = Some((at, message.content.clone()));
-                                }
-                                if turn.is_some_and(|t| t.call.is_none()) && ui.small_button("Verify and repair")
-                                    .on_hover_text("Reopen this response and test its behavior in this chat").clicked() {
-                                    let _ = self.tx.send(format!("/verify-response {}", index + 1));
                                 }
                                 if let Some(passed) = turn.and_then(|turn| turn.repair_checked) {
                                     ui.weak(if passed { "Repair check passed" } else { "Repair open · no passing check" });
@@ -3544,7 +3504,8 @@ impl Desktop {
     }
 
     fn go_back(&mut self, ctx: &egui::Context) {
-        if settings::ComposerMenu::dismiss(ctx) {
+        if ctx.memory(|mem| mem.any_popup_open()) {
+            ctx.memory_mut(|mem| mem.close_popup());
             return;
         }
         if self.drawer {
@@ -3555,6 +3516,10 @@ impl Desktop {
             }
         } else if self.has_detail_panel() {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(PANEL_BACK), true));
+        } else if self.page == Page::Chat && self.focus_mode.is_some() {
+            self.exit_focus_mode();
+        } else if self.page == Page::Chat && self.overview.take().is_some() {
+            ctx.request_repaint();
         } else if self.page == Page::Settings {
             self.leave_settings();
         } else if self.reader.open {
@@ -3568,7 +3533,7 @@ impl Desktop {
     #[cfg(target_os = "android")]
     fn update_system_back(&mut self, ctx: &egui::Context) {
         let enabled = self.drawer || self.reader.open || self.has_detail_panel() || self.page != Page::Chat
-            || settings::ComposerMenu::current(ctx).is_some();
+            || self.focus_mode.is_some() || self.overview.is_some() || ctx.memory(|mem| mem.any_popup_open());
         if enabled != self.handles_system_back {
             crate::android::set_back_navigation(enabled);
             self.handles_system_back = enabled;
@@ -3958,7 +3923,11 @@ impl eframe::App for Desktop {
                 self.focus = false;
             }
         }
-        if narrow(ctx) {
+        self.update_conversation_mode(ctx);
+        let focused_chat = self.focus_mode.is_some();
+        if focused_chat {
+            self.drawer = false;
+        } else if narrow(ctx) {
             if self.drawer {
                 settings::ComposerMenu::dismiss(ctx);
                 self.requested_composer_menu = None;
@@ -3987,7 +3956,7 @@ impl eframe::App for Desktop {
             self.drawer = false;
             self.sidebar(ctx);
         }
-        self.header(ctx);
+        if !focused_chat { self.header(ctx); }
         self.show_notice(ctx);
         if self.page == Page::Settings && self.reader.open && mobile_navigation(ctx) {
             self.close_reader();
@@ -4038,7 +4007,7 @@ impl eframe::App for Desktop {
         }
         let active_plan = self.view.state.thread.started || !self.view.state.thread.steps.is_empty()
             || !self.view.state.goal.trim().is_empty() || !self.view.state.thread.turns.is_empty();
-        let show_plan = chat_visible && active_plan && !self.reader.showing_plan()
+        let show_plan = !focused_chat && chat_visible && active_plan && !self.reader.showing_plan()
             && !chat_layout::plan_dismissed(ctx, self.view.state.chat_id);
         let layout = chat_layout::Layout::new(ctx, show_plan);
         let plan_pick = layout.plan.and_then(|rect| self.floating_plan(ctx, rect));
@@ -4176,7 +4145,8 @@ impl eframe::App for Desktop {
                     }
                 }
             });
-        self.nearby_bobbins(ctx);
+        conversation_ui::dismiss_hidden_popup(ctx);
+        if !focused_chat { self.nearby_bobbins(ctx); }
         let panel_dismissed = ctx.data_mut(|data| {
             data.remove::<bool>(egui::Id::new(PANEL_BACK));
             data.remove_temp::<bool>(egui::Id::new(PANEL_DISMISSED)).unwrap_or(false)
@@ -4856,7 +4826,7 @@ mod transcript_tests {
     }
 
     #[test]
-    fn folded_tool_steps_keep_model_progress_messages_visible() {
+    fn activity_folds_intermediate_progress_but_keeps_approval_and_answer_visible() {
         use egui::{Event, Modifiers, PointerButton};
         let dir = tempfile::tempdir().unwrap();
         let (ctx, mut app) = fixture(dir.path(), 0);
@@ -4888,9 +4858,9 @@ mod transcript_tests {
         });
         draw(&ctx, &mut app, 0, vec![]);
         let closed = draw(&ctx, &mut app, 1, vec![]);
-        let first = visible_text(&closed, "I’ll check the source first.").unwrap();
-        let second = visible_text(&closed, "I found the bug in the tail-growth logic.").unwrap();
-        assert!(first.y < second.y);
+        assert!(visible_text(&closed, "I’ll check the source first.").is_none());
+        assert!(visible_text(&closed, "I found the bug in the tail-growth logic.").is_none());
+        assert!(visible_text(&closed, "The fix is ready.").is_some());
         assert!(visible_text(&closed, "Result · Scan source").is_none());
         assert!(visible_text(&closed, "List tests · Done").is_none());
         assert!(visible_text(&closed, "Approved once · Set up the sandbox").is_some());
@@ -4901,7 +4871,9 @@ mod transcript_tests {
         let step = visible_text(&expanded, "Scan source · Done").unwrap();
         assert!(visible_text(&expanded, "List tests · Done").is_some());
         assert!(visible_text(&expanded, "Response").is_none());
-        assert!(visible_text(&expanded, "I’ll check the source first.").is_some());
+        let first = visible_text(&expanded, "I’ll check the source first.").unwrap();
+        let second = visible_text(&expanded, "I found the bug in the tail-growth logic.").unwrap();
+        assert!(first.y < step.y && step.y < second.y);
         let pos = egui::pos2(366., step.y);
         for (frame, pressed) in [(3, true), (4, false)] {
             draw_at_width(&ctx, &mut app, frame, vec![Event::PointerMoved(pos), Event::PointerButton {
@@ -5155,7 +5127,7 @@ mod transcript_tests {
                     egui::CentralPanel::default().show(ctx, |ui| app.tuning_panel(ui));
                 } else {
                     egui::TopBottomPanel::bottom("short-composer").show(ctx, |ui| {
-                        app.response_settings(ui, true);
+                        app.response_settings(ui, None);
                     });
                 }
             })
@@ -5231,12 +5203,12 @@ mod transcript_tests {
                     egui::TopBottomPanel::bottom("composer-control-test").show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             anchors[0] = ui.cursor().min + egui::vec2(16., 15.);
-                            app.model_picker(ui, width < NARROW);
+                            app.model_picker(ui, width < NARROW, if width < NARROW { 39. } else { 320. });
                             anchors[1] = ui.cursor().min + egui::vec2(16., 13.);
-                            app.response_settings(ui, width < NARROW);
+                            app.response_settings(ui, None);
                             anchors[2] = ui.cursor().min + egui::vec2(13., 13.);
                             anchors[3] = anchors[2] + egui::vec2(26. + ui.spacing().item_spacing.x, 0.);
-                            app.usage_rings(ui);
+                            app.usage_rings(ui, None);
                         });
                     });
                     egui::CentralPanel::default().show(ctx, |ui| app.conversation(ui, ui.max_rect().left()));
@@ -5386,7 +5358,7 @@ mod transcript_tests {
         });
         draw_at_width(&ctx, &mut app, 0, vec![], 400.);
         let folded = draw_at_width(&ctx, &mut app, 1, vec![], 400.);
-        let point = visible_text(&folded, "Worked · 1 step · Tool call · 1 didn't work").unwrap();
+        let point = visible_text(&folded, "Worked · 1 step · 1 failed · Tool call").unwrap();
         let height = folded.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Rect(card) if card.fill == raised() && card.rect.contains(point) => Some(card.rect.height()),
             _ => None,
@@ -5433,8 +5405,15 @@ mod transcript_tests {
             status: HelperStatus::Running,
             result: String::new(),
         });
-        draw_at_width(&ctx, &mut app, 0, vec![], 320.);
-        let running = draw_at_width(&ctx, &mut app, 1, vec![], 320.);
+        let folded = draw_at_width(&ctx, &mut app, 0, vec![], 320.);
+        assert!(visible_text(&folded, "Helper activity · 1 running").is_none());
+        let pos = visible_text(&folded, "Overview").unwrap();
+        for (frame, pressed) in [(1, true), (2, false)] {
+            draw_at_width(&ctx, &mut app, frame, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }], 320.);
+        }
+        let running = draw_at_width(&ctx, &mut app, 3, vec![], 320.);
         assert!(visible_text(&running, "Helper activity · 1 running").is_some());
         let name = HelperRun::names(&app.view.state.thread.helper_runs)["test-run"].clone();
         let heading = format!("{name} · Running · {assignment}");
@@ -5443,7 +5422,7 @@ mod transcript_tests {
             egui::Shape::Text(t) if t.galley.text() == heading && t.galley.elided
                 && t.galley.rect.translate(t.pos.to_vec2()).right() <= 320.
         )));
-        for (frame, pressed) in [(2, true), (3, false)] {
+        for (frame, pressed) in [(4, true), (5, false)] {
             draw_at_width(&ctx, &mut app, frame, vec![Event::PointerMoved(pos), Event::PointerButton {
                 pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
             }], 320.);
@@ -5454,7 +5433,7 @@ mod transcript_tests {
         run.result = "The inputs use metres.".into();
         assert!(app.reader.open && app.reader.tab == side_tabs::Tab::Helpers);
         assert_eq!(app.reader.helper, Some((owner, "test-run".into())));
-        let chat = draw_at_width(&ctx, &mut app, 4, vec![], 320.);
+        let chat = draw_at_width(&ctx, &mut app, 6, vec![], 320.);
         assert!(visible_text(&chat, "The inputs use metres.").is_none());
         let finished = ctx.run(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 760.))),
@@ -5471,12 +5450,13 @@ mod transcript_tests {
         assert!(visible_text(&finished, &name).is_some());
         assert!(visible_text(&finished, "The inputs use metres.").is_some());
         app.view.state.switch_chat(None).unwrap();
-        let other = draw_at_width(&ctx, &mut app, 5, vec![], 320.);
+        let other = draw_at_width(&ctx, &mut app, 7, vec![], 320.);
         assert!(visible_text(&other, "Helper activity · 1").is_none());
         app.view.state.switch_chat(Some(owner)).unwrap();
         let saved = serde_json::to_vec(&app.view.state.thread).unwrap();
         let (fresh_ctx, mut reopened) = fixture(dir.path(), 0);
         reopened.view.state.thread = serde_json::from_slice(&saved).unwrap();
+        reopened.overview = Some(reopened.view.state.chat_id);
         let loaded = draw_at_width(&fresh_ctx, &mut reopened, 0, vec![], 320.);
         assert!(visible_text(&loaded, "Helper activity · 1").is_some());
         assert_eq!(reopened.view.state.thread.helper_runs[0].result, "The inputs use metres.");
@@ -5593,9 +5573,20 @@ mod transcript_tests {
         draw_at_width(&ctx, &mut app, 0, vec![], 360.);
         let output = draw_at_width(&ctx, &mut app, 1, vec![], 360.);
         let y = |label| visible_text(&output, label).expect("annotation is visible").y;
-        assert!(y("Model changed from first-model to second-model") < y("Resume work"));
-        assert!(y("Resume work") < y("Model changed from second-model to fallback-model"));
-        assert!(y("Model changed from second-model to fallback-model") < y("Work resumed."));
+        assert!(y("first-model → second-model") < y("Resume work"));
+        assert!(y("Resume work") < y("Fallback · second-model → fallback-model"));
+        assert!(y("Fallback · second-model → fallback-model") < y("Work resumed."));
+        let pos = visible_text(&output, "first-model → second-model").unwrap();
+        for (frame, pressed) in [(2, true), (3, false)] {
+            draw_at_width(&ctx, &mut app, frame, vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: Default::default() }], 360.);
+        }
+        let detail = draw_at_width(&ctx, &mut app, 4, vec![], 360.);
+        assert!(visible_text(&detail, "From  first-model").is_some());
+        assert!(visible_text(&detail, "To  second-model").is_some());
+        app.go_back(&ctx);
+        assert!(!ctx.memory(|mem| mem.any_popup_open()));
     }
 
     #[test]
@@ -5631,16 +5622,23 @@ mod transcript_tests {
             }
             let first = visible_text_rect(&output, "Looking for the file.").unwrap();
             let second = visible_text_rect(&output, "Found the file.").unwrap();
-            let repair = visible_text_rect(&output, "Verify and repair").unwrap();
-            assert!(first.bottom() <= repair.top() && repair.bottom() <= second.top());
+            assert!(visible_text_rect(&output, "Verify and repair").is_none());
+            let menu = ctx.data(|d| d.get_temp::<egui::Rect>(
+                egui::Id::new(("message-menu", app.view.state.chat_id, 0usize)))).unwrap();
+            assert!(first.bottom() <= menu.top() && menu.bottom() <= second.top());
             let gap = second.top() - first.bottom();
             assert!(gap <= 45., "Expected one compact action row between replies at {width} pt, got {gap} pt");
-            let pos = repair.center();
-            for (i, pressed) in [true, false].into_iter().enumerate() {
-                draw_at_width(&ctx, &mut app, i + 3, vec![Event::PointerMoved(pos), Event::PointerButton {
-                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-                }], width);
-            }
+            let mut tap = |pos, frame| {
+                for (i, pressed) in [true, false].into_iter().enumerate() {
+                    draw_at_width(&ctx, &mut app, i + frame, vec![Event::PointerMoved(pos), Event::PointerButton {
+                        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                    }], width);
+                }
+                draw_at_width(&ctx, &mut app, frame + 2, vec![], width)
+            };
+            let opened = tap(menu.center(), 3);
+            assert!(visible_text(&opened, "Read aloud").is_some());
+            tap(visible_text_rect(&opened, "Verify and repair").unwrap().center(), 6);
             assert_eq!(commands.try_recv().unwrap(), "/verify-response 1");
         }
     }
@@ -5687,7 +5685,8 @@ mod transcript_tests {
         let alpha = labels(&output, "Alpha");
         let follow_up = visible_text(&output, "Follow up").unwrap().y;
         assert_eq!(alpha.len(), 2);
-        assert!(alpha[0] < visible_text(&output, "I found the source.").unwrap().y);
+        assert!(visible_text(&output, "I found the source.").is_none());
+        assert!(alpha[0] < visible_text(&output, "Here are the results.").unwrap().y);
         assert!(alpha[0] < follow_up && follow_up < alpha[1]);
         assert_eq!(labels(&output, "You").len(), 2);
         assert_eq!(labels(&output, "Beta").len(), 1);

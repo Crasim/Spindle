@@ -181,6 +181,10 @@ impl ComposerMenu {
     }
 
     pub(super) fn show(self, ui: &egui::Ui, button: &egui::Response, width: f32, contents: impl FnOnce(&mut egui::Ui, f32)) {
+        self.show_named(ui, button, self.title(), width, contents);
+    }
+
+    pub(super) fn show_named(self, ui: &egui::Ui, button: &egui::Response, title: &str, width: f32, contents: impl FnOnce(&mut egui::Ui, f32)) {
         if button.clicked() {
             ui.memory_mut(|mem| mem.toggle_popup(self.id()));
         }
@@ -199,20 +203,27 @@ impl ComposerMenu {
         let margin = frame.total_margin().sum();
         let width = width.min(bounds.width()).max(1.);
         let left = button.rect.left().min(bounds.right() - width).max(bounds.left());
-        let bottom = button.rect.top() - 6.;
-        let max_height = (bottom - bounds.top() - margin.y).max(40.);
+        // Run on sits above the messages. The other pickers live below the draft.
+        let (edge, pivot, space) = if self == Self::RunOn {
+            let top = button.rect.bottom() + 6.;
+            (top, egui::Align2::LEFT_TOP, bounds.bottom() - top)
+        } else {
+            let bottom = button.rect.top() - 6.;
+            (bottom, egui::Align2::LEFT_BOTTOM, bottom - bounds.top())
+        };
+        let max_height = (space - margin.y).max(40.);
         let menu = egui::Area::new(self.id())
             .kind(egui::UiKind::Popup)
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(left, bottom))
-            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(egui::pos2(left, edge))
+            .pivot(pivot)
             .constrain_to(bounds)
             .default_width(width)
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
                     ui.set_width((width - margin.x).max(1.));
                     ui.horizontal(|ui| {
-                        ui.strong(self.title());
+                        ui.strong(title);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if crate::widgets::close_button(ui, "Dismiss menu").clicked() {
                                 Self::dismiss(ctx);
@@ -711,16 +722,18 @@ impl Desktop {
         self.view.state.provider_name(id)
     }
 
-    pub(super) fn model_picker(&mut self, ui: &mut egui::Ui, compact: bool) {
+    pub(super) fn model_picker(&mut self, ui: &mut egui::Ui, compact: bool, max_width: f32) {
         let current = self.view.state.model.clone();
         let (id, model) = route(&current);
         let model = crate::sync::model_relay::spec(&self.view.state,&current).map_or(model, |s| s.label.as_str());
         let full_label = format!("{}  /  {}", self.provider_name(id), model);
-        let button = if compact {
-            control(ui, Icon::Chip, "", egui::vec2(39., 33.), false)
+        let button = if max_width < 94. {
+            control(ui, Icon::Chip, "", egui::vec2(max_width.clamp(1., 39.), 34.), false)
         } else {
             let label = if model.is_empty() {
                 "Select model".to_string()
+            } else if compact {
+                model.to_owned()
             } else {
                 format!(
                     "{}   /   {}",
@@ -728,13 +741,13 @@ impl Desktop {
                     model.chars().take(24).collect::<String>()
                 )
             };
-            let width = ui.fonts(|f| {
+            let width = (ui.fonts(|f| {
                 f.layout_no_wrap(label.clone(), egui::FontId::proportional(14.), ink())
                     .size()
                     .x
-            }) + 58.;
+            }) + 58.).min(max_width);
             let (rect, button) =
-                ui.allocate_exact_size(egui::vec2(width, 32.), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(width, 34.), egui::Sense::click());
             ui.painter()
                 .rect_filled(rect, 7, if button.hovered() { line() } else { panel() });
             draw(
@@ -1103,6 +1116,9 @@ impl Desktop {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(Text::new("Conversation").size(19.).strong());
+                    changed |= ui.checkbox(&mut prefs.compact_composer, "Always use compact toolbar")
+                        .on_hover_text("Keep message tools under + on this device, even in wide chats.")
+                        .changed();
                     ui.horizontal(|ui| {
                         ui.label("Message text size");
                         changed |= ui
@@ -3412,7 +3428,7 @@ impl ModelEditor {
 }
 
 impl Desktop {
-    pub(super) fn response_settings(&mut self, ui: &mut egui::Ui, compact: bool) {
+    pub(super) fn response_settings(&mut self, ui: &mut egui::Ui, anchor: Option<&egui::Response>) {
         let model = self.view.state.model.clone();
         let reported = self.view.think_levels.get(&model);
         let scale = (self.view.reasoning.contains(&model)
@@ -3433,14 +3449,16 @@ impl Desktop {
         } else {
             format!("Enhancements · {status}")
         };
-        let button = if compact {
-            control(ui, icon, "", egui::vec2(34., 33.), set)
-        } else {
-            let button = ui.add(egui::Button::new(
-                Text::new(if scale.is_some() && enhanced {
+        let button = anchor.cloned().unwrap_or_else(|| {
+            let button = ui.scope(|ui| {
+                ui.set_max_width(156.);
+                let label = if scale.is_some() && enhanced {
                     format!("      {current} · Enhanced")
-                } else { format!("      {current}") }).size(13.).color(color),
-            ));
+                } else {
+                    format!("      {current}")
+                };
+                ui.add(egui::Button::new(Text::new(label).size(13.).color(color)).truncate())
+            }).inner;
             draw(
                 ui,
                 icon,
@@ -3450,12 +3468,12 @@ impl Desktop {
                 ),
                 color,
             );
-            button
-        };
-        button.widget_info(|| egui::WidgetInfo::labeled(
-            egui::WidgetType::Button, ui.is_enabled(), format!("Response settings · {title}"),
-        ));
-        let button = button.on_hover_text(title);
+            button.widget_info(|| egui::WidgetInfo::labeled(
+                egui::WidgetType::Button, ui.is_enabled(), format!("Response settings · {title}"),
+            ));
+            button.on_hover_text(title)
+        });
+        ComposerMenu::ResponseSettings.open_if_requested(ui, &button, &mut self.requested_composer_menu);
         ComposerMenu::ResponseSettings.show(ui, &button, 304., |ui, height| {
             let previous = enhanced;
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
@@ -3642,17 +3660,20 @@ fn usage_bar(ui: &mut egui::Ui, fill: f32, color: Color) {
 
 impl Desktop {
     /// Rings beside the composer for the current model: plan windows and the API budget.
-    pub(super) fn usage_rings(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn usage_rings(&mut self, ui: &mut egui::Ui, anchor: Option<&egui::Response>) {
         let model = self.view.state.model.clone();
         let (scope, tag) = route(&model);
         let windows = crate::meter::windows(&self.view.state, &model);
         if let Some(top) = windows.first() {
             let fill = top.used;
-            let ring = usage_ring(ui, fill, ring_color(fill, false), |p, r| {
-                draw_with(p, Icon::Cycle, r.shrink(7.5), muted());
+            let ring = anchor.cloned().unwrap_or_else(|| {
+                let ring = usage_ring(ui, fill, ring_color(fill, false), |p, r| {
+                    draw_with(p, Icon::Cycle, r.shrink(7.5), muted());
+                });
+                ring.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Show plan usage"));
+                ring.on_hover_text("Show plan usage")
             });
-            let ring = ring.on_hover_text("Show plan usage");
-            ring.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Show plan usage"));
+            ComposerMenu::PlanUsage.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
             ComposerMenu::PlanUsage.show(ui, &ring, 280., |ui, height| {
                 egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                     for w in &windows {
@@ -3670,8 +3691,11 @@ impl Desktop {
                     }
                 });
             });
-        } else if ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::PlanUsage) {
-            ComposerMenu::dismiss(ui.ctx());
+        } else {
+            self.requested_composer_menu.take_if(|m| *m == ComposerMenu::PlanUsage);
+            if ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::PlanUsage) {
+                ComposerMenu::dismiss(ui.ctx());
+            }
         }
         let Some(provider) = self
             .view
@@ -3680,6 +3704,7 @@ impl Desktop {
             .iter()
             .find(|p| p.id == scope && p.metered())
         else {
+            self.requested_composer_menu.take_if(|m| *m == ComposerMenu::Budget);
             if ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::Budget) {
                 ComposerMenu::dismiss(ui.ctx());
             }
@@ -3687,13 +3712,17 @@ impl Desktop {
         };
         let spend = crate::meter::spend(&self.view.state, scope, crate::automation::now());
         let fill = spend.fill();
-        let ring = usage_ring(ui, fill, ring_color(fill, spend.credit_limited()), |p, r| {
-            p.text(r.center(), egui::Align2::CENTER_CENTER, "$", egui::FontId::proportional(11.), muted());
-        }).on_hover_text(format!(
-            "{}: ${:.2} of ${:.2} · ${:.2} left",
-            spend.budget.period.this(), spend.spent, spend.budget.dollars, spend.available(),
-        ));
-        ring.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Show API budget"));
+        let ring = anchor.cloned().unwrap_or_else(|| {
+            let ring = usage_ring(ui, fill, ring_color(fill, spend.credit_limited()), |p, r| {
+                p.text(r.center(), egui::Align2::CENTER_CENTER, "$", egui::FontId::proportional(11.), muted());
+            }).on_hover_text(format!(
+                "{}: ${:.2} of ${:.2} · ${:.2} left",
+                spend.budget.period.this(), spend.spent, spend.budget.dollars, spend.available(),
+            ));
+            ring.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Show API budget"));
+            ring
+        });
+        ComposerMenu::Budget.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
         ComposerMenu::Budget.show(ui, &ring, 320., |ui, height| {
             let priced = self.view.state.tuning.get(&model)
                 .is_some_and(|t| t.price_in.is_some() && t.price_out.is_some())

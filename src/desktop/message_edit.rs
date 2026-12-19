@@ -1,9 +1,24 @@
 use super::*;
-use crate::{ollama::Message, threads::Action};
+use crate::threads::Action;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct MessageEditors(BTreeMap<u64, Edit>);
+
+pub(super) enum MessageAction {
+    Copied,
+    Read,
+}
+
+// Results are stored as user rows. Retry only the actual preceding prompt,
+// never a tool result, a slash command or an earlier unrelated prompt.
+fn retry_prompt(state: &crate::state::State, reply: usize) -> Option<usize> {
+    let index = (0..reply)
+        .rev()
+        .find(|i| state.history[*i].is_user() && !state.thread.tool_results.contains(i))?;
+    let prompt = state.history[index].content.trim();
+    (!prompt.is_empty() && !prompt.starts_with('/')).then_some(index)
+}
 
 struct Edit {
     index: usize,
@@ -47,31 +62,85 @@ impl MessageEditors {
         });
     }
 
-    pub fn toolbar(&mut self, ui: &mut egui::Ui, thread: u64, index: usize, msg: &Message) -> bool {
-        let copying = small(ui, Icon::Copy, "Copy message text");
-        if copying {
-            ui.ctx().copy_text(msg.content.clone());
+    pub(super) fn actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &crate::state::State,
+        index: usize,
+        tx: &UnboundedSender<String>,
+        can_retry: bool,
+        can_read: bool,
+    ) -> Option<MessageAction> {
+        use composer_tools::tool_row;
+        let thread = state.chat_id;
+        let id = ui.make_persistent_id("message-actions");
+        let open = ui.memory(|mem| mem.is_popup_open(id));
+        let button = small_control(ui, Icon::More, "Message actions", open);
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new(("message-menu", thread, index)), button.rect)
+        });
+        if button.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(id));
+        } else if !open {
+            return None;
         }
-        if msg.role == "user"
-            && ui
-                .add_enabled_ui(!self.0.contains_key(&thread), |ui| {
-                    small(ui, Icon::Rename, "Edit message")
-                })
-                .inner
-        {
-            self.0.insert(
-                thread,
-                Edit {
-                    index,
-                    original: msg.content.clone(),
-                    draft: msg.content.clone(),
-                    focus: true,
-                    pending: false,
-                    error: String::new(),
-                },
-            );
-        }
-        copying
+
+        let msg = &state.history[index];
+        let user = msg.is_user();
+        let reply = !user && !msg.content.trim().is_empty();
+        let turn = state.thread.turns.get(&index);
+        conversation_ui::popup(ui, id, &button, 208., |ui| {
+            if tool_row(ui, Icon::Copy, "Copy message") {
+                ui.ctx().copy_text(msg.content.clone());
+                return Some(MessageAction::Copied);
+            }
+            if user && !self.0.contains_key(&thread) && tool_row(ui, Icon::Rename, "Edit message") {
+                self.0.insert(
+                    thread,
+                    Edit {
+                        index,
+                        original: msg.content.clone(),
+                        draft: msg.content.clone(),
+                        focus: true,
+                        pending: false,
+                        error: String::new(),
+                    },
+                );
+            }
+            if reply && can_read && tool_row(ui, Icon::Speaker, "Read aloud") {
+                return Some(MessageAction::Read);
+            }
+            let send = |action| {
+                let json = serde_json::to_string(&action).expect("Thread action serializes");
+                let _ = tx.send(format!("/thread {thread} {json}"));
+            };
+            if !user
+                && can_retry
+                && !self.0.contains_key(&thread)
+                && !turn.is_some_and(tool_activity::is_step)
+                && let Some(prompt) = retry_prompt(state, index)
+                && tool_row(ui, Icon::Reload, "Retry in new version")
+            {
+                let original = state.history[prompt].content.clone();
+                send(Action::Resend {
+                    index: prompt,
+                    replacement: original.clone(),
+                    original,
+                });
+            }
+            if reply
+                && turn.is_some_and(|t| t.call.is_none())
+                && tool_row(ui, Icon::Check, "Verify and repair")
+            {
+                let _ = tx.send(format!("/verify-response {}", index + 1));
+            }
+            if tool_row(ui, Icon::Branch, "Branch full chat") {
+                send(Action::Branch);
+            }
+            None
+        })
+        .flatten()
     }
 
     pub fn field(
@@ -156,8 +225,12 @@ pub(super) fn versions(
 ) {
     let chat = state.chat_id;
     let alternatives = crate::sync::adapter::prompt_choices(state, chat, index);
-    let marker = state.thread.prompt_versions.get(&index).or_else(|| alternatives.iter().flatten()
-        .find_map(|branch| branch.prompt_versions.get(&index)));
+    let marker = state.thread.prompt_versions.get(&index).or_else(|| {
+        alternatives
+            .iter()
+            .flatten()
+            .find_map(|branch| branch.prompt_versions.get(&index))
+    });
     let mut versions = Vec::new();
     if let Some(version) = marker {
         let mut ids = state.prompt_versions(&version.group);
@@ -175,7 +248,12 @@ pub(super) fn versions(
     } else {
         versions.extend(alternatives.into_iter().map(|branch| (chat, branch)));
     }
-    let Some(current) = versions.iter().position(|(id, branch)| *id == chat && branch.is_none()) else { return };
+    let Some(current) = versions
+        .iter()
+        .position(|(id, branch)| *id == chat && branch.is_none())
+    else {
+        return;
+    };
     if versions.len() < 2 {
         return;
     }

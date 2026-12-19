@@ -124,6 +124,7 @@ fn tool_run_across_two_pages_can_expand_close_and_jump() {
     }
     let out = draw(&ctx, &mut app, 11, vec![]);
     assert!(visible_text(&out, "Progress in the middle").is_some());
+    assert!(app.open_steps.contains(&(chat, 61)));
     for page in 0..2 {
         assert_eq!(
             app.transcript.block_heights.pages[page],
