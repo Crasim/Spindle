@@ -572,7 +572,9 @@ impl Desktop {
         };
         let mut action = None;
         let mut revoke = None;
+        #[cfg(not(target_os = "android"))]
         let mut requirements=project.requirements.clone();
+        #[cfg(not(target_os = "android"))]
         let mut setup=None;
         let mut trust_rule: Option<crate::trust::ProjectRule> = None;
         let mut side = |ui: &mut egui::Ui, screen: &mut ProjectScreen| {
@@ -694,8 +696,11 @@ impl Desktop {
             if let Some(cmd) = notes::permissions_section(ui, &self.view.state, &project.path) {
                 revoke = Some(cmd);
             }
-            ui.separator();
-            setup=self.optional_tools.checklist(ui,&mut requirements,self.view.job.is_some());
+            #[cfg(not(target_os = "android"))]
+            {
+                ui.separator();
+                setup=self.optional_tools.checklist(ui,&mut requirements,self.view.job.is_some());
+            }
             ui.separator();
             if self.git.show(ui, &project.path) {
                 action = Some("review");
@@ -719,8 +724,11 @@ impl Desktop {
             ui.separator();
             side(ui, &mut self.projects);
         }
-        if let Some(command)=setup {self.send(command);}
-        if requirements!=project.requirements {action=Some("requirements");}
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(command)=setup {self.send(command);}
+            if requirements!=project.requirements {action=Some("requirements");}
+        }
         if let Some(prompt) = bobbin_prompt {
             self.bobbins.for_project(project.path.clone(), prompt);
             self.page = Page::Bobbins;
@@ -735,6 +743,7 @@ impl Desktop {
             self.send(cmd);
         }
         let saved = match action {
+            #[cfg(not(target_os = "android"))]
             Some("requirements") => Some((|| -> anyhow::Result<_> {
                 let current=projects::existing(&project.path)?.ok_or_else(||anyhow::anyhow!("Project unavailable"))?;
                 anyhow::ensure!(current.requirements==project.requirements,"Setup changed. Reopen this project before editing.");

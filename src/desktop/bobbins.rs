@@ -1266,6 +1266,7 @@ impl Editor {
                 !app.view.state.preferences.block_web,
                 egui::Checkbox::new(&mut self.draft.web, "Search and read public web pages"),
             );
+            #[cfg(not(target_os = "android"))]
             if let Some(cmd)=app.optional_tools.checklist(ui,&mut self.draft.requirements,app.view.job.is_some()){app.send(cmd);}
             if let Some(cmd)=super::remote_work::routes(ui,&app.view.state,&mut self.draft.routes){app.send(cmd);}
             if self.key.is_some() {
