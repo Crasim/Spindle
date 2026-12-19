@@ -387,8 +387,12 @@ impl Request {
         Ok(detail)
     }
     pub async fn execute(&self) -> Result<String> {
+        self.execute_bound(None).await
+    }
+    pub(crate) async fn execute_bound(&self,expected:Option<&str>)->Result<String>{
         let client = http()?;
         let grant = self.service.access(&client).await?;
+        ensure!(expected.is_none_or(|id|id==grant.connection),"The approved mail connection changed");
         self.check(grant.permissions)?;
         let auth = |m: Method, u: Url| client.request(m, u).bearer_auth(&grant.access_token);
         let mut file_revision = None;

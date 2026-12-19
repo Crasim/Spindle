@@ -625,6 +625,21 @@ impl Desktop {
                     if ui.checkbox(&mut host_jobs, "Allow host jobs from this device").changed() {
                         send.push(change("host-jobs", host_jobs));
                     }
+                    if host_jobs {
+                        ui.collapsing("Bobbin capabilities",|ui|{
+                            use crate::sync::remote::delegation::{Ability,sharing};
+                            ui.weak("Share only with trusted devices. The whole sync pool can read submitted data and results. Mail drafts and sends also need review here under Work queue › Remote jobs.");
+                            for kind in Ability::ALL {
+                                let grant=sharing(sync,&id,kind);
+                                let mut enabled=grant.is_some();
+                                let label=grant.map_or_else(||kind.label().to_string(),|g|format!("{} · #{g}",kind.label()));
+                                if ui.checkbox(&mut enabled,label).changed() {
+                                    send.push(format!("/remote {} {id} {}",if enabled{"share"}else{"unshare"},kind.key()));
+                                }
+                            }
+                            ui.weak("After changing a connection, turn sharing off and on, then select the new connection on the home device.");
+                        });
+                    }
                     ui.weak("Host jobs can inspect installed tools. Choose which computer-use resources this peer can use.");
                     ui.add_enabled_ui(host_jobs && crate::browser::SUPPORTED, |ui| {
                         let mut browser = rules.allow_browser;
@@ -1369,8 +1384,8 @@ impl Desktop {
                     let mut number=0;
                     for id in family {
                         let Some((thread, history)) = state.thread_data(id) else { continue };
-                        let mut entry = |messages: &[crate::ollama::Message], branch: Option<&str>, fork: usize| {
-                            let text = messages.get(fork).or_else(|| messages.last()).map_or("", |m| &m.content);
+                        let mut entry = |message: Option<&crate::ollama::Message>, branch: Option<&str>| {
+                            let text = message.map_or("", |m| m.content.as_str());
                             let text: String = text.trim_start().chars().take(48).map(|c|if c.is_whitespace(){' '}else{c}).collect();
                             let label = if text.is_empty() { thread.title.as_str() } else { &text };
                             number+=1;
@@ -1382,14 +1397,25 @@ impl Desktop {
                         };
                         let fork = thread.prompt_versions.keys().next_back().copied()
                             .or_else(|| branches(&id).iter().map(|b| b.fork).min()).unwrap_or(0);
-                        let mut versions=vec![(history,None,fork)];
-                        for b in branches(&id) {versions.push((&b.messages,Some(b.id.as_str()),b.fork));}
-                        let shared=versions.iter().map(|(_,_,fork)|*fork).min().unwrap_or(0);
-                        versions.sort_by(|(a,..),(b,..)| {
+                        let mut versions = vec![None];
+                        versions.extend(branches(&id).iter().map(Some));
+                        let shared = versions.iter().flatten().map(|b| b.fork).fold(fork, usize::min);
+                        fn suffix<'a>(history: &'a crate::state::History, branch: Option<&'a crate::sync::adapter::BranchInfo>,
+                            shared: usize) -> impl Iterator<Item = (&'a str, &'a str, &'a [String])> {
                             fn key(m:&crate::ollama::Message)->(&str,&str,&[String]) {(&m.role,&m.content,&m.images)}
-                            a.iter().skip(shared).map(key).cmp(b.iter().skip(shared).map(key))
-                        });
-                        for (messages,branch,fork) in versions {entry(messages,branch,fork);}
+                            let len = branch.map_or(history.len(), |b| b.messages.len());
+                            (shared..len).map(move |i| key(match branch {
+                                Some(b) => &b.messages[i],
+                                None => &history[i],
+                            }))
+                        }
+                        versions.sort_by(|a, b| suffix(history, *a, shared).cmp(suffix(history, *b, shared)));
+                        for version in versions {
+                            match version {
+                                Some(b) => entry(b.messages.get(b.fork).or_else(|| b.messages.last()), Some(&b.id)),
+                                None => entry(history.get(fork).or_else(|| history.last()), None),
+                            }
+                        }
                     }
                 });
             });

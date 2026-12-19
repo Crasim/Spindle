@@ -1,0 +1,121 @@
+Spindle Windows release • paired storage runs • December 18, 2026
+disk, desktop: microseconds. Desktop pairs: median/p95. Writer: milliseconds.
+Initial save and first frame are single measurements in each run.
+
+Pair 1 • before
+rows=1024 initial_us=12408.10 reopen_us=8001.40 jump_us=1.50 same_us=983.10 metadata_us=4441.70 append_save_us=4591.60
+rows=20000 initial_us=37125.40 reopen_us=31569.20 jump_us=2.20 same_us=18697.40 metadata_us=37307.20 append_save_us=37691.10
+rows=65536 initial_us=108896.60 reopen_us=103370.60 jump_us=2.70 same_us=57927.60 metadata_us=113728.10 append_save_us=114079.00
+rows=512 tools=false first_us=2483 scroll_us=184.000/367.700 snapshot_us=0.900/2.300 append_us=172.100/267.600
+rows=8192 tools=false first_us=2913 scroll_us=225.100/281.200 snapshot_us=1.200/1.700 append_us=247.100/457.700
+rows=8192 tools=true first_us=3143 scroll_us=227.400/404.300 snapshot_us=0.900/1.300 append_us=397.500/657.100
+rows=32768 tools=true first_us=5947 scroll_us=171.200/319.700 snapshot_us=1.500/2.300 append_us=1176.500/4407.400
+rows=65536 tools=true first_us=10171 scroll_us=175.600/226.000 snapshot_us=0.800/1.300 append_us=7734.500/8462.300
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.653800 ms
+500 messages, changed barrier, median 4.302300 ms
+5000 messages, idle checkpoint, median 0.000100 ms
+5000 messages, unchanged barrier, median 7.306500 ms
+5000 messages, changed barrier, median 18.502900 ms
+20000 messages, idle checkpoint, median 0.000000 ms
+20000 messages, unchanged barrier, median 29.271200 ms
+20000 messages, changed barrier, median 169.090300 ms
+
+Pair 1 • after
+rows=1024 initial_us=12764.10 reopen_us=7953.00 jump_us=131.00 same_us=50.90 metadata_us=1659.80 append_save_us=2106.00
+rows=20000 initial_us=24667.20 reopen_us=5724.60 jump_us=86.80 same_us=53.70 metadata_us=1628.80 append_save_us=2908.10
+rows=65536 initial_us=75881.40 reopen_us=6753.30 jump_us=110.70 same_us=82.90 metadata_us=1769.20 append_save_us=5206.60
+rows=512 tools=false first_us=2658 scroll_us=184.300/283.400 snapshot_us=0.800/1.500 append_us=134.100/282.300
+rows=8192 tools=false first_us=2073 scroll_us=164.200/214.800 snapshot_us=0.800/1.300 append_us=198.200/343.600
+rows=8192 tools=true first_us=3239 scroll_us=229.800/271.800 snapshot_us=1.100/1.700 append_us=511.800/919.900
+rows=32768 tools=true first_us=3980 scroll_us=171.000/345.600 snapshot_us=0.800/1.300 append_us=1150.000/2519.500
+rows=65536 tools=true first_us=8422 scroll_us=316.100/366.700 snapshot_us=1.200/1.800 append_us=6997.300/8675.800
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.011300 ms
+500 messages, changed barrier, median 1.537400 ms
+5000 messages, idle checkpoint, median 0.000000 ms
+5000 messages, unchanged barrier, median 0.011400 ms
+5000 messages, changed barrier, median 1.787900 ms
+20000 messages, idle checkpoint, median 0.000000 ms
+20000 messages, unchanged barrier, median 0.018200 ms
+20000 messages, changed barrier, median 1.722400 ms
+
+Pair 2 • after
+rows=1024 initial_us=15308.00 reopen_us=5503.20 jump_us=99.00 same_us=46.50 metadata_us=1654.40 append_save_us=2201.50
+rows=20000 initial_us=78698.30 reopen_us=5918.60 jump_us=87.30 same_us=52.60 metadata_us=1761.60 append_save_us=4078.50
+rows=65536 initial_us=245641.30 reopen_us=8842.70 jump_us=112.90 same_us=93.40 metadata_us=1835.40 append_save_us=5591.90
+rows=512 tools=false first_us=2533 scroll_us=186.000/259.400 snapshot_us=0.800/1.500 append_us=132.700/246.700
+rows=8192 tools=false first_us=2045 scroll_us=171.200/204.200 snapshot_us=0.800/1.400 append_us=175.900/337.000
+rows=8192 tools=true first_us=2491 scroll_us=166.500/188.300 snapshot_us=0.900/1.300 append_us=335.900/688.000
+rows=32768 tools=true first_us=5010 scroll_us=162.200/208.500 snapshot_us=0.800/1.400 append_us=1838.200/4007.500
+rows=65536 tools=true first_us=8475 scroll_us=175.600/210.100 snapshot_us=0.800/1.400 append_us=6389.200/8419.700
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.013700 ms
+500 messages, changed barrier, median 1.604300 ms
+5000 messages, idle checkpoint, median 0.000000 ms
+5000 messages, unchanged barrier, median 0.010800 ms
+5000 messages, changed barrier, median 1.808500 ms
+20000 messages, idle checkpoint, median 0.000000 ms
+20000 messages, unchanged barrier, median 0.020400 ms
+20000 messages, changed barrier, median 1.669900 ms
+
+Pair 2 • before
+rows=1024 initial_us=12359.10 reopen_us=7557.30 jump_us=1.70 same_us=897.80 metadata_us=4286.50 append_save_us=4358.30
+rows=20000 initial_us=36826.20 reopen_us=32669.40 jump_us=2.30 same_us=19283.50 metadata_us=37267.70 append_save_us=37990.70
+rows=65536 initial_us=109157.70 reopen_us=103844.10 jump_us=3.10 same_us=57885.80 metadata_us=111634.30 append_save_us=113420.40
+rows=512 tools=false first_us=2558 scroll_us=174.000/256.000 snapshot_us=0.900/1.400 append_us=128.900/228.100
+rows=8192 tools=false first_us=2548 scroll_us=172.600/224.600 snapshot_us=0.800/1.300 append_us=208.000/353.800
+rows=8192 tools=true first_us=3060 scroll_us=173.500/209.200 snapshot_us=0.900/1.400 append_us=349.300/656.000
+rows=32768 tools=true first_us=5636 scroll_us=210.100/251.300 snapshot_us=0.900/1.400 append_us=1527.000/4977.900
+rows=65536 tools=true first_us=10619 scroll_us=187.500/260.600 snapshot_us=0.800/1.300 append_us=7934.100/8963.600
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.681300 ms
+500 messages, changed barrier, median 4.225400 ms
+5000 messages, idle checkpoint, median 0.000000 ms
+5000 messages, unchanged barrier, median 7.128200 ms
+5000 messages, changed barrier, median 18.666900 ms
+20000 messages, idle checkpoint, median 0.000100 ms
+20000 messages, unchanged barrier, median 29.163300 ms
+20000 messages, changed barrier, median 64.719100 ms
+
+Pair 3 • before
+rows=1024 initial_us=12384.00 reopen_us=7225.10 jump_us=1.70 same_us=841.00 metadata_us=3870.40 append_save_us=3741.20
+rows=20000 initial_us=35568.30 reopen_us=31119.50 jump_us=2.30 same_us=18104.80 metadata_us=38851.50 append_save_us=37545.30
+rows=65536 initial_us=106875.00 reopen_us=102425.50 jump_us=2.50 same_us=59463.00 metadata_us=109916.30 append_save_us=108411.60
+rows=512 tools=false first_us=2620 scroll_us=190.100/346.100 snapshot_us=0.900/1.400 append_us=134.500/241.600
+rows=8192 tools=false first_us=2417 scroll_us=165.700/211.200 snapshot_us=0.900/1.400 append_us=187.000/305.400
+rows=8192 tools=true first_us=2710 scroll_us=186.800/399.200 snapshot_us=0.900/1.400 append_us=363.000/662.300
+rows=32768 tools=true first_us=6741 scroll_us=175.900/330.100 snapshot_us=0.800/1.300 append_us=1159.600/2448.400
+rows=65536 tools=true first_us=9599 scroll_us=179.500/230.600 snapshot_us=0.800/1.400 append_us=5206.700/7081.700
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.795900 ms
+500 messages, changed barrier, median 8.679100 ms
+5000 messages, idle checkpoint, median 0.000100 ms
+5000 messages, unchanged barrier, median 6.977700 ms
+5000 messages, changed barrier, median 47.549900 ms
+20000 messages, idle checkpoint, median 0.000100 ms
+20000 messages, unchanged barrier, median 28.554100 ms
+20000 messages, changed barrier, median 159.580000 ms
+
+Pair 3 • after
+rows=1024 initial_us=11931.40 reopen_us=5266.60 jump_us=100.70 same_us=44.20 metadata_us=1609.70 append_save_us=2016.30
+rows=20000 initial_us=24779.10 reopen_us=5295.20 jump_us=90.00 same_us=53.00 metadata_us=1652.50 append_save_us=2947.90
+rows=65536 initial_us=73355.50 reopen_us=6936.20 jump_us=115.00 same_us=88.30 metadata_us=1713.30 append_save_us=5259.30
+rows=512 tools=false first_us=2592 scroll_us=175.300/277.100 snapshot_us=0.800/1.500 append_us=140.300/240.200
+rows=8192 tools=false first_us=2288 scroll_us=168.200/247.800 snapshot_us=0.900/1.400 append_us=209.300/303.000
+rows=8192 tools=true first_us=2448 scroll_us=175.300/228.600 snapshot_us=0.800/1.400 append_us=372.100/854.100
+rows=32768 tools=true first_us=4602 scroll_us=162.900/199.100 snapshot_us=0.800/1.300 append_us=2049.900/2559.400
+rows=65536 tools=true first_us=8045 scroll_us=175.000/218.700 snapshot_us=0.800/1.300 append_us=6071.700/8130.900
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.013600 ms
+500 messages, changed barrier, median 1.790000 ms
+5000 messages, idle checkpoint, median 0.000000 ms
+5000 messages, unchanged barrier, median 0.010800 ms
+5000 messages, changed barrier, median 1.808000 ms
+20000 messages, idle checkpoint, median 0.000000 ms
+20000 messages, unchanged barrier, median 0.012800 ms
+20000 messages, changed barrier, median 1.831200 ms
+
+Write volume (bytes) • after
+rows=1000 manifest=2686 appended=25244 total=27930
+rows=100000 manifest=10496 appended=19154 total=29650

@@ -695,7 +695,7 @@ impl ReaderPane {
         frame: &eframe::Frame,
         root: &std::path::Path,
         attach: &mut Option<String>,
-        plan: Option<(&mut notes::PlanPane, &crate::state::ThreadInfo, &str, &mut android_ime::ComposerIme)>,
+        plan: Option<(&mut notes::PlanPane, &super::View, &mut android_ime::ComposerIme)>,
         state: &crate::state::State,
         browser_chat: (u64, &[(u64, String)], bool),
         can_restore: bool,
@@ -837,7 +837,8 @@ impl ReaderPane {
                             for (tab, name, hint) in side_tabs::Tab::ALL {
                                 if tab == side_tabs::Tab::Helpers && (plan.is_none() || state.thread.helper_runs.is_empty()) { continue; }
                                 let mut hover = if tab == side_tabs::Tab::Plan {
-                                    let Some((_, thread, _, _)) = plan.as_ref() else { continue };
+                                    let Some((_, view, _)) = plan.as_ref() else { continue };
+                                    let thread = &view.state.thread;
                                     format!("{name} · {hint} · {}/{} complete", thread.steps.iter().filter(|s| s.done).count(), thread.steps.len())
                                 } else {
                                     format!("{name} · {hint}")
@@ -886,8 +887,8 @@ impl ReaderPane {
                         return;
                     }
                     side_tabs::Tab::Plan => {
-                        if let Some((pane, thread, goal, ime)) = plan {
-                            self.picked = egui::ScrollArea::vertical().id_salt(("session-panel", state.chat_id)).show(ui, |ui| pane.show(ui, thread, goal, ime)).inner;
+                        if let Some((pane, view, ime)) = plan {
+                            self.picked = egui::ScrollArea::vertical().id_salt(("session-panel", state.chat_id)).show(ui, |ui| pane.show(ui, view, ime)).inner;
                         }
                         return;
                     }

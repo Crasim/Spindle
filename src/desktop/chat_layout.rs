@@ -115,8 +115,7 @@ impl Desktop {
                     }
                     egui::ScrollArea::vertical().id_salt(("session-summary", chat)).auto_shrink([false,true]).show(ui, |ui| self.plan.show(
                         ui,
-                        &self.view.state.thread,
-                        &self.view.state.goal,
+                        &self.view,
                         &mut self.android_ime,
                     )).inner
                 })

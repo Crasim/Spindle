@@ -181,6 +181,33 @@ pub(super) fn reserve(
     })
 }
 
+pub(crate) fn billing_route(model: &str, provider: Option<&crate::providers::Provider>) -> String {
+    use crate::providers::Protocol;
+    let (id, tag) = route(model);
+    let source = match id {
+        "ollama" => "Ollama server".to_string(),
+        "ollama-cloud" => "Ollama Cloud".into(),
+        _ if id.starts_with("relay-") => "Paired device · account managed on host".into(),
+        _ => match provider.filter(|p| p.id == id) {
+            Some(p) if p.protocol == Protocol::ChatGpt => {
+                #[cfg(any(windows, target_os = "android"))]
+                let account = p
+                    .registration
+                    .as_ref()
+                    .map(|r| r.label.as_str())
+                    .unwrap_or(&p.name);
+                #[cfg(not(any(windows, target_os = "android")))]
+                let account = &p.name;
+                format!("ChatGPT plan · {account}")
+            }
+            Some(p) if p.metered() => format!("API · {}", p.name),
+            Some(p) => format!("Server · {}", p.name),
+            None => format!("Unknown account · {id}"),
+        },
+    };
+    format!("{source} · {tag}")
+}
+
 pub(super) fn reconcile(state: &mut State, obs: &Observation) {
     let Some(charge) = obs.run else { return };
     if let Some(reason) = expired(state, charge.id, automation::now())
@@ -189,6 +216,20 @@ pub(super) fn reconcile(state: &mut State, obs: &Observation) {
         usage.reason = Some(reason);
     }
     if let Some(used) = state.run_usage.get_mut(&charge.id) {
+        used.calls = used.calls.saturating_add(obs.protocol_retries);
+        if let Some(route) = &obs.billing_route {
+            let row = used.billing.entry(route.clone()).or_default();
+            row.attempts = row.attempts.saturating_add(1 + obs.protocol_retries);
+            row.helpers = row.helpers.saturating_add(u32::from(obs.helper));
+            row.metered = row
+                .metered
+                .saturating_add(u32::from(obs.input > 0 || obs.output > 0));
+            row.input = row.input.saturating_add(obs.input);
+            row.output = row.output.saturating_add(obs.output);
+            if let Some(cached) = obs.cached_input {
+                row.cached = Some(row.cached.unwrap_or(0).saturating_add(cached));
+            }
+        }
         if obs.input > 0 {
             used.tokens = used
                 .tokens
@@ -319,6 +360,66 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("token limit")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compatibility_retry_counts_as_a_request_without_inventing_extra_tokens() -> Result<()> {
+        let mut s = State::default();
+        let model = "@p1/remote";
+        let route = billing_route(model, None);
+        let charge = reserve(&mut s, 11, 1, 30, 100)?;
+        s.automation.debit(model);
+        super::super::record_inference_usage(
+            &mut s,
+            model,
+            &Observation {
+                run: Some(charge),
+                billing_route: Some(route.clone()),
+                protocol_retries: 1,
+                input: 30,
+                output: 5,
+                ..Default::default()
+            },
+        );
+        let usage = &s.run_usage[&11];
+        assert_eq!((usage.calls, usage.tokens), (2, 35));
+        assert_eq!(usage.billing[&route].attempts, 2);
+        assert_eq!(s.automation.meters[model].attempts, 2);
+        assert_eq!(crate::meter::activity(&s, "p1", 0), (2, 30, 5));
+        Ok(())
+    }
+
+    #[test]
+    fn usage_follows_actual_routes_and_keeps_missing_cache_counts_unknown() -> Result<()> {
+        let mut s = State::default();
+        for (model, cached, helper) in [
+            ("local", None, false),
+            ("@p1/remote", Some(20), true),
+            ("@p1/remote", Some(0), false),
+        ] {
+            let charge = reserve(&mut s, 11, 1, 30, 100)?;
+            let obs = Observation {
+                run: Some(charge),
+                billing_route: Some(billing_route(model, None)),
+                helper,
+                cached_input: cached,
+                input: 30,
+                output: 5,
+                ..Default::default()
+            };
+            reconcile(&mut s, &obs);
+        }
+        let state: State = serde_json::from_slice(&serde_json::to_vec(&s)?)?;
+        let usage = &state.run_usage[&11];
+        assert_eq!(usage.billing.len(), 2);
+        assert_eq!(usage.tokens, 105);
+        assert_eq!(usage.billing[&billing_route("local", None)].cached, None);
+        let row = &usage.billing[&billing_route("@p1/remote", None)];
+        assert_eq!(
+            (row.attempts, row.helpers, row.input, row.output, row.cached),
+            (2, 1, 60, 10, Some(20))
         );
         Ok(())
     }

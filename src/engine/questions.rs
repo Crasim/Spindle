@@ -94,7 +94,9 @@ pub(super) fn post(state: &mut State, chat: u64, model: &str, prompt: &str, choi
     ensure!(choices.iter().enumerate().all(|(i, s)| !s.is_empty() && s.chars().count() <= 160
         && !choices[..i].iter().any(|earlier| s.eq_ignore_ascii_case(earlier))),
         "Use distinct, non-empty choices of at most 160 characters.");
-    ensure!(!state.bobbins.runs.contains_key(&chat), "Interactive questions are available in ordinary chats.");
+    if let Some(run) = state.bobbins.runs.get(&chat) {
+        ensure!(run.status.active() && run.awaiting_answer.is_none(), "This Bobbin cannot ask another question yet.");
+    }
     let row = permission_row(state, chat).context("The question has no conversation turn")?;
     let id = state.serial.checked_add(1).context("Question ID exhausted")?;
     let thread = state.thread_mut(chat)?;
@@ -119,7 +121,7 @@ impl Engine {
         self.answer_in(chat,id,value,running)
     }
 
-    pub(super) fn answer_in(&mut self,chat:u64,id:u64,value:serde_json::Value,running:Option<u64>)->Result<String> {
+    pub(crate) fn answer_in(&mut self,chat:u64,id:u64,value:serde_json::Value,running:Option<u64>)->Result<String> {
         let thread=self.state.thread_data(chat).context("Conversation no longer exists")?.0;
         let at=thread.questions.iter().position(|q|q.id==id).context("This question is no longer open")?;
         let question=&thread.questions[at];
@@ -139,9 +141,16 @@ impl Engine {
             "Skipped by the user".into()
         };
         let row = question.row;
-        let model = question.model.clone();
+        let waiting = self.state.bobbins.runs.get(&chat).map(|run| {
+            ensure!(run.status.active(), "This Bobbin run has ended.");
+            let steps = run.awaiting_answer.context("The Bobbin is no longer waiting for input.")?;
+            Ok::<_, anyhow::Error>((steps, run.configuration.model.clone()))
+        }).transpose()?;
+        let model = waiting.as_ref().map(|(_, model)| model).unwrap_or(&question.model).clone();
         let message = format!("Answer to “{}”\n{answer}", question.prompt);
-        let steered = if let Some(task)=running {
+        let steered = if waiting.is_some() {
+            false
+        } else if let Some(task)=running {
             self.steer_task(chat,task,&message).is_ok()
         } else if self.awaiting_tool(chat) {
             self.steer_waiting_tool(chat, &message).is_ok()
@@ -151,7 +160,7 @@ impl Engine {
         if !steered {
             // This is user input, even when it starts with a slash. Never interpret it as a command.
             let at = self.state.queue.len();
-            queue_followup_at(&mut self.state, chat, &model, 0, message, at);
+            queue_followup_at(&mut self.state, chat, &model, waiting.as_ref().map_or(0, |w| w.0), message, at);
             self.state.queue[at].tool_result = false;
             if let Some(run_id) = self.state.thread_data(chat).and_then(|(t,_)| t.turns.get(&row)).and_then(|turn| turn.run_id) {
                 self.state.queue[at].run_id = Some(run_id);
@@ -162,6 +171,9 @@ impl Engine {
             }
             self.state.queue[at].coordinating_swarm = self.state.thread_data(chat).and_then(|(t,_)| t.turns.get(&row))
                 .and_then(|turn| turn.coordinating_swarm.clone());
+        }
+        if let Some(run) = self.state.bobbins.runs.get_mut(&chat) {
+            run.awaiting_answer = None;
         }
         let thread=self.state.thread_mut(chat)?;
         thread.questions.remove(at);

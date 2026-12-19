@@ -1,6 +1,5 @@
 use crate::{
     diagnostics::{Failure, SyncEvent},
-    ollama::Message,
     state::{ActionRecord, Pending, State, Task, ThreadInfo},
     sync::adapter::BranchInfo,
 };
@@ -28,7 +27,7 @@ struct Archive<'a> {
 struct Chat<'a> {
     id: u64,
     title: &'a str,
-    messages: &'a [Message],
+    messages: &'a crate::state::History,
     thread: &'a ThreadInfo,
     goal: &'a str,
     plan: &'a Option<(u64, String)>,
@@ -134,6 +133,7 @@ pub(crate) fn archive(state: &State, id: u64, stream: Option<(u64, &str)>) -> Re
 
 #[cfg(test)]
 mod tests {
+    use crate::ollama::Message;
     use super::*;
     use crate::{
         policy::Risk,

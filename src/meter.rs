@@ -195,7 +195,7 @@ pub fn windows(state: &State, model: &str) -> Vec<Window> {
             .automation
             .rules
             .iter()
-            .filter(|r| r.cap > 0 && (r.scope == model || r.scope == scope))
+            .filter(|r| r.cap > 0 && r.applies(model,&state.automation.accounts))
             .map(|r| Window {
                 name: format!(
                     "{} budget",

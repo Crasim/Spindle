@@ -66,6 +66,7 @@ pub struct Sigil {
     pub border: Outline,
     pub geometry: Outline,
     pub ticks: Ticks,
+    pub kernel: Kernel,
     pub lines: [Line; 6],
     pub directions: [Direction; 6],
     pub shell: Shell,
@@ -85,6 +86,7 @@ impl Default for Sigil {
             border: Outline::Hexagon,
             geometry: Outline::Circle,
             ticks: Ticks::default(),
+            kernel: Kernel::default(),
             lines: [
                 Line::Solid,
                 Line::Dotted,
@@ -156,7 +158,7 @@ impl Sigil {
     }
 
     pub fn mark(&self, model: &str) -> ModelMark {
-        self.models.get(model).cloned().unwrap_or_default()
+        self.models.get(model).cloned().unwrap_or_else(|| ModelMark { kernel: self.kernel, ..Default::default() })
     }
 
     pub fn lineage_variant(&mut self, parent: String) -> anyhow::Result<()> {

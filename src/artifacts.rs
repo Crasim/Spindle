@@ -388,7 +388,7 @@ pub fn outputs(root: &Path, id: u64, prompt: &str, answer: &str) -> SavedReply {
 // unmatched examples and failed writes stay in the original reply.
 pub fn upgrade_history(
     thread: &mut crate::state::ThreadInfo,
-    history: &mut [crate::ollama::Message],
+    history: &mut crate::state::History,
 ) {
     for (&index, turn) in &mut thread.turns {
         if index == 0

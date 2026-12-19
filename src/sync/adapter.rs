@@ -155,7 +155,7 @@ impl BranchInfo {
         self.fork.max(self.new_from)
     }
 
-    pub(crate) fn is_prompt_version(&self, history: &[Message], thread: &crate::state::ThreadInfo) -> bool {
+    pub(crate) fn is_prompt_version(&self, history: &crate::state::History, thread: &crate::state::ThreadInfo) -> bool {
         self.merge_from() == self.fork
             && !thread.tool_results.contains(&self.fork)
             && self.info.get(&self.fork).is_none_or(|info| info["tool_result"] != true)
@@ -806,8 +806,8 @@ fn branch_turns(branch: &BranchInfo) -> Vec<Turn> {
     )).collect::<Vec<_>>())
 }
 
-pub(super) fn line_tip(messages: &[Message]) -> String {
-    messages.iter().fold(String::new(), |parent, m| chat::turn_hash(&parent, &m.role, &m.content, &m.images))
+pub(super) fn line_tip<'a>(messages: impl IntoIterator<Item = &'a Message>) -> String {
+    messages.into_iter().fold(String::new(), |parent, m| chat::turn_hash(&parent, &m.role, &m.content, &m.images))
 }
 
 fn project_value(project: &crate::projects::Project, settings: &ProjectSync, home: &str) -> Value {
@@ -815,6 +815,7 @@ fn project_value(project: &crate::projects::Project, settings: &ProjectSync, hom
         "name": project.name,
         "description": project.description,
         "instructions": project.instructions,
+        "requirements":project.requirements,
         "home": home,
         "conversations": settings.conversations,
         "files": settings.files,
@@ -864,11 +865,28 @@ pub(super) fn put_item(
 }
 
 fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result<usize> {
-    let mut n = super::remote::export(sync,space)?;
+    let mut n = super::remote::export(sync, space)?;
+    n += super::remote::delegation::publish(sync, space, &state.preferences)?;
+    for profile in state.bobbins.profiles.values() {
+        let d = &profile.draft;
+        if crate::requirements::valid_id(&d.checklist_id) {
+            n += put_item(
+                sync,
+                space,
+                Kind::Settings,
+                &format!("bobbin-tools/{}", d.checklist_id),
+                json!({"requirements":d.requirements}),
+            )?;
+        }
+    }
     for (from, to) in &sync.project_aliases {
         let key = format!("project-alias:{from}");
         if space.value(Kind::Settings, &key).is_none() {
-            n += usize::from(space.put(Kind::Settings, &key, json!({"target":to}))?.is_some());
+            n += usize::from(
+                space
+                    .put(Kind::Settings, &key, json!({"target":to}))?
+                    .is_some(),
+            );
         }
     }
     let device = me(sync);
@@ -960,6 +978,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         n += put_item(sync, space, Kind::Provider, &id, value)?;
         let oauth = p.protocol.oauth();
         if !oauth
+            && p.keepass().is_none()
             && sync.identity.secrets
             && let Ok(key) = p.key()
             && !key.is_empty()
@@ -1112,6 +1131,9 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         });
         if let Some(origin) = &thread.imported_from {
             value["imported_from"] = json!(origin);
+            if let Some(usage) = &thread.imported_usage {
+                value["imported_usage"] = json!(usage);
+            }
         }
         let mut versions: BTreeMap<String, crate::state::PromptVersion> = before.as_ref()
             .and_then(|v| serde_json::from_value(v["prompt_versions"].clone()).ok())
@@ -1375,6 +1397,25 @@ fn import_with(
         .map(|m| (m.id, m.name))
         .collect();
     // Settings.
+    for profile in state.bobbins.profiles.values_mut() {
+        let id = &profile.draft.checklist_id;
+        if !crate::requirements::valid_id(id) {
+            continue;
+        }
+        let key = format!("bobbin-tools/{id}");
+        if let Some(v) = space.value(Kind::Settings, &key)
+            && applied(sync, format!("settings:{key}"), &v)
+            && let Ok(tools) =
+                serde_json::from_value::<crate::requirements::List>(v["requirements"].clone())
+        {
+            if profile.draft.requirements != tools {
+                profile.draft.requirements = tools;
+                profile.revision = profile.revision.saturating_add(1);
+                n += 1;
+            }
+            sync.base.insert(format!("settings:{key}"), v);
+        }
+    }
     if let Some(v) = space.value(Kind::Settings, "preferences")
         && applied(sync, "settings:preferences".into(), &v)
     {
@@ -1653,14 +1694,23 @@ fn import_with(
                     v["description"].as_str().unwrap_or(&p.description),
                     v["instructions"].as_str().unwrap_or(&p.instructions),
                 );
-                let p = if (name, description, instructions)
-                    != (
-                        p.name.as_str(),
-                        p.description.as_str(),
-                        p.instructions.as_str(),
-                    ) {
-                    let Ok(p) = crate::projects::update(path, name, description, instructions)
-                    else {
+                let tools =
+                    serde_json::from_value::<crate::requirements::List>(v["requirements"].clone())
+                        .unwrap_or_else(|_| p.requirements.clone());
+                let p = if tools != p.requirements
+                    || (name, description, instructions)
+                        != (
+                            p.name.as_str(),
+                            p.description.as_str(),
+                            p.instructions.as_str(),
+                        ) {
+                    let Ok(p) = crate::projects::update_with_tools(
+                        path,
+                        name,
+                        description,
+                        instructions,
+                        &tools,
+                    ) else {
                         continue;
                     };
                     let _ = crate::projects::library(Some(&p));
@@ -1831,7 +1881,7 @@ fn import_with(
             "summary": summary,
             "branch_summaries": branch_summaries,
             "helper_runs": transcript.helper_runs,
-            "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"]],
+            "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"], &v["imported_usage"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
             continue;
@@ -1840,10 +1890,7 @@ fn import_with(
         let to_messages = |turns: &[chat::Placed]| -> Vec<Message> {
             turns
                 .iter()
-                .map(|t| Message {
-                    images: t.turn.images.clone(),
-                    ..Message::new(&t.turn.role, t.turn.content.clone())
-                })
+                .map(|t| Message::new(&t.turn.role, t.turn.content.clone()).with_images(t.turn.images.clone()))
                 .collect()
         };
         let id = match local {
@@ -1876,10 +1923,10 @@ fn import_with(
             changed
         };
         let messages = to_messages(&view.main);
-        let messages_changed = history.as_slice() != messages.as_slice();
+        let messages_changed = history.iter().ne(&messages);
         if messages_changed {
-            let mut turns = BTreeMap::new();
-            let mut results = BTreeSet::new();
+            let mut turns = crate::state::Turns::default();
+            let mut results = crate::state::ToolResults::default();
             let shared = history.iter().zip(&messages).take_while(|(a, b)| a == b).count();
             if thread.summary.as_ref().is_some_and(|s| s.covered > shared) {
                 thread.summary = None;
@@ -1922,6 +1969,10 @@ fn import_with(
         }
         if let Some(origin) = v["imported_from"].as_str().filter(|id| id.len() <= 150) {
             thread.imported_from = Some(origin.to_owned());
+            if let Ok(usage) = serde_json::from_value::<crate::project_usage::Imported>(v["imported_usage"].clone())
+                && usage.model.len() <= 1024 && !usage.model.chars().any(char::is_control) {
+                thread.imported_usage = Some(usage);
+            }
         }
         if let Some(family) = v["prompt_family"].as_str().filter(|id| !id.is_empty() && id.len() <= 100) {
             thread.prompt_family = Some(family.to_owned());
@@ -2016,8 +2067,8 @@ fn import_with(
     Ok(n)
 }
 
-fn restore_turn(index: usize, info: &Value, turns: &mut BTreeMap<usize, crate::state::Turn>,
-    results: &mut BTreeSet<usize>) {
+fn restore_turn(index: usize, info: &Value, turns: &mut crate::state::Turns,
+    results: &mut crate::state::ToolResults) {
     if info["tool_result"] == true {
         results.insert(index);
     } else if !info.is_null() && let Ok(mut turn) = serde_json::from_value::<crate::state::Turn>(info.clone()) {
@@ -2037,7 +2088,7 @@ pub(crate) fn prompt_choices(state: &State, chat: u64, index: usize) -> Vec<Opti
         .filter(|b| b.fork == index && b.is_prompt_version(history, thread))
         .map(|b| (b.id.clone(), Some(b))).collect();
     if !choices.is_empty() {
-        choices.push((line_tip(&history[..=index]), None));
+        choices.push((line_tip(history.iter().take(index + 1)), None));
         choices.sort_by(|a, b| a.0.cmp(&b.0));
         choices.dedup_by(|a, b| a.0 == b.0);
     }
@@ -2059,7 +2110,8 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
         .context("This branch changed. Review the latest branches before switching")?;
     let next = &list[at];
     let fork = next.fork;
-    anyhow::ensure!(previous.history.get(..fork) == next.messages.get(..fork),
+    anyhow::ensure!(previous.history.len() >= fork
+        && previous.history.iter().take(fork).eq(next.messages.iter().take(fork)),
         "The conversation changed before the version could open");
 
     let mut saved = previous.clone();
@@ -2069,7 +2121,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     saved.thread.prompt_versions.clear();
     saved.thread.helper_runs.clear();
     let outgoing = BranchInfo {
-        id: line_tip(&previous.history[..previous.history.len().min(fork.saturating_add(1))]),
+        id: line_tip(previous.history.iter().take(fork.saturating_add(1))),
         device: sync.identity.device.id.clone(),
         device_name: sync.identity.device.name.clone(),
         fork,
@@ -2109,6 +2161,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     thread.forked_from = previous.thread.forked_from;
     HelperRun::merge(&mut thread.helper_runs, previous.thread.helper_runs);
     thread.imported_from = previous.thread.imported_from;
+    thread.imported_usage = previous.thread.imported_usage;
     thread.model = previous.thread.model;
     thread.compaction = previous.thread.compaction;
     thread.summary = next.summary.or_else(|| previous.thread.summary.filter(|summary| summary.covered <= fork));
@@ -2148,7 +2201,7 @@ pub fn merge_branch(state: &mut State, chat: u64, branch: &str) -> Result<Option
     let from = b.merge_from();
     let (history, thread) = chat_mut(state, chat).context("Chat no longer exists")?;
     anyhow::ensure!(from < b.messages.len() && b.messages.get(..b.fork).is_some()
-        && history.get(..b.fork) == b.messages.get(..b.fork),
+        && history.iter().take(b.fork).eq(b.messages.iter().take(b.fork)),
         "The chat history has changed. Sync and review the branch again before merging");
     if b.is_prompt_version(history, thread) {
         return Ok(None);
@@ -2440,7 +2493,7 @@ mod tests {
 
         b.space.as_mut().unwrap().switches.before_send = true;
         import_before_send(&mut b, &phone, id)?;
-        assert_eq!(b.history.as_slice(), a.history.as_slice());
+        assert_eq!(b.history, a.history);
         assert_eq!(b.queue[0].text, "Continue");
         assert!(b.thread.turns[&1].applied.is_some(), "retain local undo data on the shared prefix");
         assert!(b.space.as_ref().unwrap().branches.is_empty());
@@ -2602,7 +2655,7 @@ mod tests {
         assert_eq!(thread.helper_runs.len(), 2);
         assert!(thread.helper_runs.iter().any(|r| r.id == first && r.status == HelperStatus::Completed && r.result == "Data checked"));
         assert!(thread.helper_runs.iter().any(|r| r.id == second && r.status == HelperStatus::NeedsLead));
-        assert_eq!(messages, a.history.as_slice());
+        assert_eq!(messages, &a.history);
         assert!(b.space.as_ref().unwrap().branches.is_empty());
         assert!(desktop.item(Kind::Chat, &gid).iter().all(|r| r.2.value.get("helper_run").is_none() || r.2.value.get("turns").is_none()));
         let count = desktop.item(Kind::Chat, &gid).len();
@@ -2816,6 +2869,23 @@ mod tests {
         round(&mut receiver, &mut phone, &transports, true).await?;
         assert_eq!(receiver.skills.get("tidy").map(String::as_str), Some("Updated"));
         assert!(receiver.skills.contains_key("new-skill"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keepass_provider_sync_never_publishes_the_binding_or_a_secret() -> Result<()> {
+        let mut space = Space::create("Desktop", None)?;
+        let mut sender = device_state(&space);
+        let provider: crate::providers::Provider = serde_json::from_value(json!({
+            "id":"p-test","name":"Developer","protocol":"Responses","base":"https://example.invalid/v1",
+            "models":[],"credential":"keepass://private-entry","needs_auth":true
+        }))?;
+        let record = provider_record_id(&space, &provider);
+        sender.providers.push(provider);
+        round(&mut sender, &mut space, &[(0, Transport::Memory(Hub::default()))], true).await?;
+        let value = space.value(Kind::Provider, &record).context("missing profile")?;
+        assert!(value.get("credential").is_none() && !value.to_string().contains("private-entry"));
+        assert!(space.value(Kind::Secret, &record).is_none());
         Ok(())
     }
 
@@ -3101,6 +3171,57 @@ mod tests {
     /// A project made on one device shows up on another as a project of its own (a folder
     /// under the data folder), with its chats inside, not loose.
     #[tokio::test]
+    async fn bobbin_checklists_sync_only_between_matching_profiles() -> Result<()> {
+        use crate::bobbins::{Profile,Draft};
+        use crate::requirements::Tool;
+        let hub = [(0usize, Transport::Memory(Hub::default()))];
+        let mut sa = Space::create("First", None)?;
+        let mut sb = joined(&mut sa, "Second");
+        let mut a = device_state(&sa);
+        let mut b = device_state(&sb);
+        let mut draft = Draft::default();
+        draft.checklist_id = "a".repeat(32);
+        draft.requirements.insert(Tool::Git);
+        draft.model = "local only".into();
+        draft.web = true;
+        let profile = Profile {
+            draft,
+            revision: 1,
+            paused: false,
+            archived: false,
+            pinned: false,
+            nearby: false,
+            desk: Default::default(),
+            assignments: Default::default(),
+        };
+        a.bobbins.profiles.insert("first".into(), profile.clone());
+        let mut other = profile;
+        other.draft = Draft {
+            checklist_id: "a".repeat(32),
+            ..Default::default()
+        };
+        b.bobbins.profiles.insert("second".into(), other.clone());
+        other.draft.checklist_id = "b".repeat(32);
+        b.bobbins.profiles.insert("third".into(), other);
+        round(&mut a, &mut sa, &hub, false).await?;
+        round(&mut b, &mut sb, &hub, false).await?;
+        let received = &b.bobbins.profiles["second"].draft;
+        assert!(received.requirements.contains(&Tool::Git));
+        assert!(!received.web && received.model.is_empty() && received.routes.is_empty());
+        assert!(b.bobbins.profiles["third"].draft.requirements.is_empty());
+        b.bobbins
+            .profiles
+            .get_mut("second")
+            .unwrap()
+            .draft
+            .requirements
+            .clear();
+        round(&mut b, &mut sb, &hub, false).await?;
+        round(&mut a, &mut sa, &hub, false).await?;
+        assert!(a.bobbins.profiles["first"].draft.requirements.is_empty());
+        Ok(())
+    }
+    #[tokio::test]
     async fn a_project_from_another_device_holds_its_chats() {
         let hub = Transport::Memory(Hub::default());
         let tmp = tempfile::tempdir().unwrap();
@@ -3108,12 +3229,18 @@ mod tests {
         let proj = tmp.path().canonicalize().unwrap().join("VRT reports");
         std::fs::create_dir_all(&proj).unwrap();
         crate::projects::create_described(&proj, "VRT reports", "Ridership").unwrap();
+        let requirements:crate::requirements::List=[crate::requirements::Tool::Python,crate::requirements::Tool::Git].into();
+        crate::projects::update_with_tools(&proj,"VRT reports","Ridership","",&requirements).unwrap();
         let mut sa = Space::create("Desktop", None).unwrap();
         let mut sb = joined(&mut sa, "Phone");
         let mut a = device_state(&sa);
         let mut b = device_state(&sb);
         say(&mut a, "user", "summarize route 9");
         say(&mut a, "assistant", "The route 9 pilot starts on April 17.");
+        a.thread.imported_from = Some("hermes:test".into());
+        a.thread.imported_usage = Some(crate::project_usage::Imported { input: Some(89), ..Default::default() });
+        a.development_only = true;
+        a.household_reserve = 20;
         a.thread.project = Some(proj.clone());
         let ts = [(0usize, hub.clone())];
         a.preferences.projects_dir = "/desktop/only".into();
@@ -3133,6 +3260,9 @@ mod tests {
             .retain(|k, _| !k.starts_with("chatview:"));
         round(&mut b, &mut sb, &ts, false).await.unwrap();
         let chat = b.chats.values().next().expect("the chat arrived");
+        assert_eq!(chat.thread.imported_usage.as_ref().unwrap().input, Some(89));
+        assert!(!b.development_only);
+        assert_eq!(b.household_reserve,0);
         let here = chat
             .thread
             .project
@@ -3140,6 +3270,7 @@ mod tests {
             .expect("in a project, not loose");
         assert!(here.starts_with(data.canonicalize().unwrap()), "{here:?}");
         let p = crate::projects::existing(&here).unwrap().unwrap();
+        assert_eq!(p.requirements,requirements);
         assert_eq!(
             (p.name.as_str(), p.description.as_str()),
             ("VRT reports", "Ridership")

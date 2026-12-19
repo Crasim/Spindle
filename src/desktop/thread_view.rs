@@ -18,6 +18,8 @@ pub(super) struct Threads {
     import_feedback: String,
     #[cfg(not(target_os = "android"))]
     local_import: LocalImport,
+    #[cfg(not(target_os = "android"))]
+    migration: super::migration::Import,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1247,7 +1249,15 @@ impl Desktop {
 
     pub(super) fn conversation_import_panel(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_os = "android"))]
-        let command = self.threads.local_import.show(ui, &self.view.state);
+        let command = {
+            let project = self.threads.migration.show(ui, &self.view.state, self.view.job.is_some());
+            if !self.threads.import_feedback.is_empty() { ui.label(&self.threads.import_feedback); }
+            ui.separator();
+            let local = ui.collapsing("Scan this computer for Codex and Claude Code chats", |ui| {
+                self.threads.local_import.show(ui, &self.view.state)
+            });
+            project.or(local.body_returned.flatten())
+        };
         #[cfg(not(target_os = "android"))]
         ui.separator();
         ui.strong("Import a file");
@@ -1282,6 +1292,7 @@ impl Desktop {
         if ui.button("Improve existing imported titles").clicked() {
             self.send("/import-improve-titles");
         }
+        #[cfg(target_os = "android")]
         if !self.threads.import_feedback.is_empty() { ui.label(&self.threads.import_feedback); }
         #[cfg(not(target_os = "android"))]
         if let Some(command) = command {
@@ -1652,6 +1663,7 @@ mod tests {
         ctx.style_mut(|style| style.animation_time = 0.);
         app.projects.recent = vec![crate::projects::Project {
             name: "Plans".into(),
+            requirements: Default::default(),
             path: dir.path().join("plans"),
             description: String::new(),
             instructions: String::new(),

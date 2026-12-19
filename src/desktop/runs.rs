@@ -261,6 +261,9 @@ fn timeline(ui: &mut egui::Ui, view: &View, row: &Row<'_>) {
                 "Reply"
             };
             ui.strong(format!("{when} · {label} · {}", turn.model));
+            if let Some(n)=turn.cached_input {
+                subtitle(ui,&format!("{n} cached input tokens reported"));
+            }
             for resource in &turn.prompt_resources {
                 if resource.starts_with("Enhancements · ") {
                     subtitle(ui, resource);
@@ -355,6 +358,14 @@ impl Desktop {
                             usage.push_str(&format!(" · {} tool steps", r.steps));
                         }
                         subtitle(ui, &usage);
+                        for (route, bill) in &u.billing {
+                            let mut line=format!("{route} · {} attempts",bill.attempts);
+                            if bill.helpers>0 {line.push_str(&format!(" · {} helpers",bill.helpers));}
+                            if bill.metered>0 {line.push_str(&format!(" · {} in / {} out",bill.input,bill.output));}
+                            if let Some(n)=bill.cached {line.push_str(&format!(" · {n} cache reads (tokens)"));}
+                            if bill.metered<bill.attempts {line.push_str(" · incomplete usage");}
+                            subtitle(ui,&line);
+                        }
                         if let Some(why) = &u.reason {
                             ui.label(why);
                         }

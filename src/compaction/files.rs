@@ -117,6 +117,7 @@ impl<'a> WorkingFiles<'a> {
         let used = generation::message_tokens(&messages);
         (
             FileContext {
+                shortened:Vec::new(),
                 budget,
                 wanted,
                 used,

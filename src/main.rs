@@ -26,6 +26,10 @@ mod comfy;
 mod comfy_api;
 mod connectors;
 mod conversation_import;
+#[cfg(not(target_os = "android"))]
+mod migration;
+mod project_usage;
+mod keepass;
 mod conversation_export;
 mod compaction;
 mod control;
@@ -55,6 +59,8 @@ mod plan;
 mod policy;
 mod project_bundle;
 mod project_history;
+mod recovery;
+mod requirements;
 mod projects;
 mod providers;
 mod runtime;
@@ -692,8 +698,17 @@ fn main() -> Result<()> {
         use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
+    let development = args.first().is_some_and(|s| s == "--development");
+    if development {
+        anyhow::ensure!(args.len() == 2 && !args[1].trim().is_empty(),
+            "Use spindle --development FOLDER with a separate development workspace");
+        let folder = std::path::Path::new(&args[1]);
+        std::fs::create_dir_all(folder)?;
+        std::env::set_current_dir(folder)?;
+    }
+    let args = if development { Vec::new() } else { args };
     #[cfg(any(windows, target_os = "linux"))]
-    if args.is_empty() {
+    if args.is_empty() && !development {
         match updates::launch_staged() {
             Ok(true) => return Ok(()),
             Ok(false) => {}
@@ -724,6 +739,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("--help" | "-h") => {
+            println!("spindle --development FOLDER    Open a desktop workspace with ChatGPT sign-in and the Codex helper blocked");
             println!("{}", cli::USAGE);
             println!("  spindle --troubleshooting-report [--local]        (read the saved report without opening the workspace)");
             println!(
@@ -911,7 +927,7 @@ fn main() -> Result<()> {
         control::hand_over(&root)?;
         opened = state::Store::open(&root);
     }
-    let (store, state) = match opened {
+    let (store, mut state) = match opened {
         Err(e)
             if background
                 && matches!(
@@ -923,6 +939,12 @@ fn main() -> Result<()> {
         }
         other => other?,
     };
+    if development && !state.development_only {
+        state.development_only = true;
+        store.save(&state)?;
+    }
+    providers::set_development_only(state.development_only);
+    providers::household::configure(state.household_reserve);
     let (_, preview) = tokio::sync::watch::channel(Default::default());
     let initial_accent = state.preferences.accent;
     let engine = Engine {
@@ -1010,16 +1032,31 @@ fn main() -> Result<()> {
     });
     let desktop_shutdown = std::sync::Arc::new(desktop::DesktopShutdown::default());
     let shutdown = desktop_shutdown.clone();
-    let mode = if args.is_empty() { engine::SessionMode::Window } else { engine::SessionMode::Headless };
+    let mode = if args.is_empty() {
+        engine::SessionMode::Window
+    } else if service {
+        engine::SessionMode::Service
+    } else {
+        engine::SessionMode::Headless
+    };
+    let (stopped, completion) = mpsc::channel::<()>();
     let runner = thread::spawn(move || {
-        let result = runtime.block_on(engine.run(input, engine_out, mode));
-        drop(runtime);
-        if result.is_ok() {
-            shutdown.finish();
-        }
-        #[cfg(any(windows, target_os = "linux"))]
-        if let Err(error) = &result {
-            shutdown.cancel_update_restart(error);
+        let _notify_on_return = stopped;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let prompt = |error: &anyhow::Error| shutdown.retry_save(error);
+            let retry = if mode == engine::SessionMode::Window {
+                Some(&prompt as &(dyn Fn(&anyhow::Error) -> bool + Sync))
+            } else {
+                None
+            };
+            runtime.block_on(engine.run_with_save_prompt(input, engine_out, mode, retry))
+        })).unwrap_or_else(|_| Err(anyhow::anyhow!("Session engine stopped unexpectedly")));
+        // The engine has already saved and joined its writer. Dropping Tokio
+        // normally can wait forever for a blocked network or tool worker.
+        shutdown_workers(runtime);
+        match &result {
+            Ok(()) => shutdown.finish(),
+            Err(error) => shutdown.failed(error),
         }
         result
     });
@@ -1048,11 +1085,9 @@ fn main() -> Result<()> {
                 let _ = tray_tx.send("/exit".into());
             }
         });
-        loop {
-            thread::sleep(std::time::Duration::from_secs(2));
-            if runner.is_finished() {
-                break;
-            }
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            completion.recv_timeout(std::time::Duration::from_secs(2))
+        {
             if let (Some(t), Ok(v)) = (&tray, c.latest()) {
                 t.set(tray::status_of(&v));
             }
@@ -1071,11 +1106,9 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(300);
-        loop {
-            thread::sleep(std::time::Duration::from_secs(5));
-            if runner.is_finished() {
-                break;
-            }
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            completion.recv_timeout(std::time::Duration::from_secs(5))
+        {
             let quiet = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -1137,6 +1170,7 @@ fn main() -> Result<()> {
                 Ok(Box::new(app))
             }),
         );
+        desktop_shutdown.detach();
         let _ = close.send("/exit".into());
         ui.map_err(|e| anyhow::anyhow!("{e}"))
     };
@@ -1153,4 +1187,8 @@ fn main() -> Result<()> {
         updates::restart(&root)?;
     }
     Ok(())
+}
+
+fn shutdown_workers(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
 }

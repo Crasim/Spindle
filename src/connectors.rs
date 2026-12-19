@@ -217,9 +217,12 @@ impl Service {
             .with_context(|| format!("Sign in to {} in Settings › Connectors", self.label()))?;
         let plain = protect(&data, false)?;
         if plain.starts_with(b"{") {
-            Ok(serde_json::from_slice(&plain).context("Read the saved connector credential")?)
+            let mut c:Credential=serde_json::from_slice(&plain).context("Read the saved connector credential")?;
+            if c.connection.is_empty(){c.connection=crate::sync::core::hex(&crate::sync::core::sha256(&data)[..16]);}
+            Ok(c)
         } else {
             Ok(Credential {
+                connection: crate::sync::core::hex(&crate::sync::core::sha256(&data)[..16]),
                 access_token: String::from_utf8(plain)?,
                 refresh_token: None,
                 expires: None,
@@ -250,8 +253,17 @@ impl Service {
         }
     }
     pub async fn read(self, query: &str) -> Result<String> {
+        self.read_bound(query,None).await
+    }
+    pub(crate) fn mail_binding(self)->Result<(String,Permissions)>{
+        ensure!(self.is_mail(),"Select a mail connector");
+        let c=self.load()?;
+        Ok((c.connection,c.permissions))
+    }
+    pub(crate) async fn read_bound(self, query:&str, expected:Option<&str>)->Result<String>{
         let http = http()?;
         let credential = self.access(&http).await?;
+        ensure!(expected.is_none_or(|id|id==credential.connection),"The approved mail connection changed");
         ensure!(
             credential.permissions.read,
             "Reading is off. Change permissions in Settings › Connectors."

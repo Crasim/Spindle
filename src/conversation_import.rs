@@ -468,7 +468,7 @@ fn conversation_text(value: &Value) -> String {
         .join("\n")
 }
 
-fn message(role: &str, text: String) -> Option<Message> {
+pub(crate) fn message(role: &str, text: String) -> Option<Message> {
     let body = text.trim();
     if !matches!(role, "user" | "assistant") || body.is_empty() {
         return None;
@@ -490,7 +490,7 @@ fn message(role: &str, text: String) -> Option<Message> {
     Some(Message::new(role, text))
 }
 
-fn conversation(title: Option<&str>, history: Vec<Message>) -> Option<Conversation> {
+pub(crate) fn conversation(title: Option<&str>, history: Vec<Message>) -> Option<Conversation> {
     history.iter().find(|m| m.role == "user")?;
     let title = conversation_title(title, title_from_history(&history));
     let mut chat = Conversation {
@@ -517,8 +517,8 @@ fn prompt_title(prompt: &str) -> Option<&str> {
         && !line.starts_with("<") && !line.starts_with("# Files mentioned"))
 }
 
-fn title_from_history(history: &[Message]) -> Option<&str> {
-    history.iter().filter(|m| m.role == "user").find_map(|m| prompt_title(&m.content))
+fn title_from_history<'a>(history: impl IntoIterator<Item = &'a Message>) -> Option<&'a str> {
+    history.into_iter().filter(|m| m.role == "user").find_map(|m| prompt_title(&m.content))
 }
 
 fn conversation_title(title: Option<&str>, prompt: Option<&str>) -> String {
@@ -534,8 +534,8 @@ fn conversation_title(title: Option<&str>, prompt: Option<&str>) -> String {
 impl crate::engine::Engine {
     pub(crate) fn improve_imported_titles(&mut self) -> String {
         let mut count = 0;
-        for (thread, history) in std::iter::once((&mut self.state.thread, self.state.history.as_slice()))
-            .chain(self.state.chats.values_mut().map(|chat| (&mut chat.thread, chat.history.as_slice())))
+        for (thread, history) in std::iter::once((&mut self.state.thread, &self.state.history))
+            .chain(self.state.chats.values_mut().map(|chat| (&mut chat.thread, &chat.history)))
         {
             if thread.imported_from.is_some() && generic_title(&thread.title) && let Some(prompt) = title_from_history(history) {
                 thread.title = conversation_title(None, Some(prompt));
@@ -740,7 +740,7 @@ mod tests {
             assert_eq!(chats.len(), 1);
             assert_eq!(chats[0].thread.title, "Hello");
             assert_eq!(
-                chats[0].history.as_slice(),
+                chats[0].history.to_vec(),
                 [
                     Message::new("user", "Hello"),
                     Message::new("assistant", "Hi there"),

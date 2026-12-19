@@ -1,5 +1,7 @@
 //! Local Bobbin profiles, assignments, and run records in the encrypted workspace store.
 pub mod sigil;
+pub(crate) mod continuity;
+pub(crate) mod pack;
 use crate::{
     automation,
     state::{Conversation, Mode, State, Task, ThreadInfo},
@@ -32,6 +34,28 @@ pub enum Picture {
     Loop,
     Sigil,
     Character,
+    Companion,
+    Sheet,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Form {
+    #[default]
+    Pip,
+    Tuft,
+    Reed,
+    Purl,
+    Crumb,
+    Kelp,
+    Luma,
+    Inky,
+    Sprig,
+    Flint,
+    Rook,
+    Cairn,
+    Forge,
+    Orbit,
+    Bastion,
 }
 
 impl Picture {
@@ -43,6 +67,10 @@ impl Picture {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Draft {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub(crate) routes:crate::sync::remote::delegation::Routes,
+    pub(crate) requirements: crate::requirements::List,
+    pub(crate) checklist_id: String,
     pub name: String,
     pub purpose: String,
     pub instructions: String,
@@ -54,9 +82,23 @@ pub struct Draft {
     pub web: bool,
     pub color: usize,
     pub picture: Picture,
+    pub form: Form,
+    pub continuity: bool,
+    pub check_back: bool,
     pub avatar: Option<String>,
+    pub sigil_badge: bool,
     #[serde(skip_serializing_if = "sigil::Sigil::is_default")]
     pub sigil: sigil::Sigil,
+}
+
+impl Draft {
+    pub fn standalone_sigil(&self) -> bool {
+        self.picture.uses_sigil() && self.avatar.is_none()
+    }
+
+    pub fn shows_sigil(&self) -> bool {
+        self.standalone_sigil() || self.sigil_badge
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -66,6 +108,10 @@ pub struct Profile {
     pub paused: bool,
     pub archived: bool,
     pub pinned: bool,
+    #[serde(default)]
+    pub nearby: bool,
+    #[serde(default)]
+    pub desk: continuity::Desk,
     pub assignments: BTreeMap<String, Assignment>,
 }
 
@@ -96,6 +142,8 @@ pub struct AssignmentDraft {
 pub struct Assignment {
     pub draft: AssignmentDraft,
     pub schedule: Option<Schedule>,
+    #[serde(default)]
+    pub edited_at_revision: u64,
 }
 
 impl Assignment {
@@ -160,6 +208,51 @@ pub struct Run {
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_task: Option<Task>,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_answer: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_back_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_from: Option<u64>,
+    #[serde(default)]
+    pub interview: bool,
+    #[serde(default)]
+    pub finish_interview: bool,
+    #[serde(default)]
+    pub brief_saved: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckBack {
+    check_back_minutes: u16,
+    reason: String,
+}
+
+impl Run {
+    pub(crate) fn sleeping(&self, state: &State, chat: u64) -> bool {
+        self.status.active() && self.check_back_at.is_some()
+            && state.queue.iter().chain(&self.held_task)
+                .any(|task| task.origin == Some(chat) && task.retry_at == self.check_back_at)
+    }
+
+    pub(crate) fn may_check_back(&self, state: &State) -> bool {
+        !cfg!(target_os = "android") && !self.interview && self.status.active() && self.check_back_at.is_none()
+            && self.configuration.check_back && self.awaiting_answer.is_none()
+            && state.bobbins.profiles.get(&self.bobbin)
+                .is_some_and(|p| p.draft.check_back && p.can_dispatch() && p.desk.generation == self.generation)
+    }
+
+    pub(crate) fn check_back(&self, state: &State, answer: &str) -> Option<(i64, String)> {
+        if !self.may_check_back(state) || !answer.trim_start().starts_with('{') { return None; }
+        let plan: CheckBack = serde_json::from_str(answer).ok()?;
+        if !(5..=1440).contains(&plan.check_back_minutes) || !valid_text(&plan.reason, 300, true)
+            || plan.reason.chars().any(char::is_control) { return None; }
+        let at = automation::now() + i64::from(plan.check_back_minutes) * 60;
+        Some((at, format!("Checking back at {} · {}", automation::local_time(at), plan.reason)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -169,7 +262,14 @@ enum Command {
         id: Option<String>,
         revision: Option<u64>,
         draft: Draft,
+        #[serde(default)]
+        assignments: Vec<AssignmentDraft>,
+        #[serde(default)]
+        interview: Option<String>,
     },
+    Interview { id: String, text: String },
+    Agree { chat: u64, revision: u64, text: String, start: bool },
+    DiscardBrief { chat: u64 },
     Duplicate {
         id: String,
         #[serde(default)]
@@ -179,6 +279,11 @@ enum Command {
         id: String,
         pinned: bool,
     },
+    Nearby { id: String, show: bool },
+    Notebook { id: String, revision: u64, text: String },
+    ResetContext { id: String, revision: u64 },
+    Handoff { from: u64, to: String, revision: u64, text: String },
+    Answer { id: String, chat: u64, question: u64, value: serde_json::Value, #[serde(default)] finish: bool },
     Pause {
         id: String,
         stop: bool,
@@ -233,6 +338,18 @@ enum Command {
 }
 
 impl Registry {
+    /// Serialize direct follow-ups for one conversation only. Other agents
+    /// and scheduled assignments remain eligible for the normal dispatcher.
+    pub(crate) fn waiting_for_prior(&self, chat: u64, now: i64) -> bool {
+        let Some(run) = self.runs.get(&chat) else { return false };
+        run.configuration.continuity && run.assignment.is_none() && run.started.is_none()
+            && self.runs.range(..chat).rev().any(|(_, earlier)| {
+                earlier.status.active() && earlier.bobbin == run.bobbin
+                    && !earlier.check_back_at.is_some_and(|at| at > now)
+                    && earlier.generation == run.generation && earlier.assignment.is_none()
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.profiles.is_empty() && self.runs.is_empty()
     }
@@ -298,7 +415,7 @@ fn valid_text(s: &str, max: usize, required: bool) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
-fn validate_profile(draft: &mut Draft) -> Result<()> {
+fn validate_identity(draft: &mut Draft) -> Result<()> {
     draft.name = draft.name.trim().to_owned();
     draft.purpose = draft.purpose.trim().to_owned();
     ensure!(
@@ -313,6 +430,11 @@ fn validate_profile(draft: &mut Draft) -> Result<()> {
         valid_text(&draft.instructions, MAX_TEXT, false),
         "Instructions are too long or contain control characters."
     );
+    Ok(())
+}
+
+fn validate_profile(draft: &mut Draft) -> Result<()> {
+    validate_identity(draft)?;
     ensure!(valid_text(&draft.model, 240, true), "Select a model.");
     ensure!(draft.color < 6, "Select an available avatar color.");
     if let Some(project) = &draft.project {
@@ -331,11 +453,13 @@ fn validate_profile(draft: &mut Draft) -> Result<()> {
         !draft.read_project || draft.project.is_some(),
         "Select the project this Bobbin can read."
     );
-    if let Some(asset) = &draft.avatar {
+    if draft.picture == Picture::Sheet {
+        pack::load_sheet(draft.avatar.as_deref().context("Choose a pose sheet.")?)?;
+    } else if let Some(asset) = &draft.avatar {
         ensure!(avatar_path(asset)?.is_file(), "Choose a saved avatar.");
     }
     draft.sigil.validate()?;
-    if draft.picture.uses_sigil() && draft.sigil.seed == 0 {
+    if (draft.shows_sigil() || matches!(draft.picture, Picture::Companion | Picture::Sheet)) && draft.sigil.seed == 0 {
         draft.sigil.seed = sigil::Sigil::new_seed()?;
     }
     Ok(())
@@ -376,7 +500,7 @@ pub fn import_avatar(path: &Path) -> Result<String> {
 }
 
 pub fn store_avatar(bytes: &[u8]) -> Result<String> {
-    use std::io::{Cursor, Write};
+    use std::io::Cursor;
     ensure!(
         bytes.len() <= 12 * 1024 * 1024,
         "Avatar artwork must be below 12 MB."
@@ -398,6 +522,11 @@ pub fn store_avatar(bytes: &[u8]) -> Result<String> {
         .decode()?
         .resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3)
         .into_rgba8();
+    store_png(&png)
+}
+
+fn store_png(png: &image::RgbaImage) -> Result<String> {
+    use std::io::{Cursor, Write};
     let mut packed = Cursor::new(Vec::new());
     png.write_to(&mut packed, image::ImageFormat::Png)?;
     let hash = crate::sync::core::hex(
@@ -503,6 +632,7 @@ fn queue(
         "Enter a message up to 6,000 bytes."
     );
     let revision = profile.revision;
+    let generation = profile.desk.generation;
     let draft = profile.draft.clone();
     let run_id = id()?;
     state.serial += 1;
@@ -569,8 +699,29 @@ fn queue(
             status: Status::Queued,
             outcome: String::new(),
             held_task: None,
+            generation,
+            awaiting_answer: None,
+            check_back_at: None,
+            handed_from: None,
+            interview: false,
+            finish_interview: false,
+            brief_saved: false,
         },
     );
+    Ok(chat)
+}
+
+fn interview(s:&mut State,models:&[String],key:&str,text:&str)->Result<u64>{
+    ensure!(!s.bobbins.live(key).any(|(_,run)| run.interview),"Finish or stop the current interview first.");
+    let chat=queue(s,models,key,None,Some(text),automation::now(),0)?;
+    let run=s.bobbins.runs.get_mut(&chat).unwrap();
+    run.interview=true;
+    run.title="Getting to know your work".into();
+    run.configuration.read_project=false;
+    run.configuration.output_files=false;
+    run.configuration.web=false;
+    run.configuration.check_back=false;
+    run.configuration.continuity=false;
     Ok(chat)
 }
 
@@ -598,6 +749,13 @@ pub fn finish(state: &mut State, chat: u64, status: Status, outcome: &str) {
         run.finished = Some(automation::now());
         run.outcome = outcome.chars().take(360).collect();
         run.held_task = None;
+        run.awaiting_answer = None;
+        if let Some(profile) = state.bobbins.profiles.get_mut(&run.bobbin) {
+            profile.remember(run, chat);
+        }
+        if let Ok(thread) = state.thread_mut(chat) {
+            thread.questions.clear();
+        }
         state.note_thread_update(chat);
     }
 }
@@ -612,7 +770,9 @@ pub fn recover(state: &mut State) {
     let interrupted: Vec<_> = state
         .bobbins
         .active_runs()
-        .filter(|(chat, run)| run.held_task.is_none() && !pending.contains(chat))
+        .filter(|(chat, run)| run.held_task.is_none() && !pending.contains(chat)
+            && !state.space.as_ref().is_some_and(|sync|sync.remote.waiting_in(**chat))
+            && !(run.awaiting_answer.is_some() && state.thread_data(**chat).is_some_and(|(t, _)| !t.questions.is_empty())))
         .map(|(chat, _)| *chat)
         .collect();
     for chat in interrupted {
@@ -799,6 +959,7 @@ pub fn authorize(state: &State, chat: u64, call: &Call) -> Result<Option<Access>
             Access::Output
         }
         Call::WebSearch { .. } | Call::WebOpen { .. } if scope.web => Access::Web,
+        _ if crate::sync::remote::delegation::authorized(state,chat,call)=>Access::Web,
         _ => anyhow::bail!(
             "This action is outside the current Bobbin run’s approved access. Report the limitation in the result."
         ),
@@ -824,6 +985,9 @@ impl crate::engine::Engine {
             .map(|task| task.id);
         self.state.queue.retain(|task| task.origin != Some(chat));
         self.state.requests.retain(|pending| pending.chat != chat);
+        if let Some(sync)=self.state.space.as_mut() && sync.remote.cancel_delegation(chat) {
+            sync.wanted=Some(crate::sync::adapter::Want::Now);
+        }
         if self.jobs.owns(chat) {
             self.stop_run_in(chat)?;
         }
@@ -865,8 +1029,23 @@ impl crate::engine::Engine {
                 id: key,
                 revision,
                 mut draft,
+                assignments,
+                interview: greeting,
             } => {
+                ensure!(greeting.is_none() || key.is_none(), "Only new profiles can start an interview while saving.");
+                ensure!(assignments.len() <= pack::MAX_ASSIGNMENTS && (assignments.is_empty() || key.is_none()),
+                    "Starter assignments are only available when creating a Bobbin.");
+                let mut starters = BTreeMap::new();
+                for draft in assignments {
+                    validate_assignment(&draft)?;
+                    starters.insert(id()?, Assignment { draft, schedule: None, edited_at_revision: 1 });
+                }
                 validate_profile(&mut draft)?;
+                if draft.checklist_id.is_empty(){draft.checklist_id=id()?;}
+                ensure!(crate::requirements::valid_id(&draft.checklist_id),"Invalid checklist ID");
+                if s.bobbins.profiles.iter().any(|(other,p)|Some(other)!=key.as_ref() && p.draft.checklist_id==draft.checklist_id) {
+                    draft.checklist_id=id()?;
+                }
                 if let Some(key) = key {
                     let saved = profile(s, &key)?;
                     ensure!(
@@ -874,32 +1053,88 @@ impl crate::engine::Engine {
                         "This Bobbin changed. Reopen its settings to review the latest version."
                     );
                     let old = &saved.draft;
-                    if old.model != draft.model
+                    let scope_changed = old.model != draft.model || old.routes!=draft.routes
+                        || old.continuity != draft.continuity
+                        || old.project_id != draft.project_id
                         || old.instructions != draft.instructions
                         || old.purpose != draft.purpose
                         || old.project != draft.project
                         || old.read_project != draft.read_project
                         || old.output_files != draft.output_files
-                        || old.web != draft.web
-                    {
-                        saved.pause_schedules();
-                    }
+                        || old.web != draft.web;
+                    let revoke_check_back = old.check_back && (!draft.check_back || scope_changed);
+                    if scope_changed || old.check_back != draft.check_back { saved.pause_schedules(); }
+                    if scope_changed { saved.desk.reset(); }
                     saved.draft = draft;
                     saved.revision += 1;
+                    if revoke_check_back {
+                        let waiting = s.bobbins.live(&key)
+                            .filter(|(chat,run)| run.sleeping(s, **chat))
+                            .map(|(&chat,_)| chat).collect::<Vec<_>>();
+                        for chat in waiting { self.cancel_bobbin_run(chat)?; }
+                    }
                 } else {
+                    let key=id()?;
                     s.bobbins.profiles.insert(
-                        id()?,
+                        key.clone(),
                         Profile {
                             draft,
                             revision: 1,
                             paused: false,
                             archived: false,
                             pinned: false,
-                            assignments: BTreeMap::new(),
+                            nearby: false,
+                            desk: Default::default(),
+                            assignments: starters,
                         },
                     );
+                    if let Some(text)=greeting {
+                        match interview(s,&self.models,&key,&text) {
+                            Ok(chat)=>return Ok(format!("Bobbin interview started in chat #{chat}")),
+                            Err(err)=>{s.bobbins.profiles.remove(&key); return Err(err);}
+                        }
+                    }
                 }
                 Ok("Bobbin saved".into())
+            }
+            Command::Interview {id:key,text}=>{
+                let chat=interview(s,&self.models,&key,&text)?;
+                Ok(format!("Bobbin interview started in chat #{chat}"))
+            }
+            Command::DiscardBrief {chat}=>{
+                let run=s.bobbins.runs.get_mut(&chat).context("Interview no longer exists.")?;
+                ensure!(run.interview && run.status==Status::Done && !run.brief_saved,"This interview has already closed.");
+                run.brief_saved=true;
+                s.unread.remove(&chat);
+                Ok("Proposal dismissed. Interview kept in Runs.".into())
+            }
+            Command::Agree {chat, revision, text, start}=>{
+                let run=s.bobbins.runs.get(&chat).context("Interview no longer exists.")?;
+                ensure!(run.interview && run.status==Status::Done && !run.brief_saved,
+                    "Choose a completed interview that has not been accepted.");
+                let key=run.bobbin.clone();
+                let p=s.bobbins.profiles.get(&key).context("The Bobbin no longer exists.")?;
+                ensure!(p.can_dispatch() && p.revision==revision && p.desk.generation==run.generation,
+                    "The Bobbin changed. Review the current settings and interview again.");
+                let draft=AssignmentDraft{
+                    title:continuity::excerpt(&p.draft.purpose,100).to_owned(),
+                    prompt:text.trim().to_owned(),
+                    done:"Deliver the agreed result in the requested format and explain anything left open.".into()
+                };
+                validate_assignment(&draft)?;
+                let assignment=id()?;
+                let p=profile(s,&key)?;
+                p.revision+=1;
+                p.assignments.insert(assignment.clone(),Assignment{draft,schedule:None,edited_at_revision:p.revision});
+                if start && let Err(err)=queue(s,&self.models,&key,Some(&assignment),None,automation::now(),0){
+                    let p=profile(s,&key)?;
+                    p.assignments.remove(&assignment);
+                    p.revision-=1;
+                    return Err(err);
+                }
+                s.bobbins.runs.get_mut(&chat).unwrap().brief_saved=true;
+                s.unread.remove(&chat);
+                Ok(if start {"Assignment saved and queued"} else {"Brief saved in Assignments"}.into())
             }
             Command::Duplicate { id: key, appearance } => {
                 let mut duplicate = profile(s, &key)?.clone();
@@ -927,12 +1162,17 @@ impl crate::engine::Engine {
                     duplicate.draft.name.chars().take(60).collect::<String>()
                 );
                 duplicate.draft.project = None;
+                duplicate.draft.routes.clear();
+                duplicate.draft.checklist_id = id()?;
                 duplicate.draft.project_id = None;
                 duplicate.draft.read_project = false;
                 duplicate.draft.output_files = false;
                 duplicate.draft.web = false;
+                duplicate.draft.check_back = false;
                 duplicate.revision = 1;
                 duplicate.pinned = false;
+                duplicate.nearby = false;
+                duplicate.desk = Default::default();
                 duplicate.paused = false;
                 duplicate.archived = false;
                 for a in duplicate.assignments.values_mut() {
@@ -945,12 +1185,35 @@ impl crate::engine::Engine {
                 profile(s, &id)?.pinned = pinned;
                 Ok("Bobbin pin updated".into())
             }
+            Command::Nearby { id, show } => {
+                let p = profile(s, &id)?;
+                ensure!(!show || !p.archived, "Restore this Bobbin first.");
+                p.nearby = show;
+                Ok(if show { "Bobbin will stay nearby in Spindle" } else { "Bobbin tucked away" }.into())
+            }
+            Command::Notebook { id, revision, text } => {
+                let p = profile(s, &id)?;
+                ensure!(p.revision == revision && p.draft.continuity && !p.archived, "Reopen this Bobbin to review its memory.");
+                ensure!(valid_text(&text, 2000, false), "Use up to 2,000 bytes in the notebook.");
+                p.desk.note = text.trim().to_owned();
+                p.desk.note_enabled = !p.desk.note.is_empty();
+                p.revision += 1;
+                Ok("Bobbin notebook saved".into())
+            }
+            Command::ResetContext { id, revision } => {
+                let p = profile(s, &id)?;
+                ensure!(p.revision == revision, "Reopen this Bobbin before clearing memory.");
+                p.desk.reset();
+                p.desk.note.clear();
+                p.revision += 1;
+                Ok("Bobbin memory cleared. Run chats were kept.".into())
+            }
             Command::Pause { id, stop } => {
                 profile(s, &id)?.paused = true;
                 let chats: Vec<_> = s
                     .bobbins
                     .live(&id)
-                    .filter(|(_, run)| stop || run.started.is_none())
+                    .filter(|(chat, run)| stop || run.started.is_none() || run.sleeping(s, **chat))
                     .map(|(chat, _)| *chat)
                     .collect();
                 if stop {
@@ -997,6 +1260,7 @@ impl crate::engine::Engine {
             Command::Archive { id } => {
                 let p = profile(s, &id)?;
                 p.archived = true;
+                p.nearby = false;
                 p.paused = true;
                 p.pause_schedules();
                 let chats: Vec<_> = s.bobbins.live(&id).map(|(chat, _)| *chat).collect();
@@ -1052,7 +1316,8 @@ impl crate::engine::Engine {
                         s.enabled = false;
                         s
                     });
-                p.assignments.insert(key, Assignment { draft, schedule });
+                p.desk.routines.remove(&key);
+                p.assignments.insert(key, Assignment { draft, schedule, edited_at_revision: p.revision + 1 });
                 p.revision += 1;
                 Ok("Assignment saved".into())
             }
@@ -1061,6 +1326,7 @@ impl crate::engine::Engine {
                 p.assignments
                     .remove(&assignment)
                     .context("This assignment no longer exists.")?;
+                p.desk.routines.remove(&assignment);
                 p.revision += 1;
                 Ok("Assignment removed".into())
             }
@@ -1137,6 +1403,23 @@ impl crate::engine::Engine {
                     0,
                 )?;
                 Ok(format!("Bobbin run queued in chat #{chat}"))
+            }
+            Command::Answer { id, chat, question, value, finish } => {
+                ensure!(s.bobbins.runs.get(&chat).is_some_and(|run| run.bobbin == id
+                    && run.status.active() && run.awaiting_answer.is_some() && (!finish || run.interview)), "This question is no longer open.");
+                let result=self.answer_in(chat, question, value, None)?;
+                if finish { self.state.bobbins.runs.get_mut(&chat).unwrap().finish_interview=true; }
+                Ok(result)
+            }
+            Command::Handoff { from, to, revision, text } => {
+                let source = s.bobbins.runs.get(&from).context("The original run is missing.")?;
+                ensure!(source.status == Status::Done && source.bobbin != to && s.thread_data(from).is_some(),
+                    "Choose a completed run and a different Bobbin.");
+                let destination = s.bobbins.profiles.get(&to).context("Choose a recipient.")?;
+                ensure!(destination.revision == revision, "The receiving Bobbin changed. Review its current model and access.");
+                let chat = queue(s, &self.models, &to, None, Some(&text), automation::now(), 0)?;
+                s.bobbins.runs.get_mut(&chat).unwrap().handed_from = Some(from);
+                Ok(format!("Handoff queued in chat #{chat}"))
             }
             Command::Cancel { chat } => {
                 self.cancel_bobbin_run(chat)?;

@@ -1,0 +1,9 @@
+{
+  "1": {"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"OfficialStableDiffusion\\sd_xl_base_1.0.safetensors"}},
+  "2": {"class_type":"CLIPTextEncode","inputs":{"clip":["1",1],"text":"{{prompt}}, product photography, detailed macro shot, centered"}},
+  "3": {"class_type":"CLIPTextEncode","inputs":{"clip":["1",1],"text":"letters, caption, watermark, blurry, two spools"}},
+  "4": {"class_type":"EmptyLatentImage","inputs":{"width":512,"height":512,"batch_size":1}},
+  "7": {"class_type":"KSampler","inputs":{"model":["1",0],"positive":["2",0],"negative":["3",0],"latent_image":["4",0],"seed":"{{seed}}","steps":12,"cfg":6,"sampler_name":"dpmpp_2m","scheduler":"karras","denoise":1}},
+  "8": {"class_type":"VAEDecode","inputs":{"samples":["7",0],"vae":["1",2]}},
+  "9": {"class_type":"SaveImage","inputs":{"filename_prefix":"Spindle-Lumen-Check","images":["8",0]}}
+}

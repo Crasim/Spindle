@@ -40,6 +40,8 @@ pub(crate) struct Manifest {
     pub description: String,
     #[serde(default)]
     pub instructions: String,
+    #[serde(default,skip_serializing_if="crate::requirements::List::is_empty")]
+    pub requirements:crate::requirements::List,
     #[serde(default)]
     pub chats: usize,
     #[serde(default)]
@@ -141,6 +143,7 @@ pub(crate) fn export(
         name: project.name.clone(),
         description: project.description.clone(),
         instructions: project.instructions.clone(),
+        requirements: project.requirements.clone(),
         chats: chats.len(),
         files: files.len(),
     };
@@ -248,7 +251,7 @@ pub(crate) fn unpack(archive: &Path, folder: &Path) -> Result<(Project, usize, u
         written += 1;
     }
     let project = projects::create(folder, &manifest.name)?;
-    let project = projects::update(&project.path, &manifest.name, &manifest.description, &manifest.instructions)?;
+    let project = projects::update_with_tools(&project.path, &manifest.name, &manifest.description, &manifest.instructions,&manifest.requirements)?;
     projects::library(Some(&project))?;
     Ok((project, written, kept))
 }
@@ -291,7 +294,7 @@ mod tests {
         fs::write(source.join("docs/plan.md"), "the plan").unwrap();
         fs::write(source.join("target/release/big.bin"), "build output").unwrap();
         let project = projects::create(&source, "Garden").unwrap();
-        let project = projects::update(&project.path, "Garden", "Grow things", "Be brief").unwrap();
+        let project = projects::update_with_tools(&project.path, "Garden", "Grow things", "Be brief",&[crate::requirements::Tool::Git].into()).unwrap();
 
         let mut state = State::default();
         let mut chat = Conversation::default();
@@ -314,6 +317,7 @@ mod tests {
         assert_eq!(export_to(&project, &chats, true, &archive).unwrap(), (1, 1));
         let manifest = manifest(&archive).unwrap();
         assert_eq!((manifest.name.as_str(), manifest.instructions.as_str()), ("Garden", "Be brief"));
+        assert_eq!(manifest.requirements,project.requirements);
 
         let dest = home.path().join("elsewhere");
         fs::create_dir_all(&dest).unwrap();

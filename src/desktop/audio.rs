@@ -237,7 +237,7 @@ impl Voice {
     pub fn should_read(
         &mut self,
         chat: u64,
-        history: &[crate::ollama::Message],
+        history: &crate::state::History,
         busy: bool,
     ) -> Option<usize> {
         let last = history.iter().rposition(|m| m.role == "assistant")?;

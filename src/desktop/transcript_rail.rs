@@ -26,8 +26,10 @@ impl Rail {
         if self.indexed > state.history.len() {
             self.invalidate_from(state.history.len());
         }
-        for (row, message) in state.history.iter().enumerate().skip(self.indexed) {
-            if message.role == "user" && !state.thread.tool_results.contains(&row) {
+        if self.indexed == state.history.len() { return; }
+        let mut results = state.thread.tool_results.range(self.indexed..).peekable();
+        for row in self.indexed..state.history.len() {
+            if results.next_if(|&&i| i == row).is_none() && state.history[row].is_user() {
                 self.prompts.push(row);
             }
         }
@@ -63,6 +65,7 @@ impl Rail {
             .prompts
             .partition_point(|row| *row <= visible_row)
             .saturating_sub(1);
+        let popup_open = ui.memory(|m| m.any_popup_open());
         for mark in 0..marks {
             let start = mark * self.prompts.len() / marks;
             let end = (mark + 1) * self.prompts.len() / marks;
@@ -93,13 +96,13 @@ impl Rail {
                 1.,
                 color,
             );
-            let label = if rows.len() == 1 {
+            let label = || if rows.len() == 1 {
                 format!("Jump to prompt {}", start + 1)
             } else {
                 format!("Prompts {}–{}", start + 1, end)
             };
             response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, true, on_screen, &label)
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, on_screen, label())
             });
             if rows.len() == 1 {
                 if response.clicked() {
@@ -118,7 +121,10 @@ impl Rail {
             }
             let response = response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(label);
+                .on_hover_ui(|ui| { ui.label(label()); });
+            if !popup_open && !response.clicked() {
+                continue;
+            }
             let above = if rect.center().y > viewport.center().y {
                 egui::AboveOrBelow::Above
             } else {

@@ -936,6 +936,8 @@ impl Desktop {
     pub(super) fn dismiss_settings_forms(&mut self) {
         self.provider_setup = ProviderSetup::Connections;
         self.connection = Connection::default();
+        #[cfg(not(target_os = "android"))]
+        { self.keepass = Default::default(); }
         self.settings_feedback.clear();
         self.browser_setup.manage = None;
         self.app_control_manage = false;
@@ -1045,6 +1047,10 @@ impl Desktop {
     }
 
     pub(super) fn settings(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(connection) = self.keepass.poll(ui) {
+            self.send(format!("/connect {}", serde_json::to_string(&connection).unwrap()));
+        }
         let visible_width = (ui.clip_rect().right() - ui.cursor().left()).max(0.);
         let width = ui.available_width().min(visible_width).min(780.);
         ui.set_max_width(width);
@@ -1399,6 +1405,8 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             ui.label(Text::new("Connections").size(20.).strong());
             if ui.button("+  Add provider").clicked() {
+                #[cfg(not(target_os = "android"))]
+                { self.keepass = Default::default(); }
                 self.provider_setup = ProviderSetup::Choose;
                 self.settings_feedback.clear();
             }
@@ -1409,6 +1417,36 @@ impl Desktop {
                 .color(muted()),
         );
         ui.add_space(8.);
+        let mut guard = self.view.state.development_only;
+        ui.strong("Household usage");
+        if ui.checkbox(&mut guard, "Block ChatGPT sign-in and the Codex CLI in this workspace").changed() {
+            self.send(format!("/development-only {guard}"));
+        }
+        let mut reserve = self.view.state.household_reserve;
+        let mut enabled = reserve > 0;
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut enabled,"Keep a ChatGPT plan reserve").changed() {
+                reserve=if enabled {20} else {0};
+                self.send(format!("/household-reserve {reserve}"));
+            }
+            if enabled && ui.add(egui::DragValue::new(&mut reserve).range(1..=100).suffix("%")).changed() {
+                self.send(format!("/household-reserve {reserve}"));
+            }
+        });
+        if guard {ui.weak("The full block takes priority over a reserve.");}
+        if enabled {
+            ui.weak("Stops new ChatGPT requests at the reserve or without a fresh plan report. The Codex CLI stays blocked. A request already sent can cross the threshold.");
+            if !guard {
+                for p in self.view.state.providers.iter().filter(|p|p.protocol==Protocol::ChatGpt) {
+                    ui.label(format!("{} · {}",p.name,p.plan_status(reserve)));
+                }
+            }
+        }
+        ui.weak("Local models and separate API accounts remain available. Other devices and external tools have their own settings.");
+        #[cfg(not(target_os = "android"))]
+        if let Some(command) = self.optional_tools.show(ui, self.view.job.is_some()) {
+            self.send(command);
+        }
         self.local_server_settings(ui);
         ui.add_space(8.);
         let profiles = self.view.state.providers.clone();
@@ -1490,6 +1528,8 @@ impl Desktop {
                 });
             }
             let Some(p) = profile else { continue };
+            #[cfg(not(target_os = "android"))]
+            self.keepass.row(ui, p);
             #[cfg(any(windows, target_os = "android"))]
             if p.protocol == Protocol::ChatGpt {
                 ui.horizontal_wrapped(|ui| {
@@ -2423,9 +2463,6 @@ impl Desktop {
             {
                 self.updates.status = format!("Could not restart. {error:#}");
             }
-            if let Some(error) = self.shutdown.restart_error.get() {
-                ui.label(format!("Could not save the workspace for restart. {error}"));
-            }
         }
         #[cfg(target_os = "android")]
         self.updates.show(ui, false, false);
@@ -2811,6 +2848,8 @@ impl Desktop {
                 ProviderSetup::Connections
             };
             self.connection = Connection::default();
+            #[cfg(not(target_os = "android"))]
+            { self.keepass = Default::default(); }
             self.settings_feedback.clear();
             return;
         }
@@ -2920,21 +2959,27 @@ impl Desktop {
                             .hint_text("https://server.example/v1")
                     },
                 );
-                ui.label("API key");
-                self.android_ime.field(
-                    ui,
-                    "provider-api-key",
-                    &mut self.connection.key,
-                    super::android_ime::Field {
-                        password: true,
-                        ..Default::default()
-                    },
-                    |field| {
-                        field
-                            .desired_width(width)
-                            .hint_text("Optional for local servers")
-                    },
-                );
+                #[cfg(not(target_os = "android"))]
+                let from_database = self.keepass.fields(ui, &mut self.connection);
+                #[cfg(target_os = "android")]
+                let from_database = false;
+                if !from_database {
+                    ui.label("API key");
+                    self.android_ime.field(
+                        ui,
+                        "provider-api-key",
+                        &mut self.connection.key,
+                        super::android_ime::Field {
+                            password: true,
+                            ..Default::default()
+                        },
+                        |field| {
+                            field
+                                .desired_width(width)
+                                .hint_text("Optional for local servers")
+                        },
+                    );
+                }
                 if protocol == Protocol::Messages {
                     ui.hyperlink_to(
                         "Manage Claude Console API keys",
@@ -2953,6 +2998,8 @@ impl Desktop {
         let enabled = !self.view.connecting
             && (!self.connection.base.trim().is_empty()
                 || (self.connection.protocol == Protocol::Ollama && !cfg!(target_os = "android")));
+        #[cfg(not(target_os = "android"))]
+        let enabled = enabled && !self.keepass.busy();
         if ui
             .add_enabled(
                 enabled,
@@ -2967,6 +3014,11 @@ impl Desktop {
             self.settings_feedback.clear();
             let mut connection = self.connection.clone();
             if connection.name.trim().is_empty() { connection.name = name.into(); }
+            #[cfg(not(target_os = "android"))]
+            if self.keepass.enabled {
+                self.keepass.connect(connection);
+                return;
+            }
             connection.key = connection.key.trim().to_owned();
             self.send(format!(
                 "/connect {}",

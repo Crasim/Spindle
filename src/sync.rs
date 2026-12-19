@@ -19,6 +19,11 @@ pub(super) mod routes;
 pub mod space;
 pub mod transport;
 
+#[cfg(test)]
+pub(crate) fn receive_test_inbox(dir: &std::path::Path, host: &mut space::Space) -> anyhow::Result<usize> {
+    peer::drain_inbox(dir, host)
+}
+
 use crate::{
     projects,
     state::{Conversation, State},

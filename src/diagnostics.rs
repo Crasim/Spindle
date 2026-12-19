@@ -330,12 +330,8 @@ pub fn synced_title(state: &mut crate::state::State, chat: u64, added: bool) {
         }
         visible += 1;
         if (incoming.imported_from.is_some() && incoming.imported_from == thread.imported_from)
-            || history.get(..2).is_some_and(|first| {
-                other.get(..2) == Some(first)
-                    && first
-                        .iter()
-                        .any(|message| !message.content.trim().is_empty())
-            })
+            || (history.len() >= 2 && history.iter().take(2).eq(other.iter().take(2))
+                && history.iter().take(2).any(|message| !message.content.trim().is_empty()))
         {
             related += 1;
         }

@@ -1,0 +1,20 @@
+Spindle Windows release • December 18, 2026
+Each run used 31 searches for the same phrase, returning 50 rows plus a check for another page.
+The paged fixture was saved and reopened in a temporary directory. OS caches were left intact.
+Measurements exclude the initial save, session open and UI rendering. A release build was running in parallel.
+
+Run 1
+100,000 messages in one thread (memory). Index build 35.1193ms. Warm first page median 59.5µs, p95 109.4µs
+100,000 messages in one thread (reopened pages). Index build 50.4138ms. Warm first page median 1.1186ms, p95 1.329ms
+
+Run 2
+100,000 messages in one thread (memory). Index build 34.9184ms. Warm first page median 57.4µs, p95 112.5µs
+100,000 messages in one thread (reopened pages). Index build 50.733ms. Warm first page median 1.1016ms, p95 1.303ms
+
+Run 3
+100,000 messages in one thread (memory). Index build 36.6544ms. Warm first page median 103.5µs, p95 155.5µs
+100,000 messages in one thread (reopened pages). Index build 56.4274ms. Warm first page median 1.2023ms, p95 1.9321ms
+
+Request capture with six identical shell outputs
+Noisy thread · 11855 original history tokens · 2401 captured request tokens · 9550 estimated tokens removed
+All token counts here are estimates. The captured request includes prompt overhead.

@@ -1,6 +1,8 @@
 use crate::ollama::Message;
 mod helpers;
 mod writer;
+mod segments;
+pub(crate) mod pages;
 pub use helpers::{HelperBadge, HelperRun, HelperStatus};
 
 pub const MAX_SWARM_MEMBERS: usize = 8;
@@ -32,53 +34,144 @@ use std::{
     sync::Arc,
 };
 
-/// The engine and the read-only view share a transcript until a writer edits it.
-/// Its saved representation is the same array used by earlier sessions.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Read-only snapshots share the transcript and its indices until a writer edits
+/// one of them. Transparent serialization preserves the existing session format.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct History(Arc<Vec<Message>>);
+pub struct Shared<T>(Arc<T>, #[serde(skip)] Option<(std::sync::Weak<T>, usize)>);
 
-impl History {
-    pub(crate) fn shares_messages(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl std::ops::Deref for History {
-    type Target = Vec<Message>;
-    fn deref(&self) -> &Self::Target { &self.0 }
-}
-
-impl std::ops::DerefMut for History {
-    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
-}
+pub type History = Shared<segments::Messages>;
 
 impl From<Vec<Message>> for History {
-    fn from(messages: Vec<Message>) -> Self { Self(Arc::new(messages)) }
+    fn from(rows: Vec<Message>) -> Self { rows.into_iter().collect() }
 }
 
-impl FromIterator<Message> for History {
-    fn from_iter<T: IntoIterator<Item = Message>>(messages: T) -> Self {
-        messages.into_iter().collect::<Vec<_>>().into()
+impl History {
+    pub(crate) fn push(&mut self, message: Message) {
+        self.write_from(self.len()).push(message);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extend(&mut self, rows: impl IntoIterator<Item = Message>) {
+        let history = self.write_from(self.len());
+        for row in rows { history.push(row); }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.write_from(len).truncate(len);
     }
 }
 
-impl IntoIterator for History {
-    type Item = Message;
-    type IntoIter = std::vec::IntoIter<Message>;
+pub type ToolResults = Shared<segments::ResultSet>;
+
+impl ToolResults {
+    #[cfg(test)]
+    pub(crate) fn remove(&mut self, row: &usize) -> bool {
+        self.write_from(*row).remove(row)
+    }
+
+    pub(crate) fn insert(&mut self, row: usize) -> bool {
+        self.write_from(row).insert(row)
+    }
+}
+
+/// Share individual records as well as the map, so adding one tool call cannot
+/// clone every prior call, attachment, permission record and edit.
+pub type Turns = Shared<segments::RowMap<pages::Record<Turn>>>;
+
+impl Turns {
+    pub(crate) fn entry(&mut self, index: usize) -> std::collections::btree_map::Entry<'_, usize, pages::Record<Turn>> {
+        self.write_from(index).entry(index)
+    }
+
+    pub(crate) fn same_record(&self, other: &Self, index: usize) -> bool {
+        self.shares_storage(other) || self.0.get(&index) == other.0.get(&index)
+    }
+
+    pub(crate) fn insert(&mut self, index: usize, turn: Turn) -> Option<pages::Record<Turn>> {
+        self.write_from(index).insert(index, turn.into())
+    }
+
+    pub(crate) fn get(&self, index: &usize) -> Option<&Turn> {
+        self.0.get(index).map(std::ops::Deref::deref)
+    }
+
+    pub(crate) fn get_mut(&mut self, index: &usize) -> Option<&mut Turn> {
+        self.write_from(*index).get_mut(index).map(std::ops::DerefMut::deref_mut)
+    }
+
+    pub(crate) fn values(&self) -> impl DoubleEndedIterator<Item = &Turn> + Clone {
+        self.0.values().map(std::ops::Deref::deref)
+    }
+}
+
+impl<T> Shared<T> {
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Only trust a dirty boundary for the exact snapshot we forked from.
+    /// Coalesced saves, imports and arbitrary mutable access fall back to comparison.
+    pub(crate) fn unchanged_before(&self, prior: &Self) -> usize {
+        if self.shares_storage(prior) { return usize::MAX; }
+        self.1.as_ref().filter(|(base, _)| base.as_ptr() == Arc::as_ptr(&prior.0))
+            .map_or(0, |(_, row)| *row)
+    }
+}
+
+impl<T: Clone> Shared<T> {
+    fn write_from(&mut self, row: usize) -> &mut T {
+        if Arc::strong_count(&self.0) > 1 {
+            self.1 = Some((Arc::downgrade(&self.0), row));
+        } else if let Some((_, first)) = &mut self.1 {
+            *first = (*first).min(row);
+        }
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool { self.shares_storage(other) || self.0 == other.0 }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.1 = None;
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self { Self(Arc::new(value), None) }
+}
+
+impl<I, T: FromIterator<I>> FromIterator<I> for Shared<T> {
+    fn from_iter<Iter: IntoIterator<Item = I>>(items: Iter) -> Self {
+        T::from_iter(items).into()
+    }
+}
+
+impl<T: Clone + IntoIterator> IntoIterator for Shared<T> {
+    type Item = T::Item;
+    type IntoIter = T::IntoIter;
     fn into_iter(self) -> Self::IntoIter { Arc::unwrap_or_clone(self.0).into_iter() }
 }
 
-impl<'a> IntoIterator for &'a History {
-    type Item = &'a Message;
-    type IntoIter = std::slice::Iter<'a, Message>;
-    fn into_iter(self) -> Self::IntoIter { self.iter() }
+impl<'a, T> IntoIterator for &'a Shared<T> where &'a T: IntoIterator {
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { self.0.as_ref().into_iter() }
 }
 
-impl<'a> IntoIterator for &'a mut History {
-    type Item = &'a mut Message;
-    type IntoIter = std::slice::IterMut<'a, Message>;
-    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+impl<'a, T: Clone> IntoIterator for &'a mut Shared<T> where &'a mut T: IntoIterator {
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { std::ops::DerefMut::deref_mut(self).into_iter() }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -330,6 +423,9 @@ impl Pending {
     /// The approvals offered for this request: what its trust level allows asking for.
     pub fn offered(&self, preferences: &crate::policy::ApprovalPreferences) -> Vec<crate::policy::Level> {
         use crate::{policy::Level, trust::Permit};
+        if self.remote.as_ref().is_some_and(|r| r.delegated()) {
+            return vec![Level::Once];
+        }
         if let crate::tools::Call::CallModel { model, assignment, trust, .. } = &self.call.call {
             if crate::engine::cli_helpers::Cli::from_id(model).is_some() && !assignment.trim().is_empty() {
                 return vec![Level::Once];
@@ -426,6 +522,14 @@ pub struct BrowserRead {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(skip)]
+    pub(crate) storage_error: pages::ReadFailure,
+    /// Local to this workspace. Never inherited from a provider or a sync peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) development_only: bool,
+    /// Sign-in plan protection belongs to this workspace and is never copied by sync.
+    #[serde(default)]
+    pub(crate) household_reserve: u8,
     /// Local counters survive restarts and retries. Never send them to a provider.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub run_usage: BTreeMap<u64, RunUsage>,
@@ -665,9 +769,23 @@ pub struct RunUsage {
     pub started_at: i64,
     pub calls: u32,
     pub tokens: u64,
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]
+    pub(crate) billing: BTreeMap<String, RouteUsage>,
     pub reason: Option<String>,
     pub(crate) chain: Vec<String>,
     pub(crate) disconnected: Vec<String>,
+}
+
+/// Local to the run ledger. Account labels never enter messages or sync payloads.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RouteUsage {
+    pub attempts: u32,
+    pub metered: u32,
+    pub helpers: u32,
+    pub input: u64,
+    pub output: u64,
+    pub cached: Option<u64>,
 }
 
 impl Default for ToolStepLimits {
@@ -963,6 +1081,8 @@ pub struct PromptVersion {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) imported_usage: Option<crate::project_usage::Imported>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) questions: Vec<ChatQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1017,8 +1137,8 @@ pub struct ThreadInfo {
     #[serde(skip)]
     pub(crate) sandbox_request: Option<usize>,
     /// User-role messages that carry tool results back to the model.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub tool_results: std::collections::BTreeSet<usize>,
+    #[serde(default, skip_serializing_if = "segments::ResultSet::is_empty")]
+    pub tool_results: ToolResults,
     /// Files the model changed since it last checked its work (ran, tested or opened them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<String>,
@@ -1052,7 +1172,7 @@ pub struct ThreadInfo {
     /// A model selection shown at the end of the chat until its next matching reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<ModelChange>,
-    pub turns: BTreeMap<usize, Turn>,
+    pub turns: Turns,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1127,7 +1247,7 @@ pub struct Turn {
     pub applied: Option<Applied>,
     /// Successful tool edits to files in the chat's own workspace.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edits: Vec<crate::edit_summary::Edit>,
+    pub(crate) edits: Vec<crate::edit_summary::Edit>,
     /// The tool this reply called, with what happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolNote>,
@@ -1153,6 +1273,8 @@ pub struct Turn {
     pub output_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub earlier_output: u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub cached_input: Option<u64>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<ModelChange>,
@@ -1173,7 +1295,7 @@ pub struct Applied {
     pub summary: String,
     pub diff: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edits: Vec<crate::edit_summary::Edit>,
+    pub(crate) edits: Vec<crate::edit_summary::Edit>,
     /// Folder holding the project's earlier versions of the files.
     pub keep: std::path::PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1205,11 +1327,11 @@ impl ThreadInfo {
         }
     }
 
-    pub fn label<'a>(&'a self, history: &'a [Message]) -> &'a str {
+    pub fn label<'a>(&'a self, history: &'a History) -> &'a str {
         if self.title.is_empty() {
             history
                 .first()
-                .and_then(|m| m.content.lines().next())
+                .and_then(Message::first_line)
                 .unwrap_or("New chat")
         } else {
             &self.title
@@ -1308,6 +1430,7 @@ impl State {
         let index = self.providers.iter().position(|p| p.id == id).context("Unknown provider")?;
         self.providers[index].forget_key()?;
         let profile = self.providers.remove(index);
+        self.automation.accounts.remove(id);
         self.dismissed_providers.insert(crate::sync::adapter::dismissal_key(&profile));
         for task in &mut self.queue {
             task.chain.retain(|m| crate::providers::route(m).0 != id);
@@ -1502,7 +1625,7 @@ fn resolve_workspace_storage(base: &Path) -> PathBuf {
                 }
                 let mut header = [0; SESSION_MAGIC.len()];
                 File::open(path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
-                    && header == SESSION_MAGIC
+                    && (header == SESSION_MAGIC || header == pages::MAGIC)
             })
         });
     match (legacy.next(), legacy.next()) {
@@ -1521,6 +1644,9 @@ impl Store {
     fn troubleshooting_at(dir: &Path) -> Result<crate::diagnostics::SavedDiagnostics> {
         let bytes = fs::read(dir.join("session.json"))
             .context("No saved Spindle session for this workspace")?;
+        if let Some(manifest) = bytes.strip_prefix(pages::MAGIC) {
+            return pages::diagnostics(manifest);
+        }
         let sealed = bytes.strip_prefix(SESSION_MAGIC).context("Open this workspace in Spindle to upgrade its session first")?;
         let plain = crate::vault::local(sealed, false)?;
         serde_json::from_slice(&plain).context("Read diagnostics from the saved session")
@@ -1553,7 +1679,14 @@ impl Store {
         let path = dir.join("session.json");
         let mut migrate = false;
         let mut saved_digest = None;
+        let mut paged = None;
         let mut state: State = match fs::read(&path) {
+            Ok(bytes) if bytes.starts_with(pages::MAGIC) => {
+                let (state, disk) = pages::Paged::open(dir, &bytes[pages::MAGIC.len()..])
+                    .context("Read conversation storage. Original files preserved")?;
+                paged = Some(disk);
+                state
+            }
             Ok(bytes) => {
                 let plain = if let Some(sealed) = bytes.strip_prefix(SESSION_MAGIC) {
                     let plain = crate::vault::local(sealed, false)?;
@@ -1569,9 +1702,11 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e.into()),
         };
-        crate::artifacts::upgrade_history(&mut state.thread, &mut state.history);
-        for c in state.chats.values_mut() {
-            crate::artifacts::upgrade_history(&mut c.thread, &mut c.history);
+        if paged.is_none() {
+            crate::artifacts::upgrade_history(&mut state.thread, &mut state.history);
+            for c in state.chats.values_mut() {
+                crate::artifacts::upgrade_history(&mut c.thread, &mut c.history);
+            }
         }
         for request in &mut state.requests {
             if !request.approved && request.remote.is_none() && request.call.call.native()
@@ -1583,7 +1718,7 @@ impl Store {
         crate::trust::migrate(&mut state);
         state.held |= !state.queue.is_empty();
         let store = Self {
-            writer: writer::SessionWriter::new(path.clone(), saved_digest)?,
+            writer: writer::SessionWriter::new(path.clone(), saved_digest, paged)?,
             path,
             _lock: lock,
         };
@@ -1596,6 +1731,22 @@ impl Store {
     /// Pre-action barriers, imports and shutdown always wait for durable storage.
     pub fn save(&self, state: &State) -> Result<()> {
         self.writer.save(state)
+    }
+
+    pub(crate) fn save_on_exit(&self, state: &State) -> Result<()> {
+        // Readers such as scanners can briefly prevent replacing session.json on Windows.
+        // Retry only sharing/access conflicts and only at the shutdown barrier.
+        #[cfg(windows)]
+        for delay in [50, 100, 200, 400, 800] {
+            match self.save(state) {
+                Err(err) if err.chain().any(|cause| {
+                    cause.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| matches!(io.raw_os_error(), Some(5 | 32 | 33)))
+                }) => std::thread::sleep(std::time::Duration::from_millis(delay)),
+                result => return result,
+            }
+        }
+        self.save(state)
     }
 
     /// The command loop advances its revision on events that can change saved state.

@@ -10,6 +10,19 @@ pub(crate) enum Cli {
     Claude,
 }
 
+#[test]
+fn development_guard_blocks_an_enabled_codex_helper() {
+    let mut state = crate::state::State::default();
+    state.development_only = true;
+    state.cli_helpers.insert(Cli::Codex.id().into());
+    let error = Cli::Codex.check_access(&state, state.chat_id, &crate::trust::builtins()[0], false).unwrap_err();
+    assert!(error.to_string().contains("development workspace"));
+    state.development_only=false;
+    state.household_reserve=20;
+    let error = Cli::Codex.check_access(&state, state.chat_id, &crate::trust::builtins()[0], false).unwrap_err();
+    assert!(error.to_string().contains("household reserve"));
+}
+
 impl Cli {
     pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
     pub fn id(self) -> &'static str {
@@ -113,6 +126,10 @@ impl Cli {
         read_only: bool,
     ) -> Result<()> {
         use crate::trust::{Capability::*, Permit};
+        ensure!(!state.development_only || self != Self::Codex,
+            "This development workspace blocks the Codex CLI helper.");
+        ensure!(state.household_reserve == 0 || self != Self::Codex,
+            "The Codex CLI cannot verify the household reserve. Choose a local model or a separately billed API.");
         ensure!(
             state.cli_helpers.contains(self.id()),
             "Enable {} in Settings › Computer use on the device running this chat.",

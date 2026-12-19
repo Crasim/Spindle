@@ -1,6 +1,5 @@
 use crate::{
     engine::Engine,
-    ollama::Message,
     projects,
     providers::route,
     state::{Conversation, State, Store, ThreadInfo},
@@ -106,13 +105,13 @@ impl State {
         files_root(root, self.thread_data(id).and_then(|(t, _)| t.project.as_deref()))
     }
 
-    pub fn thread_data(&self, id: u64) -> Option<(&ThreadInfo, &[Message])> {
+    pub fn thread_data(&self, id: u64) -> Option<(&ThreadInfo, &crate::state::History)> {
         if id == self.chat_id {
             Some((&self.thread, &self.history))
         } else {
             self.chats
                 .get(&id)
-                .map(|c| (&c.thread, c.history.as_slice()))
+                .map(|c| (&c.thread, &c.history))
         }
     }
     pub(crate) fn thread_mut(&mut self, id: u64) -> Result<&mut ThreadInfo> {
@@ -525,7 +524,7 @@ impl Engine {
     }
 }
 
-fn make_branch(c: &mut Conversation) {
+pub(crate) fn make_branch(c: &mut Conversation) {
     c.thread.helper_runs.retain(|r| r.status != crate::state::HelperStatus::Running);
     let label = c
         .thread
@@ -538,6 +537,7 @@ fn make_branch(c: &mut Conversation) {
     c.thread.pinned = false;
     c.thread.archived = false;
     c.thread.imported_from = None;
+    c.thread.imported_usage = None;
     c.thread.prompt_versions.clear();
     c.thread.prompt_family = None;
     c.thread.forked_from = None;
@@ -623,7 +623,7 @@ pub fn receive(store: &Store, state: &mut State) -> Result<usize> {
     Ok(received)
 }
 
-pub fn transcript(title: &str, messages: &[Message]) -> String {
+pub fn transcript(title: &str, messages: &crate::state::History) -> String {
     let mut text = format!("# {title}\n");
     for m in messages {
         let who = match m.role.as_str() {
@@ -643,6 +643,7 @@ pub fn transcript(title: &str, messages: &[Message]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::ollama::Message;
     use super::*;
     #[test]
     fn transfer_into_an_open_workspace_is_encrypted_and_retryable() {

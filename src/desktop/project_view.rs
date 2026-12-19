@@ -65,7 +65,7 @@ impl DeleteProject {
 
 /// Default home for new projects: the projects folder chosen in Settings › Sync, else
 /// Documents\Spindle Projects (on a phone, its Documents\Spindle), then \<name>.
-fn default_folder(base: &str, name: &str) -> PathBuf {
+pub(super) fn default_folder(base: &str, name: &str) -> PathBuf {
     let base = if base.trim().is_empty() {
         PathBuf::from(crate::sync::live::suggested_projects_folder())
     } else {
@@ -549,6 +549,7 @@ impl Desktop {
                     });
                 });
             ui.add_space(18.);
+            crate::project_usage::show(ui, &self.view.state, &project.path);
             ui.label(Text::new("Chats").strong().color(muted()));
             if chats.is_empty() {
                 ui.weak("No conversations yet. Start one above.");
@@ -571,6 +572,8 @@ impl Desktop {
         };
         let mut action = None;
         let mut revoke = None;
+        let mut requirements=project.requirements.clone();
+        let mut setup=None;
         let mut trust_rule: Option<crate::trust::ProjectRule> = None;
         let mut side = |ui: &mut egui::Ui, screen: &mut ProjectScreen| {
             ui.set_width(if wide { 260. } else { main_width });
@@ -692,6 +695,8 @@ impl Desktop {
                 revoke = Some(cmd);
             }
             ui.separator();
+            setup=self.optional_tools.checklist(ui,&mut requirements,self.view.job.is_some());
+            ui.separator();
             if self.git.show(ui, &project.path) {
                 action = Some("review");
             }
@@ -714,6 +719,8 @@ impl Desktop {
             ui.separator();
             side(ui, &mut self.projects);
         }
+        if let Some(command)=setup {self.send(command);}
+        if requirements!=project.requirements {action=Some("requirements");}
         if let Some(prompt) = bobbin_prompt {
             self.bobbins.for_project(project.path.clone(), prompt);
             self.page = Page::Bobbins;
@@ -728,6 +735,11 @@ impl Desktop {
             self.send(cmd);
         }
         let saved = match action {
+            Some("requirements") => Some((|| -> anyhow::Result<_> {
+                let current=projects::existing(&project.path)?.ok_or_else(||anyhow::anyhow!("Project unavailable"))?;
+                anyhow::ensure!(current.requirements==project.requirements,"Setup changed. Reopen this project before editing.");
+                projects::update_with_tools(&current.path,&current.name,&current.description,&current.instructions,&requirements)
+            })()),
             Some("execution") => {
                 self.project_execution = Some(project.path.clone());
                 None

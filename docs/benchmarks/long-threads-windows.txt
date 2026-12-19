@@ -1,0 +1,67 @@
+Spindle 0.3.0-beta.143 - Windows release - 2026-12-18
+Transcript timings in microseconds, p50/p95 (first_us is one frame).
+Writer timings in milliseconds, median of eleven samples.
+
+Run 1, before
+rows=512 tools=false first_us=2523 scroll_us=179.900/301.300 snapshot_us=5.100/6.900 append_us=299.000/991.600
+rows=8192 tools=false first_us=2150 scroll_us=168.700/254.100 snapshot_us=68.900/76.200 append_us=5653.300/6953.400
+rows=8192 tools=true first_us=4970 scroll_us=767.700/972.300 snapshot_us=6683.100/7561.600 append_us=13634.300/16328.900
+rows=32768 tools=true first_us=10841 scroll_us=5754.300/6559.900 snapshot_us=24237.600/29717.600 append_us=53156.600/58184.400
+rows=65536 tools=true first_us=20842 scroll_us=10702.800/14935.600 snapshot_us=46332.900/48988.900 append_us=101798.700/118652.700
+
+Run 1, after
+rows=512 tools=false first_us=2537 scroll_us=191.200/456.500 snapshot_us=0.900/1.600 append_us=139.400/248.900
+rows=8192 tools=false first_us=2384 scroll_us=179.200/218.900 snapshot_us=0.900/1.300 append_us=203.300/321.300
+rows=8192 tools=true first_us=2890 scroll_us=179.200/210.000 snapshot_us=0.800/1.400 append_us=360.400/726.100
+rows=32768 tools=true first_us=7110 scroll_us=197.800/247.800 snapshot_us=0.900/1.300 append_us=4615.600/4961.600
+rows=65536 tools=true first_us=10816 scroll_us=189.200/244.200 snapshot_us=0.800/1.300 append_us=7336.500/7885.400
+
+Run 2, after
+rows=512 tools=false first_us=2650 scroll_us=179.200/283.400 snapshot_us=0.900/1.500 append_us=156.000/248.900
+rows=8192 tools=false first_us=2233 scroll_us=182.300/364.100 snapshot_us=1.500/2.400 append_us=335.500/424.800
+rows=8192 tools=true first_us=2855 scroll_us=177.000/203.200 snapshot_us=0.900/1.300 append_us=374.000/900.200
+rows=32768 tools=true first_us=6455 scroll_us=175.300/227.300 snapshot_us=0.900/1.400 append_us=2191.600/3321.300
+rows=65536 tools=true first_us=10332 scroll_us=172.100/221.200 snapshot_us=0.800/1.300 append_us=4516.100/9036.800
+
+Run 2, before
+rows=512 tools=false first_us=2552 scroll_us=175.000/292.300 snapshot_us=5.100/5.900 append_us=264.300/488.200
+rows=8192 tools=false first_us=2133 scroll_us=163.800/198.400 snapshot_us=69.300/75.800 append_us=6318.200/8040.900
+rows=8192 tools=true first_us=4555 scroll_us=788.500/1538.800 snapshot_us=6661.600/7528.700 append_us=12906.800/17961.000
+rows=32768 tools=true first_us=11804 scroll_us=5465.100/5933.600 snapshot_us=23611.500/28292.500 append_us=49575.600/54980.300
+rows=65536 tools=true first_us=20576 scroll_us=10993.500/11758.800 snapshot_us=45323.900/58112.600 append_us=99985.800/108280.900
+
+Run 3, before
+rows=512 tools=false first_us=2639 scroll_us=175.000/279.800 snapshot_us=5.200/5.800 append_us=258.100/439.800
+rows=8192 tools=false first_us=2129 scroll_us=154.300/195.900 snapshot_us=69.100/75.000 append_us=5263.800/7485.900
+rows=8192 tools=true first_us=4079 scroll_us=759.000/886.600 snapshot_us=6841.600/7654.700 append_us=12799.000/15063.100
+rows=32768 tools=true first_us=10867 scroll_us=5486.400/6479.200 snapshot_us=25815.500/30568.600 append_us=52523.300/60212.400
+rows=65536 tools=true first_us=22253 scroll_us=11018.000/12406.000 snapshot_us=46332.700/54943.900 append_us=99873.700/110167.400
+
+Run 3, after
+rows=512 tools=false first_us=2530 scroll_us=172.600/235.900 snapshot_us=0.800/1.500 append_us=125.700/223.000
+rows=8192 tools=false first_us=2500 scroll_us=164.500/198.400 snapshot_us=0.900/1.500 append_us=185.200/279.200
+rows=8192 tools=true first_us=2731 scroll_us=173.000/264.200 snapshot_us=0.900/1.300 append_us=402.800/751.800
+rows=32768 tools=true first_us=5675 scroll_us=174.100/211.100 snapshot_us=0.900/1.400 append_us=1443.000/2784.600
+rows=65536 tools=true first_us=8895 scroll_us=177.000/263.600 snapshot_us=0.900/1.400 append_us=5238.000/7121.300
+
+Windows writer, before
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.578200 ms
+500 messages, changed barrier, median 4.376600 ms
+5000 messages, idle checkpoint, median 0.000100 ms
+5000 messages, unchanged barrier, median 6.388200 ms
+5000 messages, changed barrier, median 17.342800 ms
+20000 messages, idle checkpoint, median 0.000000 ms
+20000 messages, unchanged barrier, median 25.918900 ms
+20000 messages, changed barrier, median 61.264800 ms
+
+Windows writer, after
+500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.679300 ms
+500 messages, changed barrier, median 3.909700 ms
+5000 messages, idle checkpoint, median 0.000000 ms
+5000 messages, unchanged barrier, median 6.732300 ms
+5000 messages, changed barrier, median 18.409700 ms
+20000 messages, idle checkpoint, median 0.000000 ms
+20000 messages, unchanged barrier, median 28.535600 ms
+20000 messages, changed barrier, median 63.701700 ms

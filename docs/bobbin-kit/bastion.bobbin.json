@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "name": "Bastion",
+  "purpose": "Review a proposed change and point out risks and missing checks.",
+  "avatar": {
+    "kind": "builtin",
+    "form": "Bastion"
+  },
+  "sigil": {
+    "kernel": "star",
+    "role": "review",
+    "rank": "specialist",
+    "border": "hexagon",
+    "geometry": "hexagon",
+    "ticks": "wedges",
+    "color": 3,
+    "seed": 7621
+  }
+}

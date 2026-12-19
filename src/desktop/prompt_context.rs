@@ -92,6 +92,25 @@ pub(super) fn show(ui: &mut egui::Ui, snapshot: Option<&PromptSnapshot>) {
     if let Some(warning) = &request.files.warning {
         ui.colored_label(egui::Color32::from_rgb(204, 144, 48), warning);
     }
+    let reduced=&request.files.shortened;
+    if !reduced.is_empty() {
+        let saved=reduced.iter().map(|r|r.saved).sum::<u64>();
+        egui::CollapsingHeader::new(format!("{} shorter tool results · ≈{saved} tokens omitted",reduced.len())).show(ui,|ui|{
+            ui.weak("Estimate for this request. Open an entry to read the original.");
+            egui::ScrollArea::vertical().id_salt("original-tool-results").max_height(270.).show(ui,|ui|{
+                for item in reduced.iter().rev() {
+                    let why=if item.repeated {"duplicate"} else {"excerpt"};
+                    let key=ui.make_persistent_id(("original",request.task,request.step,item.row));
+                    egui::CollapsingHeader::new(format!("Row {} · {} · {why} · ≈{} tokens",item.row+1,item.kind,item.saved))
+                        .id_salt(key).show(ui,|ui|{
+                            let body=&item.original.content;
+                            let part=pager(ui,key.with("page"),body.len().div_ceil(TEXT_PAGE));
+                            ui.add(egui::Label::new(excerpt(body,part)).wrap().selectable(true));
+                        });
+                }
+            });
+        });
+    }
     ui.weak("Latest request, before provider formatting. Open a message to inspect its text.");
     let filter = ui.make_persistent_id("context-file-filter");
     let mut files = ui.data(|d| d.get_temp::<bool>(filter)).unwrap_or(false);
@@ -129,10 +148,8 @@ mod tests {
         let body = "猫".repeat(TEXT_PAGE);
         let rebuilt: String = (0..body.len().div_ceil(TEXT_PAGE)).map(|n| excerpt(&body, n)).collect();
         assert_eq!(rebuilt, body);
-        let message = crate::ollama::Message {
-            images: vec!["private-image-bytes".into()],
-            ..crate::ollama::Message::new("user", "Tool result r · Read game.js\ngame.js · lines 2-4 of 9 · hash abc\n2  score()")
-        };
+        let message = crate::ollama::Message::new("user", "Tool result r · Read game.js\ngame.js · lines 2-4 of 9 · hash abc\n2  score()")
+            .with_images(vec!["private-image-bytes".into()]);
         let snapshot = PromptSnapshot::capture(2, 1, "fixture", Some(8192), &[message.clone()]);
         assert_eq!(snapshot.entries[0].text, message.content);
         assert_eq!(snapshot.entries[0].images, 1);

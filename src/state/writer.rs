@@ -1,21 +1,37 @@
 //! Routine snapshots share the session's single ordered writer with durable saves.
 //! A queued snapshot can be replaced; the one being written cannot be overtaken.
 
-use super::{SESSION_MAGIC, State};
+use super::{SESSION_MAGIC, State, pages};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
+#[cfg(all(test, windows))]
+mod scaling;
+
 struct Disk {
     path: PathBuf,
     digest: Option<[u8; 32]>,
+    paged: Option<pages::Paged>,
 }
 
 impl Disk {
     fn persist(&mut self, state: &State) -> Result<()> {
         let _time = crate::diagnostics::Timing::start("Session save");
+        state.storage_error.check()?;
+        if let Some(paged) = &mut self.paged {
+            return paged.save(&self.path, state);
+        }
+        // Keep one-page workspaces compatible with the original single file.
+        // Upgrade only at a successful save, under the same writer ordering.
+        if state.history.len() > pages::ROWS || state.chats.values().any(|c| c.history.len() > pages::ROWS) {
+            let mut paged = pages::Paged::new()?;
+            paged.save(&self.path, state)?;
+            self.paged = Some(paged);
+            return Ok(());
+        }
         let plain = serde_json::to_vec(state)?;
         let digest = crate::sync::core::sha256(&plain);
         if self.digest == Some(digest) {
@@ -48,8 +64,8 @@ pub(super) struct SessionWriter {
 }
 
 impl SessionWriter {
-    pub(super) fn new(path: PathBuf, digest: Option<[u8; 32]>) -> Result<Self> {
-        let disk = Arc::new(Mutex::new(Disk { path, digest }));
+    pub(super) fn new(path: PathBuf, digest: Option<[u8; 32]>, paged: Option<pages::Paged>) -> Result<Self> {
+        let disk = Arc::new(Mutex::new(Disk { path, digest, paged }));
         let pending = Arc::new(Mutex::new(Pending::default()));
         let (wake, rx) = mpsc::sync_channel(1);
         let target = Arc::clone(&disk);

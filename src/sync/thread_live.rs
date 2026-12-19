@@ -774,7 +774,7 @@ pub fn anchor(state: &State, chat: u64) -> String {
         .and_then(|bs| bs.iter().map(|b| b.fork).max());
     fork.filter(|&i| i < history.len())
         .map_or_else(String::new, |i| {
-            format!("{i}/{}", super::adapter::line_tip(&history[..=i]))
+            format!("{i}/{}", super::adapter::line_tip(history.iter().take(i + 1)))
         })
 }
 fn matches_line(state: &State, chat: u64, expected: &str) -> bool {
@@ -793,5 +793,5 @@ fn matches_line(state: &State, chat: u64, expected: &str) -> bool {
     };
     state
         .thread_data(chat)
-        .is_some_and(|(_, h)| index < h.len() && super::adapter::line_tip(&h[..=index]) == hash)
+        .is_some_and(|(_, h)| index < h.len() && super::adapter::line_tip(h.iter().take(index + 1)) == hash)
 }

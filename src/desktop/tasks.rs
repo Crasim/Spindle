@@ -368,7 +368,7 @@ impl Desktop {
                 }
                 None => {
                     ui.weak(match protocol {
-                        Protocol::ChatGpt => "OpenAI doesn't give apps a way to read ChatGPT plan usage yet. If a response reports it, it shows here.",
+                        Protocol::ChatGpt => "No plan usage reported yet. With a household reserve, Spindle needs a fresh percentage before sending a request.",
                         _ => "Rate limits show here after the next response.",
                     });
                 }
@@ -483,13 +483,15 @@ impl Desktop {
         ui.heading("Workspace request budgets");
         subtitle(
             ui,
-            "Set a five-hour or weekly allowance for a model or provider. Each dispatch counts once. Other apps’ requests are outside these counters.",
+            "Choose a five-hour or weekly budget. An account budget covers every ChatGPT connection for that sign-in in this workspace. Each model dispatch counts, including helpers, retries and fallbacks. Other apps are outside these counters.",
         );
+        let accounts:std::collections::BTreeMap<_,_>=self.view.state.providers.iter()
+            .filter_map(|p|Some((p.plan_scope()?,format!("ChatGPT account · {}",p.plan_label())))).collect();
         for r in &auto.rules {
             tile(ui, |ui| {
                 ui.strong(format!(
                     "{} · {}",
-                    r.scope,
+                    accounts.get(&r.scope).unwrap_or(&r.scope),
                     if r.period == WEEK {
                         "Weekly"
                     } else {
@@ -524,7 +526,7 @@ impl Desktop {
                 });
             });
         }
-        let mut scopes = vec![];
+        let mut scopes:Vec<_> = accounts.into_iter().collect();
         for (id, _) in models {
             let p = route(id).0;
             if !scopes.iter().any(|(v, _)| v == p) {

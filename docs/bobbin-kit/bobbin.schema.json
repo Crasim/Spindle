@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Spindle Bobbin template v1",
+  "description": "The importer also enforces UTF-8 byte limits, PNG layout and visibility. See README.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "checklist_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{32}$"
+    },
+    "requirements": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 9,
+      "items": {
+        "enum": ["python", "kee-pass", "rust", "git", "ollama", "lm-studio", "comfy-ui", "codex", "claude"]
+      }
+    },
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "description": "Spindle limits this field to 80 UTF-8 bytes."
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "description": "Spindle limits this field to 240 UTF-8 bytes."
+    },
+    "instructions": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 6000,
+      "pattern": "^[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]*$",
+      "description": "Spindle limits this field to 6000 UTF-8 bytes."
+    },
+    "motion": {"type": "boolean", "default": true},
+    "sigil": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kernel": {
+          "enum": [
+            "geometry",
+            "iris",
+            "wave",
+            "star",
+            "horizon",
+            "ribbon",
+            "blob",
+            "mirror"
+          ]
+        },
+        "role": {
+          "enum": [
+            "general",
+            "research",
+            "build",
+            "creative",
+            "review",
+            "operations"
+          ]
+        },
+        "rank": {
+          "enum": [
+            "specialist",
+            "lead",
+            "supervisor",
+            "routine",
+            "custom"
+          ]
+        },
+        "border": {
+          "enum": [
+            "hexagon",
+            "circle",
+            "square",
+            "octagon",
+            "diamond"
+          ]
+        },
+        "geometry": {
+          "enum": [
+            "circle",
+            "square",
+            "hexagon",
+            "octagon"
+          ]
+        },
+        "ticks": {
+          "enum": [
+            "bars",
+            "circles",
+            "dots",
+            "wedges",
+            "chevrons",
+            "pairs",
+            "diamonds"
+          ]
+        },
+        "color": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "motion_seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "lines": {
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": {
+            "enum": [
+              "solid",
+              "dotted",
+              "dashed",
+              "glow"
+            ]
+          }
+        },
+        "directions": {
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": {
+            "enum": [
+              "seeded",
+              "clockwise",
+              "counterclockwise"
+            ]
+          }
+        }
+      }
+    },
+    "avatar": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "symbol"},
+            "picture": {"enum": ["Initials", "Spool", "Shuttle", "Loop", "Sigil", "Character"]},
+            "color": {"type": "integer", "minimum": 0, "maximum": 5},
+            "shell": {"enum": ["pebble", "cloud", "sprout", "mantle", "kite", "lantern", "skiff"]}
+          },
+          "required": ["kind", "picture", "color", "shell"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "builtin"
+            },
+            "form": {
+              "enum": [
+                "Flint",
+                "Rook",
+                "Cairn",
+                "Forge",
+                "Orbit",
+                "Bastion",
+                "Pip",
+                "Tuft",
+                "Reed",
+                "Purl",
+                "Crumb",
+                "Kelp",
+                "Luma",
+                "Inky",
+                "Sprig"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "form"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "portrait",
+                "sheet"
+              ]
+            },
+            "png": {
+              "type": "string",
+              "contentEncoding": "base64",
+              "contentMediaType": "image/png",
+              "maxLength": 8388608,
+              "pattern": "^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$"
+            }
+          },
+          "required": [
+            "kind",
+            "png"
+          ]
+        }
+      ]
+    },
+    "assignments": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            "description": "Spindle limits this field to 100 UTF-8 bytes."
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 6000,
+            "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]*$",
+            "description": "Spindle limits this field to 6000 UTF-8 bytes."
+          },
+          "done": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]*$",
+            "description": "Spindle limits this field to 2000 UTF-8 bytes."
+          }
+        },
+        "required": [
+          "title",
+          "prompt",
+          "done"
+        ]
+      }
+    }
+  },
+  "required": [
+    "version",
+    "name",
+    "purpose",
+    "avatar"
+  ]
+}

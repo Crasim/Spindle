@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bobbins · Spindle</title>
+<style>
+*{box-sizing:border-box}
+:root{--paper:#f6f5ef;--ink:#252a27;--quiet:#616963;--edge:#dedfd5;--green:#125946}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 'Segoe UI',system-ui,sans-serif}
+main{width:min(1120px,94%);margin:auto;padding:clamp(16px,4vw,52px) 0}
+header,.between,.row,nav button,.controls,footer{display:flex;align-items:center;gap:12px}
+header,.between,footer{justify-content:space-between}
+header{padding-bottom:23px;border-bottom:1px solid var(--edge)}
+.brand{font-size:21px;letter-spacing:-.6px}
+.stitch{display:inline-block;width:23px;height:30px;transform:rotate(30deg);border:5px solid var(--green);border-radius:70% 60% 75% 15%;vertical-align:middle;margin:0 12px 0 4px}
+small,footer,.tag{color:var(--quiet);font-size:14px}
+h1,h2,p,h3{margin:0}
+h1,h2{font-family:Georgia,serif;font-weight:400;line-height:1.05;letter-spacing:-.045em}
+h1{font-size:clamp(40px,6vw,68px);margin:32px 0}
+h2{font-size:clamp(40px,5vw,67px)}
+h3{font-size:17px;margin:0 0 8px;line-height:1.25}
+button{cursor:pointer;font:inherit;border:1px solid var(--edge);color:var(--ink);background:transparent;min-height:40px;border-radius:22px;padding:8px 17px;font-weight:550;font-size:14px}
+button:hover{background:#e6ebe4}
+button:focus-visible{outline:3px solid #158169;outline-offset:3px}
+button.primary{color:white;border-color:var(--green);background:var(--green)}
+button.primary:hover{background:#083d32}
+.layout{display:grid;grid-template-columns:28% 1fr;gap:24px;align-items:start}
+nav{display:grid;gap:8px}
+nav button{display:flex;align-items:center;width:100%;text-align:left;padding:14px;border-radius:20px;border:1px solid transparent}
+nav b{font-size:19px;display:block;letter-spacing:-.4px}
+nav small{font-weight:400;display:block}
+nav button[aria-pressed=true]{background:#fff;border-color:var(--edge);box-shadow:0 3px 8px #2f361408}
+.sprite{display:block;position:relative;aspect-ratio:1;background-image:url('../assets/bobbins/companions.png');background-repeat:no-repeat;background-size:600% 300%;width:69px;flex-shrink:0}
+.sprite.action{background-image:url('../assets/bobbins/companions-action.png')}
+article{border-radius:28px;overflow:hidden;border:1px solid var(--edge);background:#fff}
+.hero{position:relative;min-height:270px;display:flex;align-items:center;padding:24px 6%;gap:6%;background:var(--wash);transition:background .25s}
+.hero .sprite{width:36%;max-width:235px}
+.hero h2{margin:10px 0 12px}
+.tag{display:inline-block;color:#293932;letter-spacing:.01em;font-weight:600}
+.tag:before{content:'';display:inline-block;width:8px;height:8px;margin-right:8px;background:var(--dot);border-radius:50%}
+.body{padding:clamp(18px,3vw,34px) 6% 32px;min-height:220px}
+#copy{font-size:19px;max-width:55ch;line-height:1.47}
+.controls{margin-top:22px;flex-wrap:wrap;gap:8px}
+.controls button{white-space:normal}
+.meta{border-top:1px solid var(--edge);padding:14px 6%;display:flex;gap:8px;align-items:center;justify-content:space-between}
+.meta button{padding:0 4px;min-height:28px;border:0;color:var(--green)}
+footer{margin-top:22px;flex-wrap:wrap}
+#note{margin-top:12px;color:var(--green);white-space:pre-line;font-size:15px}
+@media(max-width:760px){.layout{display:block}nav{display:flex;gap:5px;margin-bottom:12px}nav button{width:33%;flex-direction:column;text-align:center;padding:8px;gap:0}nav small{font-size:12px}nav b{font-size:16px}nav .sprite{width:50px}.hero{min-height:190px;padding:20px 5%;gap:4%}.hero p{font-size:14px}#copy{font-size:17px}h1{margin:17px 0}.brand small{display:none}footer{font-size:13px}.meta{flex-wrap:wrap}}
+</style>
+<main>
+<header><div class="brand"><span class="stitch"></span><b>Spindle</b><small>　 /　 Interactive preview</small></div><button id="motion">Pause motion</button></header>
+<div class="between"><h1>Meet the Bobbins</h1></div>
+<div class="layout">
+<nav aria-label="Choose a Bobbin"></nav>
+<article>
+<div class="hero"><span class="sprite" id="hero" aria-hidden="true"></span><div><div class="tag" id="state"></div><h2 id="name"></h2><p id="role"></p></div></div>
+<div class="body" aria-live="polite"><h3 id="job"></h3><p id="copy"></p><p id="note"></p><div class="controls" id="actions"></div></div>
+<div class="meta"><small id="history"></small><button id="reset">Replay this example ↻</button></div>
+</article>
+</div>
+<footer><span>Sample assignments only. Everything runs locally in this page.</span><span>Choose a Bobbin and try a reply.</span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const cast=[
+ {name:"Pip",role:"Plans the garden and remembers your planting choices.",job:"A weekend in the garden",wash:"#ffead1",dot:"#aa4816",initial:"ask",question:"The side bed gets four hours of sun. Shall I plan it for herbs or leafy greens?",answers:["Herbs","Leafy greens"],ready:"I can plan the side bed around the afternoon shade.",work:"I’m checking which plants can share the same amount of light and water.",results:["Plant parsley and chives along the sunny edge. Keep mint in its own pot so it leaves room for both.","Sow loose-leaf lettuce in two short rows. Leave a gap for another sowing in two weeks."]},
+ {name:"Tuft",role:"Reads the project notes and flags decisions for your team.",job:"Friday studio brief",wash:"#ebe6ff",dot:"#6841ac",initial:"work",question:"Two details changed in the studio notes. Which should lead the brief?",answers:["Launch date","Design review"],ready:"I can turn this week’s project notes into a short brief.",work:"I’m comparing Monday’s decisions with the notes from Thursday’s review.",results:["The launch moved to July 18. The design review is now Tuesday, leaving two days for final changes.","Design review is Tuesday. Bring the revised cover and the two layout options. Launch moved to July 18."]},
+ {name:"Reed",role:"Organizes the reading list and prepares short recommendations.",job:"Book club shortlist",wash:"#d8f3e9",dot:"#126153",initial:"done",question:"Would you like a short read for this week or a longer pick for next month?",answers:["Short read","Longer pick"],ready:"I can find another book for the next discussion.",work:"I’m sorting our list by reading time and discussion themes.",results:["Try A Room of One’s Own. It’s a short essay with a strong opening question for the group. What makes a place your own?","Try Middlemarch for next month. We can split the novel across four meetings and follow a different household each week."]}
+];
+const labels={idle:'Ready',work:'Working',ask:'Needs your answer',done:'Delivery ready',sleep:'Paused'};
+let active=0, motion=!matchMedia('(prefers-reduced-motion: reduce)').matches;
+function set(i,stage,choice){const c=cast[i];clearTimeout(c.timer);c.stage=stage;if(choice!==undefined)c.choice=choice;
+ if(stage==='work') c.timer=setTimeout(()=>set(i,c.choice===undefined?'ask':'done'),3600);
+ refresh(i);
+}
+function restart(i){const c=cast[i];c.choice=c.initial==='done'?0:undefined;c.last='';set(i,c.initial)}
+function refresh(i){
+ const c=cast[i];c.label.textContent=labels[c.stage];
+ if(i!==active)return;
+ const hero=document.querySelector('.hero');hero.style.setProperty('--wash',c.wash);hero.style.setProperty('--dot',c.dot);
+ $('name').textContent=c.name;$('role').textContent=c.role;$('state').textContent=labels[c.stage];$('job').textContent=c.job;
+ $('copy').textContent=({idle:c.ready,work:c.work,ask:c.question,done:c.results[c.choice],sleep:"I’ll keep my place until you’re ready to continue."})[c.stage];
+ $('note').textContent=c.last?'Your last choice · '+c.last:'';
+ $('history').textContent=({idle:'Available for a new message',work:'Working independently',ask:'Waiting without using more model time',done:'Ready for review',sleep:'Work is on hold'})[c.stage];
+ $('actions').replaceChildren();
+ function button(label,fn){let b=document.createElement('button');b.textContent=label;b.onclick=fn;if(!$('actions').children.length)b.className='primary';$('actions').append(b)}
+ if(c.stage==='ask')c.answers.forEach((option,n)=>button(option,()=>{c.last=option;set(i,'work',n)}));
+ if(c.stage==='idle'||c.stage==='done')button(c.stage==='idle'?'Start assignment':'Try another option',()=>{c.choice=undefined;set(i,'ask')});
+ if(c.stage==='done')button('Mark as read',()=>set(i,'idle'));
+ if(c.stage==='sleep')button('Resume',()=>set(i,c.previous));else button('Pause',()=>{c.previous=c.stage;set(i,'sleep')});
+ animate();
+}
+function select(i){active=i;cast.forEach((c,n)=>c.button.setAttribute('aria-pressed',n===active));refresh(i)}
+function pose(el,i,s,time){
+ let col={idle:0,work:2,ask:3,done:4,sleep:5}[s],second=false;
+ if(motion){
+ const t=time+i*.831;
+ if(s==='idle'){if(el.matches(':hover'))second=true;else if(t%5.1>4.97)col=1}
+ if(s==='work')second=t%2.1>1.75;
+ if(s==='ask')second=t%2.4>2.0;
+ if(s==='done')second=t%3.5>2.7;
+ if(s==='sleep')second=t%4.2>2.6;
+ }
+ el.classList.toggle('action',second);el.style.backgroundPosition=col*20+'% '+i*50+'%';
+}
+function animate(){const t=performance.now()/1000;cast.forEach((c,i)=>{if(c.icon&&c.stage)pose(c.icon,i,c.stage,t)});if(cast[active].stage)pose($('hero'),active,cast[active].stage,t)}
+cast.forEach((c,i)=>{const b=document.createElement('button');b.innerHTML='<span class="sprite" aria-hidden="true"></span><span><b>'+c.name+'</b><small></small></span>';c.button=b;c.icon=b.firstChild;c.label=b.querySelector('small');b.onclick=()=>select(i);document.querySelector('nav').append(b);restart(i)});
+$('reset').onclick=()=>restart(active);
+let interval;
+function toggle(){clearInterval(interval);$('motion').textContent=motion?'Pause motion':'Play motion';if(motion)interval=setInterval(animate,65);animate()}
+$('motion').onclick=()=>{motion=!motion;toggle()};
+select(0);toggle();
+</script></html>

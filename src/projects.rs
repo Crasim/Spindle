@@ -17,6 +17,8 @@ pub struct Project {
     /// Added to the system prompt of every chat in the project.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instructions: String,
+    #[serde(default,skip_serializing_if="crate::requirements::List::is_empty")]
+    pub(crate) requirements: crate::requirements::List,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -27,6 +29,8 @@ struct Manifest {
     description: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     instructions: String,
+    #[serde(default,skip_serializing_if="crate::requirements::List::is_empty")]
+    requirements: crate::requirements::List,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,7 +116,7 @@ pub fn existing(root: &Path) -> Result<Option<Project>> {
         Ok(_) => (),
     }
     let dir = shared_dir(root, false)?;
-    let manifest: Manifest = read_json(&dir.join("project.json"), 16384)?;
+    let manifest: Manifest = read_json(&dir.join("project.json"), 128*1024)?;
     ensure!(manifest.version == 1, "Unsupported project format");
     validate_title(&manifest.name)?;
     Ok(Some(Project {
@@ -120,6 +124,7 @@ pub fn existing(root: &Path) -> Result<Option<Project>> {
         path: root.canonicalize()?,
         description: manifest.description,
         instructions: manifest.instructions,
+        requirements:manifest.requirements,
     }))
 }
 
@@ -145,6 +150,11 @@ pub(crate) fn create_synced(
 
 /// Rewrite the project's name, description and instructions.
 pub fn update(root: &Path, name: &str, description: &str, instructions: &str) -> Result<Project> {
+    let prior=existing(root)?.context("This folder is not a Spindle project")?;
+    update_with_tools(root,name,description,instructions,&prior.requirements)
+}
+
+pub(crate) fn update_with_tools(root:&Path,name:&str,description:&str,instructions:&str,requirements:&crate::requirements::List)->Result<Project>{
     validate_title(name)?;
     ensure!(
         description.len() <= MAX_NOTE && instructions.len() <= MAX_NOTE,
@@ -160,6 +170,7 @@ pub fn update(root: &Path, name: &str, description: &str, instructions: &str) ->
             name: name.trim().into(),
             description: description.trim().into(),
             instructions: instructions.trim().into(),
+            requirements: requirements.clone(),
         },
     )?;
     f.flush()?;
@@ -218,6 +229,7 @@ fn create_with_identity(root: &Path, name: &str, id: Option<&str>) -> Result<Pro
             name: name.trim().into(),
             description: String::new(),
             instructions: String::new(),
+            requirements: Default::default(),
         },
     )
     .context("Create project metadata in this folder")?;

@@ -4,10 +4,9 @@ use crate::{
 };
 use eframe::egui::{self, Color32 as Color, RichText as Text};
 use std::path::Path;
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+mod shutdown;
+pub(crate) use shutdown::DesktopShutdown;
 mod audio;
 mod attachments;
 mod chat_selection;
@@ -21,9 +20,12 @@ mod notes;
 mod trust_settings;
 mod notebook;
 mod chat_search;
+mod recovery_panel;
 mod file_versions;
 mod file_scan;
 mod bobbins;
+#[cfg(test)]
+pub(crate) use bobbins::launch_test_forge;
 mod paste;
 mod submission;
 mod android_ime;
@@ -39,11 +41,18 @@ mod tasks;
 mod runs;
 mod health;
 mod thread_view;
+#[cfg(not(target_os = "android"))]
+mod migration;
+#[cfg(not(target_os = "android"))]
+mod keepass;
+#[cfg(not(target_os = "android"))]
+mod optional_tools;
 mod tool_activity;
 mod helper_activity;
 mod helper_badges;
 mod tool_syntax;
 mod transcript_rail;
+mod transcript_heights;
 mod session_summary;
 
 pub fn spindle_icon(accent: Accent) -> egui::IconData {
@@ -60,49 +69,6 @@ pub fn spindle_icon(accent: Accent) -> egui::IconData {
     eframe::icon_data::from_png_bytes(png).expect("embedded Spindle accent icon")
 }
 
-/// A tray-hidden window needs a native wake-up before egui can process its close.
-#[derive(Default)]
-pub(crate) struct DesktopShutdown {
-    finished: AtomicBool,
-    #[cfg(any(windows, target_os = "linux"))]
-    restarting: AtomicBool,
-    #[cfg(any(windows, target_os = "linux"))]
-    restart_error: OnceLock<String>,
-    wake_window: OnceLock<Box<dyn Fn() + Send + Sync>>,
-}
-
-impl DesktopShutdown {
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn restarting(&self) -> bool {
-        self.restarting.load(Ordering::Acquire)
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    fn request_update_restart(&self, tx: &UnboundedSender<String>) -> anyhow::Result<()> {
-        crate::updates::verify_restart()?;
-        self.restarting.store(true, Ordering::Release);
-        if tx.send("/exit".into()).is_err() {
-            self.restarting.store(false, Ordering::Release);
-            anyhow::bail!("The workspace engine has already stopped");
-        }
-        Ok(())
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn cancel_update_restart(&self, error: &anyhow::Error) {
-        if self.restarting() {
-            let _ = self.restart_error.set(format!("{error:#}"));
-            self.restarting.store(false, Ordering::Release);
-        }
-    }
-
-    pub(crate) fn finish(&self) {
-        self.finished.store(true, Ordering::Release);
-        if let Some(wake) = self.wake_window.get() {
-            wake();
-        }
-    }
-}
 
 #[cfg(windows)]
 fn window_handle(window: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
@@ -343,6 +309,7 @@ pub struct Desktop {
     sync_form: sync_view::SyncForm,
     sync_tab: bool,
     tray: Option<crate::tray::Tray>,
+    tray_retry: Option<std::time::Instant>,
     shutdown: Arc<DesktopShutdown>,
     voice_form: audio_settings::VoiceForm,
     projects: project_view::ProjectScreen,
@@ -426,6 +393,7 @@ pub struct Desktop {
     plan: notes::PlanPane,
     notebook: notebook::Notebook,
     chat_search: chat_search::ChatSearch,
+    recovery: Option<recovery_panel::Recovery>,
     diagnostic_models: bool,
     memory: notes::MemoryPage,
     git: notes::GitPane,
@@ -435,6 +403,10 @@ pub struct Desktop {
     tuning_editor: Option<settings::ModelEditor>,
     provider_setup: settings::ProviderSetup,
     connection: Connection,
+    #[cfg(not(target_os = "android"))]
+    keepass: keepass::Form,
+    #[cfg(not(target_os = "android"))]
+    optional_tools: optional_tools::Setup,
     remove_provider: Option<String>,
     settings_feedback: String,
 
@@ -473,40 +445,6 @@ fn build_label() -> String {
 }
 
 impl Desktop {
-    pub(crate) fn attach_shutdown(
-        &mut self,
-        cc: &eframe::CreationContext<'_>,
-        shutdown: Arc<DesktopShutdown>,
-    ) {
-        let ctx = cc.egui_ctx.clone();
-        #[cfg(windows)]
-        let hwnd = window_handle(cc);
-        let _ = shutdown.wake_window.set(Box::new(move || {
-            #[cfg(windows)]
-            if let Some(hwnd) = hwnd {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    GetWindowThreadProcessId, IsWindowVisible, SW_SHOWMINNOACTIVE, ShowWindowAsync,
-                };
-                let hwnd = hwnd as _;
-                unsafe {
-                    let mut owner = 0;
-                    GetWindowThreadProcessId(hwnd, &mut owner);
-                    if owner == std::process::id() && IsWindowVisible(hwnd) == 0 {
-                        ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
-                    }
-                }
-            }
-            ctx.request_repaint();
-        }));
-        self.shutdown = shutdown;
-    }
-
-    fn request_exit(&mut self, ctx: &egui::Context) {
-        if self.tx.send("/exit".into()).is_err() {
-            self.tray = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-    }
 
     /// Show a new notice briefly in the status banner.
     fn show_notice(&mut self, ctx: &egui::Context) {
@@ -567,8 +505,9 @@ struct TranscriptRows {
     prepared_pages: std::collections::BTreeSet<usize>,
     prefetch_page: Option<usize>,
     prefetch_after: f64,
-    /// Height of each complete block of ordinary rows, excluding blocks with transcript controls.
-    block_heights: Vec<Option<f32>>,
+    /// Offscreen page totals, including collapsed tool runs. Interactive rows opt out.
+    block_heights: transcript_heights::Heights,
+    expanded_groups: std::collections::HashSet<usize>,
     repeated: Vec<bool>,
     groups: Vec<Option<usize>>,
     markdown: std::collections::BTreeMap<usize, reader::Markdown>,
@@ -580,7 +519,7 @@ struct TranscriptRows {
 }
 
 type ArtifactMetadata = (String, Option<egui::ColorImage>);
-const TRANSCRIPT_BLOCK: usize = 64;
+const TRANSCRIPT_BLOCK: usize = crate::state::pages::ROWS;
 const TOOL_GROUP_TOP_GAP: f32 = 12.;
 const TOOL_GROUP_HEADER_HEIGHT: f32 = 32.;
 const TOOL_GROUP_BOTTOM_PADDING: f32 = 4.;
@@ -780,52 +719,84 @@ fn show_reply_images(
 
 impl TranscriptRows {
     fn observe(&mut self, before: &crate::state::State, after: &crate::state::State) {
-        self.context_estimate = None;
         if before.chat_id != after.chat_id {
             *self = Self::default();
             return;
+        }
+        let same_messages = before.history.shares_storage(&after.history);
+        let same_turns = before.thread.turns.shares_storage(&after.thread.turns);
+        if !same_messages || !same_turns || before.thread.summary != after.thread.summary {
+            self.context_estimate = None;
         }
         if self.heights.is_empty() { return; }
         if before.thread.project != after.thread.project {
             self.file_images.clear();
             self.file_metadata = None;
         }
-        let common = if before.history.shares_messages(&after.history) {
-            before.history.len()
-        } else {
-            before.history.iter().zip(&after.history).take_while(|(a, b)| a == b).count()
-        };
-        let tool_results_changed = before.thread.tool_results != after.thread.tool_results;
-        let rail_from = if tool_results_changed {
-            before.thread.tool_results.symmetric_difference(&after.thread.tool_results)
-                .min().copied().map_or(common, |row| row.min(common))
-        } else { common };
-        self.rail.invalidate_from(rail_from);
+        let known = after.history.unchanged_before(&before.history);
+        let common = before.history.common_prefix(&after.history, known);
         self.sent_images.retain_before(common, after.queue.iter().find(|q| q.origin.unwrap_or(after.chat_id) == after.chat_id).map(|q| q.id));
-        for name in after.thread.turns.range(common..).flat_map(|(_, turn)| &turn.files) {
-            self.file_images.remove(name);
+        let tool_results_changed = !before.thread.tool_results.shares_storage(&after.thread.tool_results);
+        let controls_changed = before.thread.compactions != after.thread.compactions
+            || before.thread.plan_notes != after.thread.plan_notes;
+        let edits_changed = before.thread.edited_messages != after.thread.edited_messages;
+        if same_messages && same_turns && !tool_results_changed && !controls_changed && !edits_changed {
+            return;
         }
-        if common != before.history.len() || common != after.history.len() {
+        let rail_from = after.thread.tool_results.unchanged_before(&before.thread.tool_results).min(common);
+        self.rail.invalidate_from(rail_from);
+        if after.history.len().saturating_sub(common) > TRANSCRIPT_BLOCK {
+            self.file_images.clear();
+            self.file_metadata = None;
+        } else if !self.file_images.is_empty() {
+            for name in after.thread.turns.range(common..).flat_map(|(_, turn)| &turn.files) {
+                self.file_images.remove(name);
+            }
+        }
+        let changed_length_or_text = common != before.history.len() || common != after.history.len();
+        if changed_length_or_text {
             self.repeated.truncate(common);
             self.prepared_pages.retain(|page| (*page + 1) * TRANSCRIPT_BLOCK <= common);
-            self.groups.clear();
-            self.block_heights.clear();
+            self.heights.truncate(common);
+            self.estimates.truncate(common);
+            self.markdown.retain(|index, _| *index < common);
+        }
+        // An append may extend a tool run or add a divider/paste to the preceding
+        // prompt. Reuse only complete pages before that boundary. Compare ordered
+        // indices once, since sync can also change an older turn during an append.
+        if changed_length_or_text && !controls_changed && !edits_changed
+            && (after.thread.turns.unchanged_before(&before.thread.turns) >= common
+                || before.thread.turns.range(..common).eq(after.thread.turns.range(..common)))
+            && (after.thread.tool_results.unchanged_before(&before.thread.tool_results) >= common
+                || before.thread.tool_results.range(..common).eq(after.thread.tool_results.range(..common)))
+        {
+            let mut from = common.saturating_sub(1).min(self.groups.len());
+            if let Some(Some(start)) = self.groups.get(from) {
+                from = *start;
+            }
+            // A trailing run of standalone notes can turn into a group on append.
+            while from > 0 && self.groups[from - 1].is_none() && before.thread.tool_results.contains(&(from - 1)) {
+                from -= 1;
+            }
+            self.groups.truncate(from);
+            self.block_heights.truncate(from / TRANSCRIPT_BLOCK);
+            self.heights.truncate(from);
+            self.markdown.retain(|index, _| *index < from);
+            return;
         }
         if tool_results_changed
-            || before.thread.turns.iter().filter(|(_, turn)| tool_activity::is_step(turn)).map(|(index, _)| index)
-                .ne(after.thread.turns.iter().filter(|(_, turn)| tool_activity::is_step(turn)).map(|(index, _)| index)) {
+            || before.thread.turns.iter().filter(|(_, turn)| turn.has_step()).map(|(index, _)| index)
+                .ne(after.thread.turns.iter().filter(|(_, turn)| turn.has_step()).map(|(index, _)| index)) {
             self.groups.clear();
             self.block_heights.clear();
         }
-        if before.thread.compactions != after.thread.compactions || before.thread.plan_notes != after.thread.plan_notes {
+        if changed_length_or_text || controls_changed {
+            self.groups.clear();
             self.block_heights.clear();
         }
-        self.heights.truncate(common);
-        self.estimates.truncate(common);
-        self.markdown.retain(|index, _| *index < common);
         let mut speaker_changed = false;
         for (index, height) in self.heights.iter_mut().enumerate() {
-            let turn_changed = before.thread.turns.get(&index) != after.thread.turns.get(&index);
+            let turn_changed = !before.thread.turns.same_record(&after.thread.turns, index);
             if !speaker_changed && (turn_changed
                 || before.thread.tool_results.contains(&index) != after.thread.tool_results.contains(&index))
                 && transcript_speaker(before, index) != transcript_speaker(after, index)
@@ -838,7 +809,8 @@ impl TranscriptRows {
             }
             if turn_changed
                 || before.thread.edited_messages.contains(&index) != after.thread.edited_messages.contains(&index)
-                || (after.history[index].role == "user"
+                || (after.history[index].is_user()
+                    && !before.thread.turns.same_record(&after.thread.turns, index + 1)
                     && before.thread.turns.get(&(index + 1)).map(|turn| &turn.pastes)
                         != after.thread.turns.get(&(index + 1)).map(|turn| &turn.pastes))
             {
@@ -865,7 +837,8 @@ impl TranscriptRows {
         self.rail.index(state);
     }
 
-    fn begin(&mut self, ui: &egui::Ui, state: &crate::state::State) {
+    fn begin(&mut self, ui: &egui::Ui, state: &crate::state::State,
+        open_steps: &std::collections::HashSet<(u64, usize)>, jump: Option<usize>) {
         self.open(ui, state);
         let geometry = (ui.available_width(), ui.ctx().pixels_per_point(),
             egui::TextStyle::Body.resolve(ui.style()).size, state.preferences.nerd_stats,
@@ -903,44 +876,84 @@ impl TranscriptRows {
         }
         self.repeated.resize(state.history.len(), false);
         if self.groups.len() != state.history.len() {
-            self.groups = step_groups(state);
+            extend_step_groups(state, &mut self.groups);
+        }
+        if !open_steps.is_empty() || !self.expanded_groups.is_empty() {
+            let expanded = open_steps.iter().filter_map(|&(chat, start)| (chat == state.chat_id).then_some(start)).collect();
+            if self.expanded_groups != expanded {
+                self.expanded_groups = expanded;
+                self.block_heights.clear();
+            }
         }
         // Older rows get cheap placeholders until the viewport approaches their page.
         let (width, _, font, ..) = geometry;
-        for message in state.history.iter().skip(self.estimates.len()) {
-            let width = if message.role == "user" { width * 0.85 } else { width };
+        for row in self.estimates.len()..state.history.len() {
+            let message = &state.history[row];
+            let width = if message.is_user() { width * 0.85 } else { width };
             let columns = ((width - 28.) / (font * 0.54)).max(8.) as usize;
-            self.estimates.push(48. + (1 + message.content.len() / columns) as f32 * (font + 4.));
+            self.estimates.push(48. + (1 + message.body_len() / columns) as f32 * (font + 4.));
         }
         if let Some(last) = state.history.len().checked_sub(1) {
             let newest = last / TRANSCRIPT_BLOCK;
-            self.prepare_page(state, newest, width, font);
+            self.prepare_page(state, newest, width, font, ui.spacing().item_spacing.y);
+            // Resolve the landing page and its leading buffer before computing
+            // the jump offset. Prefetching them later would move the target.
+            if let Some(row) = jump.filter(|row| *row <= last) {
+                let page = row / TRANSCRIPT_BLOCK;
+                for p in page.saturating_sub(1)..=page {
+                    self.prepare_page(state, p, width, font, ui.spacing().item_spacing.y);
+                }
+            }
             let next = self.prefetch_page.or_else(|| newest.checked_sub(1));
             if let Some(page) = next.filter(|page| !self.prepared_pages.contains(page)) {
                 let delay = self.prefetch_after - ui.input(|input| input.time);
                 if delay > 0. {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay));
                 } else {
-                    self.prepare_page(state, page, width, font);
+                    self.prepare_page(state, page, width, font, ui.spacing().item_spacing.y);
                 }
             }
         }
         // The final row may have a Continue goal button. Keep it on the individual row path.
         let blocks = state.history.len().saturating_sub(1) / TRANSCRIPT_BLOCK;
-        if self.block_heights.len() != blocks {
-            use egui::emath::GuiRounding as _;
-            self.block_heights = (0..blocks).map(|block| {
-                let start = block * TRANSCRIPT_BLOCK;
-                let rows = start..start + TRANSCRIPT_BLOCK;
-                let plain = rows.clone().all(|i| ordinary_transcript_row(state, &self.groups, i)
-                    && message_model_change(state, i).is_none()
-                    && !state.thread.turns.get(&i).is_some_and(|turn| turn.fallback_from.is_some()));
-                plain.then(|| rows.map(|i| self.heights[i].unwrap_or(self.estimates[i]).round_ui()).sum())
-            }).collect();
+        self.block_heights.truncate(blocks);
+        for block in self.block_heights.pages.len()..blocks {
+            self.block_heights.push(self.page_height(state, block, ui.spacing().item_spacing.y));
         }
     }
 
-    fn prepare_page(&mut self, state: &crate::state::State, page: usize, width: f32, font: f32) {
+    fn page_height(&self, state: &crate::state::State, page: usize, gap: f32) -> Option<f32> {
+        use egui::emath::GuiRounding as _;
+        let start = page * TRANSCRIPT_BLOCK;
+        let end = start + TRANSCRIPT_BLOCK;
+        let thread = &state.thread;
+        if thread.compactions.range(start..end).next().is_some()
+            || thread.plan_notes.range(start..end).next().is_some()
+            // A model divider can sit on the user prompt immediately before its turn.
+            || thread.turns.range(start..=end).any(|(_, t)| t.has_divider())
+            || thread.tool_results.range(start..end).any(|&i| self.groups[i].is_none())
+        {
+            return None;
+        }
+        let mut total = 0.;
+        for i in start..end {
+            let mut estimate = self.estimates[i];
+            if let Some(group) = self.groups[i] {
+                if self.expanded_groups.contains(&group) { return None; }
+                let msg = &state.history[i];
+                let progress = msg.progress();
+                if group == i {
+                    estimate = folded_height(gap, progress, estimate);
+                } else if !progress {
+                    continue;
+                }
+            }
+            total += self.heights[i].unwrap_or(estimate).round_ui();
+        }
+        Some(total)
+    }
+
+    fn prepare_page(&mut self, state: &crate::state::State, page: usize, width: f32, font: f32, gap: f32) {
         if !self.prepared_pages.insert(page) { return; }
         let start = page * TRANSCRIPT_BLOCK;
         let end = (start + TRANSCRIPT_BLOCK).min(state.history.len());
@@ -949,9 +962,10 @@ impl TranscriptRows {
             // Bound the work on rows with large tool output or attached text.
             let content = &message.content;
             self.repeated[index] = message.role == "assistant" && (61..=16_384).contains(&content.len())
-                && state.history[start.saturating_sub(TRANSCRIPT_BLOCK)..index].iter()
-                    .any(|m| m.role == "assistant" && m.content.len() == content.len()
-                        && m.content.trim() == content.trim());
+                && (start.saturating_sub(TRANSCRIPT_BLOCK)..index).any(|row| {
+                    let m = &state.history[row];
+                    m.body_len() == content.len() && m.progress() && m.content.trim() == content.trim()
+                });
             let width = if message.role == "user" { width * 0.85 } else { width };
             let columns = ((width - 28.) / (font * 0.54)).max(8.) as usize;
             let mut prefix = content.len().min(16_384);
@@ -962,7 +976,9 @@ impl TranscriptRows {
             };
             self.estimates[index] = 48. + lines as f32 * (font + 4.);
         }
-        self.block_heights.clear();
+        if page < self.block_heights.pages.len() {
+            self.block_heights.set(page, self.page_height(state, page, gap));
+        }
     }
 
     fn prefetch_near(&mut self, ui: &egui::Ui, first: usize) {
@@ -1015,38 +1031,45 @@ impl TranscriptRows {
     }
 }
 
-fn step_groups(state: &crate::state::State) -> Vec<Option<usize>> {
-    let step = |i: usize| {
-        if state.history[i].role == "user" {
-            state.thread.tool_results.contains(&i)
-        } else {
-            state.thread.turns.get(&i).is_some_and(tool_activity::is_step)
-        }
-    };
-    let n = state.history.len();
-    let mut groups = vec![None; n];
-    let mut i = 0;
-    while i < n {
-        if step(i) {
-            let start = i;
-            while i < n && step(i) {
-                i += 1;
-            }
-            // Only runs with at least one tool call fold; a lone Spindle note shows as itself.
-            let calls = (start..i).any(|k| {
-                state.history[k].role != "user"
-                    && state.thread.turns.get(&k).is_some_and(tool_activity::is_step)
-            });
-            if calls {
-                for g in &mut groups[start..i] {
-                    *g = Some(start);
-                }
-            }
-        } else {
-            i += 1;
-        }
+fn folded_height(gap: f32, progress: bool, estimate: f32) -> f32 {
+    TOOL_GROUP_TOP_GAP + TOOL_GROUP_HEADER_HEIGHT + TOOL_GROUP_BOTTOM_PADDING + gap
+        + if progress { estimate } else { 0. }
+}
+
+fn record_row_height(heights: &mut [Option<f32>], blocks: &mut transcript_heights::Heights,
+    index: usize, estimate: f32, height: Option<f32>) {
+    use egui::emath::GuiRounding as _;
+    let page = index / TRANSCRIPT_BLOCK;
+    if let Some(&Some(total)) = blocks.pages.get(page) {
+        let delta = height.unwrap_or(estimate).round_ui() - heights[index].unwrap_or(estimate).round_ui();
+        blocks.set(page, Some(total + delta));
     }
-    groups
+    heights[index] = height;
+}
+
+fn extend_step_groups(state: &crate::state::State, groups: &mut Vec<Option<usize>>) {
+    let from = groups.len();
+    let end = state.history.len();
+    groups.resize(end, None);
+    let mut turns = state.thread.turns.range(from..).peekable();
+    let mut results = state.thread.tool_results.range(from..).peekable();
+    let mut start = from;
+    let mut has_call = false;
+    for i in from..end {
+        let turn = turns.next_if(|&(&index, _)| index == i);
+        let result = results.next_if(|&&index| index == i);
+        if state.history[i].is_user() {
+            if result.is_some() { continue; }
+        } else if turn.is_some_and(|(_, t)| t.has_step()) {
+            has_call = true;
+            continue;
+        }
+        // A run of standalone Spindle notes stays visible until it contains a call.
+        if has_call { groups[start..i].fill(Some(start)); }
+        start = i + 1;
+        has_call = false;
+    }
+    if has_call { groups[start..end].fill(Some(start)); }
 }
 
 /// Draw the box behind a group of tool steps, from `top` down to here.
@@ -1351,6 +1374,7 @@ impl Desktop {
             ollama_key: String::new(),
             sync_tab: false,
             tray: None,
+            tray_retry: None,
             shutdown: Default::default(),
             voice_form: Default::default(),
             projects: Default::default(),
@@ -1418,6 +1442,7 @@ impl Desktop {
             plan: Default::default(),
             notebook: Default::default(),
             chat_search: Default::default(),
+            recovery: None,
             diagnostic_models: false,
             memory: Default::default(),
             git: Default::default(),
@@ -1427,6 +1452,10 @@ impl Desktop {
             tuning_editor: None,
             provider_setup: Default::default(),
             connection: Connection::default(),
+            #[cfg(not(target_os = "android"))]
+            keepass: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            optional_tools: Default::default(),
             remove_provider: None,
             settings_feedback: String::new(),
             builder: false,
@@ -2235,6 +2264,10 @@ impl Desktop {
                                 if !compact && small(ui, Icon::Swarm, "Choose swarm workers") {
                                     self.show_swarm();
                                 }
+                                if !self.view.state.history.is_empty() && !self.view.state.bobbins.runs.contains_key(&self.view.state.chat_id)
+                                    && small(ui, Icon::Undo, "Recover conversation or tracked files") {
+                                    self.begin_recovery(None);
+                                }
                                 self.run_on_button(ui, compact || ui.available_width() < 280.);
                             });
                             hint
@@ -2416,6 +2449,10 @@ impl Desktop {
     }
 
     fn conversation(&mut self, ui: &mut egui::Ui, left_edge: f32) {
+        if let Some(error) = self.view.state.storage_error.message() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            return;
+        }
         // Branches from other devices, above the conversation.
         self.branch_bar(ui);
         if !chat_layout::Layout::room_for_plan(ui.ctx()) && !self.reader.open && self.view.state.thread.started {
@@ -2450,7 +2487,7 @@ impl Desktop {
             self.transcript.rail.jump = self.view.state.thread.turns.iter().rev()
                 .find(|(_, turn)| turn.run_id == Some(run)).map(|(&index, _)| index);
         }
-        let jump = self.transcript.rail.jump.take();
+        let jump = self.chat_search.take_jump(chat).or_else(||self.transcript.rail.jump.take());
         let mut visible_position = None;
         let review_approval = self.review_approval_in == Some(chat);
         if review_approval { self.review_approval_in = None; }
@@ -2559,7 +2596,7 @@ impl Desktop {
                     self.transcript.prefetch_page = Some(row / TRANSCRIPT_BLOCK);
                     self.transcript.prefetch_after = ui.input(|input| input.time);
                 }
-                self.transcript.begin(ui, state);
+                self.transcript.begin(ui, state, &self.open_steps, jump);
                 let mut jump_position = None;
                 let copy_rows = self.chat_selection.copy_rows(ui, copy_selection.as_ref());
                 let mut missing_thumbnails = std::collections::BTreeSet::new();
@@ -2581,16 +2618,25 @@ impl Desktop {
                 let mut next_row = 0;
                 while next_row < state.history.len() {
                     let index = next_row;
-                    let end = index + TRANSCRIPT_BLOCK;
-                    if index % TRANSCRIPT_BLOCK == 0 && group_box.is_none()
-                        && let Some(Some(height)) = self.transcript.block_heights.get(index / TRANSCRIPT_BLOCK)
-                        && !editing_row.is_some_and(|row| (index..end).contains(&row))
-                        && !jump.is_some_and(|row| (index..end).contains(&row))
-                        && !copy_rows.as_ref().is_some_and(|rows| *rows.start() < end && *rows.end() >= index)
-                        && TranscriptRows::skip_rows(ui, *height, TRANSCRIPT_BLOCK)
-                    {
-                        next_row = end;
-                        continue;
+                    if index % TRANSCRIPT_BLOCK == 0 && group_box.is_none() {
+                        // Move the egui cursor and auto-ID sequence once per offscreen run.
+                        let top = ui.cursor().top();
+                        let clip = ui.clip_rect();
+                        let (pages, height) = self.transcript.block_heights.skip(index / TRANSCRIPT_BLOCK,
+                            |first, past, height| {
+                                let start = first * TRANSCRIPT_BLOCK;
+                                let end = past * TRANSCRIPT_BLOCK;
+                                (top > clip.bottom() + 160. || top + height < clip.top() - 160.)
+                                    && !editing_row.is_some_and(|row| (start..end).contains(&row))
+                                    && !jump.is_some_and(|row| (start..end).contains(&row))
+                                    && !copy_rows.as_ref().is_some_and(|rows| *rows.start() < end && *rows.end() >= start)
+                            });
+                        if pages > 0 {
+                            next_row += pages * TRANSCRIPT_BLOCK;
+                            ui.add_space(height);
+                            ui.skip_ahead_auto_ids(next_row - index);
+                            continue;
+                        }
                     }
                     next_row += 1;
                     if visible_position.is_none() || ui.cursor().top() <= ui.clip_rect().top() {
@@ -2602,6 +2648,7 @@ impl Desktop {
                     let message = &state.history[index];
                     let copy_row = copy_rows.as_ref().is_some_and(|rows| rows.contains(&index));
                     let mut folded_header_top = None;
+                    let mut estimate = self.transcript.estimates[index];
                     let mut folded_progress = false;
                     chat_text.message(index);
                     if let Some((slot,top,s))=group_box && groups[index]!=Some(s) {
@@ -2630,8 +2677,7 @@ impl Desktop {
                         let open=self.open_steps.contains(&(state.chat_id,start));
                         let has_progress = message.role == "assistant" && !message.content.trim().is_empty();
                         if start==index {
-                            let estimate = TOOL_GROUP_TOP_GAP + TOOL_GROUP_HEADER_HEIGHT + TOOL_GROUP_BOTTOM_PADDING
-                                + ui.spacing().item_spacing.y + if has_progress { self.transcript.estimates[index] } else { 0. };
+                            estimate = folded_height(ui.spacing().item_spacing.y, has_progress, estimate);
                             if !open && !copy_row && index + 1 < state.history.len()
                                 && TranscriptRows::skip(ui, self.transcript.heights[index].unwrap_or(estimate)) { continue; }
                             let top=ui.cursor().top();
@@ -2670,7 +2716,8 @@ impl Desktop {
                                 if has_progress {
                                     folded_header_top = Some(top);
                                 } else {
-                                    self.transcript.heights[index]=Some(ui.cursor().top()-top);
+                                    record_row_height(&mut self.transcript.heights, &mut self.transcript.block_heights,
+                                        index, estimate, Some(ui.cursor().top()-top));
                                 }
                             }
                         }
@@ -2835,13 +2882,8 @@ impl Desktop {
                         note = tool_activity::step(ui, state, index, turn, pending_result).or(note);
                     }
                     let height = cache_row.then(|| ui.cursor().top() - folded_header_top.unwrap_or(top));
-                    if let Some(Some(total)) = self.transcript.block_heights.get_mut(index / TRANSCRIPT_BLOCK) {
-                        use egui::emath::GuiRounding as _;
-                        let estimate = self.transcript.estimates[index];
-                        *total += height.unwrap_or(estimate).round_ui()
-                            - self.transcript.heights[index].unwrap_or(estimate).round_ui();
-                    }
-                    self.transcript.heights[index] = height;
+                    record_row_height(&mut self.transcript.heights, &mut self.transcript.block_heights,
+                        index, estimate, height);
                 }
                 if let Some((slot,top,start))=group_box {
                     find_scrolled_steps(ui, &mut scrolled_steps, top, start);
@@ -2892,7 +2934,7 @@ impl Desktop {
                 }
                 if let Some(a)=note {self.note_action(a);}
                 if let Some(c)=decision {self.send(c);}
-                if let Some(i)=undo_at {self.send(format!("/undo-apply {} {i}",self.view.state.chat_id));}
+                if let Some(i)=undo_at {self.begin_recovery(Some(i));}
                 if let Some((at,text))=listen {
                     if self.voice.playing==Some(at) { self.voice.stop_playing(); }
                     else { let settings=self.speech_settings(); self.voice.speak(ui.ctx(),settings,text,at); }
@@ -3465,6 +3507,7 @@ impl Desktop {
             return true;
         }
         self.help
+            || self.recovery.is_some()
             || self.details
             || self.builder
             || self.swarm
@@ -3538,7 +3581,9 @@ impl Desktop {
             self.scanner_panel(ui);
             return;
         }
-        if self.sync_form.browse.is_some() {
+        if self.recovery.is_some() {
+            self.recovery_panel(ui);
+        } else if self.sync_form.browse.is_some() {
             self.folder_browser_panel(ui);
         } else if self.projects.has_dialog() {
             self.project_dialogs(ui);
@@ -3596,26 +3641,7 @@ impl eframe::App for Desktop {
             crate::computer_use::stop(None);
             self.send("/desktop-release");
         }
-        if self.shutdown.finished.load(Ordering::Acquire) {
-            self.tray = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        #[cfg(any(windows, target_os = "linux"))]
-        if self.shutdown.restarting() {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Saving the workspace and restarting Spindle…");
-                });
-            });
-            return;
-        }
-        if !cfg!(target_os = "android")
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q))
-        {
-            self.request_exit(ctx);
-        }
+        if self.closing(ctx) { return; }
         if self.page == Page::Chat
             && !self.has_detail_panel() && !self.drawer
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
@@ -3627,6 +3653,9 @@ impl eframe::App for Desktop {
             self.drawer = false;
             self.chat_search.activate();
         }
+        // Return to the native message loop between bursts of snapshots. Keep
+        // every receipt in order, including when a reply is streaming.
+        let started_views = std::time::Instant::now();
         while let Ok(v) = self.rx.try_recv() {
             if let Some((id, started)) = self.opening_thread && id == v.state.chat_id {
                 crate::diagnostics::Timing::since("Chat switch acknowledgment", started);
@@ -3638,7 +3667,7 @@ impl eframe::App for Desktop {
                 self.build_files.clear();
             }
             let switched_version = v.notice == "Prompt version opened"
-                && !self.view.state.history.shares_messages(&v.state.history);
+                && !self.view.state.history.shares_storage(&v.state.history);
             if v.state.chat_id != self.view.state.chat_id || switched_version || v.job != self.view.job
                 || v.state.history.len() != self.view.state.history.len() {
                 self.reader_scan.invalidate();
@@ -3787,9 +3816,15 @@ impl eframe::App for Desktop {
             }
             self.drafts_by_thread
                 .retain(|id, _| v.state.thread_data(*id).is_some());
-            self.plan.session = session_summary::Session::capture(&v);
+            // Session stats scan the turn log. Compute them only when a summary is shown.
+            self.plan.session = None;
             self.reader.invalidate_recorded_diffs();
+            self.chat_search.refresh(&v.state);
             self.view = v;
+            if started_views.elapsed() >= std::time::Duration::from_millis(8) {
+                ctx.request_repaint();
+                break;
+            }
         }
         let light = match self.view.state.preferences.theme {
             Theme::Light => true,
@@ -3986,7 +4021,7 @@ impl eframe::App for Desktop {
             self.reader.preview.hide();
             self.reader.browser.hide();
         } else if !detail {
-            let plan = (self.page == Page::Chat).then_some((&mut self.plan, &self.view.state.thread, self.view.state.goal.as_str(), &mut self.android_ime));
+            let plan = (self.page == Page::Chat).then_some((&mut self.plan, &self.view, &mut self.android_ime));
             let prefs = &self.view.state.preferences;
             let fallbacks = if prefs.web_access.mode == crate::public_web::Mode::PublicOnly {
                 self.view.browser_fallbacks.as_slice()
@@ -4141,6 +4176,7 @@ impl eframe::App for Desktop {
                     }
                 }
             });
+        self.nearby_bobbins(ctx);
         let panel_dismissed = ctx.data_mut(|data| {
             data.remove::<bool>(egui::Id::new(PANEL_BACK));
             data.remove_temp::<bool>(egui::Id::new(PANEL_DISMISSED)).unwrap_or(false)
@@ -4523,8 +4559,10 @@ fn reveal(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod transcript_tests {
     use super::*;
+    mod performance;
+    mod cached_pages;
 
-    fn fixture(dir: &Path, messages: usize) -> (egui::Context, Desktop) {
+    pub(super) fn fixture(dir: &Path, messages: usize) -> (egui::Context, Desktop) {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
@@ -4594,7 +4632,7 @@ mod transcript_tests {
         }
     }
 
-    fn visible_text(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+    pub(super) fn visible_text(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
         visible_text_rect(output, label).map(|rect| rect.center())
     }
 
@@ -5711,8 +5749,8 @@ mod transcript_tests {
         // A model change on the next turn belongs before the user row at the end of the block.
         app.view.state.history[TRANSCRIPT_BLOCK - 1].role = "user".into();
         draw_at_width(&ctx, &mut app, 0, vec![], 360.);
-        assert_eq!(app.transcript.block_heights.len(), 2);
-        assert!(app.transcript.block_heights.iter().all(Option::is_some));
+        assert_eq!(app.transcript.block_heights.pages.len(), 2);
+        assert!(app.transcript.block_heights.pages.iter().all(Option::is_some));
 
         let before = app.view.state.clone();
         app.view.state.thread.turns.insert(TRANSCRIPT_BLOCK, crate::state::Turn {
@@ -5722,12 +5760,12 @@ mod transcript_tests {
         app.view.state.thread.compactions.insert(TRANSCRIPT_BLOCK + 5, 12);
         app.transcript.observe(&before, &app.view.state);
         draw_at_width(&ctx, &mut app, 1, vec![], 360.);
-        assert_eq!(app.transcript.block_heights, vec![None, None]);
+        assert_eq!(app.transcript.block_heights.pages, vec![None, None]);
 
         app.transcript.observe(&app.view.state, &before);
         app.view.state = before;
         draw_at_width(&ctx, &mut app, 2, vec![], 360.);
-        assert!(app.transcript.block_heights.iter().all(Option::is_some));
+        assert!(app.transcript.block_heights.pages.iter().all(Option::is_some));
     }
 
     #[test]
@@ -6239,7 +6277,7 @@ impl Desktop {
     /// again or exits for real (holding running work).
     fn background(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let on = self.view.state.preferences.background;
-        if on && self.tray.is_none() {
+        if on && self.tray.is_none() && self.tray_retry.is_none_or(|at| at <= std::time::Instant::now()) {
             let (ctx2, tx) = (ctx.clone(), self.tx.clone());
             let shutdown = self.shutdown.clone();
             #[cfg(windows)]
@@ -6265,23 +6303,30 @@ impl Desktop {
                     let _ = tx.send("/sync resume".into());
                 }
                 crate::tray::Action::Exit => {
-                    if tx.send("/exit".into()).is_err() {
-                        shutdown.finish();
-                    }
+                    shutdown.request_exit(&tx);
+                    ctx2.request_repaint();
                 }
             });
+            if self.tray.is_none() {
+                let delay = std::time::Duration::from_secs(30);
+                self.tray_retry = Some(std::time::Instant::now() + delay);
+                ctx.request_repaint_after(delay);
+            }
         } else if !on {
             self.tray = None;
+            self.tray_retry = None;
         }
         if let Some(t) = &self.tray {
             t.set(crate::tray::status_of(&self.view));
         }
-        if on
-            && self.tray.is_some()
-            && ctx.input(|i| i.viewport().close_requested())
-        {
+        if !cfg!(target_os = "android") && ctx.input(|i| i.viewport().close_requested()) {
             self.report_view(None);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !on || self.tray.is_none() {
+                self.shutdown.request_exit(&self.tx);
+                ctx.request_repaint();
+                return;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.notice =
                 "Spindle keeps running in the background. Open it from the tray icon.".into();

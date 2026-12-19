@@ -107,12 +107,13 @@ pub struct Rule {
     pub pause: bool,
 }
 impl Rule {
-    fn hit(&self, model: &str) -> bool {
-        self.hits_after(model, 0)
+    pub(crate) fn applies(&self, model:&str,accounts:&BTreeMap<String,String>)->bool {
+        let provider=route(model).0;
+        self.scope==model || self.scope==provider || accounts.get(provider)==Some(&self.scope)
     }
 
-    fn hits_after(&self, model: &str, additional: u32) -> bool {
-        (self.scope == model || self.scope == route(model).0)
+    fn hits_after(&self, model: &str, additional: u32, accounts:&BTreeMap<String,String>) -> bool {
+        self.applies(model,accounts)
             && u64::from(self.used.saturating_add(additional)) * 100
                 >= u64::from(self.cap) * u64::from(self.percent)
     }
@@ -131,6 +132,10 @@ pub struct Meter {
 #[derive(Default)]
 pub struct Observation {
     pub(crate) run: Option<crate::engine::run_limits::Charge>,
+    pub(crate) billing_route: Option<String>,
+    pub(crate) cached_input: Option<u64>,
+    pub(crate) helper: bool,
+    pub(crate) protocol_retries: u32,
     pub prompt_resources: Vec<String>,
     /// Only the preparatory call requests a structured task brief on supporting providers.
     pub preparing_brief: bool,
@@ -175,6 +180,8 @@ pub struct Wake {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Automation {
+    #[serde(skip)]
+    pub(crate) accounts:BTreeMap<String,String>,
     pub cloud_usage: crate::usage::CloudUsage,
     pub provider_stats: BTreeMap<String, (i64, Vec<String>)>,
     /// Usage windows each provider last reported in a response, with when.
@@ -197,6 +204,7 @@ pub struct Automation {
 impl Default for Automation {
     fn default() -> Self {
         Self {
+            accounts:Default::default(),
             cloud_usage: Default::default(),
             provider_stats: Default::default(),
             provider_windows: Default::default(),
@@ -240,11 +248,15 @@ impl Automation {
         }
     }
 
+    pub(crate) fn bind_accounts(&mut self,providers:&[crate::providers::Provider]){
+        self.accounts=providers.iter().filter_map(|p|Some((p.id.clone(),p.plan_scope()?))).collect();
+    }
+
     /// How much of the tightest configured usage budget for this model is spent, 0.0 to 1.0.
     pub fn pressure(&self, model: &str) -> Option<f64> {
         self.rules
             .iter()
-            .filter(|r| r.cap > 0 && (r.scope == model || r.scope == route(model).0))
+            .filter(|r| r.cap > 0 && r.applies(model,&self.accounts))
             .map(|r| f64::from(r.used) / f64::from(r.cap))
             .reduce(f64::max)
     }
@@ -270,12 +282,12 @@ impl Automation {
         let mut limits = self
             .rules
             .iter()
-            .filter(|r| r.hit(model))
+            .filter(|r| r.hits_after(model,0,&self.accounts))
             .map(|r| Limit {
                 reset: Some(r.reset),
                 reason: format!(
                     "{} reached {}% of its {}-request budget",
-                    r.scope, r.percent, r.cap
+                    if r.scope.starts_with("chatgpt-account-") {"ChatGPT account"} else {&r.scope}, r.percent, r.cap
                 ),
             })
             .collect::<Vec<_>>();
@@ -300,7 +312,7 @@ impl Automation {
         let mut blocks = Vec::new();
         for model in std::iter::once(primary).chain(chain.iter().map(String::as_str)) {
             if let Some(limit) = self.limit(model, t) {
-                if self.rules.iter().any(|r| r.pause && r.hit(model)) {
+                if self.rules.iter().any(|r| r.pause && r.hits_after(model,0,&self.accounts)) {
                     return Err(limit);
                 }
                 blocks.push(limit);
@@ -316,7 +328,7 @@ impl Automation {
     pub fn debit(&mut self, model: &str) {
         self.meters.entry(model.into()).or_default().attempts += 1;
         for r in &mut self.rules {
-            if r.scope == model || r.scope == route(model).0 {
+            if r.applies(model,&self.accounts) {
                 r.used = r.used.saturating_add(1);
             }
         }
@@ -324,7 +336,7 @@ impl Automation {
 
     /// Leave at least one request available for the user's actual reply.
     pub(crate) fn can_run_helpers(&self, model: &str, calls: u32) -> bool {
-        !self.rules.iter().any(|rule| rule.hits_after(model, calls))
+        !self.rules.iter().any(|rule| rule.hits_after(model, calls,&self.accounts))
     }
     pub fn recover(&mut self, t: i64) {
         self.roll(t);
@@ -473,6 +485,7 @@ pub(crate) fn due_when(state: &mut State, t: i64, available: impl Fn(u64) -> boo
     if let Some(index) = state.queue.iter().position(|q| {
         let chat = q.origin.unwrap_or(state.chat_id);
         seen.insert(chat) && q.retry_at.is_some_and(|at| at <= t) && available(chat)
+            && !(state.held && state.bobbins.runs.get(&chat).is_some_and(|r| r.check_back_at == q.retry_at))
             && !manual_hold(q) && !state.requests.iter().any(|p| p.chat == chat)
             && !state.browser_reads.contains_key(&chat)
             && !state.space.as_ref().is_some_and(|s| s.remote.waiting_in(chat))
@@ -721,8 +734,8 @@ impl crate::engine::Engine {
                 ensure!(
                     self.models
                         .iter()
-                        .any(|m| *m == r.scope || route(m).0 == r.scope),
-                    "Choose a known provider or model"
+                        .any(|m| r.applies(m,&self.state.automation.accounts)),
+                    "Choose a connected account, provider or model"
                 );
                 ensure!(
                     matches!(r.period, FIVE_HOURS | WEEK)
@@ -922,6 +935,25 @@ mod tests {
             reset,
             pause,
         }
+    }
+    #[test]
+    fn account_budget_covers_aliases_helpers_fallback_and_reset(){
+        let mut a=Automation::default();
+        let account="chatgpt-account-test";
+        for alias in ["p1","p2"] {a.accounts.insert(alias.into(),account.into());}
+        let mut budget=rule(account,FIVE_HOURS,120,false);
+        budget.used=6;
+        a.rules.push(budget);
+        assert!(a.can_run_helpers("@p2/b",1));
+        a.debit("@p1/a");
+        assert!(!a.can_run_helpers("@p2/b",1));
+        a.debit("@p2/b");
+        assert_eq!(a.rules[0].used,8);
+        assert_eq!(a.select("@p1/a",&["@p2/b".into(),"local".into()],&[],110).unwrap(),"local");
+        assert_eq!(a.select("@else/c",&[],&[],110).unwrap(),"@else/c");
+        a.rules[0].pause=true;
+        assert!(a.select("@p2/b",&["local".into()],&[],110).is_err());
+        assert_eq!(a.select("@p2/b",&[],&[],120).unwrap(),"@p2/b");
     }
     #[test]
     fn fallback_and_earliest_eligible_reset() {

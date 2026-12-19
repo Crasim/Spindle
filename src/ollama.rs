@@ -232,8 +232,11 @@ fn trace(body: &Value, answer: &str, native: &[Value], outcome: &dyn std::fmt::D
     }
 }
 
+/// Appending to a shared history copies handles, including for image-heavy prompts.
+pub type Message = crate::state::pages::Record<MessageData>;
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
-pub struct Message {
+pub struct MessageData {
     pub role: String,
     pub content: String,
     /// An optional, one-reply subset of the tools already available in this system prompt.
@@ -247,12 +250,17 @@ pub struct Message {
 
 impl Message {
     pub fn new(role: &str, content: impl Into<String>) -> Self {
-        Self {
+        MessageData {
             role: role.into(),
             content: content.into(),
             images: vec![],
             tool_focus: None,
-        }
+        }.into()
+    }
+
+    pub fn with_images(mut self, images: Vec<String>) -> Self {
+        self.images = images;
+        self
     }
 
     pub(crate) fn offered_tools(&self) -> Vec<serde_json::Value> {

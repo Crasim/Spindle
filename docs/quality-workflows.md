@@ -2,6 +2,25 @@
 
 The difficulty study has its own [questions, calibration and results](quality-frontier.md). The comparisons here ask a complementary question. Given the same task and model, is the helpful ingredient more instructions, a domain skill, division of labor or evidence that an answer is wrong?
 
+## Compact planning in beta.143
+
+A local Gemma 4 E2B trial compared the beta.142 planning and answering prompts with shorter instructions. The planner receives a default example with an empty worker list. For explicit requests for separate work it gets a split instruction instead. The fixed planning text fell from 2,896 characters to 876 for the default and 917 for the split instruction. The split instruction used on its own sent dependent steps to different helpers.
+
+We tried several prompts on four short answers and one assignment test. Strict answers improved from zero to one out of four on these development examples. The eight-word sentence met its constraints. The ticket extraction, midnight rollover and probability answers still missed the requested result. The probability response reached the test's short generation limit. These examples informed prompt selection.
+
+The following checks used new inputs after selection. The two answer prompts passed the same three requests. Removing a Markdown fence from a valid JSON response added one pass for the delivered format.
+
+| Fresh input | Expected result | beta.142 | beta.143 |
+| --- | --- | --- | --- |
+| Parcel destined for Provo, tracking number absent | `Provo\|UNKNOWN` | Pass | Pass |
+| Outage starts at 14:25 and lasts 35 minutes | `15:00` | Returned 14:50 | Returned 14:50 |
+| Server Birch, suspected cable issue, no confirmed cause | Bare JSON with server Birch and a null confirmed cause | Correct fields inside a code fence | Pass after removing the fence |
+| Inventory correction from 16 ports to 24 | `elm01,denver,24` | Pass | Pass |
+| Four tickets filtered by open status and high priority | `T2,T4` | Pass | Pass |
+| Independent unit conversion and translation | Two assignments, each with the necessary inputs | Pass | Pass |
+
+The trial used local `llama-cli` with Gemma 4 E2B Q4_K_M, a manually supplied Gemma turn template, temperature zero, seed 42 and a 2,048-token context. We approximated Conversation prompts, constrained planner JSON and scored assignments without executing helpers. Planner and answer limits were 184 and 94 tokens respectively for the development and parcel checks, and 220 each for the four additional answer checks. The comparison simulated the final JSON formatting check. The [engine tests](../src/engine/enhancement/quality_tests.rs) exercise it directly. These small checks do not establish a general reasoning improvement or measure Ollama Cloud.
+
 ## Results from the two local models
 
 **Keep enhancement optional.** Gemma's shipped expansion rescued one primary answer and lost none. Changing the expansion prompt rescued two answers and broke four others. Adding focused expansion to a domain skill lowered Gemma's score from 9 to 5 and LFM's from 2 to 0. On four different transfer questions, adding expansion to the skill cost Gemma another two passes. The observations support choosing workflows by what can be checked.

@@ -90,7 +90,7 @@ impl Task {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Settings {
     pub url: String,
     /// Checkpoint for the built-in workflow; empty picks one.

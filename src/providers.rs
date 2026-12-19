@@ -5,6 +5,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
+pub(crate) mod household;
+
+// The desktop and background runner host one workspace per process. Existing
+// clones of a connection must also observe a newly enabled workspace guard.
+static DEVELOPMENT_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn set_development_only(value: bool) {
+    DEVELOPMENT_ONLY.store(value, std::sync::atomic::Ordering::Release);
+}
+fn check_plan(protocol: Protocol) -> Result<()> {
+    check_plan_for(protocol, DEVELOPMENT_ONLY.load(std::sync::atomic::Ordering::Acquire))
+}
+fn check_plan_for(protocol: Protocol, protected: bool) -> Result<()> {
+    ensure!(protocol != Protocol::ChatGpt || !protected,
+        "This development workspace blocks ChatGPT sign-in. Choose a local model or a separately billed API provider.");
+    Ok(())
+}
+
+#[test]
+fn household_guard_allows_separately_configured_apis() {
+    assert!(check_plan_for(Protocol::ChatGpt, true).is_err());
+    assert!(check_plan_for(Protocol::ChatGpt, false).is_ok());
+    for p in [Protocol::Responses, Protocol::ChatCompletions, Protocol::Ollama, Protocol::Messages] {
+        assert!(check_plan_for(p, true).is_ok());
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Protocol {
@@ -18,7 +43,7 @@ pub enum Protocol {
     PolyStrata,
 }
 
-fn schema_tokens(tools: &[Value]) -> u64 {
+pub(crate) fn schema_tokens(tools: &[Value]) -> u64 {
     if tools.is_empty() { return 0; }
     let bytes = serde_json::to_vec(tools).expect("JSON values serialize").len() as u64;
     bytes.div_ceil(crate::generation::TEXT_BYTES_PER_TOKEN)
@@ -247,6 +272,25 @@ pub fn route(model: &str) -> (&str, &str) {
         .unwrap_or(("ollama", model))
 }
 
+fn reported_cache_read(event:&Value)->Option<u64> {
+    ["/response/usage/input_tokens_details/cached_tokens",
+     "/usage/prompt_tokens_details/cached_tokens",
+     "/message/usage/cache_read_input_tokens",
+     "/usage/cache_read_input_tokens"].iter()
+        .find_map(|path|event.pointer(path).and_then(Value::as_u64))
+}
+
+#[test]
+fn cache_read_is_reported_only_and_never_inferred_from_totals() {
+    for event in [
+        json!({"response":{"usage":{"input_tokens_details":{"cached_tokens":24}}}}),
+        json!({"usage":{"prompt_tokens_details":{"cached_tokens":24}}}),
+        json!({"message":{"usage":{"cache_read_input_tokens":24}}})
+    ] {assert_eq!(reported_cache_read(&event), Some(24));}
+    assert_eq!(reported_cache_read(&json!({"usage":{"prompt_tokens":24}})),None);
+    assert_eq!(reported_cache_read(&json!({"usage":{"cache_read_input_tokens":0}})),Some(0));
+}
+
 pub(crate) const PLAIN_HTTP_WARNING: &str =
     "Unencrypted HTTP. Prompts, replies, and any API key travel in plain text.";
 
@@ -299,6 +343,10 @@ impl Provider {
         self.credential.is_some()
     }
 
+    pub(crate) fn keepass(&self) -> Option<&str> {
+        self.credential.as_deref().filter(|target| target.starts_with(crate::keepass::PREFIX))
+    }
+
     pub fn catalog_window(&self, tag: &str) -> Option<u64> {
         self.model_limits.get(tag).and_then(|m| m.context)
     }
@@ -309,6 +357,7 @@ impl Provider {
         vault: String,
         client: &Client,
     ) -> Result<Self> {
+        check_plan(form.protocol)?;
         ensure!(
             !form.name.trim().is_empty() && form.name.chars().count() <= 64
                 && !form.name.chars().any(char::is_control),
@@ -333,6 +382,15 @@ impl Provider {
             credential: None,
             needs_auth: form.protocol.oauth() || !form.key.is_empty(),
         };
+        if form.key.starts_with(crate::keepass::PREFIX) {
+            let (reference, key) = crate::keepass::redeem(&form.key, &provider.base, provider.protocol)?;
+            provider.credential = Some(reference);
+            if let Err(error) = provider.refresh_catalog(client, &key).await {
+                provider.forget_key()?;
+                return Err(error);
+            }
+            return Ok(provider);
+        }
         if form.protocol == Protocol::ChatGpt {
             #[cfg(any(windows, target_os = "android"))]
             {
@@ -391,6 +449,7 @@ impl Provider {
     }
 
     pub fn key(&self) -> Result<String> {
+        ensure!(self.keepass().is_none(), "KeePass credentials require a local provider request");
         if matches!(self.protocol, Protocol::Ollama | Protocol::PolyStrata) && let Some(target) = &self.credential {
             return crate::ollama::load_key(target)?.context("Save the API key for this connection");
         }
@@ -407,6 +466,10 @@ impl Provider {
         Ok(String::new())
     }
     pub async fn access(&self, client: &Client) -> Result<String> {
+        check_plan(self.protocol)?;
+        if let Some(reference) = self.keepass() {
+            return crate::keepass::access(reference, &self.base, self.protocol);
+        }
         if self.protocol == Protocol::ChatGpt {
             #[cfg(any(windows, target_os = "android"))]
             if let Some(r) = &self.registration {
@@ -429,6 +492,7 @@ impl Provider {
 
     /// Store an API key that arrived by sync, the way keys typed here are stored.
     pub fn store_key(&mut self, key: &str) -> Result<()> {
+        ensure!(self.keepass().is_none(), "KeePass credentials are local to this device");
         ensure!(!self.protocol.oauth(), "This provider uses browser sign-in");
         if matches!(self.protocol, Protocol::Ollama | Protocol::PolyStrata) {
             let target = self.credential.clone().unwrap_or_else(|| format!("provider-{}", self.id));
@@ -466,6 +530,10 @@ impl Provider {
     }
 
     pub fn forget_key(&self) -> Result<()> {
+        if let Some(reference) = self.keepass() {
+            crate::keepass::Binding::parse(reference)?.lock();
+            return Ok(());
+        }
         if matches!(self.protocol, Protocol::Ollama | Protocol::PolyStrata) && let Some(target) = &self.credential {
             return crate::ollama::save_credential(target, "");
         }
@@ -569,6 +637,7 @@ impl Provider {
     }
 
     pub async fn sign_in_again(mut self, client: &Client, vault: String) -> Result<Self> {
+        check_plan(self.protocol)?;
         #[cfg(any(windows, target_os = "android"))]
         if self.protocol == Protocol::ChatGpt {
             ensure!(self.base == crate::oauth::API, "Invalid ChatGPT connection endpoint");
@@ -620,13 +689,12 @@ impl Provider {
             }).collect());
         }
         let req = self.authorize(client.get(format!("{}/models", self.base)), key);
-        let data: Value = req
+        let response = req
             .timeout(Duration::from_secs(12))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        self.observe_plan(&response);
+        let data: Value = response.error_for_status()?.json().await?;
         let plan = self.protocol == Protocol::ChatGpt;
         let entries = data[if plan { "models" } else { "data" }]
             .as_array()
@@ -773,15 +841,21 @@ impl Provider {
         if local {
             request = request.timeout(Duration::from_secs(3600));
         }
+        let _permit = self.plan_gate().await;
+        self.before_generation(client, &key).await?;
         let mut response = request.send().await?;
+        self.observe_plan(&response);
         if matches!(self.protocol, Protocol::Responses | Protocol::ChatGpt)
             && body.get("tools").is_some() && matches!(response.status().as_u16(), 400 | 422)
         {
             // Some Responses-compatible servers only support the text protocol.
             body.as_object_mut().unwrap().remove("tools");
             body.as_object_mut().unwrap().remove("parallel_tool_calls");
+            self.before_generation(client, &key).await?;
+            obs.protocol_retries+=1;
             response = self.authorize(client.post(format!("{}/{path}", self.base)), &key)
                 .json(&body).send().await?;
+            self.observe_plan(&response);
         }
         obs.http(&response, threshold);
         if self.protocol == Protocol::PolyStrata && matches!(response.status().as_u16(), 400 | 422) {
@@ -842,6 +916,9 @@ impl Provider {
                     .filter(|n| *n > 0.)
                 {
                     obs.rate = Some(rate);
+                }
+                if let Some(cached) = reported_cache_read(&event) {
+                    obs.cached_input=Some(cached);
                 }
                 if let Some(n) = event
                     .pointer("/message/usage/input_tokens")
@@ -1484,10 +1561,7 @@ mod tests {
 
     #[test]
     fn images_use_each_protocols_content_parts() {
-        let m = Message {
-            images: vec!["iVBORw0KGgo".into()],
-            ..Message::new("user", "What is this?")
-        };
+        let m = Message::new("user", "What is this?").with_images(vec!["iVBORw0KGgo".into()]);
         let plain = Message::new("assistant", "A cat.");
         let chat = wire_messages(Protocol::ChatCompletions, [&m, &plain].into_iter());
         assert_eq!(

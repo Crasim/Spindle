@@ -219,6 +219,23 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
         "ping" => Ok(json!({"ok": true, "version": crate::version(), "root": s.root})),
         "sync" => {
             let line = req["line"].as_str().context("Give the sync command")?;
+            if line.trim() == "/sync image-routes" {
+                // A windowless owner can receive this query before the first
+                // device list and its ephemeral capability offers are loaded.
+                // Wait on the control thread, never on the engine or UI.
+                let deadline = Instant::now() + Duration::from_secs(12);
+                loop {
+                    let view = s.latest()?;
+                    let Some(sync) = &view.state.space else { break };
+                    if sync.paused || (!view.sync_devices.is_empty() && !sync.status.syncing)
+                        || Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    drop(view);
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
             if line.trim() == "/sync check" {
                 // A slow route check can exceed the engine command deadline. This
                 // control connection already has a worker and only needs a snapshot.

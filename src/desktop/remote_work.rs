@@ -1,14 +1,66 @@
 use super::*;
 use crate::sync::placement::{Kind, LOCAL_DEVICE, Scope, Selection, Target, target_label};
 
+pub(super) fn routes(
+    ui: &mut egui::Ui,
+    state: &crate::state::State,
+    routes: &mut crate::sync::remote::delegation::Routes,
+) -> Option<String> {
+    use crate::sync::remote::delegation::{Ability, candidates, describe, sharing};
+    let mut command = None;
+    ui.collapsing("Delegation and failover",|ui|{
+        let Some(sync)=&state.space else{ui.weak("Set up a pool under Settings › Sync first.");return;};
+        ui.weak("The Bobbin runs here. Add executors in preferred order. Spindle skips unavailable choices before approval. A submitted job stays on its chosen device.");
+        ui.weak("To add another executor, open Settings › Sync › Devices › Manage on it and share Bobbin capabilities. All pool members can read remote inputs and results.");
+        for kind in Ability::ALL{
+            ui.push_id(kind.key(),|ui|{
+                ui.separator();
+                ui.strong(kind.label());
+                let me=&sync.identity.device.id;
+                let mut local=sharing(sync,me,kind).is_some();
+                if ui.checkbox(&mut local,"Make this computer available here").on_hover_text("Only makes this connection selectable for local routes. Save the Bobbin after adding a route.").changed(){
+                    command=Some(format!("/remote {} home {}",if local{"share"}else{"unshare"},kind.key()));
+                }
+                let mut list=routes.get(&kind).cloned().unwrap_or_default();
+                let mut edit=None;
+                for (i,e) in list.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(format!("{}. {}",i+1,describe(sync,kind,e)));
+                        if i>0 && ui.small_button("Move up").clicked(){edit=Some((i,true));}
+                        if ui.small_button("Remove").clicked(){edit=Some((i,false));}
+                    });
+                }
+                if let Some((i,up))=edit {if up{list.swap(i,i-1);}else{list.remove(i);}}
+                for e in candidates(sync,kind){
+                    if !list.contains(&e) && ui.button(format!("Add {}",describe(sync,kind,&e))).clicked(){
+                        list.retain(|old|old.device!=e.device);
+                        list.push(e);
+                    }
+                }
+                if list.is_empty(){routes.remove(&kind);}else{routes.insert(kind,list);}
+            });
+        }
+    });
+    command
+}
+
 fn paired_devices(state: &crate::state::State, kind: Kind) -> Vec<(Target, String, bool)> {
-    let Some(sync) = &state.space else { return Vec::new() };
-    let mut devices: Vec<_> = sync.remote.platforms.iter()
+    let Some(sync) = &state.space else {
+        return Vec::new();
+    };
+    let mut devices: Vec<_> = sync
+        .remote
+        .platforms
+        .iter()
         .filter(|(id, os)| *id != &sync.identity.device.id && kind.supports(os))
         .map(|(id, _)| {
             let paused = sync.paused || sync.source_paused(id);
             let name = sync.remote.host_label(id);
-            let label = if paused { format!("{name} · Sync paused") } else { name };
+            let label = if paused {
+                format!("{name} · Sync paused")
+            } else {
+                name
+            };
             (Target::Device(id.clone()), label, paused)
         })
         .collect();
@@ -21,47 +73,81 @@ impl Desktop {
         use settings::ComposerMenu;
         let state = &self.view.state;
         let chat = state.chat_id;
-        let selected = self.view.remote_threads.get(&chat).map(|r| r.host.as_str()).or(state.placement.host(chat));
+        let selected = self
+            .view
+            .remote_threads
+            .get(&chat)
+            .map(|r| r.host.as_str())
+            .or(state.placement.host(chat));
         let members = &self.view.sync_devices;
-        let label = selected.map_or_else(|| LOCAL_DEVICE.to_owned(), |id|
-            members.iter().find(|m| m.0 == id).map(|m| m.1.clone())
-                .unwrap_or_else(|| target_label(state, Some(&Target::Device(id.into())))));
-        let busy = self.awaiting_submission() || self.view.working_in(chat) || state.requests.iter().any(|p| p.chat == chat);
+        let label = selected.map_or_else(
+            || LOCAL_DEVICE.to_owned(),
+            |id| {
+                members
+                    .iter()
+                    .find(|m| m.0 == id)
+                    .map(|m| m.1.clone())
+                    .unwrap_or_else(|| target_label(state, Some(&Target::Device(id.into()))))
+            },
+        );
+        let busy = self.awaiting_submission()
+            || self.view.working_in(chat)
+            || state.requests.iter().any(|p| p.chat == chat);
         let title = format!("Run on · {label}");
         let button = if compact {
-            crate::widgets::small_control(ui, Icon::Screen, &title, ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::RunOn))
+            crate::widgets::small_control(
+                ui,
+                Icon::Screen,
+                &title,
+                ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::RunOn),
+            )
         } else {
-            ui.add(egui::Button::new(&title).small().truncate()).on_hover_text(&title)
+            ui.add(egui::Button::new(&title).small().truncate())
+                .on_hover_text(&title)
         };
         #[cfg(test)]
-        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("run-on-hit-target"), button.interact_rect));
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new("run-on-hit-target"), button.interact_rect)
+        });
         let menu = ComposerMenu::RunOn;
         menu.open_if_requested(ui, &button, &mut self.requested_composer_menu);
         let mut pick = None;
         menu.show(ui, &button, 280., |ui, height| {
             // The popup may have last opened before any other devices were paired.
             ui.set_max_height(height);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                    if ui.add_enabled(!busy, egui::SelectableLabel::new(selected.is_none(), LOCAL_DEVICE)).clicked() {
-                        pick = Some(Target::Local);
-                    }
-                    let mut paired: Vec<_> = members.iter().filter(|m| !m.2 && !m.3).collect();
-                    paired.sort_by_cached_key(|m| m.1.to_lowercase());
-                    for (id, name, _, _) in paired {
-                        let allowed = crate::sync::thread_live::permitted(state, id, chat);
-                        let row = egui::SelectableLabel::new(selected == Some(id.as_str()), name);
-                        let row = ui.add_enabled(!busy && allowed, row);
-                        if row.on_disabled_hover_text(if busy {
-                            "Wait for the current turn to finish before switching hosts."
-                        } else {
-                            "Conversation sync must be enabled for this device and project."
-                        }).clicked() {
-                            pick = Some(Target::Device(id.clone()));
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::SelectableLabel::new(selected.is_none(), LOCAL_DEVICE),
+                            )
+                            .clicked()
+                        {
+                            pick = Some(Target::Local);
                         }
-                    }
+                        let mut paired: Vec<_> = members.iter().filter(|m| !m.2 && !m.3).collect();
+                        paired.sort_by_cached_key(|m| m.1.to_lowercase());
+                        for (id, name, _, _) in paired {
+                            let allowed = crate::sync::thread_live::permitted(state, id, chat);
+                            let row =
+                                egui::SelectableLabel::new(selected == Some(id.as_str()), name);
+                            let row = ui.add_enabled(!busy && allowed, row);
+                            if row
+                                .on_disabled_hover_text(if busy {
+                                    "Wait for the current turn to finish before switching hosts."
+                                } else {
+                                    "Conversation sync must be enabled for this device and project."
+                                })
+                                .clicked()
+                            {
+                                pick = Some(Target::Device(id.clone()));
+                            }
+                        }
+                    });
                 });
-            });
         });
         if let Some(device) = pick {
             self.save_execution_selection(Selection::ChatDevice { chat, device });
@@ -70,7 +156,10 @@ impl Desktop {
     }
 
     fn save_execution_selection(&mut self, selection: Selection) {
-        self.send(format!("/run-on {}", serde_json::to_string(&selection).expect("Serializable execution selection")));
+        self.send(format!(
+            "/run-on {}",
+            serde_json::to_string(&selection).expect("Serializable execution selection")
+        ));
     }
 
     pub(super) fn project_execution_panel(&mut self, ui: &mut egui::Ui, project: PathBuf) {
@@ -78,9 +167,11 @@ impl Desktop {
             self.project_execution = None;
             return;
         }
-        egui::ScrollArea::vertical().id_salt("execution-routes").show(ui, |ui| {
-            self.execution_routes(ui, Scope::Project(project));
-        });
+        egui::ScrollArea::vertical()
+            .id_salt("execution-routes")
+            .show(ui, |ui| {
+                self.execution_routes(ui, Scope::Project(project));
+            });
     }
 
     pub(super) fn execution_routes(&mut self, ui: &mut egui::Ui, scope: Scope) {
@@ -92,7 +183,10 @@ impl Desktop {
         if project {
             ui.weak("Default devices for conversations in this project.");
         } else {
-            ui.strong(format!("Current chat · {}", state.thread.label(&state.history)));
+            ui.strong(format!(
+                "Current chat · {}",
+                state.thread.label(&state.history)
+            ));
             ui.weak("Choose a default device or set one for a specific operation.");
         }
         ui.add_space(8.);
@@ -100,36 +194,63 @@ impl Desktop {
             let choice = state.placement.configured(&scope, kind);
             let effective = state.placement.effective(state, &scope, kind);
             let label = target_label(state, effective);
-            let inherited = if kind == Kind::Default && has_project { "Use project default" } else { "Inherit" };
-            egui::Frame::new().fill(panel()).inner_margin(10).corner_radius(8).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.strong(kind.label());
-                crate::widgets::InlineChoice::from_id_salt(("run-on", kind as u8))
-                    .selected_text(if choice.is_some() { label } else { format!("{inherited} · {label}") })
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(choice.is_none(), inherited).clicked() { change = Some((kind, None)); }
-                        if ui.selectable_label(choice == Some(&Target::Local), LOCAL_DEVICE).clicked() {
-                            change = Some((kind, Some(Target::Local)));
-                        }
-                        for (device, label, _) in paired_devices(state, kind) {
-                            if ui.selectable_label(choice == Some(&device), label).clicked() {
-                                change = Some((kind, Some(device)));
+            let inherited = if kind == Kind::Default && has_project {
+                "Use project default"
+            } else {
+                "Inherit"
+            };
+            egui::Frame::new()
+                .fill(panel())
+                .inner_margin(10)
+                .corner_radius(8)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.strong(kind.label());
+                    crate::widgets::InlineChoice::from_id_salt(("run-on", kind as u8))
+                        .selected_text(if choice.is_some() {
+                            label
+                        } else {
+                            format!("{inherited} · {label}")
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(choice.is_none(), inherited).clicked() {
+                                change = Some((kind, None));
                             }
-                        }
-                    });
-                if let Some(sync) = &state.space
-                    && let Some(Target::Device(id)) = effective
-                    && sync.remote.platforms.get(id).is_some_and(|os| !kind.supports(os)) {
-                    ui.weak("Choose a different device for this operation.");
-                }
-                if let Some(sync) = &state.space
-                    && let Some(Target::Device(id)) = effective
-                    && sync.remote.platforms.contains_key(id)
-                    && !sync.paused && !sync.source_paused(id)
-                    && ui.small_button("Check capabilities").clicked() {
+                            if ui
+                                .selectable_label(choice == Some(&Target::Local), LOCAL_DEVICE)
+                                .clicked()
+                            {
+                                change = Some((kind, Some(Target::Local)));
+                            }
+                            for (device, label, _) in paired_devices(state, kind) {
+                                if ui
+                                    .selectable_label(choice == Some(&device), label)
+                                    .clicked()
+                                {
+                                    change = Some((kind, Some(device)));
+                                }
+                            }
+                        });
+                    if let Some(sync) = &state.space
+                        && let Some(Target::Device(id)) = effective
+                        && sync
+                            .remote
+                            .platforms
+                            .get(id)
+                            .is_some_and(|os| !kind.supports(os))
+                    {
+                        ui.weak("Choose a different device for this operation.");
+                    }
+                    if let Some(sync) = &state.space
+                        && let Some(Target::Device(id)) = effective
+                        && sync.remote.platforms.contains_key(id)
+                        && !sync.paused
+                        && !sync.source_paused(id)
+                        && ui.small_button("Check capabilities").clicked()
+                    {
                         inventory = Some(id.clone());
-                }
-            });
+                    }
+                });
             ui.add_space(6.);
         }
         ui.weak("Remote jobs ask before sending files. On the destination, enable sandboxed jobs for this device in Sync settings.");
@@ -153,13 +274,32 @@ impl Desktop {
             return;
         };
         let jobs = sync.remote.jobs();
-        if jobs.is_empty() {
+        let reviews = crate::sync::remote::delegation::reviews(sync);
+        if jobs.is_empty() && reviews.is_empty() {
             return;
         }
+        let mut command = None;
         let mut export = None;
         ui.add_space(12.);
         ui.heading("Remote jobs");
-        for job in jobs.iter().take(24) {
+        for (id, detail) in reviews {
+            ui.push_id(&id, |ui| {
+                ui.strong("Review incoming mail operation");
+                ui.add(egui::Label::new(detail).wrap().selectable(true));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Approve once here").clicked() {
+                        command = Some(format!("/remote accept-step {id}"));
+                    }
+                    if ui.button("Decline").clicked() {
+                        command = Some(format!("/remote decline-step {id}"));
+                    }
+                });
+                ui.separator();
+            });
+        }
+        for job in jobs.iter().enumerate().filter_map(|(i, j)| {
+            (i < 24 || crate::sync::remote::delegation::uncertain(sync, j.id)).then_some(j)
+        }) {
             let header = format!(
                 "{} · {} · {}",
                 job.label,
@@ -170,6 +310,12 @@ impl Desktop {
                 .id_salt(("remote-job", job.id))
                 .show(ui, |ui| {
                     ui.weak(format!("Job {}", &job.id[..12]));
+                    if crate::sync::remote::delegation::uncertain(sync,job.id){
+                        ui.weak("Check the executor, drafts, sent mail or image queue. Repeating an operation can duplicate it.");
+                        if ui.button("I checked the outcome · allow a new request").clicked(){
+                            command=Some(format!("/remote reconciled {}",job.id));
+                        }
+                    }
                     if let Some(detail) = job.detail {
                         ui.add(egui::Label::new(detail).wrap().selectable(true));
                     }
@@ -177,6 +323,9 @@ impl Desktop {
                         export = Some(job.id.to_owned());
                     }
                 });
+        }
+        if let Some(cmd) = command {
+            self.send(cmd);
         }
         if let Some(id) = export {
             self.send(format!("/remote save {id}"));

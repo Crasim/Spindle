@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "name": "Orbit",
+  "purpose": "Help me plan a release and find what might prevent it from shipping.",
+  "avatar": {
+    "kind": "builtin",
+    "form": "Orbit"
+  },
+  "sigil": {
+    "kernel": "horizon",
+    "role": "operations",
+    "rank": "lead",
+    "border": "octagon",
+    "geometry": "circle",
+    "ticks": "chevrons",
+    "color": 1,
+    "seed": 1647
+  }
+}

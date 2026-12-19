@@ -377,6 +377,9 @@ async fn github_registration(client: &Client, api: &str, listing: &str) -> Resul
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Credential {
+    /// Opaque identity of this sign-in. Reconnecting gets a new identity.
+    #[serde(default)]
+    pub(super) connection: String,
     #[serde(default)]
     pub(super) permissions: Permissions,
     pub(super) access_token: String,
@@ -425,6 +428,7 @@ impl TokenResponse {
             .expires_in
             .map(|age| crate::automation::now().saturating_add(age.min(i64::MAX as u64) as i64));
         Ok(Credential {
+            connection: crate::sync::core::hex(&crate::vault::random::<16>()?),
             permissions: Permissions::default(),
             access_token,
             refresh_token: self
@@ -761,6 +765,7 @@ pub(super) async fn refresh(
     let token: TokenResponse = json(response).await?;
     let mut renewed = token.credential(client_id, Some(refresh))?;
     renewed.permissions = old.permissions;
+    renewed.connection = old.connection;
     Ok(renewed)
 }
 

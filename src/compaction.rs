@@ -9,6 +9,9 @@ use std::collections::BTreeSet;
 
 #[path = "compaction/files.rs"]
 mod files;
+#[path = "compaction/receipts.rs"]
+mod receipts;
+pub(crate) use receipts::Receipt;
 pub(crate) const ATTACHED_FILE: &str = "User-attached file ";
 
 pub const UNKNOWN_WINDOW: u64 = 4096;
@@ -100,6 +103,7 @@ impl State {
 
 #[derive(Default)]
 pub(crate) struct FileContext {
+    pub shortened: Vec<Receipt>,
     pub budget: u64,
     pub wanted: u64,
     pub used: u64,
@@ -229,7 +233,7 @@ impl Policy {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub covered: usize,
     pub text: String,
@@ -251,9 +255,9 @@ pub(crate) struct HistoryEstimate {
 }
 
 /// Estimate the conversation contribution before request-specific instructions or trimming.
-pub(crate) fn estimate_history(thread: &ThreadInfo, history: &[Message]) -> HistoryEstimate {
+pub(crate) fn estimate_history(thread: &ThreadInfo, history: &crate::state::History) -> HistoryEstimate {
     let cost = |start, end| {
-        generation::message_tokens(&history[start..end])
+        generation::token_sum(history.iter().take(end).skip(start))
             + thread.turns.range(start..end)
                 .filter_map(|(_, turn)| turn.call.as_ref())
                 .map(|call| (call.len() + 2).div_ceil(3) as u64).sum::<u64>()
@@ -284,9 +288,9 @@ fn clipped(s: &str, bytes: usize) -> String {
 
 // Extract goals, decisions, results and artifact names locally, retaining their speaker
 // and turn number. Build from the transcript so repeated summarization never compounds errors.
-fn digest(thread: &ThreadInfo, prefix: &[Message], budget: usize) -> String {
+fn digest(thread: &ThreadInfo, history: &crate::state::History, end: usize, budget: usize) -> String {
     let mut candidates = Vec::new();
-    for (index, m) in prefix.iter().enumerate() {
+    for (index, m) in history.iter().take(end).enumerate() {
         if thread.tool_results.contains(&index) {
             continue;
         }
@@ -348,7 +352,7 @@ fn digest(thread: &ThreadInfo, prefix: &[Message], budget: usize) -> String {
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
     for (_, index, order, line) in candidates {
-        let role = if prefix[index].role == "user" {
+        let role = if history[index].role == "user" {
             "User"
         } else {
             "Assistant"
@@ -376,12 +380,19 @@ fn digest(thread: &ThreadInfo, prefix: &[Message], budget: usize) -> String {
         .join("\n")
 }
 
+// Like rchunks_exact(2), including when an odd trailing row spans two pages.
+fn recent_pairs(history: &crate::state::History, start: usize) -> impl Iterator<Item = [&Message; 2]> {
+    (start..history.len()).rev().step_by(2).take((history.len() - start) / 2)
+        .map(|i| [&history[i - 1], &history[i]])
+}
+
 fn checkpoint(
     thread: &mut ThreadInfo,
-    history: &[Message],
+    history: &crate::state::History,
     fixed: u64,
     gate: u64,
     force: bool,
+    shortened: &receipts::Shortened,
 ) -> bool {
     if thread
         .summary
@@ -391,26 +402,28 @@ fn checkpoint(
         thread.summary = None;
     }
     let covered = thread.summary.as_ref().map_or(0, |s| s.covered);
-    let remaining = &history[covered..];
+    let remaining = history.iter().skip(covered);
     let old_summary = thread
         .summary
         .as_ref()
         .map_or(0, |s| generation::message_tokens(&s.messages()));
-    let before = old_summary + generation::message_tokens(remaining);
+    let before = (old_summary + generation::token_sum(remaining))
+        .saturating_sub(shortened.values().map(|s|s.report.saved).sum());
     if history.is_empty() || (!force && fixed + before < gate) {
         return false;
     }
 
     let target = gate.saturating_mul(3) / 5;
     let summary_tokens = (target / 4).clamp(32, 768);
-    if remaining.len() < 2 && old_summary <= summary_tokens + 48 {
+    if history.len() - covered < 2 && old_summary <= summary_tokens + 48 {
         return false;
     }
     let recent_budget = target.saturating_sub(fixed + summary_tokens);
     let mut end = history.len();
     let mut recent = 0;
-    for pair in remaining.rchunks_exact(2) {
-        let cost = generation::message_tokens(pair);
+    for pair in recent_pairs(history, covered) {
+        let cost = generation::token_sum(pair).saturating_sub(
+            shortened.range(end-2..end).map(|(_,s)|s.report.saved).sum());
         if recent + cost > recent_budget || end <= covered + 2 || (force && recent > 0) {
             break;
         }
@@ -422,7 +435,7 @@ fn checkpoint(
     if budget < 32 {
         return false;
     }
-    let mut text = digest(thread, &history[..end], budget);
+    let mut text = digest(thread, history, end, budget);
     if text.is_empty() {
         text = format!(
             "Earlier code and text are available in exchanges 1–{} of the transcript.",
@@ -438,7 +451,7 @@ fn checkpoint(
 }
 
 impl State {
-    fn context_parts(&mut self, id: u64) -> Result<(&mut ThreadInfo, &[Message])> {
+    fn context_parts(&mut self, id: u64) -> Result<(&mut ThreadInfo, &crate::state::History)> {
         if id == self.chat_id {
             Ok((&mut self.thread, &self.history))
         } else {
@@ -456,7 +469,7 @@ impl State {
             .unwrap_or(defaults)
             .effective(pressure)
             .threshold(window);
-        let changed = checkpoint(thread, history, 0, gate, true);
+        let changed = checkpoint(thread, history, 0, gate, true,&Default::default());
         if changed {
             let covered = thread.summary.as_ref().map_or(0, |s| s.covered / 2);
             thread.compactions.insert(history.len(), covered);
@@ -494,6 +507,7 @@ impl State {
         current_read: Option<&str>,
         mut replay: Option<&mut crate::engine::media::Replay<'_>>,
     ) -> Result<FileContext> {
+        self.storage_error.check()?;
         let defaults = self.default_compaction(id);
         let pressure = self.automation.pressure(self.thread_model(id));
         let (thread, history) = self.context_parts(id)?;
@@ -585,7 +599,9 @@ impl State {
         let (mut allocation, file_messages) = working.select(file_token_budget(window).min(room), current_page);
         room -= allocation.used;
         let fixed = fixed + allocation.used;
-        if !tool_chain && checkpoint(thread, history, fixed, gate.min(input_limit), false) {
+        let before_active = if tool_chain {active_request.map_or(0,|(i,_)|i)} else {history.len()};
+        let mut shortened=receipts::project(thread, history,before_active,gate.min(input_limit));
+        if !tool_chain && checkpoint(thread, history, fixed, gate.min(input_limit), false,&shortened) {
             let covered = thread.summary.as_ref().unwrap().covered / 2;
             thread.compactions.insert(history.len(), covered);
         }
@@ -628,9 +644,9 @@ impl State {
             && (thread.tool_results.contains(&i) || thread.turns.get(&i).is_some_and(|t| t.call.is_some()))
             && !history[i].content.contains("\nCorrection: ");
         let mut first_recent = history.len();
-        for pair in history[start..].rchunks_exact(2) {
+        for pair in recent_pairs(history, start) {
             let at = first_recent - pair.len();
-            let mut cost = generation::message_tokens(pair);
+            let mut cost = generation::token_sum(pair);
             if let Some((index, _, original)) = &anchor
                 && (at..first_recent).contains(index)
             {
@@ -641,7 +657,9 @@ impl State {
                     cost -= generation::message_tokens(std::slice::from_ref(&history[index]));
                     continue;
                 }
-                if let Some(short) = prior_read_reference(thread, index, &history[index]) {
+                if let Some(reduction)=shortened.get(&index) {
+                    cost=cost.saturating_sub(reduction.report.saved);
+                } else if let Some(short) = prior_read_reference(thread, index, &history[index]) {
                     cost = cost - history[index].content.len().div_ceil(3) as u64
                         + short.len().div_ceil(3) as u64;
                     file_references.insert(index, short);
@@ -671,6 +689,11 @@ impl State {
         // itself announcing steps and stopping, and small models copy that.
         for (i, m) in history.iter().enumerate().skip(first_recent) {
             if prior_test_step(i) { continue; }
+            if let Some(reduction)=shortened.remove(&i) {
+                recalled.push(Message::new("user",reduction.text));
+                allocation.shortened.push(reduction.report);
+                continue;
+            }
             if let Some(short) = file_references.remove(&i) {
                 recalled.push(Message::new("user", short));
                 continue;
@@ -701,6 +724,7 @@ impl State {
             }
         }
         recalled.extend(file_messages);
+        self.storage_error.check()?;
         messages.splice(1..1, recalled);
         Ok(allocation)
     }
@@ -735,14 +759,15 @@ mod tests {
         ];
         thread.summary = Some(Summary { covered: 2, text: "Older exchange".into() });
         thread.turns.entry(3).or_default().call = Some("1234".into());
-        let estimate = estimate_history(&thread, &history);
+        let rows = history.iter().cloned().collect();
+        let estimate = estimate_history(&thread, &rows);
         assert_eq!(estimate.full, generation::message_tokens(&history) + 2);
         assert_eq!(estimate.with_summary, Some(
             generation::message_tokens(&thread.summary.as_ref().unwrap().messages())
                 + generation::message_tokens(&history[2..]) + 2
         ));
         thread.summary.as_mut().unwrap().covered = 8;
-        assert_eq!(estimate_history(&thread, &history).with_summary, None);
+        assert_eq!(estimate_history(&thread, &rows).with_summary, None);
     }
 
     fn prompt() -> Vec<Message> {
@@ -768,7 +793,7 @@ mod tests {
             ));
         }
         let size =
-            generation::message_tokens(&state.history) + generation::message_tokens(&prompt()) + 64;
+            generation::token_sum(state.history.iter()) + generation::message_tokens(&prompt()) + 64;
         let original = serde_json::to_vec(&state.history).unwrap();
         let mut before = prompt();
         state

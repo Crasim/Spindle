@@ -1,7 +1,6 @@
 //! Retrieve relevant passages from other chats in the current project.
 
 use crate::{
-    ollama::Message,
     state::{State, ThreadInfo},
 };
 
@@ -124,13 +123,13 @@ pub fn related(state: &State, chat: u64, query: &str) -> Option<String> {
     let siblings = state
         .chats
         .iter()
-        .map(|(&id, c)| (id, &c.thread, c.history.as_slice()))
+        .map(|(&id, c)| (id, &c.thread, &c.history))
         .chain(std::iter::once((
             state.chat_id,
             &state.thread,
-            state.history.as_slice(),
+            &state.history,
         )));
-    let mut candidates: Vec<(u32, u64, usize, &ThreadInfo, &[Message], usize)> = Vec::new();
+    let mut candidates: Vec<(u32, u64, usize, &ThreadInfo, &crate::state::History, usize)> = Vec::new();
     for (id, thread, history) in
         siblings.filter(|(id, t, _)| *id != chat && t.project.as_ref() == Some(project))
     {

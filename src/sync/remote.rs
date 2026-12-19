@@ -24,6 +24,7 @@ const PREFIX: &str = "remote-job-v1/";
 const TTL: i64 = 24 * 3600;
 const MAX_SOURCE: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 7 * 1024 * 1024;
+pub(crate) mod delegation;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -38,6 +39,7 @@ pub struct Request {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Operation {
+    Delegate(delegation::Delegated),
     Inventory,
     PublicPage { url: String },
     Tool { id: String, command: String },
@@ -49,7 +51,7 @@ enum Operation {
 impl Operation {
     fn job_kind(&self) -> Option<JobKind> {
         match self {
-            Self::Inventory | Self::PublicPage { .. } => None,
+            Self::Inventory | Self::PublicPage { .. } | Self::Delegate(_) => None,
             Self::Tool { .. } => Some(JobKind::Tool),
             Self::Build => Some(JobKind::Build),
             Self::Python => Some(JobKind::Python),
@@ -60,6 +62,8 @@ impl Operation {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Receipt {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    uncertain: bool,
     ok: bool,
     text: String,
     extension: String,
@@ -69,6 +73,9 @@ pub struct Receipt {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Remote {
+    router: delegation::Router,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    cancelled: BTreeSet<String>,
     pub allowed: BTreeSet<String>,
     sent: BTreeMap<String, Request>,
     answers: BTreeMap<String, Receipt>,
@@ -92,6 +99,28 @@ pub struct Remote {
 }
 
 impl Remote {
+    pub(crate) fn cancel_delegation(&mut self,chat:u64) -> bool {
+        let mut any=false;
+        for (id,(owner,..)) in &self.waiting {
+            if *owner!=chat {continue}
+            let Some(r) = self.sent.get(id).filter(|r| r.delegated()) else {
+                continue;
+            };
+            any=true;
+            self.cancelled.insert(id.clone());
+            if r.from == r.to && !self.claims.contains_key(id) {
+                self.pending.remove(id);
+                self.received.insert(
+                    id.clone(),
+                    Receipt {
+                        text: "Cancelled before execution.".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        any
+    }
     pub(crate) fn waiting_in(&self, chat: u64) -> bool {
         self.waiting.values().any(|(owner, ..)| *owner == chat)
     }
@@ -102,8 +131,12 @@ impl Remote {
 
     pub fn running_matches_rule(&self, peer: &str, rule: &str) -> bool {
         self.running_peer.as_deref() == Some(peer)
-            && (rule == "sync" || (self.running_host_browser && matches!(rule, "host-jobs" | "host-browser")) || self.running_kind.is_some_and(|kind|
-                rule.strip_prefix("job:") == Some(kind.key())))
+            && (rule == "sync"
+                || (rule == "host-jobs" && self.router.active.is_some())
+                || (self.running_host_browser && matches!(rule, "host-jobs" | "host-browser"))
+                || self
+                    .running_kind
+                    .is_some_and(|kind| rule.strip_prefix("job:") == Some(kind.key())))
     }
 
     pub fn host_label(&self, device: &str) -> String {
@@ -124,6 +157,7 @@ impl Remote {
         let mut jobs: Vec<_> = self.sent.iter().map(|(id, request)| {
             let result = self.received.get(id);
             let status = match result {
+                Some(result) if result.uncertain=>"Check outcome",
                 Some(result) if result.ok => "Completed",
                 Some(_) => "Failed",
                 None if fresh(request, now) => "Waiting for host",
@@ -145,6 +179,9 @@ fn permission_denial(
     rules: Option<&super::adapter::DeviceRules>,
     request: &Request,
 ) -> Option<String> {
+    if matches!(request.operation,Operation::Delegate(_)){
+        return (request.from!=request.to && !rules.is_some_and(|r|r.allow_host_jobs && !r.paused)).then(||"Host jobs are disabled.".into())
+    }
     if matches!(request.operation, Operation::PublicPage { .. }) {
         return (!rules.is_some_and(|r| r.allow_host_jobs && r.allow_browser && !r.paused))
             .then(|| "To allow public page reads from this device, enable host jobs and the public browser in Settings › Sync › Devices › Manage on the destination.".into());
@@ -173,12 +210,16 @@ pub struct Job<'a> {
 }
 
 impl Request {
+    pub(crate) fn delegated(&self) -> bool {
+        matches!(self.operation, Operation::Delegate(_))
+    }
     pub fn destination(&self) -> &str {
         &self.to
     }
 
     fn label(&self) -> String {
         match &self.operation {
+            Operation::Delegate(d) => d.label(),
             Operation::Inventory => "Check capabilities".into(),
             Operation::PublicPage { url } => format!("Read public page {url}"),
             Operation::Tool { command, .. } => format!("Run {command}"),
@@ -192,13 +233,23 @@ fn signature(r: &Request) -> Result<String> {
     Ok(core::hex(&core::sha256(&serde_json::to_vec(r)?)))
 }
 fn fresh(r: &Request, now: i64) -> bool {
-    r.created >= now - TTL && r.created <= now + 300
+    r.created >= now - if r.delegated() { 600 } else { TTL } && r.created <= now + 300
 }
 use crate::sync::core::is_digest_id as valid_id;
 impl Request {
     fn validate(&self) -> Result<()> {
         ensure!(self.files.len() <= 16, "Select up to 16 source files");
         match &self.operation {
+            Operation::Delegate(d) => {
+                ensure!(
+                    self.files.is_empty()
+                        && self.entry.is_empty()
+                        && self.args.is_empty()
+                        && crate::requirements::valid_id(&self.nonce),
+                    "Invalid delegated payload"
+                );
+                d.validate()?;
+            }
             Operation::Inventory => ensure!(
                 self.entry.is_empty() && self.files.is_empty() && self.args.is_empty(),
                 "Inventory takes no files or arguments"
@@ -240,7 +291,9 @@ impl Request {
             let ext = path.rsplit('.').next().unwrap_or("");
             ensure!(
                 match self.operation {
-                    Operation::Inventory | Operation::PublicPage { .. } => false,
+                    Operation::Inventory
+                    | Operation::PublicPage { .. }
+                    | Operation::Delegate(_) => false,
                     Operation::Tool { .. } => true,
                     Operation::Build if self.entry.ends_with(".rs") => ext == "rs",
                     Operation::Build =>
@@ -271,7 +324,11 @@ pub fn export(sync: &SyncState, space: &mut Space) -> Result<usize> {
         serde_json::json!(std::env::consts::OS),
     )?;
     for (id, r) in &sync.remote.sent {
-        if fresh(r, crate::automation::now()) {
+        if r.to != r.from && fresh(r, crate::automation::now()) {
+            if sync.remote.cancelled.contains(id) {
+                put(format!("stop/{id}"), serde_json::Value::Bool(true))?;
+                continue;
+            }
             put(format!("request/{id}"), serde_json::to_value(r)?)?;
         }
     }
@@ -286,12 +343,14 @@ pub fn import(sync: &mut SyncState, space: &Space) -> Result<usize> {
     let rules = &sync.device_rules;
     let remote = &mut sync.remote;
     remote.pending.clear();
+    delegation::reset(remote);
     remote.platforms.clear();
     remote.device_names = space.members().into_iter().filter(|member| member.removed.is_none())
         .map(|member| (member.id, member.name)).collect();
     remote.allowed.retain(|id| space.is_member(id));
     let mut count = 0;
     let mut rejected = 0;
+    let mut stopped = BTreeSet::new();
     let now = crate::automation::now();
     for (_, e, b) in space.store.records.iter().filter_map(|(rid, e)| {
         if e.kind != Kind::Settings {
@@ -316,6 +375,12 @@ pub fn import(sync: &mut SyncState, space: &Space) -> Result<usize> {
             }
         } else if rules.get(&e.device).is_some_and(|rules| rules.paused) {
             continue;
+        } else if let Some(id) = key.strip_prefix("stop/") {
+            if valid_id(id) && b.value == true {
+                stopped.insert((id.to_owned(), e.device.clone()));
+            }
+        } else if key.starts_with("offer/") {
+            delegation::import(remote, me, &e.device, key, &b.value);
         } else if let Some(id) = key.strip_prefix("request/") {
             if !valid_id(id)
                 || remote.answers.contains_key(id)
@@ -327,12 +392,18 @@ pub fn import(sync: &mut SyncState, space: &Space) -> Result<usize> {
                 continue;
             };
             if r.from == e.device
+                && r.to != r.from
                 && r.to == *me
                 && fresh(&r, now)
                 && r.validate().is_ok()
                 && signature(&r)? == id
             {
-                if let Some(text) = permission_denial(&remote.allowed, rules.get(&e.device), &r) {
+                if let Some(text) = permission_denial(&remote.allowed, rules.get(&e.device), &r)
+                    .or_else(|| {
+                        (!delegation::admitted(remote, &r))
+                            .then(|| "This connection is no longer shared. No action taken.".into())
+                    })
+                {
                     if rejected < 8 && !remote.claims.contains_key(id) {
                         remote.answers.insert(id.into(), Receipt {
                             text,
@@ -347,7 +418,8 @@ pub fn import(sync: &mut SyncState, space: &Space) -> Result<usize> {
                         remote.answers.insert(
                             id.into(),
                             Receipt {
-                                text: "Host interrupted before a result was saved".into(),
+                                uncertain:r.delegated(),
+                                text: "Host interrupted before a result was saved. Verify the original operation before retrying.".into(),
                                 ..Default::default()
                             },
                         );
@@ -367,11 +439,35 @@ pub fn import(sync: &mut SyncState, space: &Space) -> Result<usize> {
             };
             if reply.text.len() <= 12000
                 && reply.bytes.len() <= MAX_OUTPUT.div_ceil(3) * 4
-                && matches!(reply.extension.as_str(), "" | "exe" | "elf" | "apk")
+                && matches!(reply.extension.as_str(), "" | "exe" | "elf" | "apk" | "png")
+                && remote.sent.get(id).is_some_and(|r| match &r.operation {
+                    Operation::Delegate(d) => reply.bytes.is_empty() && reply.extension.is_empty()
+                        || matches!(d.step, delegation::Step::Image(_))
+                            && reply.extension == "png"
+                            && core::unb64(&reply.bytes).is_ok_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")),
+                    _ => reply.extension != "png",
+                })
             {
                 remote.received.insert(id.into(), reply);
                 count += 1;
             }
+        }
+    }
+    for (id, from) in stopped {
+        if remote
+            .pending
+            .get(&id)
+            .is_some_and(|r| r.from == from && r.delegated())
+            && !remote.claims.contains_key(&id)
+        {
+            remote.pending.remove(&id);
+            remote.answers.insert(
+                id,
+                Receipt {
+                    text: "Cancelled before execution.".into(),
+                    ..Default::default()
+                },
+            );
         }
     }
     Ok(count)
@@ -380,6 +476,12 @@ pub fn import(sync: &mut SyncState, space: &Space) -> Result<usize> {
 pub fn command(state: &mut State, root: &Path, args: &str) -> Result<String> {
     let mut words = args.split_whitespace();
     let op = words.next().unwrap_or("status");
+    if matches!(
+        op,
+        "share" | "unshare" | "accept-step" | "decline-step" | "reconciled"
+    ) {
+        return delegation::command(state, args);
+    }
     let devices = crate::sync::live::devices(state);
     let origin = crate::engine::tool_folder(state, state.chat_id, Some(root))
         .context("Open a conversation first")?
@@ -446,8 +548,8 @@ pub fn command(state: &mut State, root: &Path, args: &str) -> Result<String> {
         ensure!(
             receipt.ok
                 && !receipt.bytes.is_empty()
-                && matches!(receipt.extension.as_str(), "apk" | "exe" | "elf"),
-            "This job has no executable output"
+                && matches!(receipt.extension.as_str(), "apk" | "exe" | "elf" | "png"),
+            "This job has no downloadable output"
         );
         let bytes = core::unb64(&receipt.bytes)?;
         #[cfg(target_os = "android")]
@@ -686,6 +788,26 @@ pub fn snapshot_call(state: &State, root: &Path, chat: u64, device: &str, call: 
 
 pub fn submit_call(state: &mut State, p: &crate::state::Pending, req: Request) -> Result<String> {
     validate_model_target(state, p.chat, &p.call.call)?;
+    delegation::recheck(state, p.chat, &p.call.call, &req)?;
+    if req.delegated() {
+        let project = state
+            .thread_data(p.chat)
+            .and_then(|(t, _)| t.project.as_deref());
+        let (level, _) = crate::trust::for_actor(
+            state,
+            &p.model,
+            p.chat,
+            project,
+            crate::trust::parent_at(state, p.chat, p.permission_row),
+        );
+        let capability = crate::trust::Capability::of(p.risk, &p.call.call);
+        ensure!(
+            p.allowed_once_by_user()
+                && project == p.project.as_deref()
+                && level.permit(capability, &p.call.call) != crate::trust::Permit::Deny,
+            "The project or its permissions changed. Review the delegated step again."
+        );
+    }
     let sync = state
         .space
         .as_mut()
@@ -693,9 +815,15 @@ pub fn submit_call(state: &mut State, p: &crate::state::Pending, req: Request) -
     ensure!(!sync.paused, "Sync is paused. Resume it in Settings › Sync before sending the job.");
     ensure!(
         p.approved
-            && p.risk == crate::policy::Risk::Native
+            && p.risk
+                == if req.delegated() {
+                    delegation::risk(&p.call.call)
+                } else {
+                    crate::policy::Risk::Native
+                }
             && req.from == sync.identity.device.id
-            && sync.remote.platforms.contains_key(&req.to)
+            && (sync.remote.platforms.contains_key(&req.to)
+                || (req.delegated() && req.to == req.from))
             && !sync.source_paused(&req.to)
             && fresh(&req, crate::automation::now()),
         "Remote approval expired or target unavailable"
@@ -706,7 +834,11 @@ pub fn submit_call(state: &mut State, p: &crate::state::Pending, req: Request) -
         .waiting
         .insert(id.clone(), (p.chat, p.model.clone(), p.steps, p.id));
     sync.wanted = Some(crate::sync::adapter::Want::Now);
-    Ok(format!("Waiting for remote job {}", &id[..12]))
+    Ok(format!(
+        "Waiting for {} · {}",
+        sync.remote.host_label(&sync.remote.sent[&id].to),
+        &id[..12]
+    ))
 }
 
 pub fn deliver(state: &mut State, sync: &mut SyncState) {
@@ -729,7 +861,7 @@ pub fn deliver(state: &mut State, sync: &mut SyncState) {
             } else if !fresh(r, now) {
                 (
                     false,
-                    "Remote request expired before a reply arrived".into(),
+                    "No confirmed result. Check the original operation on the executor before retrying.".into(),
                 )
             } else {
                 return None;
@@ -743,11 +875,17 @@ pub fn deliver(state: &mut State, sync: &mut SyncState) {
             continue;
         };
         crate::engine::record_outcome(state, action, &text, ok);
-        if state.thread_data(chat).is_some() {
+        if state.thread_data(chat).is_some()
+            && state
+                .bobbins
+                .runs
+                .get(&chat)
+                .is_none_or(|run| run.status.active())
+        {
             crate::engine::set_tool_note(
                 state,
                 chat,
-                format!("Remote sandbox · {host}"),
+                format!("{} · {host}", sync.remote.sent[&id].label()),
                 if ok { "Completed" } else { "Failed" },
             );
             let row = state.thread_data(chat).and_then(|(thread, _)| {
@@ -777,6 +915,7 @@ fn perform(r: &Request, data: &Path, ready: bool, cancel: &Arc<AtomicBool>) -> R
     }
     let inputs = r.files.keys().filter(|k| *k != &r.entry).cloned().collect();
     let (text, ok, file) = match &r.operation {
+        Operation::Delegate(_) => bail!("Delegation requires a checked local connection"),
         Operation::PublicPage { .. } => bail!("Browser jobs require the host browser settings"),
         Operation::Inventory => (
             crate::tool_catalog::host_inventory(ready)
@@ -877,6 +1016,7 @@ fn perform(r: &Request, data: &Path, ready: bool, cancel: &Arc<AtomicBool>) -> R
 
 impl crate::engine::Engine {
     pub(crate) fn start_remote(&mut self) -> Result<()> {
+        delegation::local_receipts(&mut self.state);
         if self.jobs.running.is_some() {
             return Ok(());
         }
@@ -884,9 +1024,16 @@ impl crate::engine::Engine {
         let Some(sync) = self.state.space.as_mut().filter(|s| !s.paused) else {
             return Ok(());
         };
-        let Some((id, r)) = sync.remote.pending.pop_first() else {
+        let Some(id) = sync
+            .remote
+            .pending
+            .iter()
+            .find(|(id, r)| !delegation::waiting_for_owner(&sync.remote, id, r))
+            .map(|(id, _)| id.clone())
+        else {
             return Ok(());
         };
+        let r = sync.remote.pending.remove(&id).unwrap();
         if sync.source_paused(&r.from)
             || !fresh(&r, crate::automation::now())
             || sync.remote.answers.contains_key(&id)
@@ -898,6 +1045,30 @@ impl crate::engine::Engine {
             sync.wanted = Some(crate::sync::adapter::Want::Now);
             return Ok(());
         }
+        let execution = if let Operation::Delegate(d) = &r.operation {
+            let ability = d.step.ability()?;
+            let binding = match delegation::binding(sync, &r, d, &self.state.preferences) {
+                Ok(binding) => binding,
+                Err(_) => {
+                    let rejection=Receipt{text:"Connection missing, changed or revoked. Nothing executed. Review the route before trying again.".into(),..Default::default()};
+                    if r.from == r.to {
+                        sync.remote.received.insert(id, rejection);
+                    } else {
+                        sync.remote.answers.insert(id, rejection);
+                    }
+                    sync.wanted = Some(crate::sync::adapter::Want::Now);
+                    return Ok(());
+                }
+            };
+            sync.remote.router.active = Some(ability);
+            Some((
+                d.clone(),
+                binding,
+                crate::comfy::Settings::from(&self.state.preferences),
+            ))
+        } else {
+            None
+        };
         let space = sync.identity.keys.space.clone();
         // Persist the claim before launching. A crash cannot cause a second execution.
         sync.remote.claims.insert(id.clone(), r.created);
@@ -915,7 +1086,21 @@ impl crate::engine::Engine {
         self.jobs.running = Some(format!("Remote job · {}", r.label()));
         self.jobs.started =
             Some(tokio::task::spawn_blocking(move || {
-                let outcome = if let Operation::PublicPage { url } = &r.operation {
+                let outcome = if let Some((d, binding, settings)) = execution {
+                    let sensitive = d.step.sensitive();
+                    // Provider errors can include executor-local connection details.
+                    Ok(tokio::runtime::Handle::current()
+                        .block_on(delegation::execute(&d, binding, settings, cancel.clone()))
+                        .unwrap_or_else(|_| Receipt {
+                            uncertain: sensitive,
+                            text: if sensitive {
+                                "Outcome uncertain. Check the executor before retrying."
+                            } else {
+                                "Read failed. Check the connection on the executor."
+                            }.into(),
+                            ..Default::default()
+                        }))
+                } else if let Operation::PublicPage { url } = &r.operation {
                     tokio::runtime::Handle::current().block_on(crate::execution::open_page(
                         url.clone(), 0, false, block_web, &browser, cancel.clone(), Default::default()))
                         .map(|text| Receipt { ok: true, text: text.chars().take(2600).collect(), ..Default::default() })
@@ -945,8 +1130,17 @@ pub fn finish(state: &mut State, space: &str, id: String, result: Receipt) -> St
         s.remote.running_peer = None;
         s.remote.running_kind = None;
         s.remote.running_host_browser = false;
-        s.remote.answers.insert(id, result);
+        delegation::complete(s, &id, result.ok);
+        let local = s.remote.sent.get(&id).is_some_and(|r| r.from == r.to);
+        if local {
+            s.remote.received.insert(id, result);
+        } else {
+            s.remote.answers.insert(id, result);
+        }
         s.wanted = Some(crate::sync::adapter::Want::Now);
+        if local {
+            delegation::local_receipts(state);
+        }
         return notice;
     }
     "Remote job ended after leaving its sync space".into()

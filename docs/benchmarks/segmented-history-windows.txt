@@ -1,0 +1,99 @@
+Spindle Windows release • December 18, 2026
+All times in microseconds. Scroll, snapshot and append report p50/p95.
+First frame and initial save are single samples. Other disk measurements are medians of seven.
+
+Run 1 • Original
+rows=512 tools=false first_us=2597 scroll_us=173.800/277.000 snapshot_us=5.200/5.900 append_us=275.300/497.500
+rows=8192 tools=false first_us=2217 scroll_us=158.800/193.200 snapshot_us=69.300/77.000 append_us=5486.700/6982.100
+rows=8192 tools=true first_us=4305 scroll_us=776.300/1019.700 snapshot_us=7228.900/7821.900 append_us=14240.600/15459.000
+rows=32768 tools=true first_us=13008 scroll_us=5577.700/6025.600 snapshot_us=23253.700/32109.700 append_us=49454.300/54050.600
+rows=65536 tools=true first_us=22589 scroll_us=11025.200/12143.400 snapshot_us=45790.200/49284.900 append_us=101204.600/114515.000
+
+Run 1 • Paged storage
+rows=512 tools=false first_us=3053 scroll_us=169.800/228.000 snapshot_us=0.800/1.500 append_us=126.000/236.800
+rows=8192 tools=false first_us=2267 scroll_us=160.200/213.400 snapshot_us=0.800/1.400 append_us=217.800/324.500
+rows=8192 tools=true first_us=2760 scroll_us=180.800/233.900 snapshot_us=0.800/1.300 append_us=345.700/737.600
+rows=32768 tools=true first_us=5042 scroll_us=176.600/221.100 snapshot_us=0.900/1.400 append_us=1921.900/3423.500
+rows=65536 tools=true first_us=12383 scroll_us=267.500/493.900 snapshot_us=3.800/5.100 append_us=8041.900/8309.400
+rows=1024 initial_us=11174.00 reopen_us=5045.80 jump_us=109.90 same_us=44.30 metadata_us=1771.90 append_save_us=2281.20
+rows=20000 initial_us=26146.30 reopen_us=5970.70 jump_us=103.00 same_us=87.60 metadata_us=2000.20 append_save_us=3662.80
+rows=65536 initial_us=94510.80 reopen_us=7941.10 jump_us=122.70 same_us=82.70 metadata_us=1923.70 append_save_us=5255.40
+
+Run 1 • Segmented history
+rows=512 tools=false first_us=3150 scroll_us=180.500/251.600 snapshot_us=0.900/1.600 append_us=129.200/249.400
+rows=8192 tools=false first_us=2411 scroll_us=173.700/200.800 snapshot_us=0.900/1.300 append_us=129.600/233.500
+rows=8192 tools=true first_us=2542 scroll_us=173.000/244.600 snapshot_us=0.900/1.300 append_us=129.800/234.600
+rows=32768 tools=true first_us=6481 scroll_us=165.200/221.400 snapshot_us=0.900/1.300 append_us=140.000/342.900
+rows=65536 tools=true first_us=12568 scroll_us=181.100/263.100 snapshot_us=0.900/1.300 append_us=144.300/537.700
+rows=1024 initial_us=11425.70 reopen_us=5357.10 jump_us=98.10 same_us=43.10 metadata_us=1554.60 append_save_us=2039.10
+rows=20000 initial_us=26141.10 reopen_us=6033.00 jump_us=87.40 same_us=65.60 metadata_us=1944.10 append_save_us=2205.80
+rows=65536 initial_us=77912.80 reopen_us=8680.00 jump_us=117.20 same_us=104.40 metadata_us=1944.10 append_save_us=2387.20
+
+Run 2 • Segmented history
+rows=512 tools=false first_us=3209 scroll_us=244.100/335.300 snapshot_us=1.200/1.900 append_us=164.700/333.700
+rows=8192 tools=false first_us=2614 scroll_us=243.800/301.100 snapshot_us=1.600/2.100 append_us=220.500/374.000
+rows=8192 tools=true first_us=2646 scroll_us=164.800/225.200 snapshot_us=0.900/1.300 append_us=127.800/196.300
+rows=32768 tools=true first_us=4722 scroll_us=168.200/211.400 snapshot_us=0.900/1.300 append_us=136.900/326.100
+rows=65536 tools=true first_us=11071 scroll_us=171.200/206.000 snapshot_us=0.900/1.300 append_us=147.600/477.600
+rows=1024 initial_us=10251.90 reopen_us=5365.30 jump_us=104.50 same_us=43.40 metadata_us=1571.80 append_save_us=1903.70
+rows=20000 initial_us=25221.60 reopen_us=5616.10 jump_us=87.80 same_us=66.50 metadata_us=1739.00 append_save_us=2187.30
+rows=65536 initial_us=77823.70 reopen_us=8227.50 jump_us=78.00 same_us=90.20 metadata_us=1860.30 append_save_us=2166.70
+
+Run 2 • Paged storage
+rows=512 tools=false first_us=2582 scroll_us=172.600/235.300 snapshot_us=0.800/1.600 append_us=130.900/232.200
+rows=8192 tools=false first_us=2230 scroll_us=173.300/211.300 snapshot_us=0.800/1.400 append_us=243.400/350.100
+rows=8192 tools=true first_us=2540 scroll_us=167.300/188.100 snapshot_us=0.800/1.400 append_us=329.700/588.800
+rows=32768 tools=true first_us=4323 scroll_us=171.800/193.100 snapshot_us=0.800/1.300 append_us=2001.700/3003.500
+rows=65536 tools=true first_us=10692 scroll_us=178.500/208.600 snapshot_us=0.800/1.400 append_us=6983.400/8714.800
+rows=1024 initial_us=13047.10 reopen_us=5483.70 jump_us=103.00 same_us=45.00 metadata_us=1686.70 append_save_us=2147.10
+rows=20000 initial_us=25444.50 reopen_us=5826.20 jump_us=97.60 same_us=55.70 metadata_us=1890.10 append_save_us=3157.20
+rows=65536 initial_us=76490.10 reopen_us=6848.70 jump_us=122.90 same_us=86.40 metadata_us=1880.70 append_save_us=5125.90
+
+Run 2 • Original
+rows=512 tools=false first_us=2985 scroll_us=173.000/207.900 snapshot_us=5.200/13.400 append_us=267.200/509.700
+rows=8192 tools=false first_us=2291 scroll_us=187.600/293.500 snapshot_us=69.400/79.300 append_us=6333.600/7710.900
+rows=8192 tools=true first_us=4536 scroll_us=1842.400/2277.900 snapshot_us=6562.000/8011.800 append_us=14954.300/15470.000
+rows=32768 tools=true first_us=10874 scroll_us=5409.900/6201.600 snapshot_us=22779.600/28674.800 append_us=52374.700/54237.500
+rows=65536 tools=true first_us=20868 scroll_us=10967.700/13531.900 snapshot_us=45511.300/53946.400 append_us=108092.400/117390.700
+
+Run 3 • Original
+rows=512 tools=false first_us=2582 scroll_us=182.500/307.400 snapshot_us=5.200/5.900 append_us=280.800/507.200
+rows=8192 tools=false first_us=2236 scroll_us=166.900/196.400 snapshot_us=100.800/109.600 append_us=6891.700/8438.200
+rows=8192 tools=true first_us=4691 scroll_us=803.100/931.200 snapshot_us=7107.400/7734.300 append_us=13121.100/15182.900
+rows=32768 tools=true first_us=11360 scroll_us=5694.800/6944.900 snapshot_us=23344.400/30062.400 append_us=74054.000/89314.500
+rows=65536 tools=true first_us=30469 scroll_us=11216.500/19342.100 snapshot_us=48081.100/57829.900 append_us=107580.000/131927.700
+
+Run 3 • Paged storage
+rows=512 tools=false first_us=2595 scroll_us=179.700/245.300 snapshot_us=0.800/1.500 append_us=129.600/241.300
+rows=8192 tools=false first_us=2096 scroll_us=162.500/196.300 snapshot_us=0.800/1.400 append_us=182.700/368.700
+rows=8192 tools=true first_us=2787 scroll_us=175.800/242.900 snapshot_us=0.800/1.400 append_us=346.600/698.700
+rows=32768 tools=true first_us=4717 scroll_us=172.000/204.700 snapshot_us=0.800/1.300 append_us=1236.500/2520.800
+rows=65536 tools=true first_us=10151 scroll_us=188.000/282.700 snapshot_us=0.800/1.400 append_us=8869.500/10018.700
+rows=1024 initial_us=11452.30 reopen_us=5495.90 jump_us=104.70 same_us=48.00 metadata_us=1834.80 append_save_us=2330.80
+rows=20000 initial_us=26621.30 reopen_us=6038.50 jump_us=119.00 same_us=68.20 metadata_us=2016.40 append_save_us=3646.00
+rows=65536 initial_us=80760.00 reopen_us=8525.30 jump_us=126.20 same_us=98.50 metadata_us=2156.60 append_save_us=5549.10
+
+Run 3 • Segmented history
+rows=512 tools=false first_us=2652 scroll_us=172.600/298.700 snapshot_us=0.900/1.500 append_us=127.800/217.100
+rows=8192 tools=false first_us=2301 scroll_us=169.800/234.600 snapshot_us=0.900/1.200 append_us=138.200/220.600
+rows=8192 tools=true first_us=2598 scroll_us=165.900/238.000 snapshot_us=0.900/1.400 append_us=126.100/191.900
+rows=32768 tools=true first_us=6400 scroll_us=164.400/194.400 snapshot_us=0.900/1.300 append_us=133.000/327.300
+rows=65536 tools=true first_us=12746 scroll_us=220.600/300.800 snapshot_us=1.200/1.700 append_us=184.400/654.600
+rows=1024 initial_us=31142.00 reopen_us=5932.70 jump_us=120.50 same_us=63.00 metadata_us=1893.90 append_save_us=2384.00
+rows=20000 initial_us=27770.70 reopen_us=6472.60 jump_us=103.80 same_us=58.00 metadata_us=1812.00 append_save_us=2630.80
+rows=65536 initial_us=85082.80 reopen_us=8848.80 jump_us=121.80 same_us=103.50 metadata_us=1918.70 append_save_us=2720.80
+
+Additional checks • segmented build only
+test desktop::transcript_tests::long_transcript_frame_times ... 500-message transcript, first frame: 2.57 ms
+500-message transcript: p50 0.07 ms, p95 0.07 ms
+test desktop::transcript_tests::scrolling_transcript_frame_times ... Scrolling first pass p50 0.08 ms, p95 0.12 ms, worst 0.17 ms
+rows=100000 manifest=10526 appended=19142 total=29668
+test state::writer::tests::review_scale_session_saves ... 500 messages, idle checkpoint, median 0.000000 ms
+500 messages, unchanged barrier, median 0.009400 ms
+500 messages, changed barrier, median 1.910300 ms
+5000 messages, idle checkpoint, median 0.000000 ms
+5000 messages, unchanged barrier, median 0.009800 ms
+5000 messages, changed barrier, median 2.077400 ms
+20000 messages, idle checkpoint, median 0.000000 ms
+20000 messages, unchanged barrier, median 0.015700 ms
+20000 messages, changed barrier, median 1.713500 ms

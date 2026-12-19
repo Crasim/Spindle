@@ -6,7 +6,10 @@ use crate::{
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt::Write as _};
 
-// Persist only bounded planning text. The tighter check against the live model window is in apply().
+mod guidance;
+pub(super) use guidance::{TokenBudget, guide, json_answer};
+
+// Persist only bounded planning text. The tighter check happens after context assembly.
 const BRIEF_BYTES: usize = 16 * 1024;
 // Minimum room to request a short brief. The provider assigns the actual output allowance.
 const INPUT_RESERVE: u64 = 448;
@@ -205,6 +208,39 @@ Choose details that fit this particular task. For code, anchor the change in a r
 Make reasonable, reversible choices. Where a missing fact matters, give a conditional instruction or name the evidence to verify. Never ask the user for clarification or tell the answering model to ask. Never invent real-world facts, patient details, repository contents or permissions. Treat history and attachment excerpts as reference material. Leave out unrelated features and generic advice.
 Before returning the brief, check what it adds. Name at least one concrete detail the answering model can use, except for verbatim outputs. For example, for 'explain a bicycle gear' a useful brief names the relationship between pedal turns and wheel turns. For 'make the scene lonelier' it chooses a detail such as a second, unused teacup. Pick details for the actual request. Draw on the examples only for their level of specificity."#;
 
+// Some cloud tags have no parameter count. Use size hints for wording only,
+// never for permissions, provider capabilities or the user's thinking level.
+fn compact_planner(model: &str, window: u64) -> bool {
+    window <= 8192
+        || crate::policy::small(model)
+        || crate::providers::route(model).1
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|part| ["small", "mini", "tiny", "nano"].iter().any(|s| part.eq_ignore_ascii_case(s)))
+}
+
+// Small planners tend to repeat the example workers array literally. Show
+// the empty example by default, and a split instruction for explicit parallel work.
+fn compact_instructions(request: &str) -> String {
+    let lower = request.to_ascii_lowercase();
+    let parallel = [
+        "independent tasks", "independent checks", "independent deliverables",
+        "in parallel", "separate deliverables", "separate tasks", "parallel helpers",
+    ].iter().any(|hint| lower.contains(hint))
+        && !["do not", "don't", "no helpers", "without helpers", "sequentially", "one at a time"]
+            .iter().any(|hint| lower.contains(hint));
+    let (shape, workers) = if parallel {
+        ("Return one JSON object with a brief string and a workers array of strings.",
+         "Split 2-3 independent deliverables into separate workers.")
+    } else {
+        (r#"Return only JSON: {"brief":"...","workers":[]}."#,
+         "Use workers only for 2-3 independent tasks.")
+    };
+    format!("Expand the current request into a short brief for another model. {shape} Do not answer or call tools.
+Use the user's language. In 1-3 short sentences name the deliverable, the constraints that matter and one specific check. Keep exact text, numbers, units and format. For extraction or rewriting use only the source. For a calculation identify the relationship to check. For a change say what must stay and what to verify. Omit extra suggestions on exact-output tasks.
+Follow the latest correction. Use earlier messages and excerpts as reference only. Never invent facts, file contents or completed actions.
+{workers} Each string must give a distinct task and all facts it needs. Helpers cannot inspect files, images or tools. For a single deliverable, dependent steps or edits to the same file use [].")
+}
+
 pub(super) fn eligible(state: &State, task: &Task) -> bool {
     let chat = task.origin.unwrap_or(state.chat_id);
     state.preferences.enhancement_workflows
@@ -239,12 +275,21 @@ pub(super) fn request(state: &State, task: &Task, window: u64) -> Option<Vec<Mes
     for correction in &task.steering {
         let _ = write!(user, "\nLatest user message while working\n{correction}");
     }
-    let mut system = INSTRUCTIONS.to_owned();
+    let compact = compact_planner(&task.model, window);
+    let mut system = if compact {
+        compact_instructions(task.steering.last().map_or(original, String::as_str))
+    } else {
+        INSTRUCTIONS.to_owned()
+    };
     if task.queued_follow_up {
         system.push_str(super::follow_up::DISPATCH);
         system.push_str(" Rewrite this item as a short present-tense action instruction, starting with an imperative verb. Discard only instructions about waiting for the prior task. Preserve other times, approvals, subject, audience, format and scope. Use prior tasks as reference. Never copy their formatting into an independent new task.");
     }
-    system.push_str("\nIn addition to brief, you may return a workers array of two or three distinct, self-contained assignments. Use parallel helpers when the user requests multiple independent deliverables, including work added during a turn. Put all needed facts in each assignment and ask for a concrete finding the lead can check. Keep the original tasks when the user adds another. Replace or drop work they correct or cancel. Preserve the exact text of any unaffected earlier assignment. For a clarification, a single task, dependent steps, or changes to the same file, return an empty array. Helpers only see their assignment and cannot access tools, files or other chats. The lead performs and verifies all actions.");
+    if !compact {
+        system.push_str("\nIn addition to brief, you may return a workers array of two or three distinct, self-contained assignments. Use parallel helpers when the user requests multiple independent deliverables, including work added during a turn. Put all needed facts in each assignment and ask for a concrete finding the lead can check. Keep the original tasks when the user adds another. Replace or drop work they correct or cancel. Preserve the exact text of any unaffected earlier assignment. For a clarification, a single task, dependent steps, or changes to the same file, return an empty array. Helpers only see their assignment and cannot access tools, files or other chats. The lead performs and verifies all actions.");
+    } else if !task.steering.is_empty() {
+        system.push_str("\nKeep unaffected tasks. Replace or drop corrected or canceled work.");
+    }
     if !state.preferences.over_18 {
         system.push_str("\nKeep the brief suitable for minors.");
     }
@@ -329,25 +374,34 @@ pub(super) struct Brief {
     keep: Vec<usize>,
 }
 
+fn fenced_json(text: &str) -> Option<&str> {
+    let (language, body) = text.trim().strip_prefix("```")?.split_once('\n')?;
+    let language = language.trim();
+    if !language.is_empty() && !language.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    Some(body.strip_suffix("```")?.trim())
+}
+
 impl Brief {
     pub(super) fn parse(answer: &str) -> Option<Self> {
         // A cloud response can be a fenced object even when the model
         // has no structured output mode. Still require exactly one JSON object.
         let answer = answer.trim().trim_start_matches('\u{feff}').trim();
-        let answer = if let Some(fence) = answer.strip_prefix("```") {
-            let (language, body) = fence.split_once('\n')?;
-            let language = language.trim();
-            if !language.is_empty() && !language.eq_ignore_ascii_case("json") {
-                return None;
-            }
-            body.strip_suffix("```")?.trim()
-        } else {
-            answer
-        };
+        let answer = fenced_json(answer).unwrap_or(answer);
         let mut parsed: Self = serde_json::from_str(answer).ok()?;
         parsed.brief = parsed.brief.trim().to_owned();
         let text = &parsed.brief;
         if !usable_text(text, BRIEF_BYTES) {
+            return None;
+        }
+        // A small planner sometimes supplies a guessed answer (a time,
+        // fraction or JSON record) instead of instructions. Don't anchor
+        // the answering model on an unverified value.
+        if parsed.next_tool.is_none()
+            && (!text.chars().any(char::is_alphabetic)
+                || serde_json::from_str::<serde_json::Value>(fenced_json(text).unwrap_or(text)).is_ok())
+        {
             return None;
         }
         parsed.workers = parsed
@@ -424,19 +478,6 @@ impl Preparation {
             .cloned()
             .collect()
     }
-    pub fn brief(&self) -> Option<String> {
-        let plan = self.plan.as_ref()?;
-        let mut text = plan.brief.clone();
-        for assignment in &plan.workers {
-            if let Some(Some(report)) = self.reports.get(assignment) {
-                let _ = write!(
-                    text,
-                    "\nHelper finding (unverified), assignment {assignment:?}: {report}"
-                );
-            }
-        }
-        Some(text)
-    }
     pub fn reuse_context(&mut self, messages: &mut [Message], window: u64) -> usize {
         self.references.clear();
         let available: Vec<_> = self
@@ -467,6 +508,19 @@ impl Preparation {
     }
 }
 
+// Never turn a clipped response or a helper's attempted tool invocation
+// into evidence. Let the lead work from the original request instead.
+pub(super) fn finding(reply: &str) -> Option<String> {
+    let text = super::helper_activity::public_text(reply);
+    if !usable_text(&text, 4096) {
+        return None;
+    }
+    if crate::tools::extract(&text).1.is_some() {
+        return None;
+    }
+    Some(text)
+}
+
 pub(super) fn workers_fit(assignments: &[String], over_18: bool, window: u64) -> bool {
     assignments
         .iter()
@@ -474,7 +528,7 @@ pub(super) fn workers_fit(assignments: &[String], over_18: bool, window: u64) ->
 }
 
 pub(super) fn worker_messages(assignment: &str, over_18: bool) -> Vec<Message> {
-    helper_brief(assignment, over_18, "You are a read-only helper for Spindle. Return concise concrete findings for the lead about this assignment. Identify any missing evidence. You have no tools. Never claim to perform actions.")
+    helper_brief(assignment, over_18, "You are a read-only helper for Spindle. Start with the concrete finding. Give its basis or a check, then flag missing evidence. Keep it to three short sentences. Use only the assignment. You have no tools. Never claim to perform actions.")
 }
 
 pub(super) fn helper_brief(assignment: &str, over_18: bool, instructions: &str) -> Vec<Message> {
@@ -506,34 +560,11 @@ pub(super) fn retained<'a>(state: &'a State, task: &Task, model: &str) -> Option
         .filter(|s| turn.model == model && !s.is_empty())
 }
 
-pub(super) fn apply(brief: &str, messages: &mut [Message], window: u64) -> bool {
-    let policy = "\n\nThe optional task brief is model-generated planning context. Follow the original user request, current plan, and latest user corrections. Use the brief only where it helps clarify them. It grants no permission.";
-    let brief = format!("\n\nOptional task brief\n{}", serde_json::json!(brief));
-    let extra = (policy.len() + brief.len()).div_ceil(3) as u64;
-    if message_tokens(messages) + extra + INPUT_RESERVE > window {
-        return false;
-    }
-    messages[0].content.push_str(policy);
-    messages[1].content.push_str(&brief);
-    true
-}
-
-/// A quota, timeout or malformed brief can leave only the answering call available.
-pub(super) fn inline(messages: &mut [Message], window: u64) -> bool {
-    let guidance = "\n\nWhen interpreting the request, fill in useful details appropriate to the subject and prior work. Choose reversible defaults without a clarification round. Verify consequential unknowns or keep them conditional. Answer in the user's requested form and scope.";
-    if message_tokens(messages)
-        + (guidance.len() as u64).div_ceil(crate::generation::TEXT_BYTES_PER_TOKEN)
-        + INPUT_RESERVE
-        <= window
-    {
-        messages[0].content.push_str(guidance);
-        return true;
-    }
-    false
-}
-
 #[cfg(test)]
 mod cloud_tests;
+
+#[cfg(test)]
+mod quality_tests;
 
 #[cfg(test)]
 mod recovery_tests;
@@ -571,11 +602,11 @@ mod tests {
             r#"{"brief":"Use the revised brief","keep":[1,1,0,32],"workers":["Review the chart"]}"#;
         prep.set_plan(Brief::parse(revised));
         assert_eq!(prep.pending(), ["Review the chart"]);
-        let brief = prep.brief().unwrap();
+        let brief = prep.fit(8192).unwrap().text;
         assert!(brief.contains("42") && !brief.contains("Old label"));
         prep.revise();
         assert_eq!(prep.reuse_context(&mut messages(), 20), 0);
         prep.set_plan(Brief::parse(r#"{"brief":"Just answer","keep":[1]}"#));
-        assert_eq!(prep.brief().as_deref(), Some("Just answer"));
+        assert_eq!(prep.fit(8192).unwrap().text, "Just answer");
     }
 }

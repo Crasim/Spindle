@@ -7,7 +7,7 @@ use crate::plan::{Step, Update};
 
 #[derive(Default)]
 pub(super) struct PlanPane {
-    pub(super) session: super::session_summary::Session,
+    pub(super) session: Option<super::session_summary::Session>,
     /// Steps to highlight, from the plan note the user clicked.
     pub(super) highlight: Vec<usize>,
     revision: String,
@@ -20,11 +20,13 @@ pub(super) struct PlanPane {
 }
 
 impl PlanPane {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, thread: &crate::state::ThreadInfo, goal: &str, ime: &mut android_ime::ComposerIme) -> Option<side_tabs::Pick> {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View, ime: &mut android_ime::ComposerIme) -> Option<side_tabs::Pick> {
+        let thread = &view.state.thread;
+        let goal = &view.state.goal;
         let plan = egui::CollapsingHeader::new("Plan").default_open(true)
             .show(ui, |ui| self.show_plan(ui, thread, goal, ime)).body_returned.flatten();
         ui.separator();
-        self.session.show(ui, thread).or(plan)
+        self.session.get_or_insert_with(|| session_summary::Session::capture(view)).show(ui, thread).or(plan)
     }
 
     fn show_plan(&mut self, ui: &mut egui::Ui, thread: &crate::state::ThreadInfo, goal: &str, ime: &mut android_ime::ComposerIme) -> Option<side_tabs::Pick> {
@@ -474,11 +476,28 @@ fn preview(call: &crate::tools::Call) -> Option<String> {
 }
 
 pub(super) fn question_card(ui: &mut egui::Ui, state: &crate::state::State, q: &crate::state::ChatQuestion) -> Option<String> {
+    if let Some(run)=state.bobbins.runs.get(&state.chat_id).filter(|r|r.interview) {
+        let answer=interview_reply(ui,state,state.chat_id,q,&run.bobbin)?;
+        return Some(format!("/bobbin {answer}"));
+    }
     question_reply(ui,state,q).map(|value| format!("/answer-question {} {} {value}",state.chat_id,q.id))
 }
 
+pub(super) fn interview_reply(ui:&mut egui::Ui,state:&crate::state::State,chat:u64,q:&crate::state::ChatQuestion,owner:&str)->Option<serde_json::Value>{
+    let key=egui::Id::new(("finish-interview",chat,q.id));
+    let mut finish=ui.data(|d|d.get_temp::<bool>(key).unwrap_or(false));
+    if ui.checkbox(&mut finish,"Draft the brief after this answer").changed(){
+        ui.data_mut(|d|d.insert_temp(key,finish));
+    }
+    let value=question_reply_in(ui,state,chat,q)?;
+    Some(serde_json::json!({"action":"answer","id":owner,"chat":chat,"question":q.id,"value":value,"finish":finish}))
+}
+
 pub(super) fn question_reply(ui: &mut egui::Ui, state: &crate::state::State, q: &crate::state::ChatQuestion) -> Option<serde_json::Value> {
-    let chat = state.chat_id;
+    question_reply_in(ui, state, state.chat_id, q)
+}
+
+pub(super) fn question_reply_in(ui: &mut egui::Ui, state: &crate::state::State, chat: u64, q: &crate::state::ChatQuestion) -> Option<serde_json::Value> {
     let mut reply = None;
     let id = egui::Id::new(("question-draft", chat, q.id));
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1246,7 +1265,12 @@ impl Desktop {
             card(ui, &mut |ui| {
                 ui.label(Text::new("Native builds").size(16.).strong());
                 ui.label("Compile and test Rust, C and C++. Each build or retest asks for approval. Tested binaries appear in the chat's Build outputs for export.");
-                ui.weak(if crate::rust_build::available() {"Rust stable detected for sandboxed .rs builds"} else {"For Rust builds, install the stable Rust host toolchain"});
+                if crate::rust_build::available() {
+                    ui.weak("Rust stable detected for sandboxed .rs builds");
+                } else {
+                    #[cfg(not(target_os = "android"))]
+                    ui.hyperlink_to("Install stable Rust for sandboxed builds", optional_tools::RUST);
+                }
                 if crate::native::compiler(&data).is_some() {
                     ui.weak(format!("{} installed", crate::native::compiler_label()));
                 } else if ui.add_enabled(job.is_none(), egui::Button::new(format!("Install {}", crate::native::compiler_label()))).clicked() {
@@ -2029,6 +2053,29 @@ mod tests {
             );
         }
         run_at(app, ctx, vec![], size)
+    }
+
+    #[test]
+    fn recovery_opens_at_a_request_and_cancel_never_dispatches() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s|s.animation_time=0.);
+        let cc=eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir=tempfile::tempdir().unwrap();
+        let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();
+        let (_views,rx)=std::sync::mpsc::channel();
+        let (_stream,preview)=tokio::sync::watch::channel(Default::default());
+        let mut app=Desktop::new(&cc,dir.path().into(),tx,rx,preview,Accent::Blue);
+        app.view.state.history.push(crate::ollama::Message::new("user","A request to recover"));
+        app.view.state.history.push(crate::ollama::Message::new("assistant","Answer"));
+        app.begin_recovery(None);
+        assert!(app.has_detail_panel());
+        run(&mut app,&ctx,vec![]);
+        let labels=run(&mut app,&ctx,vec![]);
+        assert!(labels.contains_key("Conversation only") && labels.contains_key("Tracked files only") && labels.contains_key("Both"));
+        click(&mut app,&ctx,labels["Cancel"]);
+        assert!(app.recovery.is_none());
+        assert_eq!(app.view.state.history.len(),2);
+        while let Ok(command)=commands.try_recv(){assert!(!command.starts_with("/recover "));}
     }
 
     #[test]
@@ -3622,7 +3669,7 @@ mod tests {
         let chat = app.view.state.chat_id;
         let id = app.view.state.start_helper(chat, 3, "helper", "Check the meter").unwrap();
         app.view.state.finish_helper(&id, crate::state::HelperStatus::Completed, "The meter reads 42.".into(), crate::automation::now());
-        app.plan.session = super::super::session_summary::Session::capture(&app.view);
+        app.plan.session = None;
         draw_at(&mut app, &ctx, vec![], wide);
         let summary = run_at(&mut app, &ctx, vec![], wide);
         assert!(!summary.contains_key("The meter reads 42."));

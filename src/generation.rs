@@ -16,8 +16,11 @@ pub(crate) fn effective_window(reported: Option<u64>, configured: Option<u64>) -
 }
 
 pub fn message_tokens(messages: &[Message]) -> u64 {
-    messages
-        .iter()
+    token_sum(messages.iter())
+}
+
+pub(crate) fn token_sum<'a>(messages: impl IntoIterator<Item = &'a Message>) -> u64 {
+    messages.into_iter()
         .map(|m| (m.content.len() as u64).div_ceil(TEXT_BYTES_PER_TOKEN) + 12 + m.images.len() as u64 * IMAGE_TOKENS)
         .sum()
 }

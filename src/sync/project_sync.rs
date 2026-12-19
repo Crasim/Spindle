@@ -172,10 +172,8 @@ pub(super) fn make_project(root: &Path, id: &str, value: &Value) -> Option<proje
     let path = if exact.exists() { prior_copy } else { exact };
     let p = projects::create_synced(&path, name, value["description"].as_str().unwrap_or(""), id)
         .ok()?;
-    let p = match value["instructions"].as_str().filter(|s| !s.is_empty()) {
-        Some(s) => projects::update(&p.path, &p.name, &p.description, s).unwrap_or(p),
-        None => p,
-    };
+    let tools=serde_json::from_value::<crate::requirements::List>(value["requirements"].clone()).unwrap_or_default();
+    let p=projects::update_with_tools(&p.path,&p.name,&p.description,value["instructions"].as_str().unwrap_or(""),&tools).ok()?;
     projects::library(Some(&p)).ok()?;
     Some(p)
 }

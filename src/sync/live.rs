@@ -157,7 +157,7 @@ fn fingerprint(state: &State) -> u64 {
     let chat = |h: &mut std::collections::hash_map::DefaultHasher,
                 id: u64,
                 t: &crate::state::ThreadInfo,
-                m: &[crate::ollama::Message]| {
+                m: &crate::state::History| {
         id.hash(h);
         m.len().hash(h);
         if let Some(last) = m.last() {

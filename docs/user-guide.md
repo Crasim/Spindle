@@ -10,7 +10,9 @@
 - While a chat is working, **Enter** sends a follow-up and **Ctrl+Enter** queues it for later. Swap these shortcuts in **Settings → Preferences → Conversation**. With enhancement workflows off, sending a follow-up by keyboard steers the next model step. You can always type `/steer <correction>` or `/queue add <task>` to choose when Spindle should act. **Stop** cancels inference and holds remaining work. The Work queue lets you remove or promote a waiting message.
 - Turn on **Enhancements** in **Response settings** beside the model picker. Click anywhere on the row. You can also use **Settings → Preferences → Conversation**, or **Settings → Models → Advanced** followed by **Save**. The switch applies to all models in this workspace on this device. You can change a model’s **Thinking** level independently, including setting it to **Off**.
 - On eligible requests, Spindle prepares a brief using recent messages, the current plan and attached text. The planner can assign two or three read-only helpers to the selected model for independent parts of a task. The lead checks their findings and runs workspace actions with the chat’s usual permissions. Extra calls use more tokens.
-- To see what happened, check **Panel → Context** for the latest request or **Automations → Runs → Timeline** for saved steps. A one-call limit leaves room for in-prompt guidance only. A brief, two helper calls and the answer take at least four calls. Raising the limit allows helpers when appropriate. It does not force a task to be split.
+- Smaller models and models with up to 8,192 tokens of context get shorter planning instructions. For parallel help, describe the independent tasks and include the facts each helper needs. Helpers cannot open files or inspect images. Spindle keeps the request, files and recent evidence ahead of optional notes when space is tight. It can use a brief with just the findings that fit.
+- For a machine-readable reply, specify the fields, how to handle missing values and the required format. With Enhancements on, Spindle can remove a Markdown fence around a complete JSON object or array when you ask for JSON only. Verify the values before using them.
+- To see what happened, check **Panel → Context** for the latest request or **Automations → Runs → Timeline** for saved steps. A one-call limit leaves room for in-prompt guidance only. A brief, two helper calls and the answer take at least four calls. Spindle also estimates the tokens needed for the final answer. A tight run budget can skip planning or helpers even with calls left.
 - With enhancements on, send a plain-text follow-up in a working chat to let Spindle choose when to handle it. A correction such as “use Celsius” goes to the next model step, even if a tool is still finishing. A separate question that can be answered from the available text can go to a read-only helper while the original work continues. Work that needs to wait goes in the queue. If Spindle cannot identify the active task, or a helper cannot finish, the follow-up stays queued. Its status appears beside the message in the chat and in **Work queue**. Messages with attachments and chats with linked notes use the normal queue so their files and notes reach the answering model. Use the queue button or shortcut to put a task aside yourself.
 - The expansion fits the task. For a coding fix it can identify an existing pattern and a test. For a story it can choose a setting, motive or turning point. For a scientific or medical explanation it can identify the concepts the reader needs first and facts that need checking. It makes reasonable assumptions without pausing for questions. Your original message and constraints still guide the answer. See the applied brief in **Panel → Context**. The extra call uses the same thinking setting, generation budget rules and provider timeouts as the answer. It uses more tokens and can take longer. If it fails or the quota allows only one call, Spindle gives the answering model a short version of the guidance when space permits.
 - Select a helper by name in **Summary** or **Helper activity** to open its conversation in the resizable right panel. Each helper gets a name such as *Cedar Finch*. The **Subagents** tab shows its model, assignment, public replies, tool exchanges and status. You can follow a running helper as its provider streams text. **Needs lead** means the main model has work to resolve. Saved conversations stay with their chat. Older runs show the excerpt saved by that version of Spindle.
@@ -38,6 +40,14 @@ Use **Tag** or type a tag such as `#release/checklist`. Spindle also recognizes 
 
 ## Threads and generated files
 
+### Local conversation storage and backups
+
+When a conversation grows beyond 64 rows, the next successful save upgrades that workspace to paged storage. This includes tool calls and their results. The newest page opens first. Scrolling, using a jump marker or asking for older context can load more pages. Full-text search, export and sync can read a whole conversation.
+
+**Back up the whole workspace state directory with Spindle closed.** Keep the encrypted `session.json` and its matching `history-*.pages` journal together. Restoring only one file, mixing backups or using an older build cannot reopen the upgraded workspace. Keep a pre-upgrade backup if you need to return to an older build. The same local account or session passphrase is still required.
+
+An interrupted save leaves the last committed index in use. Obsolete records can remain encrypted in the journal until cleanup. If Spindle reports a damaged page, close it and restore a complete matching backup. The [storage report](paged-storage-performance.md) describes how this works and what was measured.
+
 One message can carry up to eight text attachments totaling 16 MiB, including pasted text and extracted document text, plus up to four images of 6 MiB each. Long files may be excerpted to fit the model's context. For an image edit with `/image`, attach only the image to edit.
 
 For image questions, choose a vision model marked with the eye icon. Image requests can fall back only to another vision model on the same provider. Spindle omits earlier images from model context when the model lacks vision or the provider changes or is unknown. Reattach the images in a new message to share them with a different provider.
@@ -46,7 +56,9 @@ Image attachments show thumbnails in the composer, while a reply is running, and
 
 Successful local Windows and Linux builds in project chats save a tested copy to `artifacts/builds` in the selected project. To copy an earlier build, expand **Build outputs** and choose **Save to project**. The sandbox refreshes clean project files before new work and native builds, leaving unapplied sandbox edits in place.
 
-Use **Search chats** in the sidebar or Ctrl+Shift+F to find conversations by title or message text. Project chats and archived chats are included. Click a result to open the conversation.
+Use **Search chats** in the sidebar or press Ctrl+Shift+F to find a title, message or original import ID across native, imported and archived chats. The first search builds an index in memory on this device. It skips tool output. Choose a project or source to narrow the results. **Run on** appears when chats have different execution destinations. A **Since** date (YYYY-MM-DD) includes only messages with recorded dates. Select a message to jump to it in the conversation. Choose **Rebuild index** to start a fresh scan.
+
+Spindle shortens repeated or oversized older tool results in the context it sends to a model. Your transcript retains the originals. Open the **Context** side tab and expand **shorter tool results** to see why an entry was shortened, the estimated tokens omitted and the full output. **Automations → Runs** shows the billing route and any cached input tokens the provider reported.
 
 When you edit and resend a message, the new version keeps the files from earlier messages. In a chat without a project, each version can edit its own copy of those files.
 
@@ -62,7 +74,9 @@ New conversations use the last **Chat** or **Cowork** mode you selected. Click a
 
 Use the pencil beside one of your prompts to edit it. **Send** creates another version with the earlier context. Both versions share one sidebar entry. Use the arrows beside the prompt to switch between them.
 
-Open **Settings → Imports**, or type `/import-chat`. On desktop, choose **Codex** or **Claude Code**, then **Conversations** to copy individual chats or **Projects** to import the chats from a workspace together. A project import uses the original workspace folder and adds Spindle project metadata there, so the project can work with its existing files. Your source chat transcripts stay in their original tool.
+Open **Settings → Imports**, or type `/import-chat`. On desktop, **Bring projects into Spindle** previews groups of chats from Codex, Claude Code, Claude, OpenAI, OpenClaw, Hermes and OpenCode. Combine the groups for one project and optionally collect related files into a standard folder. See [Moving development projects into Spindle](harness-import.md) for portable transfers, KeePass provisioning, the household usage guard and project analytics.
+
+For the original local workflow, expand **Scan this computer for Codex and Claude Code chats**. Choose **Conversations** for individual chats or **Projects** to use an existing workspace in place. The latter adds Spindle metadata to that original folder.
 
 **Import a file** accepts session JSONL files and the ZIP or `conversations.json` from a Claude account export. Spindle copies the visible prompts and replies, recognizes sessions it has already imported, and leaves Imports open for your next selection. Use **Improve existing imported titles** to update older generic titles from their prompts.
 
@@ -128,6 +142,38 @@ On Android, go to **Settings → Preferences → Updates** and select **Check fo
 
 The sidebar, welcome screen and window icons follow the workspace accent. The Windows executable uses the default blue ribbon. [View all eight icons](../assets/accents/palette.png)
 
+### Portable setup checklist
+
+Open a project's page or a Bobbin's **Settings** and expand **Setup checklist**. Select required tools. Project changes save as you select them. Save the Bobbin after editing its list. Run **Check this computer** on each device. Select **Setup** for an official installation or setup page. If Python is missing on a supported system, Spindle also offers its built-in Python installer.
+
+Local detection covers Python, Git, Rust, KeePassXC and the two CLI helpers. **Review connection** means to check the configured Ollama, LM Studio or ComfyUI service. Detection never signs in or tests the service. A missing item is guidance for the owner. It does not install anything or change permissions automatically.
+
+Project sync and project ZIP files carry the checklist. A Bobbin template also carries its checklist. Copies with the same checklist ID in one sync pool can share later changes to the list. Duplicating a Bobbin gives it an independent list. Each device keeps its own connection details, credentials, setup results, approval grants and execution routes.
+
+### Delegating work across devices
+
+1. On the **executor**, open **Settings → Sync → Devices** and choose **Manage** beside the Bobbin's home device. Enable **Allow host jobs from this device**. Under **Bobbin capabilities**, share a connected Gmail or Outlook account for reading or for drafting and sending. You can also share the configured image service. The connector's own permissions still apply.
+2. On the **home device**, open the Bobbin's **Settings → Delegation and failover**. Add an executor for each capability. To include this computer, make it available locally and add it to the list too. Use **Move up** to set the order and save the Bobbin. A connection number identifies the exact grant on that device. Changing it requires selecting the new grant.
+3. Start an assignment and check the approval for the home device, executor, connection and input. **All members of the sync pool can read remote requests and results.** Use a pool whose members may see that material. The model receives the result. Credentials stay on the executor.
+4. Open **Work queue → Remote jobs** to review results. Remote mail drafts and sends also need approval there on the executor. For images, Spindle sends a text prompt, uses the executor's defaults and offers **Save output** for a returned PNG up to 7 MiB.
+
+The first available approved route wins. Spindle skips paused devices, reports older than five minutes, full remote queues and changed connections. A failed executor temporarily stops offering that capability. If every choice is unavailable, the step fails with an explanation. A request awaiting approval does not silently move to another account.
+
+Run `spindle sync check` to verify that a peer answers. Run `spindle sync image-routes` to see its last advertised image connection, queue and report age. A peer can advertise a configured address even when its render service is down. After a disconnect a fresh report can still appear available for up to five minutes. The [live test guide](bobbin-lan-testing.md) explains how to check the two stages separately.
+
+After submission, the original job ID follows the operation. Stopping a run can prevent a queued job from starting once the cancellation reaches the executor. It cannot undo work already started. For **Check outcome** or an expired request, verify the original operation on the executor first, including Drafts, Sent or the image queue. Mark the outcome checked only after you know what happened. This permits a new request without resending the old one.
+
+### Optional tools and downloads
+
+On desktop, open **Settings → Model providers → Chat models → Optional tools and downloads**. Choose **Check this computer** to look for Python for imports, the KeePassXC CLI, Git, stable Rust, Codex CLI and Claude Code. Check again after installation. Detection means that Spindle found a local program. Sign-in, service health and billing are separate.
+
+* **Project imports** offer to set up Spindle’s Python when the reader is missing on x64 Windows or Linux. A Spindle transfer opens without Python. See [moving projects](harness-import.md).
+* **KeePassXC** links to the official download during setup and unlock. Install in the default location. Leave desktop startup off. The broker only needs the CLI.
+* **Local and remote servers** have setup links for Ollama, LM Studio and ComfyUI. If you already have a server, configure its address under Chat or Image.
+* **Development tools** include links for Git, Rust and the two optional CLI helpers. Check the account each helper uses. Find Python and C/C++ setup under **Settings → Sandbox** and voice downloads under **Model providers → Voice**.
+
+The [latest long-thread measurements](segmented-history-performance.md) compare appending and scrolling across three desktop builds and show how long encrypted saves take. The [review of ten AI harnesses](harness-improvements.md) covers proposed improvements.
+
 ### Choosing which models appear
 
 **Settings → Models** lists every connected model with a search box and a provider filter. Clear a model's checkbox to hide it from the picker. **Show all listed** and **Hide all listed** act on the current search and filter, so you can hide a provider's whole catalog and keep a few. Hidden models stay connected, and work already using them continues.
@@ -174,7 +220,16 @@ After a restart, Spindle can continue a scheduled run from a saved tool result. 
 
 In **Model fallback**, add models in the order in which they may receive your prompt and chat history. New tasks and schedules capture that order. Explicitly selected reviewers and workers keep their models. Fallbacks for attached files stay with the approved provider.
 
-**Usage limits** supports five-hour and weekly request budgets for a provider or model. Enter the allowance, current use, threshold percentage and next reset. Choose **Try fallback** or **Pause until reset** for each budget. If every eligible route is limited, Spindle holds the task until the earliest known reset. If no reset is available, confirm the provider is ready, choose **Clear provider hold** in **Usage limits**, then **Resume** in the affected chat.
+In **Automations → Usage limits → Budget scope**, choose a signed-in ChatGPT account, provider or model. An account budget counts requests across connections to the same account in this workspace. Enter the five-hour or weekly allowance, current use, threshold percentage and next reset. Choose **Try fallback** or **Pause until reset** for each budget. If every eligible route is limited, Spindle holds the task until the earliest known reset. If no reset is available, confirm the provider is ready, choose **Clear provider hold** in **Usage limits**, then **Resume** in the affected chat.
+
+### Saving ChatGPT usage for the household
+
+Open **Settings → Model providers → Household usage** in the workspace where you do development. Choose the protection you need.
+
+* **Block ChatGPT sign-in and the Codex CLI in this workspace** keeps development work on other routes. Launching with `--development` enables this block. It takes priority over the reserve.
+* **Keep a ChatGPT plan reserve** starts at 20% when enabled. Adjust the percentage as needed. Spindle checks the lowest remaining percentage across reported plan windows before starting a request. It stops at or below the reserve and also stops if it cannot get a fresh usage report. Choose a local model or a separately billed API if that happens. The Codex CLI stays blocked while the reserve is enabled.
+
+These settings apply to this workspace on this device. A request already sent can cross the threshold. Set protection separately on other computers that run work.
 
 Spindle counts dispatches made in this workspace. It displays token counts returned by providers and acts on supported quota headers and HTTP 429 responses. Other apps can consume the same account allowance. Ollama Cloud may return token counts without reporting a remaining account percentage or reset.
 
@@ -187,6 +242,20 @@ Press **Ctrl+B** to collapse or expand the sidebar. Open **Reader**, press **Ctr
 Opening a document previews it locally. **Excerpt to chat** attaches up to 6,000 UTF-8 bytes of a workspace file to the next request after you approve it. The reader accepts files up to 32 MiB and bounds extracted content for the desktop preview.
 
 **Edit** opens Markdown, text, CSV/TSV, Word, Excel (XLSX) and RTF files for editing in the side panel. Markdown has Edit and Preview tabs, a formatting toolbar and word and line counts. Spreadsheets open as a grid with sheet tabs. Right-click a row number or column letter to insert or delete rows and columns. **Save** writes over the original and refuses if the file changed on disk since you opened it. **Save as** always writes a new file. Spindle's Word and Excel writer keeps text and cell values only, so saving over a .docx or .xlsx first warns that fonts, styles, formulas, charts and images will be lost. RTF, XLS, XLSM, XLSB and DOC save only as a new file.
+
+### Recover a conversation and tracked files
+
+Open the recovery control beside **Run on** in a chat, or choose **Undo edits** on a project change. Choose **Earlier** or **Later** to select the user request immediately following the point you want to recover.
+
+| Selection | What happens after confirmation |
+| --- | --- |
+| Conversation only | Opens a new branch ending before the selected request. The original chat remains intact. |
+| Tracked files only | Reverses the selected request's checkpointed project changes and all later applied changes in this chat. Updates both the project and its sandbox copy. |
+| Both | Restores the files and opens the earlier conversation in a new branch. Other chats still see the shared project files. |
+
+Choose **Preview recovery**. Read the branch summary and proposed file diffs, including any deletions. **Cancel** or Escape leaves the chat and files unchanged. Confirmation rechecks the active branch, checkpoint chain and files. An external edit, a conflicting sandbox copy or a missing snapshot blocks file recovery. You can still choose **Conversation only**. For a single saved file version, use **File history** below.
+
+Recovery covers local project apply checkpoints. Untracked changes, shell activity, sent mail, other external actions and Bobbin run records are outside its scope. It does not rerun prompts or restore permissions.
 
 ### File history
 

@@ -14,10 +14,12 @@ pub(super) enum Activity {
     Failed,
     Unavailable,
     Paused,
+    Sleeping,
     Queued,
     Working,
     UsingTools,
     NeedsApproval,
+    NeedsAnswer,
 }
 
 impl Activity {
@@ -28,10 +30,12 @@ impl Activity {
             Self::Failed => "Run failed",
             Self::Unavailable => "Model unavailable",
             Self::Paused => "Paused",
+            Self::Sleeping => "Checking back later",
             Self::Queued => "Queued",
             Self::Working => "Working",
             Self::UsingTools => "Using tools",
             Self::NeedsApproval => "Needs approval",
+            Self::NeedsAnswer => "Needs your answer",
         }
     }
 
@@ -41,10 +45,10 @@ impl Activity {
             Self::Complete => Color::from_rgb(94, 211, 160),
             Self::Working => Color::from_rgb(102, 197, 237),
             Self::UsingTools => Color::from_rgb(153, 151, 241),
-            Self::NeedsApproval => Color::from_rgb(250, 185, 100),
+            Self::NeedsApproval | Self::NeedsAnswer => Color::from_rgb(250, 185, 100),
             Self::Queued => Color::from_rgb(146, 173, 225),
             Self::Failed => Color::from_rgb(238, 120, 133),
-            Self::Paused | Self::Unavailable => Color::from_rgb(149, 160, 178),
+            Self::Paused | Self::Unavailable | Self::Sleeping => Color::from_rgb(149, 160, 178),
         }
     }
 }

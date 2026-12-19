@@ -1,5 +1,7 @@
 use super::{View, accent, egui};
-use crate::state::{HelperStatus, ThreadInfo, Turn};
+use crate::state::{HelperStatus, ThreadInfo};
+#[cfg(test)]
+use crate::state::Turn;
 use std::collections::{BTreeMap, BTreeSet};
 
 const IDLE_SECONDS: i64 = 60 * 60;
@@ -25,11 +27,6 @@ fn latest_block(mut spans: Vec<(i64, i64)>) -> Option<i64> {
     Some(start)
 }
 
-fn times(turn: &Turn) -> Option<(i64, i64)> {
-    let end = turn.reply_at.or(turn.request_at)?;
-    Some((turn.request_at.unwrap_or(end).min(end), end))
-}
-
 #[derive(serde::Deserialize)]
 struct Tool<'a> {
     name: &'a str,
@@ -50,7 +47,7 @@ impl Session {
         let state = &view.state;
         let thread = &state.thread;
         let now = crate::automation::now();
-        let mut spans: Vec<_> = thread.turns.values().filter_map(times).collect();
+        let mut spans: Vec<_> = thread.turns.iter().filter_map(|(_, t)| t.work_interval()).collect();
         let mut active = BTreeSet::new();
         for h in &thread.helper_runs {
             spans.push((h.started, h.finished.unwrap_or(now)));
@@ -86,7 +83,7 @@ impl Session {
         }
         let Some(start) = since else { return session };
         for (row, t) in &thread.turns {
-            if !times(t).is_some_and(|(_, end)| end >= start) {
+            if !t.work_interval().is_some_and(|(_, end)| end >= start) {
                 continue;
             }
             if !t.model.is_empty() {

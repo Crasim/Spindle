@@ -73,12 +73,18 @@ fn scripted_reply(model: &str, messages: &[Message], obs: &mut Observation) -> R
     let user = &messages.last().context("missing prompt")?.content;
     if obs.preparing_brief {
         ensure!(user.contains(PROMPT), "missing original request");
+        ensure!(
+            messages[0]
+                .content
+                .contains("Split 2-3 independent deliverables"),
+            "cloud model should receive the compact parallel planner"
+        );
         return Ok(r#"{"brief":"Give both checks.","workers":["Examine the bicycle","Examine the clock"]}"#.into());
     }
     Ok(match user.as_str() {
         "Examine the bicycle" => "Check the tire pressure.",
         "Examine the clock" => "Check the battery.",
-        _ if user.contains(PROMPT)
+        _ if user.ends_with(PROMPT)
             && user.contains("Check the tire pressure.")
             && user.contains("Check the battery.") =>
         {
@@ -88,6 +94,28 @@ fn scripted_reply(model: &str, messages: &[Message], obs: &mut Observation) -> R
         _ => anyhow::bail!("unexpected helper or incomplete task brief"),
     }
     .into())
+}
+
+fn limited_reply(model: &str, messages: &[Message], obs: &mut Observation) -> Result<String> {
+    if messages
+        .last()
+        .is_some_and(|m| m.content.contains("reached its output limit"))
+    {
+        let original = &messages[messages.len() - 2].content;
+        ensure!(
+            original.ends_with(PROMPT)
+                && original.contains("Check the tire pressure.")
+                && original.contains("Check the battery."),
+            "lost the brief on retry"
+        );
+        return Ok("Combined both findings.".into());
+    }
+    let answer = scripted_reply(model, messages, obs)?;
+    if answer == "Combined both findings." {
+        obs.output_limited = true;
+        return Ok(String::new());
+    }
+    Ok(answer)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -100,8 +128,14 @@ async fn cloud_enhancements_dispatch_helpers_only_when_enabled_and_within_budget
         }
     }
     let _restore = Restore(crate::ollama::enabled(), crate::ollama::endpoint());
-    TEST_MODEL.set(Some(scripted_reply));
-    for (enabled, limit, calls) in [(true, 0, 4), (false, 0, 1), (true, 1, 1)] {
+    for (enabled, limit, calls) in [(true, 0, 4), (false, 0, 1), (true, 1, 1), (true, 5, 5)] {
+        // The last case exhausts the first answering segment, then continues
+        // with both findings and no additional planning or helper calls.
+        TEST_MODEL.set(Some(if limit == 5 {
+            limited_reply
+        } else {
+            scripted_reply
+        }));
         let dir = tempfile::tempdir()?;
         let mut e = inkling(dir.path())?;
         // No discovery. Reject HTTP for the background usage and window probes
@@ -142,14 +176,14 @@ async fn cloud_enhancements_dispatch_helpers_only_when_enabled_and_within_budget
         assert_eq!(state.history[0].content, PROMPT);
         assert_eq!(
             state.history[1].content,
-            if calls == 4 {
+            if calls >= 4 {
                 "Combined both findings."
             } else {
                 "Single call."
             }
         );
         let turn = &state.thread.turns[&1];
-        assert_eq!(turn.enhancement_brief.is_some(), calls == 4);
+        assert_eq!(turn.enhancement_brief.is_some(), calls >= 4);
         let receipt = turn
             .prompt_resources
             .iter()
