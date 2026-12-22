@@ -24,10 +24,12 @@ mod questions;
 pub(crate) mod preflight;
 mod swarm;
 mod helper_session;
+mod inline_visuals;
 mod remote_thread;
+pub(crate) mod worklist;
 pub(crate) use helper_session::tool_summary;
 
-pub const HELP: &str = "/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
+pub const HELP: &str = "/worklist [--count N | files] <brief>   /worklist show | start [review] | pause | resume | clear\n/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
 
 #[derive(Clone, Default)]
 pub struct View {
@@ -341,6 +343,7 @@ impl Engine {
             return self.bobbin_command(&serde_json::json!({"action":"cancel","chat":chat}).to_string());
         }
         if let Some(item) = self.state.queue.remove(index) {
+            worklist::interrupt(&mut self.state, &item, "Stopped by you.");
             self.state.automation.update_run(item.run_id(), automation::RunStatus::Cancelled, "Stopped by you.");
         }
         for queued in &mut self.state.queue {
@@ -665,9 +668,13 @@ impl Engine {
     }
 
     fn queue_message(&mut self, chat:u64, model:String, text:&str, mode:Mode, context:String, chain:Vec<String>)->u64 {
-        self.state.serial += 1;
-        let id = self.state.serial;
-        self.state.queue.push_back(Task {
+        Self::queue_prompt(&mut self.state,chat,model,text,mode,context,chain)
+    }
+
+    fn queue_prompt(state:&mut State, chat:u64, model:String, text:&str, mode:Mode, context:String, chain:Vec<String>)->u64 {
+        state.serial += 1;
+        let id = state.serial;
+        state.queue.push_back(Task {
             run_id: Some(id),
             parent_model: None,
             helper_conversation: None,
@@ -791,6 +798,7 @@ impl Engine {
         let lowered = cmd.to_lowercase();
         let cmd = lowered.as_str();
         match cmd {
+            "/worklist" => worklist::command(self, args, busy),
             "/verify" => {
                 let report = if args.is_empty() { "Recheck the last result in this conversation." } else { args };
                 self.enqueue(&format!("Verify and repair: {report}"), Mode::Chat, String::new())
@@ -2461,6 +2469,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     self.steer(&correction)?;
                 }
                 if let Some(item) = self.state.queue.remove(idx) {
+                    worklist::interrupt(&mut self.state, &item, "Removed from queue.");
                     self.state.automation.update_run(item.run_id(), automation::RunStatus::Cancelled, "Removed from the queue.");
                     if let Some(chat) = item.origin {
                         crate::bobbins::finish(&mut self.state, chat, crate::bobbins::Status::Cancelled, "Removed from the queue.");
@@ -3078,6 +3087,9 @@ fn request(state: &State, task: &Task) -> Result<(String, Vec<Message>)> {
 
 fn request_with_window(state: &State, task: &Task, window: u64) -> Result<(String, Vec<Message>)> {
     let model = request_model(state, task)?.to_owned();
+    if let Some(list) = worklist::active(state, task) {
+        return Ok((model, list.messages(state, task, window)?));
+    }
     if report_after_stall(task) {
         let chat = task.origin.unwrap_or(state.chat_id);
         let system = "Report the current outcome in plain text. Use observed evidence from this request. Distinguish passed, failed and untested checks. Do not call tools or claim an unobserved result.";
@@ -3295,6 +3307,9 @@ You own this work. Continue through the permitted steps and return a concise res
             task.tool_result,
             handoff,
         );
+        if !task.tool_result && !task.images.is_empty() && !system.contains("attachment:1") {
+            system.push_str("\nTo display the attached pictures inline, use ![Caption](attachment:1) or a fenced spindle-visual JSON block such as {\"title\":\"Images\",\"gallery\":[{\"image\":\"attachment:1\",\"title\":\"Name\",\"detail\":\"Caption\"}]}. Number pictures from 1 in attachment order.");
+        }
         let first = history.iter().find(|message| message.role == "user")
             .map_or("", |message| message.content.as_str());
         skill_guidance::append(&mut system, state, task, request_intent, first);
@@ -3455,8 +3470,9 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         .and_then(|p| crate::projects::existing(p).ok().flatten());
     // Small models copy example file names, so the examples use the files the user named
     // (or, failing that, the chat's first message), and a plain stand-in otherwise.
+    let focused = state.worklists.get(&chat).is_some_and(|list| list.active.is_some());
     let first_user = state
-        .thread_data(chat)
+        .thread_data(chat).filter(|_| !focused)
         .and_then(|(_, h)| {
             h.iter()
                 .find(|m| m.role == "user")
@@ -3501,6 +3517,18 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
             r#"- Edit in place: {{"name":"patch","args":{{"path":"{file}","find":"exact text","replace":"new text","hash":"hash from read"}}}}"#
         ),
     ];
+    // Keep the device schema out of unrelated requests, especially on small models.
+    if !state.bobbins.runs.contains_key(&chat)
+        && (mentions(&["device_status", "disk", "storage", "drive", "memory", "battery", "charging",
+            "plugged", "power", "resource", "utilization", "utilisation", "system load", "system status",
+            "machine", "performance", "how busy", "running slow", "slow down", "slowdown",
+            "system health", "computer", "laptop", "hardware", "system usage", "system info"])
+            || asked.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word,
+                "ram" | "cpu" | "gpu" | "vram" | "ssd" | "hdd" | "pc" | "device" | "space" |
+                "build" | "compile" | "install" | "render")))
+    {
+        tools.push(r#"- Check Spindle's host once for disk space, CPU/GPU load, RAM and power with {"name":"device_status","args":{}}. Null means unavailable. A separate inference server is outside this snapshot."#.into());
+    }
     if mentions(&["file_history", "file history", "revision", "previous version", "earlier version", "older version",
         "file version", "versions of", "what changed", "how did you change", "diff", "compare versions", "restore", "undo", "roll back"])
     {
@@ -3796,6 +3824,10 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     if android {
         text.push_str("\n\nOn Android, use the file tools to inspect, edit, and verify source files. Choose a build workflow that fits the project, the user's requested execution host, and the tools available in this session. Continue source work when execution is unavailable. Report a binary as produced only after a tool confirms it.");
     }
+    if !handoff && !desktop_test {
+        let brief = if followup && !original.is_empty() { original } else { request };
+        inline_visuals::guide(&mut text, brief);
+    }
     // Extras, each only when it applies.
     if project.as_ref().is_some_and(|project| code || sandbox_copy(chat, project).is_some()) {
         text.push_str(if state.preferences.auto_apply {
@@ -3833,7 +3865,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
             ));
         }
     }
-    if let Some((thread, messages)) = state.thread_data(chat) {
+    if !focused && let Some((thread, messages)) = state.thread_data(chat) {
         let edited = thread.plan_notes.contains_key(&messages.len());
         if let Some(plan) = crate::plan::prompt(&thread.steps, edited) {
             text.push_str(&plan);
@@ -5111,8 +5143,10 @@ fn route_resolved_call(
     let connector = matches!(env.call, crate::tools::Call::ConnectorRead { .. } | crate::tools::Call::GitHubProject(_) | crate::tools::Call::AccountAction(_) | crate::tools::Call::SearchNotes { .. })
         || env.call.note_file_library().is_some();
     let applied_history = matches!(&env.call, crate::tools::Call::FileHistory { applied: true, .. });
-    let existing_copy = if project_chat && !is_bobbin { sandbox_copy(chat, &root) } else { None };
-    let tools_root = if (sandboxed || existing_copy.is_some()) && project_chat && !is_bobbin && !catalog_lookup && !browser_tab && !connector && !host_access && !applied_history && !matches!(&env.call, crate::tools::Call::TestBinary { .. } | crate::tools::Call::SaveBuild { .. } | crate::tools::Call::LoadTool { .. }) {
+    // Disk availability belongs to the actual project, even when edits use a sandbox copy.
+    let device_status = matches!(env.call, crate::tools::Call::DeviceStatus {});
+    let existing_copy = if project_chat && !is_bobbin && !device_status { sandbox_copy(chat, &root) } else { None };
+    let tools_root = if (sandboxed || existing_copy.is_some()) && project_chat && !is_bobbin && !device_status && !catalog_lookup && !browser_tab && !connector && !host_access && !applied_history && !matches!(&env.call, crate::tools::Call::TestBinary { .. } | crate::tools::Call::SaveBuild { .. } | crate::tools::Call::LoadTool { .. }) {
         let data = crate::runtime::data_dir();
         let request = latest_user_turn(state, chat);
         let refresh = state.thread_data(chat).is_some_and(|(thread, _)| thread.sandbox_request != request);
@@ -5319,6 +5353,9 @@ fn route_resolved_call(
             }
             Ok((crate::policy::Risk::Connector, target))
         })
+    } else if device_status {
+        preview = "The model receives one snapshot of working volume space, CPU and GPU usage, RAM and power. No paths or process names are included.".into();
+        Ok((crate::policy::Risk::Read, root.clone()))
     } else if catalog_lookup {
         Ok((crate::policy::Risk::Read,tools_root.clone()))
     } else if let crate::tools::Call::BuildApk { package, sources, .. } = &env.call {
@@ -5609,6 +5646,7 @@ Error: {detail}",
             pending.reason = match grant {
                 Some(g) => format!("Allowed by permission #{g}"),
                 None if matches!(pending.call.call, crate::tools::Call::CallModel { .. }) => format!("Allowed by {} model trust", level.name),
+                None if device_status => "Allowed by read permissions".into(),
                 None if catalog_lookup => "Allowed: read-only tool discovery".into(),
                 None if reversible_patch => "Allowed: validated patch with file history".into(),
                 None if pending.rewrite_base.is_some() => "Allowed: reversible text rewrite with file history".into(),
@@ -6097,7 +6135,8 @@ impl Engine {
                 }
                 continue;
             }
-            if p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::GitHubProject(_)|crate::tools::Call::AccountAction(_)|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}|crate::tools::Call::HttpRequest(_)|crate::tools::Call::ComfyUi(_)) {
+            if matches!(p.call.call, crate::tools::Call::DeviceStatus {})
+                || p.call.call.note_file_library().is_some() || matches!(p.call.call,crate::tools::Call::FindTools{..}|crate::tools::Call::WebSearch{..}|crate::tools::Call::WebOpen{..}|crate::tools::Call::BrowserTab(_)|crate::tools::Call::ConnectorRead{..}|crate::tools::Call::GitHubProject(_)|crate::tools::Call::AccountAction(_)|crate::tools::Call::SearchNotes{..}|crate::tools::Call::LoadTool{..}|crate::tools::Call::RunTool{..}|crate::tools::Call::ImageModels{}|crate::tools::Call::HttpRequest(_)|crate::tools::Call::ComfyUi(_)) {
                 self.start_catalog(p);
                 continue;
             }
@@ -6455,6 +6494,7 @@ fn stop_failed_task(state: &mut State, reason: &str) -> String {
         return notice;
     };
     let run_id = task.run_id();
+    worklist::interrupt(state, &task, reason);
     state.automation.update_run(run_id, automation::RunStatus::Failed, reason);
     crate::diagnostics::log(state, task.origin.unwrap_or(state.chat_id), task.actual.as_deref().unwrap_or(&task.model),
         "model_request", crate::diagnostics::Reason::classify(reason), false);
@@ -6601,6 +6641,7 @@ fn finish_turn(
         _ => answer,
     };
     let task = state.queue.pop_front().unwrap();
+    let listing = worklist::active(state, &task).map(|list| list.phase);
     turn.run_id = Some(task.run_id());
     turn.subagent = task.subagent;
     turn.parent_model.clone_from(&task.parent_model);
@@ -6648,7 +6689,27 @@ fn finish_turn(
             answer = browser_link_status(state, origin).into();
         }
     }
-    if report_only {
+    if let Some(phase) = listing {
+        // Only the worker gets tools. Plans, review verdicts and quoted examples
+        // must never be interpreted as actions, goal updates or memory writes.
+        if phase == worklist::Phase::Work && !answer.starts_with(crate::generation::LOOPED) {
+            let (clean, found) = crate::tools::extract(&answer);
+            if found.is_some() {
+                answer = clean;
+                call = found;
+                if let Some(list) = state.worklists.get(&origin).filter(|list| list.files)
+                    && let Some(Ok(env)) = &call
+                    && !matches!(&env.call, crate::tools::Call::Read {path,..}
+                        if list.current().is_some_and(|(name,_)| name == path))
+                {
+                    call = Some(Err("This audit permits only reads of the assigned file.".to_owned()));
+                }
+                if let Some(Ok(env)) = &call {
+                    turn.call = Some(crate::tools::taught(&env.call));
+                }
+            }
+        }
+    } else if report_only {
         if answer.trim().is_empty() || crate::tools::extract(&answer).1.is_some() {
             answer = if recovery_report { "The recovery review requested a status report. The model provided no verification report for the remaining checks." }
                 else if task.text.starts_with(RELEASE_REPORT) { "Desktop control was already released. The remaining checks are unverified." }
@@ -6777,7 +6838,7 @@ fn finish_turn(
     }
     // Format the final response after tool processing. Never reinterpret
     // a fenced example as a tool call.
-    if call.is_none() && !is_bobbin && !task.subagent && !task.tool_result
+    if listing.is_none() && call.is_none() && !is_bobbin && !task.subagent && !task.tool_result
         && task.schedule.is_none() && matches!(task.mode, Mode::Chat | Mode::Conversation)
         && state.preferences.enhancement_workflows
         && let Some(json) = enhancement::json_answer(task.steering.last().unwrap_or(&task.text), &answer)
@@ -6785,7 +6846,7 @@ fn finish_turn(
         answer = json.to_owned();
         turn.prompt_resources.push("Output check · removed JSON fence".into());
     }
-    if builtin && !is_bobbin && !task.tool_result && call.is_none()
+    if listing.is_none() && builtin && !is_bobbin && !task.tool_result && call.is_none()
         && matches!(task.mode, Mode::Chat | Mode::Conversation)
         && let Ok(Some(url)) = browser_address(&task.text)
     {
@@ -6882,6 +6943,8 @@ fn finish_turn(
             turn.plan = Some(update);
         }
     }
+    // The worklist marker belongs to the model answer, before UI-added file links.
+    let raw_end = answer.len();
     // A finished reply shows the files tools made in this chat's folder along the way.
     if call.is_none() && !thread.produced.is_empty() {
         for name in std::mem::take(&mut thread.produced) {
@@ -7014,13 +7077,17 @@ fn finish_turn(
     // A reply cut off for looping is kept as a short note, not the marker.
     let shown = match answer.strip_prefix(crate::generation::LOOPED) {
         Some(line) => format!("_Stopped: this reply kept repeating `{line}`._"),
+        None if listing.is_some() && call.is_none() => worklist::display(listing.unwrap(), &answer),
         None => answer.clone(),
     };
     history.push(Message::new("assistant", &shown));
     state.note_thread_update(origin);
     let attempted_tool = call.is_some();
     let can_continue = task.steps < state.preferences.tool_steps.for_run(is_bobbin);
-    if report_only {
+    if listing.is_some() && !attempted_tool {
+        crate::computer_use::stop(Some(origin));
+        return Ok(worklist::settle(state, origin, &answer[..raw_end]));
+    } else if report_only {
         // This last reply closes the stalled request. A new user message can resume it.
     } else if repeated && (matches!(task.mode, Mode::Chat) || call.is_some()) {
         let model = task.actual.clone().unwrap_or_else(|| task.model.clone());
@@ -10200,6 +10267,7 @@ mod tests {
             "document helpers only when a document is asked for"
         );
         assert!(system.len() < 2_500, "{} characters: {system}", system.len());
+        assert!(!system.contains("device_status"));
         let create =
             serde_json::json!({"name":"create","args":{"path":"notes.md","content":"Teh fox.\n"}})
                 .to_string();
@@ -11096,6 +11164,58 @@ mod tests {
         e.command(&format!("/trust project {clear}"), false).unwrap();
         assert!(e.state.preferences.project_trust.is_empty());
         assert!(e.command(r#"/trust project {"path":"/x","at_most":"nope"}"#, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn device_status_reports_only_the_calling_project_through_the_broker() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let project = base.join("private-project-name");
+        std::fs::create_dir(&project)?;
+        let mut e = fixture(&base);
+        let chat = e.state.chat_id;
+        e.state.thread.project = Some(project.clone());
+        e.command("/trust model one medium", false)?;
+        e.command("How much disk space is available here?", false)?;
+        let (_, messages) = request(&e.state, &e.state.queue[0])?;
+        assert!(crate::tools::offered(&messages[0].content).iter().any(|f|
+            f["function"]["name"] == "device_status" && f["function"]["parameters"]["properties"] == serde_json::json!({})));
+        let call = r#"{"name":"device_status","args":{}}"#;
+        finish_turn(&mut e.state, call.into(), Turn::default(), Some(&base))?;
+        let p = e.state.requests.first().context("missing status request")?;
+        assert!(p.approved && p.risk == crate::policy::Risk::Read);
+        assert_eq!(p.root, project);
+        assert!(p.remote.is_none());
+        e.dispatch_ready(false)?;
+        let job = e.jobs.started.take().context("status sampler did not start")?;
+        e.state.switch_chat(None)?;
+        e.finish_job(job.await?);
+        let task = e.state.queue.front().context("no status result")?;
+        assert_eq!(task.origin, Some(chat));
+        assert!(task.tool_result && !task.text.contains("private-project-name"));
+        let data: serde_json::Value = serde_json::from_str(task.text.split_once('\n').unwrap().1)?;
+        assert_eq!(data["volume_for"], "project folder");
+        assert!(data["snapshot"]["volume"]["available_bytes"].is_u64());
+        Ok(())
+    }
+
+    #[test]
+    fn device_status_does_not_accept_targets_or_bypass_trust() -> Result<()> {
+        for args in [r#"{"path":"other"}"#, r#"{"device":"peer"}"#, r#"{"processes":true}"#] {
+            let bad = format!(r#"{{"name":"device_status","args":{args}}}"#);
+            assert!(crate::tools::extract(&bad).1.unwrap().is_err(), "{bad}");
+        }
+        let tmp = tempfile::tempdir()?;
+        let mut e = fixture(tmp.path());
+        // Test fixtures otherwise inherit pre-migration permissions when the
+        // default level is omitted from tuning.
+        e.state.tuning.entry("one".into()).or_default().trust_level = Some(crate::trust::UNTRUSTED.into());
+        e.command("Check CPU usage", false)?;
+        finish_turn(&mut e.state, r#"{"name":"device_status","args":{}}"#.into(), Turn::default(), Some(tmp.path()))?;
+        assert!(e.state.requests.is_empty() && e.jobs.started.is_none());
+        let denied = e.state.queue.front().context("no broker decision")?;
+        assert!(denied.tool_result && denied.text.contains("Denied:") && !denied.text.contains("cpu_used_percent"));
+        Ok(())
     }
 
     #[test]
@@ -12727,6 +12847,7 @@ impl Engine {
                 self.close_browser_link();
             }
             self.state.automation.recover(time);
+            worklist::reconcile(&mut self);
             automation::reconcile(&mut self.state, |chat| active.contains_key(&chat) || self.jobs.owns(chat)
                 || self.jobs.import_request.as_ref().is_some_and(|p| p.chat == chat));
             if may_work && !background {
@@ -12811,7 +12932,8 @@ impl Engine {
                                         );
                                         self.state.automation.record(&notice);
                                     }
-                                    let use_history =
+                                    let scoped = worklist::active(&self.state, task).is_some();
+                                    let use_history = !scoped &&
                                         matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_));
                                     let tuning = self.state.tuning.get(&model).cloned().unwrap_or_default();
                                     let provider = self
@@ -12845,8 +12967,8 @@ impl Engine {
                                     }
                                     let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
                                     let on_primary = model == primary;
-                                    let enhance_input = enhancement::eligible(&self.state, task);
-                                    let recovery = enhancement::Recovery::for_step(&self.state, task);
+                                    let enhance_input = !scoped && enhancement::eligible(&self.state, task);
+                                    let recovery = (!scoped).then(|| enhancement::Recovery::for_step(&self.state, task)).flatten();
                                     let review_available = matches!(recovery, Some(enhancement::Recovery::Review | enhancement::Recovery::AccessStopped | enhancement::Recovery::NeedsForeground))
                                         && enhancement::Recovery::unused(&self.state, origin);
                                     let native_tools = matches!(route(&model).0, "ollama" | "ollama-cloud")

@@ -180,6 +180,11 @@ impl Note {
 }
 
 impl Notebook {
+    pub(super) fn has_unsaved_work(&self) -> bool {
+        self.note.as_ref().is_some_and(Note::modified)
+            || self.voice.recording().is_some() || self.voice.transcribing()
+    }
+
     pub(super) fn capture(&mut self, text: String) {
         self.capture = Some(text);
         self.chat = false;
@@ -1022,8 +1027,17 @@ impl super::Desktop {
                     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                     egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
-                        files = tool_row(ui, Icon::Folder, "Files");
-                        if tool_row(ui, Icon::Memory, "Notes") { self.attachment_picker.tab = AttachmentTab::Notes; }
+                        // Keep the full touch height and leave room for Worklist and recovery.
+                        let notes = if compact && ui.available_width() >= 200. {
+                            ui.columns(2, |cols| {
+                                files = tool_row(&mut cols[0], Icon::Folder, "Files");
+                                tool_row(&mut cols[1], Icon::Memory, "Notes")
+                            })
+                        } else {
+                            files = tool_row(ui, Icon::Folder, "Files");
+                            tool_row(ui, Icon::Memory, "Notes")
+                        };
+                        if notes { self.attachment_picker.tab = AttachmentTab::Notes; }
                         if tool_row(ui, Icon::Chat, "Another conversation") { self.attachment_picker.tab = AttachmentTab::Conversations; }
                         if compact { self.more_message_tools(ui); }
                     });

@@ -50,6 +50,8 @@ pub(super) struct ReaderPane {
 use crate::editing::column;
 
 impl ReaderPane {
+    pub(super) fn has_unsaved_work(&self) -> bool { self.dirty }
+
     pub(super) fn invalidate_recorded_diffs(&mut self) { self.library.invalidate_records(); }
 
     pub(super) fn open_history(&mut self, path: PathBuf, state: &crate::state::State, workspace: &Path) -> Result<()> {
@@ -1270,6 +1272,7 @@ impl Block {
 
 enum MarkdownBlock {
     Inline(Vec<Piece>),
+    Visual(Box<visuals::Visual>),
     Table(Vec<(bool, Vec<String>)>),
     Code { info: String, body: String, lines: usize },
     File(String),
@@ -1375,6 +1378,7 @@ pub(super) fn markdown_with_files(
 pub(super) struct Markdown {
     blocks: Vec<MarkdownBlock>,
     heights: Vec<f32>,
+    pub(super) inline: std::collections::BTreeSet<String>,
 }
 
 impl Markdown {
@@ -1392,7 +1396,43 @@ impl Markdown {
         let columns = (ui.available_width() / (font * 0.55)).max(8.) as usize;
         let spacing = ui.spacing().item_spacing.y;
         let heights = blocks.iter().map(|block| block.estimated_height(columns, font) + spacing).collect();
-        Self { blocks, heights }
+        Self { blocks, heights, inline: Default::default() }
+    }
+
+    pub(super) fn reply(ui: &egui::Ui, text: &str, files: &[String], state: &crate::state::State, index: usize) -> Self {
+        let mut parsed = Self::parse(ui, text, files);
+        // Resolve references once as the visible reply enters the Markdown cache.
+        // Never let a reply probe unrelated files in a shared project folder.
+        let mut wanted = std::collections::BTreeSet::new();
+        for block in &mut parsed.blocks {
+            if let MarkdownBlock::Visual(visual) = block {
+                visual.bind_attachments(state, index);
+                for name in visual.names() {
+                    if attachments::slot(name).is_some() {
+                        parsed.inline.insert(name.to_owned());
+                    } else if !name.starts_with("attachment:") && wanted.len() + parsed.inline.len() < 32 {
+                        wanted.insert(name);
+                    }
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            for (_, turn) in state.thread.turns.range(..=index).rev() {
+                for name in &turn.files {
+                    if wanted.remove(name.as_str()) { parsed.inline.insert(name.clone()); }
+                }
+                if wanted.is_empty() { break; }
+            }
+        }
+        parsed
+    }
+
+    pub(super) fn show_reply(&mut self, ui: &mut egui::Ui, actions: bool, selection: &mut ChatText,
+        textures: &visuals::Textures, missing: &mut std::collections::BTreeSet<String>) -> Option<CodeAction> {
+        for name in &self.inline {
+            if !textures.contains_key(name) { missing.insert(name.clone()); }
+        }
+        self.render(ui, actions, selection, &mut |_, _| {}, true, Some(textures))
     }
 
     pub(super) fn show(
@@ -1403,6 +1443,11 @@ impl Markdown {
         card: &mut dyn FnMut(&mut egui::Ui, &str),
         virtualize: bool,
     ) -> Option<CodeAction> {
+        self.render(ui, actions, selection, card, virtualize, None)
+    }
+
+    fn render(&mut self, ui: &mut egui::Ui, actions: bool, selection: &mut ChatText,
+        card: &mut dyn FnMut(&mut egui::Ui, &str), virtualize: bool, textures: Option<&visuals::Textures>) -> Option<CodeAction> {
         let mut action = None;
         let clip = ui.clip_rect().expand(96.);
         let mut skipped = 0.;
@@ -1424,7 +1469,15 @@ impl Markdown {
             let top = ui.cursor().top();
             // Separate IDs keep buttons and collapsible code stable even if preceding
             // paragraphs are offscreen.
-            ui.push_id(("markdown-block", index), |ui| block.show(ui, actions, selection, card, &mut action));
+            ui.push_id(("markdown-block", index), |ui| {
+                if let MarkdownBlock::Visual(visual) = block {
+                    if let Some(name) = visual.show(ui, textures, &self.inline) {
+                        action = Some(CodeAction::OpenFile(name));
+                    }
+                } else {
+                    block.show(ui, actions, selection, card, &mut action);
+                }
+            });
             *height = ui.cursor().top() - top;
         }
         if skipped > 0. { ui.add_space(skipped); }
@@ -1453,6 +1506,7 @@ impl MarkdownBlock {
                 let lines = (columns_used.div_ceil(columns)).max(hard_breaks + 1);
                 lines as f32 * (size * 1.18)
             }
+            Self::Visual(visual) => visual.estimate(columns as f32 * font * 0.55),
             Self::Table(rows) => rows.len() as f32 * (font + 8.) + 12.,
             Self::Code { lines, .. } if *lines <= 5 => 40. + *lines as f32 * font,
             Self::Code { .. } => 30.,
@@ -1570,6 +1624,7 @@ impl MarkdownBlock {
                             });
                     });
             }
+            Self::Visual(_) => unreachable!("rendered with the chat image cache"),
             Self::File(name) => card(ui, name),
             Self::Rule => { ui.separator(); }
         }
@@ -1605,13 +1660,23 @@ fn markdown_blocks(ui: &egui::Ui, text: &str, files: &[String], images: bool) ->
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES,
     );
     while let Some(event) = parser.next() {
-        if images && let Event::Start(Tag::Image { dest_url, .. }) = event {
-            block.flush(&mut output);
-            output.push(MarkdownBlock::File(dest_url.into_string()));
+        if let Event::Start(Tag::Image { dest_url, .. }) = event {
+            let mut alt = String::new();
             for inner in parser.by_ref() {
-                if matches!(inner, Event::End(TagEnd::Image)) {
-                    break;
+                match inner {
+                    Event::End(TagEnd::Image) => break,
+                    Event::Text(text) | Event::Code(text) => alt.push_str(&text),
+                    _ => {}
                 }
+            }
+            if images {
+                block.flush(&mut output);
+                output.push(MarkdownBlock::File(dest_url.into_string()));
+            } else if let Some(visual) = visuals::Visual::picture(&dest_url, alt.clone()) {
+                block.flush(&mut output);
+                output.push(MarkdownBlock::Visual(Box::new(visual)));
+            } else {
+                block.job.append(&alt, 0., style.clone());
             }
             continue;
         }
@@ -1662,6 +1727,10 @@ fn markdown_blocks(ui: &egui::Ui, text: &str, files: &[String], images: bool) ->
                     Event::Text(t) => body.push_str(&t),
                     _ => {}
                 }
+            }
+            if let Some(visual) = visuals::Visual::parse(&info, &body) {
+                output.push(MarkdownBlock::Visual(Box::new(visual)));
+                continue;
             }
             let lines = body.lines().count();
             output.push(MarkdownBlock::Code { info, body, lines });

@@ -279,6 +279,13 @@ pub fn streaming_text<'a>(prompt: &str, answer: &'a str) -> std::borrow::Cow<'a,
         if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = event {
             // Memory and plan updates are shown as notes once the reply finishes.
             match info.trim() {
+                name if visual_fence(name) && !(requested && name == "svg") => {
+                    let code = answer[range.clone()].trim_end();
+                    if !code.ends_with("```") && !code.ends_with("~~~") {
+                        edits.push((range, "Preparing visual…\n".into()));
+                    }
+                    continue;
+                }
                 "spindle-memory" => {
                     edits.push((range, String::new()));
                     continue;
@@ -305,6 +312,10 @@ pub fn streaming_text<'a>(prompt: &str, answer: &'a str) -> std::borrow::Cow<'a,
         result.replace_range(range, &brief);
     }
     result.into()
+}
+
+pub(crate) fn visual_fence(info: &str) -> bool {
+    matches!(info, "spindle-visual" | "chart" | "spindle-chart" | "diagram" | "svg" | "spindle-svg")
 }
 
 fn file_reply(

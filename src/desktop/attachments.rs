@@ -5,6 +5,10 @@ use std::{collections::BTreeMap, io::Cursor, sync::mpsc::{self, Receiver}};
 const TILE: f32 = 76.;
 
 pub(super) fn pixels(bytes: &[u8]) -> Option<egui::ColorImage> {
+    thumbnail(bytes, 152, 152)
+}
+
+fn thumbnail(bytes: &[u8], width: u32, height: u32) -> Option<egui::ColorImage> {
     if bytes.len() > MAX_IMAGE { return None; }
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -12,9 +16,21 @@ pub(super) fn pixels(bytes: &[u8]) -> Option<egui::ColorImage> {
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
-    let small = reader.decode().ok()?.thumbnail(152, 152).to_rgba8();
+    let small = reader.decode().ok()?.thumbnail(width, height).to_rgba8();
     let size = [small.width() as usize, small.height() as usize];
     Some(egui::ColorImage::from_rgba_unmultiplied(size, small.as_raw()))
+}
+
+pub(super) fn reply_image(encoded: &str) -> Option<egui::ColorImage> {
+    if encoded.len() > MAX_IMAGE.div_ceil(3) * 4 { return None; }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    thumbnail(&bytes, 640, 480)
+}
+
+/// Internal cache key, never accepted in model-facing attachment syntax.
+pub(super) fn slot(key: &str) -> Option<(usize, usize)> {
+    let (row, index) = key.strip_prefix("attachment:")?.split_once(':')?;
+    Some((row.parse().ok()?, index.parse().ok()?))
 }
 
 pub(super) fn tile(ui: &mut egui::Ui, image: Option<&egui::TextureHandle>, label: &str) {

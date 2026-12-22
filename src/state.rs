@@ -533,6 +533,9 @@ pub struct State {
     /// Local counters survive restarts and retries. Never send them to a provider.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub run_usage: BTreeMap<u64, RunUsage>,
+    /// Local execution cursors. Synced chat text must never start a second runner.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) worklists: BTreeMap<u64, std::sync::Arc<crate::engine::worklist::Worklist>>,
     /// Opt-ins for native CLI helpers installed on this device. Excluded from sync settings.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) cli_helpers: std::collections::BTreeSet<String>,
@@ -849,6 +852,9 @@ pub struct Preferences {
     pub reply_notifications: ReplyNotifications,
     #[serde(default)]
     pub nerd_stats: bool,
+    /// Background release checks on this device. Downloads always require a click.
+    #[serde(default = "crate::memory::enabled")]
+    pub auto_check_updates: bool,
     /// Keep secondary message actions in the tools menu even on a wide display.
     #[serde(default)]
     pub compact_composer: bool,
@@ -1011,6 +1017,7 @@ impl Default for Preferences {
             trust_migrated: true,
             reply_notifications: ReplyNotifications::default(),
             nerd_stats: false,
+            auto_check_updates: true,
             compact_composer: false,
             over_18: false,
             text_size: 16,

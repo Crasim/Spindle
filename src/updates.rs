@@ -291,11 +291,8 @@ fn staged(root: &Path) -> Result<Option<(Version, Install)>> {
     Ok(Some((version, record)))
 }
 
-pub fn staged_version() -> Option<String> {
-    staged(&directory())
-        .ok()
-        .flatten()
-        .map(|(version, _)| version.to_string())
+pub fn staged_version() -> Option<Version> {
+    staged(&directory()).ok().flatten().map(|(version, _)| version)
 }
 
 fn verify(path: &Path, record: &Install) -> Result<()> {
@@ -333,17 +330,27 @@ fn verified_staged_update(root: &Path) -> Result<Option<(Version, PathBuf)>> {
 }
 
 #[cfg(target_os = "android")]
-pub fn open_apk() -> Result<()> {
+pub fn open_apk(expected: &Version) -> Result<()> {
     let (version, _) = verified_staged_update(&directory())?
         .context("No verified APK is ready. Check for updates and download it again.")?;
+    ensure!(&version == expected, "The staged APK changed. Check for updates again.");
     crate::android::open_update_apk(&version.to_string())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub fn verify_restart() -> Result<()> {
-    verified_staged_update(&directory())?
+pub struct VerifiedRestart(());
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn verify_restart(expected: &Version) -> Result<VerifiedRestart> {
+    verify_restart_in(&directory(), expected)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn verify_restart_in(root: &Path, expected: &Version) -> Result<VerifiedRestart> {
+    let (version, _) = verified_staged_update(root)?
         .context("No verified update is ready. Check for updates and download it again.")?;
-    Ok(())
+    ensure!(&version == expected, "The staged update changed. Check for updates again.");
+    Ok(VerifiedRestart(()))
 }
 
 /// Leave the running executable in place. A normal launch hands over to the verified version.
@@ -367,6 +374,23 @@ pub fn restart(workspace: &Path) -> Result<()> {
         .spawn()
         .context("Could not reopen Spindle after saving the workspace")?;
     Ok(())
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) fn test_update(root: &Path) -> (Update, VerifiedRestart) {
+    let version = Version::new(current().major + 1, 0, 0);
+    let record = Install {
+        version: version.to_string(),
+        size: 4,
+        digest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
+    };
+    let path = update_file(root, &version);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"test").unwrap();
+    fs::write(root.join("ready.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(verify_restart_in(root, &current()).is_err());
+    let verified = verify_restart_in(root, &version).unwrap();
+    (Update { version, url: String::new(), record }, verified)
 }
 
 #[cfg(test)]

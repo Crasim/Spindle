@@ -3469,6 +3469,32 @@ mod tests {
     }
 
     #[test]
+    fn worklist_is_reachable_on_phone_and_desktop_without_changing_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        for size in [egui::vec2(320., 740.), egui::vec2(1280., 1000.)] {
+            let (ctx, mut app) = transcript_tests::fixture(dir.path(), 0);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.tx = tx;
+            app.draft = "Keep this draft".into();
+            run_at(&mut app, &ctx, vec![], size);
+            let labels = run_at(&mut app, &ctx, vec![], size);
+            let overview = click_at_size(&mut app, &ctx, labels["Overview"], size);
+            let panel = click_at_size(&mut app, &ctx, overview["Worklist"], size);
+            assert!(app.worklist_ui.open && app.overview.is_none());
+            let input = panel.iter().find(|(s,_)|s.starts_with("For example, invent")).unwrap().1;
+            click_at_size(&mut app, &ctx,*input,size);
+            run_at(&mut app, &ctx,vec![Event::Text("Review all chapters".into())],size);
+            let panel=run_at(&mut app, &ctx,vec![],size);
+            click_at_size(&mut app,&ctx,panel["Draft worklist"],size);
+            let commands:Vec<_>=std::iter::from_fn(||rx.try_recv().ok()).collect();
+            assert!(commands.iter().any(|s|s=="/worklist new Review all chapters"),"{commands:?}");
+            assert_eq!(app.draft, "Keep this draft");
+            app.go_back(&ctx);
+            assert!(!app.worklist_ui.open);
+        }
+    }
+
+    #[test]
     fn focus_mode_keeps_the_chat_and_draft_on_phone_and_desktop() {
         let dir = tempfile::tempdir().unwrap();
         for size in [egui::vec2(300., 670.), egui::vec2(1280., 850.)] {

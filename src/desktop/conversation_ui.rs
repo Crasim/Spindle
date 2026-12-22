@@ -252,6 +252,9 @@ impl Desktop {
                                     self.overview = None;
                                 }
                                 self.branch_picker(ui);
+                                if !bobbin && ui.button("Worklist").clicked() {
+                                    self.open_worklist();
+                                }
                                 if ui
                                     .button("Details")
                                     .on_hover_text("Session details")

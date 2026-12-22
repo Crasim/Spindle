@@ -37,8 +37,8 @@ impl DesktopShutdown {
     pub(super) fn request_update_restart(
         &self,
         tx: &UnboundedSender<String>,
+        _verified: crate::updates::VerifiedRestart,
     ) -> anyhow::Result<()> {
-        crate::updates::verify_restart()?;
         anyhow::ensure!(
             !self.closing.swap(true, Ordering::AcqRel),
             "Spindle is already closing"

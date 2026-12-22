@@ -13,6 +13,7 @@ mod chat_selection;
 mod chat_layout;
 mod composer_tools;
 mod conversation_ui;
+mod worklist_ui;
 mod audio_settings;
 mod html_preview;
 mod images;
@@ -33,8 +34,11 @@ mod submission;
 mod android_ime;
 mod project_view;
 mod reader;
+mod visuals;
 mod remote_work;
 mod settings;
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+mod update_panel;
 mod side_tabs;
 mod prompt_context;
 mod reply_files;
@@ -363,7 +367,7 @@ pub struct Desktop {
     #[cfg(target_os = "linux")]
     app_control_setup: String,
     #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-    updates: settings::UpdatePanel,
+    updates: update_panel::UpdatePanel,
     connector_setup: settings::ConnectorSetup,
     plugin_detail: Option<String>,
     local_servers: settings::LocalServers,
@@ -382,6 +386,7 @@ pub struct Desktop {
     /// Tool-step groups the user opened, by (chat, first message).
     open_steps: std::collections::HashSet<(u64, usize)>,
     overview: Option<u64>,
+    worklist_ui: worklist_ui::Panel,
     focus_mode: Option<(u64, bool)>,
     transcript_scroll_to: Option<(u64, f32)>,
     run_result: Option<(u64, u64)>,
@@ -582,7 +587,7 @@ fn ordinary_transcript_row(state: &crate::state::State, groups: &[Option<usize>]
 
 fn image_artifact(name: &str) -> bool {
     Path::new(name).extension().and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ["png", "jpg", "jpeg"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
+        .is_some_and(|ext| ["png", "jpg", "jpeg", "webp", "gif"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
 }
 
 fn artifact_thumbnail(path: &Path, size: u64) -> Option<egui::ColorImage> {
@@ -590,7 +595,7 @@ fn artifact_thumbnail(path: &Path, size: u64) -> Option<egui::ColorImage> {
         return None;
     }
     let reader = image::ImageReader::open(path).ok()?;
-    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
+    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Gif)) {
         return None;
     }
     let mut reader = reader;
@@ -660,10 +665,13 @@ fn show_reply_images(
     ui: &mut egui::Ui, files: &mut reply_files::Summary<'_>,
     images: &std::collections::HashMap<String, Option<egui::TextureHandle>>,
     missing: Option<&mut std::collections::BTreeSet<String>>,
+    inline: Option<&std::collections::BTreeSet<String>>,
 ) -> Option<reply_files::Click> {
     let mut gallery = Vec::new();
     let mut missing = missing;
     for &name in files.files.keys().filter(|name| image_artifact(name)) {
+        // Inline photos are already in place. Keep their file actions in the summary.
+        if inline.is_some_and(|names| names.contains(name)) { continue; }
         match images.get(name) {
             Some(Some(texture)) => gallery.push((name, texture)),
             None => {
@@ -739,6 +747,10 @@ impl TranscriptRows {
         }
         let known = after.history.unchanged_before(&before.history);
         let common = before.history.common_prefix(&after.history, known);
+        if common < before.history.len() {
+            self.file_images.retain(|name, _| attachments::slot(name).is_none_or(|(row, _)| row < common));
+            self.file_metadata = None;
+        }
         self.sent_images.retain_before(common, after.queue.iter().find(|q| q.origin.unwrap_or(after.chat_id) == after.chat_id).map(|q| q.id));
         let tool_results_changed = !before.thread.tool_results.shares_storage(&after.thread.tool_results);
         let controls_changed = before.thread.compactions != after.thread.compactions
@@ -1005,11 +1017,24 @@ impl TranscriptRows {
         let project = state.thread.project.clone();
         let chat = state.chat_id;
         let ctx = ui.ctx().clone();
+        let names: Vec<_> = names.into_iter().take(32).map(|name| {
+            let attachment = attachments::slot(&name).and_then(|(row, index)| {
+                let message = state.history.get(row)?;
+                if message.role != "user" || state.thread.tool_results.contains(&row) { return None; }
+                let data = message.images.get(index)?;
+                (data.len() <= MAX_IMAGE.div_ceil(3)*4).then(|| data.clone())
+            });
+            (name, attachment)
+        }).collect();
         std::thread::spawn(move || {
             let root = crate::threads::files_root(&workspace, project.as_deref());
-            let files = names.into_iter().take(32).map(|name| {
-                let image = crate::artifacts::existing_file(&root, chat, &name).ok()
-                    .and_then(|path| artifact_thumbnail(&path, std::fs::metadata(&path).ok()?.len()));
+            let files = names.into_iter().map(|(name, attachment)| {
+                let image = if attachments::slot(&name).is_some() {
+                    attachment.as_deref().and_then(attachments::reply_image)
+                } else {
+                    crate::artifacts::existing_file(&root, chat, &name).ok()
+                        .and_then(|path| artifact_thumbnail(&path, std::fs::metadata(&path).ok()?.len()))
+                };
                 (name, image)
             }).collect();
             if tx.send(files).is_ok() { ctx.request_repaint(); }
@@ -1441,6 +1466,7 @@ impl Desktop {
             work_started: None,
             open_steps: Default::default(),
             overview: None,
+            worklist_ui: Default::default(),
             focus_mode: None,
             transcript_scroll_to: None,
             run_result: None,
@@ -1821,6 +1847,8 @@ impl Desktop {
                             });
                         }
                     });
+                    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+                    self.sidebar_update(ui, compact);
                     ui.separator();
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         if mobile_navigation(ctx) {
@@ -2420,6 +2448,7 @@ impl Desktop {
             return;
         }
         self.conversation_overview(ui);
+        self.worklist_panel(ui);
         let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
             let copy = ui.small_button("Copy selection");
             let add = ui.small_button("Add to Note");
@@ -2659,7 +2688,7 @@ impl Desktop {
                                 }
                                 if !files.is_empty() {
                                     let (click, undo) = ui.push_id(("run-files", start), |ui| {
-                                        let image_click = show_reply_images(ui, &mut files, &self.transcript.file_images, Some(&mut missing_thumbnails));
+                                        let image_click = show_reply_images(ui, &mut files, &self.transcript.file_images, Some(&mut missing_thumbnails), None);
                                         let (click, undo) = notes::file_summary(ui, &files, can_undo_edits);
                                         (image_click.or(click), undo)
                                     }).inner;
@@ -2758,9 +2787,9 @@ impl Desktop {
                         } else if copy_row {
                             reader::markdown_with_files(ui, &message.content, !user, &names, &mut chat_text, &mut |_, _| {})
                         } else {
-                            self.transcript.markdown.entry(index)
-                                .or_insert_with(|| reader::Markdown::parse(ui, &message.content, &names))
-                                .show(ui, !user, &mut chat_text, &mut |_, _| {}, true)
+                            let markdown = self.transcript.markdown.entry(index)
+                                .or_insert_with(|| reader::Markdown::reply(ui, &message.content, &names, state, index));
+                            markdown.show_reply(ui, !user, &mut chat_text, &self.transcript.file_images, &mut missing_thumbnails)
                         }
                     }).inner;
                     if let Some(turn) = turn.filter(|_| !user) {
@@ -2777,7 +2806,8 @@ impl Desktop {
                             let image_click = if user {
                                 None
                             } else {
-                                show_reply_images(ui, &mut files, &self.transcript.file_images, (!copy_row).then_some(&mut missing_thumbnails))
+                                show_reply_images(ui, &mut files, &self.transcript.file_images, (!copy_row).then_some(&mut missing_thumbnails),
+                                    self.transcript.markdown.get(&index).map(|md| &md.inline))
                             };
                             let (click, undo) = notes::file_summary(ui, &files, can_undo_edits);
                             (image_click.or(click), undo)
@@ -3518,6 +3548,8 @@ impl Desktop {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(PANEL_BACK), true));
         } else if self.page == Page::Chat && self.focus_mode.is_some() {
             self.exit_focus_mode();
+        } else if self.page == Page::Chat && self.worklist_ui.open {
+            self.worklist_ui.open = false;
         } else if self.page == Page::Chat && self.overview.take().is_some() {
             ctx.request_repaint();
         } else if self.page == Page::Settings {
@@ -3533,7 +3565,7 @@ impl Desktop {
     #[cfg(target_os = "android")]
     fn update_system_back(&mut self, ctx: &egui::Context) {
         let enabled = self.drawer || self.reader.open || self.has_detail_panel() || self.page != Page::Chat
-            || self.focus_mode.is_some() || self.overview.is_some() || ctx.memory(|mem| mem.any_popup_open());
+            || self.focus_mode.is_some() || self.overview.is_some() || self.worklist_ui.open || ctx.memory(|mem| mem.any_popup_open());
         if enabled != self.handles_system_back {
             crate::android::set_back_navigation(enabled);
             self.handles_system_back = enabled;
@@ -3785,12 +3817,18 @@ impl eframe::App for Desktop {
             self.plan.session = None;
             self.reader.invalidate_recorded_diffs();
             self.chat_search.refresh(&v.state);
+            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+            self.updates.initialize();
             self.view = v;
             if started_views.elapsed() >= std::time::Duration::from_millis(8) {
                 ctx.request_repaint();
                 break;
             }
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        self.tick_updates(ctx);
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.shutdown.restarting() && self.closing(ctx) { return; }
         let light = match self.view.state.preferences.theme {
             Theme::Light => true,
             Theme::Dark => false,
@@ -4243,6 +4281,11 @@ fn super_download(
 impl Desktop {
     fn open_reply_file(&mut self, ctx: &egui::Context, click: reply_files::Click) {
         use reader::FileAction::*;
+        if let Some((_, index)) = attachments::slot(&click.name)
+            && let Some(Some(image)) = self.transcript.file_images.get(&click.name) {
+            self.reader.open_image(format!("Attached image {}", index.saturating_add(1)), image.clone(), None);
+            return;
+        }
         let disk = click.disk(&self.view.state, &self.root);
         let reply_files::Click { name, snapshot, action, .. } = click;
         if disk.is_none() && snapshot.is_none() {
@@ -5015,7 +5058,7 @@ mod transcript_tests {
                 let mut files = reply_files::Summary::default();
                 files.add_turn(1, &turn);
                 let top = ui.cursor().min;
-                let _ = show_reply_images(ui, &mut files, &images, None);
+                let _ = show_reply_images(ui, &mut files, &images, None, None);
                 card = egui::Rect::from_min_max(top, ui.cursor().min);
                 assert!(files.shown.contains("turkey-2.png"));
                 let _ = notes::file_summary(ui, &files, true);
@@ -5898,6 +5941,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/init", "Set up this project's instructions"),
     ("/share", "Copy this conversation as Markdown"),
     ("/plan ", "Draft a plan for a task"),
+    ("/worklist ", "Plan once and work through one item and step at a time"),
+    ("/worklist files ", "Audit each project file with verified read coverage"),
     ("/remember ", "Save something to memory"),
     ("/forget ", "Forget a memory by its number"),
     ("/git", "Show this project's git status"),

@@ -34,6 +34,7 @@ mod conversation_export;
 mod compaction;
 mod control;
 mod desktop;
+mod device_status;
 mod diff;
 mod diagnostics;
 mod documents;

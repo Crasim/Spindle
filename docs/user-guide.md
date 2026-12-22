@@ -35,6 +35,51 @@
 - **Skill library** includes guides for image generation and editing, ComfyUI workflows, workspace files, HTML previews, web research, notes, project recall, Browser Link, and Android builds. Spindle includes one relevant built-in guide automatically for matching requests. You can also invoke any guide with `/<name> <task>`.
 - To add your own, create and test a draft in **Skill library**, or review and install a local UTF-8 `SKILL.md` with `name`, `description`, and instructions. Spindle copies the definition into the local registry. Reinstall to update it.
 
+## Inline visuals
+
+Ask for a diagram, chart, illustrated guide, or status panel in chat. For example, “Show the production chain as a flowchart and plot output by shift.” Tap a chart to inspect its values, a picture to open its preview, or **</>** to copy the visual source. See [inline visuals and examples](inline-visuals.md) for chart formats, diagrams, and galleries.
+
+## Device status
+
+In a regular chat, ask “Before building, check free space on this project’s drive and tell me how busy this machine is.” The model can call `device_status` to take one read-only snapshot. It runs on the device executing the chat. A model hosted elsewhere may be using different resources.
+
+- **Disk** shows capacity and space available to Spindle on the volume containing the original project folder. A chat without a project uses its own working folder. The tool does not scan the folder or calculate its size.
+- **CPU and GPU** show recent utilization. Windows reports the busiest GPU engine. Linux uses the highest reported GPU busy percentage exposed by the graphics drivers.
+- **RAM** shows total and available physical memory and the percentage in use.
+- **Power** shows whether external power is connected, battery level and charging status when available.
+
+A missing reading appears as `null`. Mobile restrictions and driver support can limit the readings. The tool uses the chat's read permissions and accepts no arguments. It cannot select another device, path or process. The snapshot goes to the selected model as a normal tool result and can appear in synced chat history. It contains no filenames, process names or device identifiers. Sampling ends after each request.
+
+## Worklists
+
+Use **Overview → Worklist** or **+ → Worklist** for work that needs the same care on every item. Select this device under **Run on**. Describe the job, set the number of items if it matters, and choose **Draft worklist**. The first request only drafts the list or asks a question.
+
+For example, enter `/worklist --count 8 Design eight distinct creatures for a fictional field guide`. A draft with seven names cannot start. Edit the names, shared requirements, assignments and checks. Split any step that asks for several different deliverables. Here is one way to divide a field guide entry.
+
+| Assignment | Done when |
+| --- | --- |
+| Sketch the silhouette in words | A reader could distinguish it from the other entries by its outline. |
+| Choose its palette | Each color has a specific placement on the silhouette. |
+| Describe its habitat | The location explains two features already described. |
+| Write an observation of its behavior | A concrete scene shows how it uses that habitat. |
+| Compose a portrait brief | The brief preserves the outline, colors and setting. |
+
+Choose **Start worklist** once. Spindle runs all five assignments for the first creature before starting the second. Each request gets the current item, its assignment and check, shared requirements and earlier results for that item. Long results can be shortened to their handoff notes. Other items and future steps stay out of the worker prompt. Put anything that must apply across items in **Shared requirements**. Full results stay in the chat.
+
+Eight items with five steps take at least 40 worker requests after planning. **Review each result** adds a fresh check by the selected model for each step. A reviewer can ask for one revision and check it again. A second rejection pauses the work. Reviews are model judgments. Verify consequential findings yourself.
+
+### File audits
+
+In a project chat, choose **Read-only audit of project files** or enter `/worklist files Audit each file for missing error handling. Cite the lines and explain the consequence.` Spindle takes a local inventory before planning. Inspect **Included files** and uncheck any sensitive files before starting. Spindle follows project export exclusions and skips links, hidden paths and common credential files. **Outside audit scope** lists common binary formats, files over 2 MB and files you manually excluded when starting. These files earn no credit. The inventory stays fixed for the run. A new file requires a fresh inventory.
+
+The planner receives the brief. The worker can request reads of its assigned file through normal permissions. Each audit step needs recorded reads covering the whole file at one revision. An unreadable file, unsupported binary, file over the 2 MB text limit or gap in the reads can stop the audit. The count measures coverage of the listed files. It cannot guarantee that the reviewer spotted every defect.
+
+### Progress and interruptions
+
+Open the worklist status above the chat to inspect a step or jump to its answer. **Pause after step** saves the next position. Stop interrupts the current request. Check for tool effects before retrying an interrupted step. **Resume here** continues from the first unchecked step. The cursor is local to the chat on this device. Chat messages can still sync. Closing the worklist removes its checklist and keeps the results.
+
+You can also use `/worklist show`, `/worklist answer <clarification>`, `/worklist start`, `/worklist start review`, `/worklist pause`, `/worklist resume [correction]` and `/worklist clear`. The automatic steps in a run share its call, token and time limits. Explicitly resuming starts a new run budget. Account and household limits still apply.
+
 ## Notes
 
 Open **Notes** in the sidebar and select **New note** to open the editor immediately. Give the note a title before saving it. The toolbar inserts headings, emphasis, lists, links, tables, images, and tags. **Preview** renders Markdown and local PNG or JPEG links. On Windows, **Add image file** copies an image beside the note. External image URLs open when clicked. Use **Save** or Ctrl+S, then **All notes** to see your sticky-note cards.
@@ -145,7 +190,11 @@ Click the model control beside the message box or press **Ctrl+K**. Search by mo
 
 **Settings → Preferences** controls the accent color (Red, Orange, Yellow, Green, Blue, Indigo, Violet or Magenta), conversation text size, the send shortcut, context compaction and the council roster. The native Windows caption follows the charcoal application theme.
 
-On Android, go to **Settings → Preferences → Updates** and select **Check for updates**. If a newer release is available, choose **Download update**, then **Open APK** to continue in Android’s installer. Android may ask you to allow installs from Spindle the first time.
+Spindle checks GitHub for compatible updates shortly after startup and every six hours. When an update is available, select **Update** just above **Settings** in the sidebar. The compact sidebar shows a download arrow. Spindle downloads and verifies the release only after you click.
+
+On Windows and Linux, Spindle saves the workspace and restarts automatically. If you have drafts, unsaved edits or running work, Spindle keeps the download ready. Finish your work and choose **Restart now**. On Android, confirm the installation in the system installer. Android may ask you to allow installs from Spindle the first time.
+
+Under **Settings → Preferences → Updates**, you can turn off automatic checks on this device, check manually, read release notes or download an update for later.
 
 The sidebar, welcome screen and window icons follow the workspace accent. The Windows executable uses the default blue ribbon. [View all eight icons](../assets/accents/palette.png)
 

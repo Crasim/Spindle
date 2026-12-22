@@ -30,6 +30,10 @@ struct Edit {
 }
 
 impl MessageEditors {
+    pub(super) fn has_unsaved_work(&self) -> bool {
+        self.0.values().any(|edit| edit.pending || edit.draft != edit.original)
+    }
+
     pub(super) fn editing_row(&self, thread: u64) -> Option<usize> {
         self.0.get(&thread).map(|edit| edit.index)
     }

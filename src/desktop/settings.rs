@@ -267,278 +267,6 @@ pub(super) struct BrowserSetup {
     builtin_error: String,
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "android"))]
-#[derive(Default)]
-pub(super) struct UpdatePanel {
-    update: Option<crate::updates::Update>,
-    job: Option<std::sync::mpsc::Receiver<anyhow::Result<UpdateResult>>>,
-    status: String,
-    notes: std::collections::BTreeMap<semver::Version, crate::updates::ReleaseNote>,
-    notes_open: bool,
-    selected_note: Option<semver::Version>,
-    next_notes_page: Option<u32>,
-    #[cfg(any(windows, target_os = "linux"))]
-    confirm_restart: bool,
-}
-
-#[cfg(any(windows, target_os = "linux", target_os = "android"))]
-enum UpdateWork {
-    Check(u32),
-    Download(crate::updates::Update),
-    #[cfg(target_os = "android")]
-    OpenApk,
-}
-
-#[cfg(any(windows, target_os = "linux", target_os = "android"))]
-enum UpdateResult {
-    Checked(u32, crate::updates::ReleasePage),
-    Downloaded,
-    #[cfg(target_os = "android")]
-    OpenedApk,
-}
-
-#[cfg(any(windows, target_os = "linux", target_os = "android"))]
-impl UpdatePanel {
-    fn run(&mut self, work: UpdateWork) {
-        self.status = match &work {
-            UpdateWork::Check(1) => "Checking GitHub Releases…",
-            UpdateWork::Check(_) => "Loading older release notes…",
-            UpdateWork::Download(_) => "Downloading and verifying…",
-            #[cfg(target_os = "android")]
-            UpdateWork::OpenApk => "Verifying the APK…",
-        }
-        .into();
-        let (send, receive) = std::sync::mpsc::channel();
-        self.job = Some(receive);
-        std::thread::spawn(move || {
-            let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from)
-                .and_then(|runtime| runtime.block_on(async {
-                    match work {
-                        UpdateWork::Check(page) => {
-                            Ok(UpdateResult::Checked(page, crate::updates::check(page).await?))
-                        }
-                        UpdateWork::Download(update) => {
-                            crate::updates::download(&update).await?;
-                            Ok(UpdateResult::Downloaded)
-                        }
-                        #[cfg(target_os = "android")]
-                        UpdateWork::OpenApk => {
-                            crate::updates::open_apk()?;
-                            Ok(UpdateResult::OpenedApk)
-                        }
-                    }
-                }));
-            let _ = send.send(result);
-        });
-    }
-
-    fn show_notes_for(&mut self, version: Option<semver::Version>) {
-        self.notes_open = true;
-        if let Some(version) = version {
-            self.selected_note = Some(version);
-        }
-        if self.notes.is_empty() && self.job.is_none() {
-            self.run(UpdateWork::Check(1));
-        }
-    }
-
-    fn release_notes(&mut self, ui: &mut egui::Ui, staged: Option<&str>) {
-        let installed = crate::updates::current();
-        let available = self.update.as_ref().map(|update| update.version.clone())
-            .or_else(|| staged.and_then(|version| semver::Version::parse(version).ok()));
-        ui.separator();
-        ui.heading("Release notes");
-        let Some(version) = self.selected_note.as_ref().filter(|version| self.notes.contains_key(*version)).cloned()
-            .or_else(|| self.notes.range(..=installed.clone()).next_back().map(|(version, _)| version.clone()))
-            .or_else(|| self.notes.keys().next_back().cloned())
-        else {
-            if self.job.is_none() {
-                ui.weak("No release notes are loaded. Check for updates to load the history.");
-            }
-            return;
-        };
-        let label = |version: &semver::Version| {
-            if *version == installed {
-                format!("{version} · Installed")
-            } else if Some(version) == available.as_ref() {
-                format!("{version} · Update available")
-            } else {
-                version.to_string()
-            }
-        };
-        let mut selected = version;
-        crate::widgets::InlineChoice::from_id_salt("release-notes-version")
-            .selected_text(label(&selected))
-            .width(300.)
-            .show_ui(ui, |ui| {
-                for version in self.notes.keys().rev() {
-                    ui.selectable_value(&mut selected, version.clone(), label(version));
-                }
-            });
-        let note = &self.notes[&selected];
-        ui.horizontal_wrapped(|ui| {
-            if let Some(time) = note.published {
-                ui.weak(time.with_timezone(&chrono::Local).format("%b %-d, %Y").to_string());
-            }
-            if note.prerelease {
-                ui.weak("Beta");
-            }
-            ui.hyperlink_to("View on GitHub", &note.url);
-        });
-        ui.push_id(("release-note", &selected), |ui| {
-            if note.markdown.trim().is_empty() {
-                ui.weak("This release has no published notes.");
-            } else {
-                reader::markdown(ui, &note.markdown, false);
-            }
-        });
-        self.selected_note = Some(selected);
-        if let Some(page) = self.next_notes_page
-            && ui.add_enabled(self.job.is_none(), egui::Button::new("Load older releases")).clicked()
-        {
-            self.run(UpdateWork::Check(page));
-        }
-    }
-
-    fn show(&mut self, ui: &mut egui::Ui, has_drafts: bool, submitting: bool) -> bool {
-        #[cfg(any(windows, target_os = "linux"))]
-        let mut restart = false;
-        #[cfg(target_os = "android")]
-        let restart = {
-            let _ = (has_drafts, submitting);
-            false
-        };
-        if let Some(job) = &self.job {
-            match job.try_recv() {
-                Ok(result) => {
-                    self.job = None;
-                    match result {
-                        Ok(UpdateResult::Checked(page, releases)) => {
-                            self.status.clear();
-                            if page == 1 {
-                                self.notes.clear();
-                                self.update = releases.update;
-                                if self.update.is_none() {
-                                    self.status = "No newer compatible release on GitHub.".into();
-                                }
-                            }
-                            self.notes.extend(releases.notes);
-                            self.next_notes_page = releases.next_page;
-                        }
-                        Ok(UpdateResult::Downloaded) => {
-                            self.status.clear();
-                            self.update = None;
-                        }
-                        #[cfg(target_os = "android")]
-                        Ok(UpdateResult::OpenedApk) => {
-                            self.status = "Continue in the Android installer.".into();
-                        }
-                        Err(error) => self.status = format!("Update failed. {error:#}"),
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(150)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.job = None;
-                    self.status = "The update check stopped. Try again.".into();
-                }
-            }
-        }
-        ui.separator();
-        ui.heading("Updates");
-        ui.weak(format!("Spindle · {}", crate::version()));
-        let staged = crate::updates::staged_version();
-        #[cfg(any(windows, target_os = "linux"))]
-        if let Some(version) = &staged {
-            let can_restart = self.job.is_none() && !submitting;
-            self.confirm_restart &= has_drafts;
-            ui.horizontal_wrapped(|ui| {
-                if self.confirm_restart {
-                    ui.label("Restarting will clear unsent drafts.");
-                    if ui
-                        .add_enabled(can_restart, egui::Button::new("Restart and discard drafts"))
-                        .clicked()
-                    {
-                        restart = true;
-                        self.confirm_restart = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.confirm_restart = false;
-                    }
-                } else {
-                    ui.label(format!("Version {version} is ready to install"));
-                    if ui
-                        .add_enabled(can_restart, egui::Button::new("Restart to update"))
-                        .on_disabled_hover_text("Wait for the current download, check, or message submission to finish.")
-                        .clicked()
-                    {
-                        self.confirm_restart = has_drafts;
-                        restart = !has_drafts;
-                    }
-                }
-            });
-        }
-        #[cfg(target_os = "android")]
-        if let Some(version) = &staged {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Version {version} downloaded"));
-                if ui
-                    .add_enabled(self.job.is_none(), egui::Button::new("Open APK"))
-                    .clicked()
-                {
-                    self.run(UpdateWork::OpenApk);
-                }
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(self.job.is_none(), egui::Button::new("Check for updates")).clicked() {
-                self.run(UpdateWork::Check(1));
-            }
-            if crate::updates::releases_configured() {
-                if ui.selectable_label(self.notes_open, "Release notes").clicked() {
-                    if self.notes_open {
-                        self.notes_open = false;
-                    } else {
-                        self.show_notes_for(None);
-                    }
-                }
-                ui.hyperlink_to("GitHub Releases", crate::updates::releases_url());
-            }
-        });
-        if let Some(update) = self.update.clone() {
-            let downloaded = staged.as_deref() == Some(update.version.to_string().as_str());
-            if cfg!(target_os = "android") || !downloaded {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Version {} available", update.version));
-                    let label = if downloaded { "Download again" } else { "Download update" };
-                    if ui.add_enabled(self.job.is_none(), egui::Button::new(label)).clicked() {
-                        self.run(UpdateWork::Download(update.clone()));
-                    }
-                    if ui.button("What's new").clicked() {
-                        self.show_notes_for(Some(update.version));
-                    }
-                });
-            }
-        }
-        if self.update.is_none()
-            && let Some(version) = staged.as_deref().and_then(|version| semver::Version::parse(version).ok())
-            && crate::updates::releases_configured()
-            && ui.button("What's new in the downloaded update").clicked()
-        {
-            self.show_notes_for(Some(version));
-        }
-        if self.job.is_some() {
-            ui.spinner();
-        }
-        if !self.status.is_empty() {
-            ui.label(&self.status);
-        }
-        if self.notes_open {
-            self.release_notes(ui, staged.as_deref());
-        }
-        restart
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ConnectorSetup {
     selected: Option<ConnectorPage>,
@@ -1367,14 +1095,19 @@ impl Desktop {
                 self.sync_tab = false;
                 self.integration_tab = None;
             }
+            ui.add_space(14.);
+            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+            {
+                changed |= self.show_updates(ui, &mut prefs.auto_check_updates);
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+            ui.weak(format!("Spindle · {}", crate::version()));
             if changed {
                 self.send(format!(
                     "/preferences {}",
                     serde_json::to_string(&prefs).unwrap()
                 ));
             }
-            ui.add_space(14.);
-            self.show_updates(ui);
             ui.add_space(14.);
             egui::CollapsingHeader::new("Credits and licenses").show(ui, |ui| {
                 reader::markdown(ui, include_str!("../../docs/credits.md"), false);
@@ -2462,28 +2195,6 @@ impl Desktop {
             });
             ui.add_space(8.);
         }
-    }
-
-    fn show_updates(&mut self, ui: &mut egui::Ui) {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            let has_drafts = !self.draft.is_empty()
-                || self.drafts_by_thread.values().any(|draft| !draft.is_empty())
-                || self.projects.composers.values().any(|draft| !draft.is_empty())
-                || !self.paste_drafts.files.is_empty()
-                || !self.image_drafts.is_empty()
-                || self.images_by_thread.values().any(|images| !images.is_empty());
-            let submitting = self.any_submission_pending();
-            if self.updates.show(ui, has_drafts, submitting)
-                && let Err(error) = self.shutdown.request_update_restart(&self.tx)
-            {
-                self.updates.status = format!("Could not restart. {error:#}");
-            }
-        }
-        #[cfg(target_os = "android")]
-        self.updates.show(ui, false, false);
-        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-        ui.weak(format!("Spindle · {}", crate::version()));
     }
 
     fn connector_settings(&mut self, ui: &mut egui::Ui) {

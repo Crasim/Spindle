@@ -32,6 +32,8 @@ pub struct Envelope {
     deny_unknown_fields
 )]
 pub enum Call {
+    #[serde(rename = "device_status")]
+    DeviceStatus {},
     List {
         #[serde(default)]
         path: Option<String>,
@@ -262,6 +264,7 @@ impl Call {
 
     pub fn name(&self) -> &'static str {
         match self {
+            Call::DeviceStatus {} => "device_status",
             Call::List { .. } => "list",
             Call::Read { .. } => "read",
             Call::FileHistory { .. } => "file_history",
@@ -311,7 +314,7 @@ impl Call {
             Call::SaveHelperFile { path, destination, .. } => destination.as_deref().unwrap_or(path),
             Call::Python { file, .. } => file,
             Call::RemoteJob{path,..} | Call::BuildBinary { path, .. } => path,
-            Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
+            Call::DeviceStatus {} | Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
             Call::HostShell { .. } | Call::DesktopControl(_) | Call::CallModel { .. }
             | Call::AskUser { .. } | Call::RequestPermission { .. } => ".",
             Call::Browser { path, .. } | Call::PreviewHtml { path } => path,
@@ -348,7 +351,7 @@ impl Call {
                     | Call::HostShell { .. } | Call::DesktopControl(_)
                     | Call::Install { .. }
                     | Call::Browser { .. }
-                    | Call::Image { .. } | Call::ImageModels {}
+                    | Call::DeviceStatus {} | Call::Image { .. } | Call::ImageModels {}
                     | Call::HttpRequest(_) | Call::ComfyUi(_)
                     | Call::Speak { .. }
                     | Call::Transcribe { .. }
@@ -361,6 +364,7 @@ impl Call {
         match self {
             Call::GitHubProject(action) => action.summary(),
             Call::AccountAction(action) => action.summary(),
+            Call::DeviceStatus {} => "Check disk space, CPU, GPU, RAM and power".into(),
             Call::List { .. } => format!("List {p}"),
             Call::Read { context: Some(PageContext::Release), .. } => format!("Release excerpts from {p}"),
             Call::Read { .. } => format!("Read {p}"),
@@ -454,12 +458,14 @@ pub fn extract(answer: &str) -> (String, Option<std::result::Result<Envelope, St
     let mut found = None;
     let mut cut = None;
     let mut count = 0;
+    let mut display_only = false;
     let mut events = Parser::new(answer).into_offset_iter();
     while let Some((event, range)) = events.next() {
         let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = event else {
             continue;
         };
         if info.trim() != "spindle-tool" {
+            display_only |= crate::artifacts::visual_fence(info.trim());
             continue;
         }
         count += 1;
@@ -479,6 +485,11 @@ pub fn extract(answer: &str) -> (String, Option<std::result::Result<Envelope, St
             cut = Some(range.start..end);
             found = Some(parse(body.trim()));
         }
+    }
+    // Never reinterpret display data as a loose JSON or XML tool request.
+    // A separately fenced spindle-tool call still uses the explicit route.
+    if cut.is_none() && display_only {
+        return (answer.to_owned(), None);
     }
     if cut.is_none()
         && let Some((range, json)) = xml_call(answer)
@@ -635,6 +646,7 @@ pub fn definitions() -> serde_json::Value {
     };
     let s = |d: &str| serde_json::json!({"type": "string", "description": d});
     let mut definitions = serde_json::json!([
+        f("device_status", "One read-only snapshot of the Spindle host. Working volume available and total bytes, CPU and GPU utilization, RAM, external power and battery. Null means unavailable.", serde_json::json!({}), &[]),
         f(
             "list",
             "List a folder in the working folder.",
@@ -1848,7 +1860,7 @@ pub fn hash(bytes: &[u8]) -> String {
 }
 
 const MAX_RESULT: usize = 6_000;
-const MAX_READ: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_READ: u64 = 2 * 1024 * 1024;
 const READ_PAGE_BYTES: usize = 48 * 1024;
 
 fn skip_dir(name: &str) -> bool {
@@ -1895,6 +1907,8 @@ pub(crate) fn read_chunk(root: &Path, call: &Call, path: &Path, window: u64) -> 
 /// Coordinates are (one-based line, UTF-8 byte offset); the end is exclusive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReadSpan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) total_lines: Option<usize>,
     pub(crate) path: String,
     pub(crate) hash: String,
     pub(crate) start: (usize, usize),
@@ -1940,7 +1954,7 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
     let hash = hash(body.as_bytes());
     if all.is_empty() {
         let text = format!("{name} · empty file · hash {hash}");
-        return Ok((text, Some(ReadSpan { path: name, hash, start: (1, 0), end: (1, 0), context: None })));
+        return Ok((text, Some(ReadSpan { total_lines: Some(0), path: name, hash, start: (1, 0), end: (1, 0), context: None })));
     }
     let mut position = (start.unwrap_or(1).max(1), offset.unwrap_or(0));
     // Some clients use an offset-only request for a zero-based line index. A valid
@@ -2014,7 +2028,7 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
     if *context == Some(PageContext::Keep) {
         text.push_str("\nMarked for working context. Recent marked excerpts have priority within the context budget.");
     }
-    Ok((text, Some(ReadSpan { path: name, hash, start: position, end: delivered_end, context: *context })))
+    Ok((text, Some(ReadSpan { total_lines: Some(all.len()), path: name, hash, start: position, end: delivered_end, context: *context })))
 }
 
 /// Run a call that the broker has allowed. `path` is the resolved target from `classify`.
@@ -2235,7 +2249,7 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
         | Call::Install { .. }
         | Call::Browser { .. }
         | Call::PreviewHtml { .. }
-        | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_)
+        | Call::DeviceStatus {} | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_)
         | Call::Speak { .. }
         | Call::Transcribe { .. } => {
             bail!("{} isn't a file tool", call.name())

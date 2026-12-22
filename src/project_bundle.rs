@@ -80,7 +80,14 @@ pub(crate) fn chats(state: &State, project: &Path) -> Vec<Conversation> {
 
 /// The files an export would carry, relative to the project folder, and their total size.
 pub(crate) fn project_files(root: &Path) -> Result<(Vec<PathBuf>, u64)> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, total: &mut u64) -> Result<()> {
+    let entries = project_entries(root)?;
+    let total = entries.iter().map(|(_, len)| len).sum();
+    Ok((entries.into_iter().map(|(path, _)| path).collect(), total))
+}
+
+/// Share the walk and size information with local file audits without opening file contents.
+pub(crate) fn project_entries(root: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {
         let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -88,18 +95,17 @@ pub(crate) fn project_files(root: &Path) -> Result<(Vec<PathBuf>, u64)> {
             let path = entry.path();
             if kind.is_dir() {
                 if !SKIPPED.iter().any(|s| entry.file_name() == *s) {
-                    walk(root, &path, out, total)?;
+                    walk(root, &path, out)?;
                 }
             } else if kind.is_file() {
-                *total += entry.metadata()?.len();
-                out.push(path.strip_prefix(root)?.to_owned());
+                out.push((path.strip_prefix(root)?.to_owned(), entry.metadata()?.len()));
             }
         }
         Ok(())
     }
-    let (mut files, mut total) = (vec![], 0);
-    walk(root, root, &mut files, &mut total)?;
-    Ok((files, total))
+    let mut files = vec![];
+    walk(root, root, &mut files)?;
+    Ok(files)
 }
 
 fn zip_name(relative: &Path) -> Result<String> {

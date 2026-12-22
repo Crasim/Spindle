@@ -160,6 +160,10 @@ impl Desktop {
             }
         }
         ui.separator();
+        if tool_row(ui, Icon::Plan, "Worklist") {
+            ComposerMenu::dismiss(ui.ctx());
+            self.open_worklist();
+        }
         if tool_row(ui, Icon::Swarm, "Swarm workers") {
             ComposerMenu::dismiss(ui.ctx());
             self.show_swarm();
@@ -365,10 +369,12 @@ mod tests {
                 "Notes",
                 "Another conversation",
                 "Run on",
+                "Worklist",
                 "Swarm workers",
                 "Recover chat or files",
             ] {
-                assert!(visible_text(&choices, item).unwrap().y < plus.top());
+                let pos = visible_text(&choices, item).unwrap_or_else(|| panic!("Missing {item}"));
+                assert!(pos.y < plus.top(), "{item} below menu");
             }
             let panel = click(&mut app, visible_text(&choices, title).unwrap());
             assert!(ComposerMenu::current(&ctx) == Some(menu), "{title}");

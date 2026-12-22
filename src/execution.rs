@@ -895,6 +895,12 @@ impl Engine {
                     let (target, chat) = (pending.target.clone(), pending.chat);
                     tokio::task::spawn_blocking(move || crate::computer_use::run(&action, &target, chat, &cancel)).await.map_err(anyhow::Error::from).and_then(|result| result)
                 }
+                Call::DeviceStatus {} if pending.approved && pending.risk == crate::policy::Risk::Read => {
+                    let root = pending.root.clone();
+                    let project = pending.project.is_some();
+                    tokio::task::spawn_blocking(move || crate::device_status::snapshot(&root, project))
+                        .await.map_err(|_| anyhow::anyhow!("Device snapshot unavailable"))
+                }
                 Call::ImageModels {} => image_settings.unwrap().describe().await,
                 Call::FindTools { source, query } => match local {
                     Some(inventory) => Ok(inventory),
@@ -1439,7 +1445,7 @@ impl Engine {
                         crate::engine::produced(&mut self.state, p.chat, names);
                         crate::engine::refresh_changes(&mut self.state, p.chat);
                         (
-                            format!("Saved {list} using {} in {} s. The files appear as previews after your reply.", image.checkpoint, image.seconds),
+                            format!("Saved {list} using {} in {} s. Use ![Caption](filename.png) with the actual saved name to place a preview in your reply. Other images appear below it.", image.checkpoint, image.seconds),
                             format!("Made in {} s", image.seconds),
                             true,
                         )
