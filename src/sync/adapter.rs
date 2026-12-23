@@ -33,6 +33,9 @@ pub struct Switches {
     pub on_open: bool,
     /// A quick sync before sending in a synced chat.
     pub before_send: bool,
+    /// Ask before using the local transcript if the quick sync is inconclusive.
+    #[serde(default)]
+    pub confirm_unverified_history: bool,
     /// Find this space's other devices on the local network and sync with them directly.
     #[serde(default = "yes")]
     pub peers: bool,
@@ -52,6 +55,7 @@ impl Default for Switches {
             background: true,
             on_open: true,
             before_send: true,
+            confirm_unverified_history: false,
             peers: true,
         }
     }
@@ -107,6 +111,9 @@ pub struct Link {
 /// The sync state shown in the window.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Status {
+    /// A complete round in this session, including peers whose absence is normally silent.
+    #[serde(skip)]
+    pub all_checked: bool,
     /// Last successful sync (Unix seconds).
     pub last_ok: Option<i64>,
     /// Why the last attempt failed, if it did.
@@ -155,12 +162,29 @@ impl BranchInfo {
         self.fork.max(self.new_from)
     }
 
+    /// Two devices can each finish a different prompt at the same position
+    /// while offline. Keep explicit edits and ambiguous legacy forks as versions.
+    pub(crate) fn independent_exchange(&self, thread: &crate::state::ThreadInfo) -> bool {
+        let Some(reply) = self.fork.checked_add(1) else { return false };
+        self.merge_from() == self.fork
+            && !thread.prompt_versions.contains_key(&self.fork)
+            && !thread.edited_messages.contains(&self.fork)
+            && !self.prompt_versions.contains_key(&self.fork)
+            && !thread.tool_results.contains(&self.fork)
+            && self.messages.get(self.fork).is_some_and(Message::is_user)
+            && self.info.get(&self.fork).is_none_or(|info| info["tool_result"] != true)
+            && self.messages.get(reply).is_some_and(|m| m.role == "assistant")
+            && self.info.get(&reply).is_some_and(|info| info["request_at"].is_i64() || info["reply_at"].is_i64())
+            && thread.turns.get(&reply).is_some_and(|turn| turn.request_at.or(turn.reply_at).is_some())
+    }
+
     pub(crate) fn is_prompt_version(&self, history: &crate::state::History, thread: &crate::state::ThreadInfo) -> bool {
         self.merge_from() == self.fork
             && !thread.tool_results.contains(&self.fork)
             && self.info.get(&self.fork).is_none_or(|info| info["tool_result"] != true)
             && history.get(self.fork).zip(self.messages.get(self.fork))
                 .is_some_and(|(a, b)| a.role == "user" && b.role == "user" && a != b)
+            && !self.independent_exchange(thread)
     }
 }
 
@@ -427,6 +451,10 @@ pub fn reconnect(state: &mut State, identity: Identity) -> SyncState {
 }
 
 impl SyncState {
+    pub(crate) fn history_gap(&self, chat: u64) -> bool {
+        self.chats.get(&chat).is_some_and(|gid| self.seen.contains_key(&format!("chat-gap:{gid}")))
+    }
+
     pub fn new(identity: Identity) -> Self {
         SyncState {
             exchange_view: None,
@@ -1843,7 +1871,7 @@ fn import_with(
         let transcript = chat::collect(&records);
         let gap_key = format!("chat-gap:{gid}");
         if transcript.has_gaps() {
-            if fast_forward { conflicts.extend(local); }
+            // Missing records can arrive in another pass. This isn't a divergent edit.
             if sync.seen.insert(gap_key, String::new()).is_none() {
                 sync.log("Conversation sync is waiting for missing history. You can resend the conversation from a device with the full history.".into());
             }
@@ -2367,10 +2395,6 @@ pub(super) async fn pass(
             Err(_) => errors.push(format!("{}: timed out after {} ms", t.label(), limit.as_millis())),
         }
     }
-    // Only worth saying when nothing at all was reached.
-    if away.len() < transports.len() {
-        away.clear();
-    }
     (got, out, errors, away, more)
 }
 
@@ -2411,11 +2435,16 @@ pub(super) fn record_progress(
     received: usize,
     sent: usize,
     errors: Vec<String>,
-    away: Vec<String>,
+    mut away: Vec<String>,
     more: bool,
     transport_count: usize,
 ) {
     let Some(sync) = state.space.as_mut() else { return };
+    sync.status.all_checked = transport_count > 0 && !more && errors.is_empty() && away.is_empty();
+    // Keep the global offline notice and retry policy limited to total outages.
+    if away.len() < transport_count {
+        away.clear();
+    }
     sync.status.syncing = more && !sync.paused;
     if away.is_empty() && (errors.is_empty() || errors.len() < transport_count) {
         sync.status.last_ok = Some(crate::automation::now());
@@ -2450,6 +2479,21 @@ mod tests {
     fn say(state: &mut State, role: &str, text: &str) {
         state.history.push(Message::new(role, text));
         state.thread.title = "Chat".into();
+    }
+
+    #[test]
+    fn partial_contact_cannot_confirm_history_even_when_the_global_notice_is_quiet() -> Result<()> {
+        let mut state = device_state(&Space::create("Desktop", None)?);
+        record_progress(&mut state, 1, 1, vec![], vec!["Phone".into()], false, 2);
+        let status = &state.space.as_ref().unwrap().status;
+        assert!(status.waiting.is_empty());
+        assert!(status.last_ok.is_some());
+        assert!(!status.all_checked);
+        record_progress(&mut state, 1, 1, vec![], vec![], true, 2);
+        assert!(!state.space.as_ref().unwrap().status.all_checked);
+        record_progress(&mut state, 0, 0, vec![], vec![], false, 2);
+        assert!(state.space.as_ref().unwrap().status.all_checked);
+        Ok(())
     }
 
     fn queue_prompt(state: &mut State, chat: u64) -> Result<()> {

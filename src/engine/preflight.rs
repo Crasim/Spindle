@@ -4,9 +4,9 @@ use crate::sync::adapter::Want;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::time::{Duration, Instant};
 
-/// Only a chat with an existing shared history can be missing remote context.
-/// A brand new local conversation can start even while a peer is offline.
 pub(crate) const HOLD: &str = "Check shared history. ";
+const QUICK_WAIT: Duration = Duration::from_millis(750);
+const CONFIRM_WAIT: Duration = Duration::from_secs(3);
 
 pub(crate) fn held(task: &Task) -> bool {
     task.hold_reason
@@ -14,22 +14,53 @@ pub(crate) fn held(task: &Task) -> bool {
         .is_some_and(|r| r.starts_with(HOLD))
 }
 
+/// A confirmed conflict always needs review, regardless of the timeout preference.
 pub(crate) fn hold(state: &mut State, chat: u64, reason: &str) {
+    review(state, chat, reason, true);
+}
+
+pub(super) fn check_result(state: &mut State, eligible: &[u64]) {
+    let unverified = state.space.as_ref().is_some_and(|s| {
+        s.status.error.is_some()
+            || s.status.syncing
+            || (!s.status.waiting.is_empty() && s.status.waiting.len() >= s.links.len())
+    });
+    for &chat in eligible {
+        if state.space.as_ref().is_some_and(|s| s.history_gap(chat)) {
+            review(state, chat, "Some shared messages haven't arrived yet.", false);
+        } else if unverified {
+            review(
+                state,
+                chat,
+                "The latest history could not be confirmed.",
+                false,
+            );
+        }
+    }
+}
+
+fn review(state: &mut State, chat: u64, reason: &str, conflict: bool) -> bool {
     if !crate::sync::adapter::unsent_prompt(state, chat) {
-        return;
+        return false;
     }
     let Some(s) = state
         .space
         .as_ref()
         .filter(|s| s.chats.contains_key(&chat) && !s.paused && s.switches.before_send)
     else {
-        return;
+        return false;
     };
     if !state
         .thread_data(chat)
         .is_some_and(|(t, h)| !h.is_empty() && s.project_conversations(t.project.as_deref()))
     {
-        return;
+        return false;
+    }
+    if !conflict && !s.switches.confirm_unverified_history {
+        if let Some(sync) = state.space.as_mut() {
+            sync.log(format!("{reason} Using local history for chat #{chat}."));
+        }
+        return false;
     }
     let last = s
         .status
@@ -42,7 +73,9 @@ pub(crate) fn hold(state: &mut State, chat: u64, reason: &str) {
         .find(|q| q.origin.unwrap_or(state.chat_id) == chat)
     {
         q.hold_reason = Some(format!("{HOLD}{reason} Last successful sync · {last}."));
+        return true;
     }
+    false
 }
 
 pub(super) fn choose(state: &mut State, args: &str) -> anyhow::Result<String> {
@@ -104,6 +137,11 @@ impl Pending {
             .retain(|id| state.queue.iter().any(|t| t.id == *id && !held(t)));
         self.waiting.retain(|id, _| self.checked.contains(id));
         if sync.wanted == Some(Want::Send) {
+            let wait = if sync.switches.confirm_unverified_history {
+                CONFIRM_WAIT
+            } else {
+                QUICK_WAIT
+            };
             for task in &state.queue {
                 let chat = task.origin.unwrap_or(state.chat_id);
                 if !self.checked.contains(&task.id)
@@ -115,7 +153,7 @@ impl Pending {
                 {
                     self.waiting
                         .entry(task.id)
-                        .or_insert_with(|| (chat, Instant::now() + Duration::from_secs(3)));
+                        .or_insert_with(|| (chat, Instant::now() + wait));
                 }
             }
         }
@@ -128,17 +166,18 @@ impl Pending {
             late.push(*chat);
             false
         });
+        let mut paused = false;
         for &chat in &late {
-            hold(state, chat, "The check timed out.");
+            paused |= review(state, chat, "The check timed out.", false);
         }
         // A retry for the same queue ID must wait for a fresh round, even
         // when the expired transport is still running.
         self.in_flight.retain(|id| self.waiting.contains_key(id));
-        if !late.is_empty() {
+        if paused {
             self.checked
                 .retain(|id| !state.queue.iter().any(|q| q.id == *id && held(q)));
         }
-        (!late.is_empty()).then(|| "Sync timed out. Review any paused messages in Runs.".into())
+        paused.then(|| "Sync timed out. Review any paused messages in Runs.".into())
     }
 
     pub fn ids(&self) -> BTreeSet<u64> {
@@ -182,11 +221,112 @@ mod tests {
     use crate::sync::adapter::{Link, Place, SyncState};
     use crate::sync::space::Space;
 
+    fn shared_chat(root: &std::path::Path) -> anyhow::Result<crate::engine::Engine> {
+        let mut engine = super::super::tests::fixture(root);
+        let mut sync = SyncState::new(Space::create("Device", None)?.id);
+        sync.links.push(Link {
+            place: Place::Folder { path: root.into() },
+            progress: Default::default(),
+        });
+        sync.chats.insert(engine.state.chat_id, "shared".into());
+        engine.state.space = Some(sync);
+        engine
+            .state
+            .history
+            .push(crate::ollama::Message::new("user", "Shared context"));
+        engine.command("Continue this chat", false)?;
+        Ok(engine)
+    }
+
+    #[test]
+    fn slow_sync_releases_the_same_prompt_without_a_notice_or_second_check() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = shared_chat(tmp.path())?;
+        let id = engine.state.queue[0].id;
+        let mut pending = Pending::default();
+        pending.track(&mut engine.state);
+        pending.begin();
+        assert!(pending.waiting(id));
+        assert!(pending.waiting[&id].1 <= Instant::now() + QUICK_WAIT);
+        assert!(
+            engine
+                .next_reply_task(&Default::default(), false, 0, |n| pending.waiting(n))
+                .is_none()
+        );
+        pending.waiting.get_mut(&id).unwrap().1 = Instant::now();
+        assert!(pending.track(&mut engine.state).is_none());
+        assert!(
+            pending.finish(&engine.state).is_empty(),
+            "late sync cannot change the prompt"
+        );
+        engine.state.space.as_mut().unwrap().wanted = Some(Want::Send);
+        pending.track(&mut engine.state);
+        assert_eq!(
+            engine.next_reply_task(&Default::default(), false, 0, |n| pending.waiting(n)),
+            Some(id)
+        );
+        assert_eq!(engine.state.queue.len(), 1);
+        assert!(engine.state.queue[0].hold_reason.is_none());
+        assert!(
+            engine
+                .state
+                .space
+                .unwrap()
+                .activity
+                .last()
+                .unwrap()
+                .contains("Using local history")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_records_only_pause_in_confirmation_mode() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = shared_chat(tmp.path())?;
+        let chat = engine.state.chat_id;
+        engine.state.space.as_mut().unwrap().seen.insert("chat-gap:shared".into(), String::new());
+        check_result(&mut engine.state, &[chat]);
+        assert!(!held(&engine.state.queue[0]));
+        engine.command("/sync switch confirm-history on", false)?;
+        check_result(&mut engine.state, &[chat]);
+        assert!(held(&engine.state.queue[0]));
+        assert!(engine.state.queue[0].hold_reason.as_deref().unwrap().contains("haven't arrived"));
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_history_is_optional_but_detected_conflicts_always_pause() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = shared_chat(tmp.path())?;
+        let chat = engine.state.chat_id;
+        engine.state.space.as_mut().unwrap().status.error = Some("Offline".into());
+        check_result(&mut engine.state, &[chat]);
+        assert!(!held(&engine.state.queue[0]));
+        hold(&mut engine.state, chat, "Different versions.");
+        check_result(&mut engine.state, &[chat]);
+        assert!(held(&engine.state.queue[0]));
+        assert!(
+            engine.state.queue[0]
+                .hold_reason
+                .as_ref()
+                .unwrap()
+                .contains("Different versions.")
+        );
+        let id = engine.state.queue[0].id;
+        choose(&mut engine.state, &format!("{id} local"))?;
+        engine.command("/sync switch confirm-history on", false)?;
+        check_result(&mut engine.state, &[chat]);
+        assert!(held(&engine.state.queue[0]));
+        Ok(())
+    }
+
     #[test]
     fn send_waits_only_for_its_own_exchange_and_can_expire() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut engine = super::super::tests::fixture(tmp.path());
         let mut sync = SyncState::new(Space::create("Device", None)?.id);
+        sync.switches.confirm_unverified_history = true;
         sync.links.push(Link {
             place: Place::Folder {
                 path: tmp.path().into(),

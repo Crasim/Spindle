@@ -206,6 +206,24 @@ Local detection covers Python, Git, Rust, KeePassXC and the two CLI helpers. **R
 
 Project sync and project ZIP files carry the checklist. A Bobbin template also carries its checklist. Copies with the same checklist ID in one sync pool can share later changes to the list. Duplicating a Bobbin gives it an independent list. Each device keeps its own connection details, credentials, setup results, approval grants and execution routes.
 
+### Sending in a shared chat
+
+In a shared chat, look at the bottom right of **Send**. The whole button still sends your message. Hover over it for details.
+
+| Mark | What it means |
+| --- | --- |
+| Green check | Spindle completed a recent sync with all active connections and knows of no gaps. |
+| Hollow circle | Spindle can't confirm the latest history. A device may be offline or a check may still be running. |
+| Amber exclamation mark | Messages are missing, a separate branch has messages outside the model's history, or Spindle needs your decision. |
+
+Local chats keep the plain arrow. The check describes the last sync. A device can still have changes it hasn't shared yet.
+
+With **Settings → Sync → Sync defaults → Sync before sending** enabled, Spindle waits up to 750 milliseconds for newer history. If the check takes longer, a device is offline, or some messages haven't arrived, Spindle sends using local history and keeps syncing. If the check finds a conflicting edit before sending, Spindle asks you to review it.
+
+When two devices continue the same chat independently, Spindle shows timestamped exchanges inline with a **Separate branch** label, device name and time. To include those messages in future requests, open **Overview**, expand **Manage branches** if it appears and select **Merge**. Sync never reruns an earlier answer.
+
+Enable **Ask before sending if sync is unavailable** to wait up to three seconds and choose whether to retry or use local history when the check is inconclusive.
+
 ### Delegating work across devices
 
 1. On the **executor**, open **Settings → Sync → Devices** and choose **Manage** beside the Bobbin's home device. Enable **Allow host jobs from this device**. Under **Bobbin capabilities**, share a connected Gmail or Outlook account for reading or for drafting and sending. You can also share the configured image service. The connector's own permissions still apply.

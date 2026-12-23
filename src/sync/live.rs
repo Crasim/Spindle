@@ -632,6 +632,7 @@ pub(crate) fn start(state: &mut State, why: Want) -> tokio::task::JoinHandle<Exc
         }
         s.exchange_view = Some(view);
         s.wanted = None;
+        s.status.all_checked = false;
         s.status.syncing = true;
         (s.identity.keys.space.clone(), s.identity.device.id.clone(),
             s.links.iter().map(|l| l.place.clone()).collect())
@@ -684,6 +685,7 @@ pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -
             }
             s.identity = updated.identity;
             s.status = updated.status;
+            s.status.all_checked &= unchanged && ready;
             if !ready { s.status.error = notice.clone(); s.status.syncing = false; }
             for entry in updated.activity { s.log(entry); }
         }

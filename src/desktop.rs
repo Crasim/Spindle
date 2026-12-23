@@ -43,6 +43,7 @@ mod side_tabs;
 mod prompt_context;
 mod reply_files;
 mod sync_view;
+mod shared_history;
 mod tasks;
 mod runs;
 mod health;
@@ -507,6 +508,7 @@ impl Desktop {
 /// Keep measured row heights so a stable transcript only lays out the visible messages.
 #[derive(Default)]
 struct TranscriptRows {
+    shared: shared_history::Timeline,
     chat: Option<u64>,
     geometry: Option<(f32, f32, f32, bool, bool, Color)>,
     heights: Vec<Option<f32>>,
@@ -737,6 +739,11 @@ impl TranscriptRows {
         }
         let same_messages = before.history.shares_storage(&after.history);
         let same_turns = before.thread.turns.shares_storage(&after.thread.turns);
+        if shared_history::Timeline::changed(before, after) {
+            self.shared = shared_history::Timeline::build(after);
+            self.heights.fill(None);
+            self.block_heights.clear();
+        }
         if !same_messages || !same_turns || before.thread.summary != after.thread.summary {
             self.context_estimate = None;
         }
@@ -846,6 +853,7 @@ impl TranscriptRows {
         if self.chat != Some(state.chat_id) {
             *self = Self {
                 chat: Some(state.chat_id),
+                shared: shared_history::Timeline::build(state),
                 prefetch_after: ui.input(|input| input.time) + 0.15,
                 ..Self::default()
             };
@@ -861,6 +869,7 @@ impl TranscriptRows {
             ui.visuals().dark_mode, accent());
         if self.geometry != Some(geometry) {
             self.geometry = Some(geometry);
+            self.shared.resize();
             self.heights.clear();
             self.estimates.clear();
             self.prepared_pages.clear();
@@ -2241,11 +2250,13 @@ impl Desktop {
                                 ),
                                 surface(),
                             );
+                            let mark = shared_history::Mark::for_chat(&self.view.state, crate::automation::now());
+                            if let Some(mark) = mark { mark.paint(ui, r); }
                             res.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     ready,
-                                    label,
+                                    mark.map_or_else(|| label.to_owned(), |m| format!("{label}. {}", m.description())),
                                 )
                             });
                             let hint = match label {
@@ -2258,7 +2269,16 @@ impl Desktop {
                                 "Queue" if active => "Queue · Enter",
                                 _ => label,
                             };
-                            if ready && res.on_hover_text(hint).clicked() {
+                            let res = res.on_hover_ui(|ui| {
+                                ui.label(hint);
+                                if let Some(mark) = mark {
+                                    ui.label(mark.description());
+                                    if let Some(last) = self.view.state.space.as_ref().and_then(|s| s.status.last_ok) {
+                                        ui.small(format!("Last successful sync · {}", crate::automation::local_time(last)));
+                                    }
+                                }
+                            });
+                            if ready && res.clicked() {
                                 intent = Some(if active && plain { Intent::Steer } else { Intent::Send });
                             }
                             if let Some(target) = self.view.stop {
@@ -2745,6 +2765,7 @@ impl Desktop {
                         visible_row = Some(index);
                         first_visible_row.get_or_insert(index);
                     }
+                    self.transcript.shared.show(ui, state, index);
                     if user && let Some(update)=state.thread.plan_notes.get(&index) {
                         ui.push_id(("plan-note",index),|ui| if let Some(a)=notes::user_plan_note(ui,update) {note=Some(a);});
                     }
@@ -2894,6 +2915,7 @@ impl Desktop {
                     find_scrolled_steps(ui, &mut scrolled_steps, top, start);
                     close_group_box(ui,slot,top);
                 }
+                self.transcript.shared.show(ui, state, state.history.len());
                 if let Some(index) = visible_row && self.transcript.markdown.len() > 96 {
                     self.transcript.markdown.retain(|row, _| row.abs_diff(index) <= 48);
                 }
@@ -4756,6 +4778,40 @@ mod transcript_tests {
             draw(touch(TouchPhase::Start, last));
             draw(touch(TouchPhase::End, last));
             assert_eq!(commands.try_recv().unwrap(), "/open 10");
+        }
+    }
+
+    #[test]
+    fn late_synced_exchange_appears_in_place_without_rewriting_the_active_chat() {
+        use crate::ollama::Message;
+        use crate::sync::{adapter::{BranchInfo, SyncState}, space::Space};
+        for width in [390., 1150.] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, mut app) = fixture(dir.path(), 0);
+            let state = &mut app.view.state;
+            state.history.extend([Message::new("user", "Local question"), Message::new("assistant", "Local answer")]);
+            state.thread.turns.entry(1).or_default().request_at = Some(200);
+            state.space = Some(SyncState::new(Space::create("Desktop", None).unwrap().id));
+            draw_at_width(&ctx, &mut app, 0, vec![], width);
+            let before = app.view.state.clone();
+            let chat = before.chat_id;
+            app.view.state.space.as_mut().unwrap().branches.insert(chat, vec![BranchInfo {
+                id: "other".into(),
+                device_name: "Phone".into(),
+                messages: vec![Message::new("user", "Earlier question"), Message::new("assistant", "Late answer")],
+                info: [(1, serde_json::json!({"request_at":100, "reply_at":300}))].into(),
+                ..Default::default()
+            }]);
+            app.transcript.observe(&before, &app.view.state);
+            let output = draw_at_width(&ctx, &mut app, 1, vec![], width);
+            let y = |text| visible_text(&output, text).unwrap_or_else(|| panic!("missing {text} at {width}")).y;
+            assert!(y("Earlier question") < y("Late answer"));
+            assert!(y("Late answer") < y("Local question"));
+            assert_eq!(app.view.state.history, before.history);
+            app.transcript.observe(&app.view.state, &before);
+            app.view.state = before;
+            let output = draw_at_width(&ctx, &mut app, 2, vec![], width);
+            assert!(visible_text(&output, "Late answer").is_none());
         }
     }
 

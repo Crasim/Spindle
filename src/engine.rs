@@ -7489,9 +7489,10 @@ impl Engine {
                     "background" => s.background = on,
                     "on-open" => s.on_open = on,
                     "before-send" => s.before_send = on,
+                    "confirm-history" => s.confirm_unverified_history = on,
                     "peers" => s.peers = on,
                     _ => bail!(
-                        "Switches: conversations, skills, local-providers, background, on-open, before-send, peers"
+                        "Switches: conversations, skills, local-providers, background, on-open, before-send, confirm-history, peers"
                     ),
                 }
                 sync.wanted = Some(adapter::Want::Now);
@@ -13372,12 +13373,7 @@ impl Engine {
                             Some(format!("Sync interrupted · {e}"))
                         }
                     };
-                    if self.state.space.as_ref().is_some_and(|s| s.status.error.is_some() || s.status.syncing
-                        || (!s.status.waiting.is_empty() && s.status.waiting.len() >= s.links.len())) {
-                        for chat in eligible {
-                            preflight::hold(&mut self.state, chat, "The latest history could not be confirmed.");
-                        }
-                    }
+                    preflight::check_result(&mut self.state, &eligible);
                     if let Some(n) = message && !notice.starts_with("ext:") { notice_chat = None; notice = n; }
                     if previous.0 != self.state.preferences.ollama_on || previous.1 != self.state.preferences.ollama {
                         crate::ollama::configure(self.state.preferences.ollama_on, &self.state.preferences.ollama);

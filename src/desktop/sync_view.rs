@@ -932,8 +932,17 @@ impl Desktop {
                 s.before_send,
                 "before-send",
                 "Sync before sending",
-                "A quick check before your message goes, so it doesn't start a branch.",
+                "Check for newer messages. Conflicting changes still need your review.",
             );
+            if s.before_send {
+                row(
+                    ui,
+                    s.confirm_unverified_history,
+                    "confirm-history",
+                    "Ask before sending if sync is unavailable",
+                    "When off, use local history after a brief check. When on, wait up to three seconds and ask if the check couldn't finish.",
+                );
+            }
             if s.local_providers {
                 ui.separator();
                 ui.label("Hostname for providers on this device");
@@ -1485,7 +1494,8 @@ impl Desktop {
                 }));
             ui.add_space(4.);
         }};
-        if list.iter().filter(|b| !b.is_prompt_version(&state.history,&state.thread)).count()>1 {
+        if list.iter().any(|b| b.independent_exchange(&state.thread))
+            || list.iter().filter(|b| !b.is_prompt_version(&state.history,&state.thread)).count()>1 {
             ui.collapsing("Manage branches",manage);
         } else {manage(ui);}
         if let Some((c, id)) = self.sync_form.reading.clone() {
