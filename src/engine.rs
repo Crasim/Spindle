@@ -297,25 +297,8 @@ pub(crate) fn record_inference_usage(state: &mut State, model: &str, obs: &Obser
             );
         }
     }
-    if let Some(mut limit) = obs.limit.clone() {
-        if limit.reset.is_none() {
-            limit.reset = state
-                .automation
-                .rules
-                .iter()
-                .filter(|r| r.applies(model,&state.automation.accounts))
-                .map(|r| r.reset)
-                .max();
-            if limit.reset.is_some() {
-                limit
-                    .reason
-                    .push_str(" · next check at configured budget reset");
-            }
-        }
-        state
-            .automation
-            .record(format!("{} · {}", route(model).0, limit.reason));
-        state.automation.limits.insert(route(model).0.into(), limit);
+    if let Some(limit) = obs.limit.clone() {
+        state.automation.record_limit(route(model).0, limit, automation::now());
     }
 }
 
@@ -336,7 +319,7 @@ impl Engine {
         }).map(|task| task.id).min()
     }
 
-    fn cancel_reply(&mut self, chat: u64, task: u64) -> Result<String> {
+    pub(crate) fn cancel_reply(&mut self, chat: u64, task: u64) -> Result<String> {
         let index = self.state.queue.iter().position(|q| q.id == task && q.origin.unwrap_or(self.state.chat_id) == chat)
             .context("This task has already stopped")?;
         if self.state.bobbins.runs.contains_key(&chat) {
@@ -3064,7 +3047,7 @@ fn request_messages(task: &Task, system: String, user: String) -> Vec<Message> {
     messages
 }
 
-fn request_model<'a>(state: &State, task: &'a Task) -> Result<&'a str> {
+pub(crate) fn request_model<'a>(state: &State, task: &'a Task) -> Result<&'a str> {
     if let Some(run) = state.bobbins.runs.get(&task.origin.unwrap_or(state.chat_id)) {
         ensure!(matches!(task.mode, Mode::Chat) && task.model == run.configuration.model && run.status.active(), "This Bobbin run is closed or its model binding changed.");
     } else if let Some((name, definition)) = &task.skill {
@@ -12907,19 +12890,8 @@ impl Engine {
                             match self.state.automation.select(primary, &task.chain, &task.disconnected, time) {
                                 Err(block) => {
                                     notice_chat = Some(origin);
-                                    if let Some(at) = block.reset {
-                                        notice = format!(
-                                            "Task #{} held · {} · {}",
-                                            task.id,
-                                            block.reason,
-                                            automation::local_time(at)
-                                        );
-                                        self.state.queue.front_mut().unwrap().hold_reason =
-                                            Some(notice.clone());
-                                        self.state.automation.record(&notice);
-                                        self.state.queue.front_mut().unwrap().retry_at = Some(at.max(time + 1));
-                                    } else if block.reason != automation::DISCONNECTED {
-                                        notice = automation::hold_provider(&mut self.state, &block.reason);
+                                    if block.reason != automation::DISCONNECTED {
+                                        notice = automation::hold_provider(&mut self.state, &block);
                                     } else {
                                         notice = stop_failed_task(&mut self.state, &block.reason);
                                     }

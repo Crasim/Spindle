@@ -134,7 +134,8 @@ fn unknown_provider_reset_is_a_resumable_hold() -> Result<()> {
     e.state.queue[0].steering.push("Keep the summary short".into());
     let limit = automation::provider_limit(&Default::default(), 429, 100, 100).unwrap();
     e.state.automation.limits.insert("ollama".into(), limit.clone());
-    automation::hold_provider(&mut e.state, &limit.reason);
+    e.state.automation.auto_resume = false;
+    automation::hold_provider(&mut e.state, &limit);
     e.state.held = true;
     automation::recover_runs(&mut e.state);
     assert!(e.next_reply_task(&Default::default(), false, 200, |_| false).is_none());
@@ -145,6 +146,168 @@ fn unknown_provider_reset_is_a_resumable_hold() -> Result<()> {
     assert_eq!(e.state.queue[0].steering, ["Keep the summary short"]);
     assert!(e.state.history.is_empty());
     Ok(())
+}
+
+#[test]
+fn usage_resume_rechecks_unknown_limits_without_duplicate_tasks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut e = tests::fixture(dir.path());
+    e.command("Keep this request intact", false)?;
+    let id = e.state.queue[0].id;
+    e.state.queue[0].steering.push("Preserve the last result".into());
+    let now = automation::now();
+    let denial = automation::provider_limit(&Default::default(), 429, 100, now).unwrap();
+    for n in automation::RETRY_MINUTES {
+        e.command(&format!("/quota resume {n}"), false)?;
+        let auto = &mut e.state.automation;
+        auto.record_limit("ollama", denial.clone(), now);
+        let block = auto.select("one", &[], &[], now).unwrap_err();
+        assert!(block.reset.is_none());
+        let at = now + i64::from(n) * 60;
+        assert_eq!(block.check_at, Some(at));
+        automation::hold_provider(&mut e.state, &block);
+        assert_eq!(e.state.queue[0].retry_at, Some(at));
+        assert!(e.next_reply_task(&Default::default(), false, at - 1, |_| false).is_none());
+        assert_eq!(automation::next_tick(&e.state, at - 2).as_secs(), 2);
+        assert_eq!(e.next_reply_task(&Default::default(), false, at, |_| false), Some(id));
+        assert_eq!(e.state.automation.select("one", &[], &[], at).unwrap(), "one");
+        assert_eq!(e.state.queue.len(), 1);
+        assert_eq!(e.state.queue[0].steering, ["Preserve the last result"]);
+    }
+    for invalid in ["0", "14", "75", "10081", "11520", "-5"] {
+        assert!(e.command(&format!("/quota resume {invalid}"), false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn usage_resume_persists_seven_day_wait_and_keeps_other_interrupted_work_paused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut e = tests::fixture(dir.path());
+    e.command("Wait for the weekly reset", false)?;
+    let id = e.state.queue[0].id;
+    let now = automation::now();
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert("x-codex-primary-used-percent", "100".parse()?);
+    h.insert("x-codex-primary-reset-after-seconds", "18000".parse()?);
+    h.insert("x-codex-secondary-used-percent", "100".parse()?);
+    h.insert("x-codex-secondary-reset-after-seconds", "604800".parse()?);
+    let limit = automation::provider_limit(&h, 429, 100, now).unwrap();
+    let reset = now + automation::WEEK;
+    assert_eq!(limit.reset, Some(reset));
+    e.state.automation.record_limit("ollama", limit.clone(), now);
+    automation::hold_provider(&mut e.state, &limit);
+    e.command("/quota resume 15", false)?;
+    assert_eq!(e.state.queue[0].retry_at, Some(reset));
+    e.command("/new", false)?;
+    e.command("Do not replay on restart", false)?;
+    let session = dir.path().join("UsageWait");
+    Store::open_directory(&session)?.0.save(&e.state)?;
+    let (_, mut state) = Store::open_directory(&session)?;
+    automation::recover_runs(&mut state);
+    assert_eq!(state.automation.retry_minutes, 15);
+    assert_eq!(state.queue[0].retry_at, Some(reset));
+    assert!(automation::manual_hold(&state.queue[1]));
+    assert!(!automation::due(&mut state, reset - 1));
+    assert!(automation::due(&mut state, reset));
+    assert_eq!(state.queue[0].id, id);
+    assert!(automation::manual_hold(&state.queue[1]));
+    Ok(())
+}
+
+#[test]
+fn usage_resume_toggle_retry_and_cancel_target_only_the_waiting_chat() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut e = tests::fixture(dir.path());
+    e.command("Try this again later", false)?;
+    let id = e.state.queue[0].id;
+    let now = automation::now();
+    e.state.automation.record_limit("ollama", automation::provider_limit(&Default::default(), 429, 100, now).unwrap(), now);
+    let block = e.state.automation.select("one", &[], &[], now).unwrap_err();
+    automation::hold_provider(&mut e.state, &block);
+    e.command("/quota resume off", false)?;
+    assert!(automation::manual_hold(&e.state.queue[0]));
+    assert_eq!(e.state.queue[0].retry_at, None);
+    e.command("/quota resume on", false)?;
+    assert!(e.state.queue[0].retry_at.unwrap() >= now + 1800);
+    e.command(&format!("/quota retry {id}"), false)?;
+    assert!(e.state.queue[0].retry_at.is_none());
+    assert!(e.state.automation.limits.is_empty());
+    assert!(e.command(&format!("/quota cancel {id}"), false).is_err());
+    automation::hold_provider(&mut e.state, &block);
+    e.command(&format!("/quota cancel {id}"), false)?;
+    assert!(e.state.queue.is_empty());
+    assert!(!automation::due(&mut e.state, now + automation::WEEK));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn usage_resume_retries_a_real_http_429_once_then_finishes_the_original_turn() -> Result<()> {
+    use axum::{Json, Router, routing::{get,post}, response::IntoResponse};
+    use std::time::Duration;
+    let dir = tempfile::tempdir()?;
+    let mut engine = tests::fixture(dir.path());
+    let (calls, mut observed) = channel::unbounded_channel();
+    let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let router = Router::new()
+        .route("/models", get(|| async { Json(serde_json::json!({"data":[{"id":"fixture"}]})) }))
+        .route("/chat/completions", post(move |Json(body): Json<serde_json::Value>| {
+            let first = first.clone();
+            let calls = calls.clone();
+            async move {
+                calls.send((automation::now(), body["messages"].as_array().unwrap().last().unwrap().clone())).unwrap();
+                if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    (axum::http::StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({
+                        "error":{"type":"usage_limit_reached", "resets_in_seconds":2}
+                    }))).into_response()
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Resumed successfully.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into_response()
+                }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    engine.state.preferences.ollama_on = false;
+    engine.state.preferences.enhancement_workflows = false;
+    engine.state.providers.push(serde_json::from_value(serde_json::json!({
+        "id":"mock","name":"Fixture","base":base,"protocol":"ChatCompletions","models":["fixture"]
+    }))?);
+    let model = "@mock/fixture";
+    engine.models = vec![model.into()];
+    engine.state.model = model.into();
+    engine.state.tuning.entry(model.into()).or_default().context = Some(8192);
+    engine.command("Report progress once", false)?;
+    let id = engine.state.queue[0].id;
+    let (input, commands) = channel::unbounded_channel();
+    let (output, views) = mpsc::channel::<View>();
+    let scenario = async {
+        let mut deadline = None;
+        loop {
+            for view in views.try_iter() {
+                if let Some(q) = view.state.queue.front() {
+                    assert_eq!(q.id, id);
+                    if automation::usage_wait(q) { deadline = q.retry_at; }
+                } else if view.state.history.last().is_some_and(|m| m.content == "Resumed successfully.") {
+                    assert_eq!(view.state.history.iter().filter(|m| m.content == "Report progress once").count(), 1);
+                    let (start, prompt) = observed.try_recv().unwrap();
+                    let (retry, second) = observed.try_recv().unwrap();
+                    assert_eq!(prompt, second);
+                    assert!(deadline.unwrap() >= start + 2 && retry >= deadline.unwrap());
+                    assert!(observed.try_recv().is_err());
+                    input.send("/exit".into()).unwrap();
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(engine.run(commands, output, SessionMode::Headless), scenario)
+    }).await;
+    server.abort();
+    crate::ollama::configure(true, "");
+    result?.0
 }
 
 #[test]

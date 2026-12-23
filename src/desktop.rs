@@ -2035,6 +2035,21 @@ impl Desktop {
                 let context = ui.ctx().clone();
                 let ctx = &context;
                 let chat = self.view.state.chat_id;
+                let usage_wait = self.view.state.queue.iter()
+                    .find(|task| task.origin.unwrap_or(chat) == chat)
+                    .filter(|task| crate::automation::usage_wait(task))
+                    .map(|task| (task.id, task.hold_reason.clone().unwrap_or_default()));
+                if let Some((task, reason)) = &usage_wait {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(reason);
+                        if ui.button("Resume now").on_hover_text("Check again now. Known reset times, budgets and reserves still apply.").clicked() {
+                            self.send(format!("/quota retry {task}"));
+                        }
+                        if ui.button("Cancel").on_hover_text("Stop this waiting task").clicked() {
+                            self.send(format!("/quota cancel {task}"));
+                        }
+                    });
+                }
                 if self.view.state.thread.turns.values().next_back().is_some_and(|t| t.stopped_at_tool_limit)
                     && !self.view.state.queue.iter().any(|t| t.origin.unwrap_or(chat) == chat)
                     && ui.button("Resume unfinished checks").on_hover_text("Continue this request with a fresh tool step budget").clicked() {
@@ -2250,7 +2265,7 @@ impl Desktop {
                                 if small(ui, Icon::Stop, "Stop the running task") {
                                     self.send(target.command());
                                 }
-                            } else if (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && !crate::engine::preflight::held(t) && (crate::automation::manual_hold(t) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
+                            } else if usage_wait.is_none() && (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && !crate::engine::preflight::held(t) && (crate::automation::manual_hold(t) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
                                 self.send("/resume");
                             }
                             if active && plain && ui.add_enabled_ui(ready, |ui| small(ui, Icon::Queue, queue_hint)).inner {

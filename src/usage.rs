@@ -29,6 +29,9 @@ fn number(v: &Value) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 fn reset(v: &Value) -> Option<i64> {
+    if let Some(t) = v.as_i64().or_else(|| v.as_str()?.parse().ok()) {
+        return Some(if t >= 1_000_000_000_000 { t.saturating_add(999) / 1000 } else { t });
+    }
     DateTime::parse_from_rfc3339(v.as_str()?)
         .ok()
         .map(|d| d.timestamp())
@@ -95,6 +98,7 @@ impl CloudUsage {
             .iter()
             .filter(|w| w.used >= f64::from(threshold) && w.reset.is_none_or(|t| t > time))
             .map(|w| Limit {
+                check_at: None,
                 reason: format!(
                     "Ollama Cloud {} usage {:.2}% (hold at {threshold}%)",
                     w.name, w.used
@@ -203,7 +207,7 @@ pub fn header_windows(headers: &reqwest::header::HeaderMap, now: i64) -> Vec<Win
             .or_else(|| {
                 val(&format!("x-codex-{window}-reset-after-seconds"))
                     .and_then(|v| v.parse::<i64>().ok())
-                    .map(|n| now + n)
+                    .and_then(|n| now.checked_add(n))
             });
         out.push(Window { name: window_name(minutes, fallback), used: used.clamp(0., 100.), reset });
     }

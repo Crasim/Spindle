@@ -3,6 +3,7 @@ use crate::{
     state::{Mode, State, Task},
 };
 use anyhow::{Context, Result, bail, ensure};
+mod usage_resume;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -121,7 +122,25 @@ impl Rule {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Limit {
     pub reset: Option<i64>,
+    /// A local retry deadline, never displayed as a provider-reported reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_at: Option<i64>,
     pub reason: String,
+}
+impl Limit {
+    fn deadline(&self) -> Option<i64> { self.reset.or(self.check_at) }
+}
+
+pub(crate) const RETRY_MINUTES: [u16; 11] = [
+    15, 30, 60, 180, 1440, 2880, 4320, 5760, 7200, 8640, 10080,
+];
+
+pub(crate) fn interval_label(minutes: u16) -> String {
+    match minutes {
+        1440 => "1 day".into(),
+        2880.. => format!("{} days", minutes / 1440),
+        _ => format!("{minutes} minutes"),
+    }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Meter {
@@ -196,6 +215,8 @@ pub struct Automation {
     pub fallback_on_disconnect: bool,
     pub rules: Vec<Rule>,
     pub limits: BTreeMap<String, Limit>,
+    pub auto_resume: bool,
+    pub retry_minutes: u16,
     pub wake: Option<Wake>,
     pub background: bool,
     pub events: Vec<String>,
@@ -216,6 +237,8 @@ impl Default for Automation {
             fallback_on_disconnect: false,
             rules: vec![],
             limits: BTreeMap::new(),
+            auto_resume: true,
+            retry_minutes: 30,
             wake: None,
             background: false,
             events: vec![],
@@ -268,6 +291,20 @@ impl Automation {
             self.events.remove(0);
         }
     }
+    fn next_check(&self, t: i64) -> Option<i64> {
+        let minutes = if RETRY_MINUTES.contains(&self.retry_minutes) { self.retry_minutes } else { 30 };
+        self.auto_resume.then(|| t.saturating_add(i64::from(minutes) * 60))
+    }
+
+    pub(crate) fn record_limit(&mut self, provider: &str, mut limit: Limit, t: i64) {
+        // A concurrent rejection with less information must not shorten a known wait.
+        let previous = self.limits.get(provider).and_then(|l| l.reset).filter(|at| *at > t);
+        limit.reset = limit.reset.filter(|at| *at > t).max(previous);
+        limit.check_at = if limit.reset.is_none() { self.next_check(t) } else { None };
+        self.record(format!("{provider} · {}", limit.reason));
+        self.limits.insert(provider.into(), limit);
+    }
+
     fn roll(&mut self, t: i64) {
         for rule in &mut self.rules {
             if rule.reset <= t {
@@ -275,7 +312,11 @@ impl Automation {
                 rule.used = 0;
             }
         }
-        self.limits.retain(|_, v| v.reset.is_none_or(|r| r > t));
+        let next = self.next_check(t);
+        self.limits.retain(|_, v| {
+            if v.deadline().is_none() { v.check_at = next; }
+            v.deadline().is_none_or(|r| r > t)
+        });
     }
     fn limit(&self, model: &str, time: i64) -> Option<Limit> {
         let provider = route(model).0;
@@ -285,21 +326,25 @@ impl Automation {
             .filter(|r| r.hits_after(model,0,&self.accounts))
             .map(|r| Limit {
                 reset: Some(r.reset),
+                check_at: None,
                 reason: format!(
                     "{} reached {}% of its {}-request budget",
                     if r.scope.starts_with("chatgpt-account-") {"ChatGPT account"} else {&r.scope}, r.percent, r.cap
                 ),
             })
             .collect::<Vec<_>>();
-        if provider == "ollama-cloud" {
-            limits.extend(self.cloud_usage.limit(self.reported_percent, time));
+        if provider == "ollama-cloud"
+            && let Some(mut limit) = self.cloud_usage.limit(self.reported_percent, time)
+        {
+            if limit.reset.is_none() { limit.check_at = self.next_check(time); }
+            limits.push(limit);
         }
         if let Some(l) = self.limits.get(provider) {
             limits.push(l.clone());
         }
         limits
             .into_iter()
-            .max_by_key(|l| l.reset.unwrap_or(i64::MAX))
+            .max_by_key(|l| l.deadline().unwrap_or(i64::MAX))
     }
     pub fn select(
         &mut self,
@@ -322,8 +367,8 @@ impl Automation {
         }
         Err(blocks
             .into_iter()
-            .min_by_key(|l| l.reset.unwrap_or(i64::MAX))
-            .unwrap_or_else(|| Limit {reset: None, reason: DISCONNECTED.into()}))
+            .min_by_key(|l| l.deadline().unwrap_or(i64::MAX))
+            .unwrap_or_else(|| Limit {reset: None, check_at: None, reason: DISCONNECTED.into()}))
     }
     pub fn debit(&mut self, model: &str) {
         self.meters.entry(model.into()).or_default().attempts += 1;
@@ -345,21 +390,35 @@ impl Automation {
 
 const PROVIDER_HOLD: &str = "Provider hold: ";
 
-pub(crate) fn manual_hold(task: &Task) -> bool {
-    task.hold_reason.as_deref().is_some_and(|reason|
-        reason == crate::engine::CHAT_PAUSED || reason.starts_with(PROVIDER_HOLD) || crate::engine::preflight::held(task))
+pub(crate) fn usage_wait(task: &Task) -> bool {
+    task.hold_reason.as_deref().is_some_and(|s| s.starts_with(PROVIDER_HOLD))
 }
 
-/// An unknown reset has no timer. Keep the actual request and its continuation
-/// intact until the user clears the provider hold and resumes this chat.
-pub(crate) fn hold_provider(state: &mut State, reason: &str) -> String {
+pub(crate) fn manual_hold(task: &Task) -> bool {
+    task.hold_reason.as_deref().is_some_and(|reason|
+        reason == crate::engine::CHAT_PAUSED || (usage_wait(task) && task.retry_at.is_none()) || crate::engine::preflight::held(task))
+}
+
+/// Keep the original request, tool results, and partial continuation in the same queue slot.
+pub(crate) fn hold_provider(state: &mut State, limit: &Limit) -> String {
     let task = state.queue.front_mut().expect("selected task");
-    let notice = format!("{PROVIDER_HOLD}{reason}. Clear the hold in Usage limits and resume this chat.");
-    task.hold_reason = Some(notice.clone());
-    task.retry_at = None;
+    let notice = set_usage_wait(task, limit, state.automation.auto_resume);
     let id = task.run_id();
     state.automation.update_run(id, RunStatus::Held, &notice);
     state.automation.record(&notice);
+    notice
+}
+
+fn set_usage_wait(task: &mut Task, limit: &Limit, enabled: bool) -> String {
+    task.retry_at = limit.deadline().filter(|_| enabled);
+    let timing = match task.retry_at {
+        Some(at) if limit.reset.is_some() => format!("Resumes {}", local_time(at)),
+        Some(at) => format!("Next check {}", local_time(at)),
+        None if !enabled => "Auto-resume is off".into(),
+        None => "Resume manually".into(),
+    };
+    let notice = format!("{PROVIDER_HOLD}{} · {timing}", limit.reason);
+    task.hold_reason = Some(notice.clone());
     notice
 }
 
@@ -388,11 +447,21 @@ pub(crate) fn recover_runs(state: &mut State) {
             finished: None, status: RunStatus::Held, detail: "Recovered scheduled task.".into(),
         });
     }
-    if state.held && !state.queue.is_empty() && state.queue.iter().all(|q| {
+    let recoverable = |q: &Task| {
         q.retry_at.is_some() || manual_hold(q) ||
             (q.tool_result && q.hold_reason.is_none() && state.automation.runs.get(&q.run_id())
                 .is_some_and(|r| r.status == RunStatus::Queued && q.origin == Some(r.chat) && q.schedule == Some(r.schedule)))
-    }) {
+    };
+    // A quota timer must not replay unrelated requests interrupted by shutdown.
+    // Give those requests their own manual hold before releasing the startup lock.
+    if state.held && state.queue.iter().any(usage_wait) {
+        for task in &mut state.queue {
+            if !recoverable(task) && task.hold_reason.is_none() {
+                task.hold_reason = Some(crate::engine::CHAT_PAUSED.into());
+            }
+        }
+    }
+    if state.held && !state.queue.is_empty() && state.queue.iter().all(recoverable) {
         state.held = false;
     }
     reconcile(state, |_| false);
@@ -485,6 +554,7 @@ pub(crate) fn due_when(state: &mut State, t: i64, available: impl Fn(u64) -> boo
     if let Some(index) = state.queue.iter().position(|q| {
         let chat = q.origin.unwrap_or(state.chat_id);
         seen.insert(chat) && q.retry_at.is_some_and(|at| at <= t) && available(chat)
+            && !(state.held && usage_wait(q))
             && !(state.held && state.bobbins.runs.get(&chat).is_some_and(|r| r.check_back_at == q.retry_at))
             && !manual_hold(q) && !state.requests.iter().any(|p| p.chat == chat)
             && !state.browser_reads.contains_key(&chat)
@@ -723,6 +793,8 @@ impl crate::engine::Engine {
                 };
                 Ok(format!("Fallback on provider disconnects is {rest}"))
             }
+            ("/quota", "resume") => usage_resume::configure(&mut self.state, rest, time),
+            ("/quota", "retry" | "cancel") => self.usage_action(action, rest),
             ("/quota", "threshold") => {
                 let n = rest.parse()?;
                 ensure!((1..=100).contains(&n), "Enter a percentage from 1 to 100");
@@ -797,6 +869,8 @@ fn duration_seconds(value: &str) -> Option<i64> {
             ("h", 3600.)
         } else if rest.starts_with('d') {
             ("d", 86400.)
+        } else if rest.starts_with('w') {
+            ("w", WEEK as f64)
         } else if rest.is_empty() {
             ("", 1.)
         } else {
@@ -805,13 +879,18 @@ fn duration_seconds(value: &str) -> Option<i64> {
         total += n * scale;
         rest = &rest[unit.len()..];
     }
-    Some((total.ceil() as i64).clamp(1, 31_536_000))
+    (total > 0. && total.is_finite()).then(|| (total.ceil() as i64).clamp(1, 31_536_000))
 }
 pub(crate) fn reset_time(v: &str, t: i64) -> Option<i64> {
+    let v = v.trim();
+    if let Ok(epoch) = v.parse::<i64>() && epoch >= 1_000_000_000 {
+        return usage_resume::timestamp(epoch, t);
+    }
     DateTime::parse_from_rfc3339(v)
         .or_else(|_| DateTime::parse_from_rfc2822(v))
-        .map(|d| d.timestamp().max(t + 1))
+        .map(|d| d.timestamp())
         .ok()
+        .filter(|at| *at > t)
         .or_else(|| duration_seconds(v).map(|n| t + n))
 }
 pub fn provider_limit(
@@ -824,18 +903,14 @@ pub fn provider_limit(
     let mut resets = vec![];
     let mut hit = false;
     for window in ["primary", "secondary"] {
-        if val(&format!("x-codex-{window}-used-percent"))
-            .and_then(|v| v.parse::<f64>().ok())
-            .is_some_and(|n| n >= f64::from(threshold))
+        let used = val(&format!("x-codex-{window}-used-percent")).and_then(|v| v.parse::<f64>().ok());
+        if used.is_some_and(|n| n >= f64::from(threshold)) || (status == 429 && used.is_none())
         {
             hit = true;
-            resets.push(val(&format!("x-codex-{window}-reset-at")).and_then(|v| {
-                v.parse::<i64>().ok().map(|n| n.max(t + 1)).or_else(|| {
-                    DateTime::parse_from_rfc3339(v)
-                        .ok()
-                        .map(|d| d.timestamp().max(t + 1))
-                })
-            }));
+            resets.push(val(&format!("x-codex-{window}-reset-at"))
+                .and_then(|v| usage_resume::absolute_reset(v, t))
+                .or_else(|| val(&format!("x-codex-{window}-reset-after-seconds"))
+                    .and_then(|v| reset_time(v, t))));
         }
     }
     for prefix in ["x-ratelimit", "anthropic-ratelimit"] {
@@ -851,7 +926,7 @@ pub fn provider_limit(
             let left = val(&name("remaining")).and_then(|n| n.parse::<f64>().ok());
             if left.is_some_and(|l| {
                 l <= 0. || cap.is_some_and(|c| c > 0. && (c - l) * 100. >= c * f64::from(threshold))
-            }) {
+            }) || (status == 429 && left.is_none()) {
                 hit = true;
                 resets.push(val(&name("reset")).and_then(|s| reset_time(s, t)));
             }
@@ -861,13 +936,12 @@ pub fn provider_limit(
     if status != 429 && !hit {
         return None;
     }
-    let reset = if retry.is_none() && resets.iter().any(Option::is_none) {
-        None
-    } else {
-        resets.into_iter().flatten().chain(retry).max()
-    };
+    let generic = ["x-ratelimit-reset", "ratelimit-reset", "anthropic-ratelimit-unified-reset"]
+        .into_iter().filter_map(|k| val(k).and_then(|v| reset_time(v, t)));
+    let reset = resets.into_iter().flatten().chain(retry).chain(generic).max();
     Some(Limit {
         reset,
+        check_at: None,
         reason: if status == 429 {
             "Provider rate limit (HTTP 429)".into()
         } else {
@@ -969,6 +1043,7 @@ mod tests {
             "ollama-cloud".into(),
             Limit {
                 reset: None,
+                check_at: None,
                 reason: "unknown".into(),
             },
         );

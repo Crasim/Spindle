@@ -276,7 +276,17 @@ After a restart, Spindle can continue a scheduled run from a saved tool result. 
 
 In **Model fallback**, add models in the order in which they may receive your prompt and chat history. New tasks and schedules capture that order. Explicitly selected reviewers and workers keep their models. Fallbacks for attached files stay with the approved provider.
 
-In **Automations → Usage limits → Budget scope**, choose a signed-in ChatGPT account, provider or model. An account budget counts requests across connections to the same account in this workspace. Enter the five-hour or weekly allowance, current use, threshold percentage and next reset. Choose **Try fallback** or **Pause until reset** for each budget. If every eligible route is limited, Spindle holds the task until the earliest known reset. If no reset is available, confirm the provider is ready, choose **Clear provider hold** in **Usage limits**, then **Resume** in the affected chat.
+In **Automations → Usage limits → Budget scope**, choose a signed-in ChatGPT account, provider or model. An account budget counts requests across connections to the same account in this workspace. Enter the five-hour or weekly allowance, current use, threshold percentage and next reset. Choose **Try fallback** or **Pause until reset** for each budget.
+
+### Resuming a chat after a usage limit
+
+**Automations → Usage limits → Auto-resume** is on by default. When no approved fallback can run, the original request stays in its chat with its saved progress. Other chats can continue.
+
+- **Resumes** shows the provider’s reset time or the end of a configured budget window in local time. If both a short window and a weekly window are exhausted on the same model, Spindle waits for both to reset.
+- **Next check** means the provider gave no usable reset time. Choose **15, 30, 60 or 180 minutes** or **1 to 7 days**. The default is **30 minutes**. Spindle retries the waiting request, which can use your allowance. If the provider still reports a limit, Spindle waits again and uses any newly reported reset.
+- **Resume now** checks the waiting chat early. Known deadlines, request budgets, run limits and household reserves still apply. **Cancel** stops the waiting task. Turn off auto-resume to keep usage-limited chats paused for manual review.
+
+The wait is saved on the device running the conversation. If Spindle is closed or the device is asleep when the timer expires, the chat can resume the next time Spindle runs. On Android, reopen the app if it was suspended.
 
 ### Saving ChatGPT usage for the household
 

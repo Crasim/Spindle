@@ -406,6 +406,26 @@ impl Desktop {
 
     fn usage_controls(&mut self, ui: &mut egui::Ui, models: &[(String, String)]) {
         let auto = self.view.state.automation.clone();
+        ui.heading("Auto-resume");
+        let mut enabled = auto.auto_resume;
+        if ui.checkbox(&mut enabled, "Resume chats when usage resets").changed() {
+            self.send(if enabled { "/quota resume on" } else { "/quota resume off" });
+        }
+        ui.weak("Spindle waits for the provider’s reset time. Without one, it retries the waiting request at the interval below. A successful retry uses your allowance.");
+        ui.add_enabled_ui(enabled, |ui| {
+            let mut minutes = auto.retry_minutes;
+            crate::widgets::InlineChoice::from_label("If reset time is unknown")
+                .selected_text(crate::automation::interval_label(minutes))
+                .show_ui(ui, |ui| {
+                    for n in crate::automation::RETRY_MINUTES {
+                        ui.selectable_value(&mut minutes, n, crate::automation::interval_label(n));
+                    }
+                });
+            if minutes != auto.retry_minutes {
+                self.send(format!("/quota resume {minutes}"));
+            }
+        });
+        ui.separator();
         ui.horizontal(|ui| {
             ui.heading("Ollama Cloud usage");
             if ui.small_button("Refresh").clicked() {
@@ -471,7 +491,8 @@ impl Desktop {
                 ui.label(&l.reason);
                 ui.label(
                     l.reset
-                        .map(local_time)
+                        .map(|t| format!("Reset {}", local_time(t)))
+                        .or_else(|| l.check_at.map(|t| format!("Next check {}", local_time(t))))
                         .unwrap_or_else(|| "Reset time unavailable".into()),
                 );
                 if ui.small_button("Clear provider hold").clicked() {

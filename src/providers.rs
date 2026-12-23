@@ -861,7 +861,10 @@ impl Provider {
         if self.protocol == Protocol::PolyStrata && matches!(response.status().as_u16(), 400 | 422) {
             return Err(polystrata_rejection(response).await);
         }
-        let mut response = response.error_for_status()?;
+        if let Err(error) = response.error_for_status_ref() {
+            obs.read_limit_error(response).await;
+            return Err(error.into());
+        }
         let mut buffer = Vec::new();
         let mut answer = String::new();
         while let Some(chunk) = response.chunk().await? {
@@ -910,6 +913,11 @@ impl Provider {
                 }
                 let event: Value =
                     serde_json::from_str(data).context("Invalid provider stream event")?;
+                if (event.get("error").is_some() || matches!(event["type"].as_str(), Some("response.failed" | "response.incomplete" | "error")))
+                    && obs.limit_error(&event, crate::automation::now())
+                {
+                    bail!("Provider usage limit reached");
+                }
                 if let Some(rate) = event
                     .pointer("/timings/predicted_per_second")
                     .and_then(Value::as_f64)
@@ -969,15 +977,6 @@ impl Provider {
                                 .or_else(|| event.get("code"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("incomplete");
-                            if code == "subscription_sharing_usage_limit_exceeded"
-                                || code == "rate_limit_exceeded"
-                            {
-                                obs.rejected = true;
-                                obs.limit.get_or_insert(crate::automation::Limit {
-                                    reset: None,
-                                    reason: format!("Provider reported {code}"),
-                                });
-                            }
                             bail!("OpenAI response stopped: {code}");
                         }
                         Some("response.output_text.delta") => event["delta"].as_str(),

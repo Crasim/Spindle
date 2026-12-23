@@ -780,6 +780,10 @@ impl Ollama {
             let status = response.status();
             obs.http(&response, threshold);
             if !status.is_success() {
+                if obs.rejected {
+                    obs.read_limit_error(response).await;
+                    bail!("Ollama returned {status}");
+                }
                 bail!(
                     "Ollama returned {status}: {}",
                     response.text().await?.chars().take(500).collect::<String>()
