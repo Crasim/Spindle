@@ -13024,9 +13024,6 @@ impl Engine {
                                             }
                                             source_guidance = Some(guidance);
                                         }
-                                        let task = self.state.queue.front_mut().unwrap();
-                                        let read = (tool_chain && crate::compaction::file_page_body(&task.text).is_some()).then(|| task.text.clone());
-                                        let pastes = std::mem::take(&mut task.pastes);
                                         msgs[1].images = task.images.clone();
                                         let schema = provider.as_ref().map_or(0, |p| p.protocol.tool_prompt_tokens(&msgs[0]));
                                         let mut history_window = window.saturating_sub(schema);
@@ -13037,6 +13034,10 @@ impl Engine {
                                             // the model's configured context and thinking settings.
                                             history_window -= (history_window / 4).min(crate::generation::DEFAULT_OUTPUT);
                                         }
+                                        history_window = run_limits::fit_history(&self.state, task, history_window, schema, &mut msgs);
+                                        let task = self.state.queue.front_mut().unwrap();
+                                        let read = (tool_chain && crate::compaction::file_page_body(&task.text).is_some()).then(|| task.text.clone());
+                                        let pastes = std::mem::take(&mut task.pastes);
                                         let mut replay = media::Replay { model: &model, vision: self.sees(&model), omitted: 0 };
                                         // History is inserted before the current user input. Keep
                                         // trailing continuation messages in their original positions.
@@ -13430,7 +13431,9 @@ impl Engine {
                 _=tokio::time::sleep_until(next_usage),if may_work && !background && usage_fetch.is_none()=>{}
                 Some((key, window)) = windows.fetches.next(), if !windows.fetches.is_empty() => {
                     waiting_windows.retain(|_, waiting| *waiting != key);
-                    if key.0 == window_for && key.1 == window_override { current_window = current_window.or(window); }
+                    // A fresh probe can expand or shrink a running model's window.
+                    // Retain the last working size only when discovery failed.
+                    if key.0 == window_for && key.1 == window_override { current_window = window.or(current_window); }
                     windows.pending.remove(&key);
                     windows.ready.insert(key, (std::time::Instant::now(), window));
                 }

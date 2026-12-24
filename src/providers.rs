@@ -1247,16 +1247,7 @@ fn model_context(list: &Value, tag: &str) -> Option<u64> {
         .iter()
         .find(|m| m["id"] == tag || m["name"] == tag || m["model"] == tag)
         .or((items.len() == 1).then(|| &items[0]))?;
-    [
-        "/context_length",
-        "/max_model_len",
-        "/context_window",
-        "/meta/n_ctx",
-        "/meta/n_ctx_train",
-        "/max_context_length",
-    ]
-    .iter()
-    .find_map(|p| item.pointer(p)?.as_u64().filter(|n| *n > 0))
+    crate::generation::Limits::context_from_metadata(item)
 }
 
 /// This computer or the local network: loopback, private addresses, .local and .lan names.
@@ -1428,8 +1419,8 @@ mod tests {
                 .route("/api/tags", get(move || async move {
                     Json(json!({"models":[{"name":"same:latest","remote_model":if cloud { "remote" } else { "" }}]}))
                 }))
-                .route("/api/show", post(|| async { Json(json!({"context_length":32768})) }))
-                .route("/api/ps", get(|| async { Json(json!({"models":[{"name":"same:latest","context_length":32768}]})) }))
+                .route("/api/show", post(|| async { Json(json!({"context_length":262144})) }))
+                .route("/api/ps", get(|| async { Json(json!({"models":[{"name":"same:latest","context_length":131072}]})) }))
                 .route("/api/chat", post(move |Json(body): Json<Value>| async move {
                     assert_eq!(body["model"], "same:latest");
                     assert_eq!(body["options"]["num_ctx"].is_null(), cloud);
@@ -1452,7 +1443,7 @@ mod tests {
             let model = format!("@{}/same:latest", profile.id);
             let scoped = api.scoped(&profile.id, &profile.base, String::new());
             assert_eq!(scoped.context_window(&model, None).await,
-                Some(if cloud { 32768 } else { Ollama::DEFAULT_CONTEXT }));
+                Some(if cloud { 262144 } else { 131072 }));
             assert_eq!(scoped.context_window(&model, Some(8192)).await, Some(8192));
             let mut observed = crate::automation::Observation::default();
             observed.tuning.context = Some(8192);

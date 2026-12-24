@@ -576,15 +576,21 @@ impl Ollama {
             .as_u64().filter(|n| *n > 0)
     }
 
-    fn planned_window(remote: bool, reported: Option<u64>, configured: Option<u64>) -> Option<u64> {
-        let configured = if remote { configured } else { Some(configured.unwrap_or(Self::DEFAULT_CONTEXT)) };
-        crate::generation::effective_window(reported, configured)
+    async fn planned_window(&self, tag: &str, remote: bool, reported: Option<u64>, configured: Option<u64>) -> Option<u64> {
+        if remote || configured.is_some() {
+            return crate::generation::effective_window(reported, configured);
+        }
+        // Keep the server's loaded allocation. A model's theoretical maximum
+        // can be much larger than memory permits on a cold start.
+        let loaded = self.running_context(tag).await.unwrap_or(Self::DEFAULT_CONTEXT);
+        crate::generation::effective_window(reported, Some(loaded))
     }
 
     pub(crate) async fn context_window(&self, id: &str, configured: Option<u64>) -> Option<u64> {
         let reported = self.limits(id).await.context;
         if self.6.is_none() {
-            return Self::planned_window(crate::providers::route(id).0 == "ollama-cloud", reported, configured);
+            let (scope, tag) = crate::providers::route(id);
+            return self.planned_window(tag, scope == "ollama-cloud", reported, configured).await;
         }
         // Named Ollama connections can serve local models and remote aliases together.
         let remote = tokio::time::timeout(Duration::from_secs(2), self.catalog()).await.ok()
@@ -592,7 +598,7 @@ impl Ollama {
             .and_then(|models| models.into_iter().find(|(model, _)| model == id))
             .map(|(_, remote)| remote);
         match remote {
-            Some(remote) => Self::planned_window(remote, reported, configured),
+            Some(remote) => self.planned_window(crate::providers::route(id).1, remote, reported, configured).await,
             None => crate::generation::effective_window(reported, configured),
         }
     }
@@ -678,7 +684,7 @@ impl Ollama {
             .with_context(|| format!("Model changed or is unavailable in this Ollama catalog: {id}"))?;
         let model = crate::providers::route(id).1;
         let limits = self.limits(id).await;
-        let window = Self::planned_window(remote, limits.context, obs.tuning.context);
+        let window = self.planned_window(model, remote, limits.context, obs.tuning.context).await;
         let local_context = if remote { None } else { window };
         obs.window = crate::generation::effective_window(window, obs.window);
         let allowance = limits.allowance(obs.window, messages).min(obs.max_output_tokens.unwrap_or(u64::MAX));

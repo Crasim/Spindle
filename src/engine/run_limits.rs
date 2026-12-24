@@ -99,6 +99,60 @@ fn deadline(limits: RunLimits, used: &RunUsage) -> Option<i64> {
     })
 }
 
+/// Bound replay before selecting history, files and optional guidance. The run
+/// ledger spans multiple requests, whereas the model window resets each call.
+pub(super) fn fit_history(
+    state: &State,
+    task: &Task,
+    window: u64,
+    schema: u64,
+    messages: &mut [Message],
+) -> u64 {
+    let remaining = enhancement::TokenBudget::remaining(state, task).saturating_sub(schema);
+    if remaining >= window {
+        return window;
+    }
+    // History packing also leaves 10% (up to 1024) for generation. When the
+    // ledger binds, protect a little more for the answer and estimation error.
+    let window = remaining - (remaining / 8).min(1024);
+    if !task.tool_result || task.continuation.pending() {
+        return window;
+    }
+    let input = crate::generation::message_tokens(messages);
+    let room = window.saturating_sub((window / 10).min(1024));
+    // File pages have their own range-aware allocator. For other long tool
+    // results, excerpt only the evidence in the outgoing copy. Preserve the
+    // command header, final status, user corrections and surrounding prompt.
+    if input.saturating_add(384) > room
+        && task.text.starts_with("Tool result ")
+        && crate::compaction::file_page_body(&task.text).is_none()
+        && let Some((header, body)) = task.text.split_once('\n')
+        && let Some(start) = messages[1].content.find(&task.text)
+    {
+        let body = body
+            .split_once("\nCorrection: ")
+            .map_or(body, |(text, _)| text);
+        let excess = input.saturating_add(384).saturating_sub(room);
+        let bytes = body.len().saturating_sub(excess.saturating_mul(3) as usize);
+        const GAP: &str = "\n[… tool output shortened to fit the run budget …]\n";
+        let keep = bytes.saturating_sub(GAP.len()).max(120);
+        if body.len() > keep + GAP.len() {
+            let head = body.floor_char_boundary(keep / 2);
+            let tail = body.ceil_char_boundary(body.len() - keep / 2);
+            let offset = start + header.len() + 1;
+            messages[1]
+                .content
+                .replace_range(offset + head..offset + tail, GAP);
+        }
+    }
+    if remaining < input.saturating_add(1024).saturating_mul(2)
+        && crate::generation::message_tokens(messages) + 256 < room
+    {
+        messages[0].content.push_str("\nLittle run budget remains. Finish from the evidence available when possible. State any unfinished work clearly. Avoid unnecessary tool calls.");
+    }
+    window
+}
+
 pub(super) fn expired(state: &State, id: u64, now: i64) -> Option<String> {
     let used = state.run_usage.get(&id)?;
     let limits = state.preferences.run_limits;
@@ -158,8 +212,9 @@ pub(super) fn reserve(
         ))
     } else if limits.tokens > 0 && tokens.saturating_add(u64::from(calls)) > limits.tokens {
         Some(format!(
-            "Run #{id} cannot fit another reply in its token limit ({} used, {input} estimated input, {} allowed). Shorten the context or raise the limit in Settings.",
-            used.tokens, limits.tokens
+            "Run #{id} has {} tokens left in its cumulative run token limit of {}. The next input alone needs about {input} tokens. This limit counts all calls in the run, separate from the model's context window. Start a new request to continue.",
+            limits.tokens.saturating_sub(used.tokens),
+            limits.tokens
         ))
     } else {
         None
@@ -264,6 +319,89 @@ pub(super) async fn until_deadline<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_model_preserves_active_question_and_reply_room_in_run_1107() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = super::super::tests::fixture(tmp.path());
+        engine.command("Check the build", false)?;
+        let s = &mut engine.state;
+        let id = s.queue[0].run_id();
+        s.preferences.run_limits.tokens = 41_150;
+        reserve(s, id, 1, 35_976, 10)?;
+        s.history.extend([
+            Message::new("user", "Previous"),
+            Message::new("assistant", "x".repeat(27_000)),
+            Message::new("user", "Check the build"),
+            Message::new("assistant", "Checking"),
+        ]);
+        s.queue[0].tool_result = true;
+        s.queue[0].text = "Tool result · Build\nPassed".into();
+        let task = &s.queue[0];
+        let (_, mut messages) = request_with_window(s, task, 262_144)?;
+        let schema = 192;
+        let window = fit_history(s, task, 262_144 - schema, schema, &mut messages);
+        s.add_chat_history(s.chat_id, window, &mut messages, true, &[], None)?;
+        assert!(messages.iter().any(|m| m.content == "Check the build"));
+        assert!(messages.last().unwrap().content.contains("Passed"));
+        assert_eq!(s.history[1].content.len(), 27_000);
+        let input = estimate(&messages, None) + schema;
+        let charge = reserve(s, id, 1, input, 11)?;
+        assert!(charge.output.unwrap() >= 512);
+        assert_eq!(s.run_usage[&id].tokens + charge.output.unwrap(), 41_150);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_respects_both_small_and_large_windows_with_or_without_a_run_cap() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = super::super::tests::fixture(tmp.path());
+        engine.command("Continue", false)?;
+        let s = &mut engine.state;
+        let task = &s.queue[0];
+        let mut messages = request_messages(task, "Rules".into(), task.text.clone());
+        for size in [4096, 32_768, 131_072, 1_048_576] {
+            s.preferences.run_limits.tokens = 0;
+            assert_eq!(fit_history(s, task, size, 400, &mut messages), size);
+            s.preferences.run_limits.tokens = 41_150;
+            assert_eq!(
+                fit_history(s, task, size, 400, &mut messages),
+                size.min(41_150 - 400 - 1024)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_excerpt_oversized_tool_evidence_when_the_run_is_tight() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = super::super::tests::fixture(tmp.path());
+        engine.command("Test", false)?;
+        let s = &mut engine.state;
+        s.queue[0].tool_result = true;
+        s.queue[0].text = format!(
+            "Tool result · Test\nstart {} end\nCorrection: verify",
+            "🌏".repeat(8000)
+        );
+        let task = &s.queue[0];
+        let mut messages = request_messages(
+            task,
+            "Rules".into(),
+            format!("{}\nUser follow-up: check", task.text),
+        );
+        assert_eq!(fit_history(s, task, 131_072, 0, &mut messages), 131_072);
+        assert!(messages[1].content.contains(&task.text));
+        s.preferences.run_limits.tokens = 5174;
+        fit_history(s, task, 131_072, 0, &mut messages);
+        assert!(messages[1].content.contains("start"));
+        assert!(
+            messages[1]
+                .content
+                .ends_with("end\nCorrection: verify\nUser follow-up: check")
+        );
+        assert!(estimate(&messages, None) < 4500);
+        Ok(())
+    }
 
     #[test]
     fn a_delayed_tool_keeps_its_original_budget_and_approved_fallbacks() -> Result<()> {

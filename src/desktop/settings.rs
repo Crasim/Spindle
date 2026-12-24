@@ -895,10 +895,15 @@ impl Desktop {
                     .range(0..=u32::MAX)).changed();
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("Input and output tokens");
+                ui.label("Total tokens per run");
                 changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.tokens)
                     .speed(100.).range(0..=1_000_000_000_u64)).changed();
+                if prefs.run_limits.tokens > 0 && ui.small_button("Remove token cap").clicked() {
+                    prefs.run_limits.tokens = 0;
+                    changed = true;
+                }
             });
+            ui.weak("Counts input and output across every call, including replayed history. The model’s context window applies separately to each call.");
             ui.horizontal_wrapped(|ui| {
                 ui.label("Elapsed minutes");
                 changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.minutes)

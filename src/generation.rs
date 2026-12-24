@@ -49,6 +49,27 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Catalog refreshes and live model probes must interpret capacity alike.
+    /// A generation ceiling (max_tokens, max_output_tokens) isn't a window.
+    pub(crate) fn context_from_metadata(v: &Value) -> Option<u64> {
+        let info = &v["model_info"];
+        let arch = info["general.architecture"].as_str().unwrap_or("");
+        [
+            &v["meta"]["n_ctx"],
+            &v["max_model_len"],
+            &v["context_length"],
+            &v["context_window"],
+            &v["max_context_length"],
+            &v["top_provider"]["context_length"],
+            &info[format!("{arch}.context_length")],
+            // An input-only limit is a conservative fallback for packing.
+            &v["max_input_tokens"],
+            &v["meta"]["n_ctx_train"],
+        ].into_iter().find_map(|n| {
+            n.as_u64().or_else(|| n.as_str()?.parse().ok()).filter(|n| *n > 0)
+        })
+    }
+
     pub fn from_metadata(v: &Value, anthropic: bool) -> Self {
         let info = &v["model_info"];
         let arch = info["general.architecture"].as_str().unwrap_or("");
@@ -63,9 +84,7 @@ impl Limits {
         .into_iter()
         .find_map(positive)
         .or_else(|| anthropic.then(|| positive(&v["max_tokens"])).flatten());
-        let context = positive(&info[format!("{arch}.context_length")])
-            .or_else(|| positive(&v["context_length"]))
-            .or_else(|| positive(&v["context_window"]));
+        let context = Self::context_from_metadata(v);
         let listed = |list: &Value, word: &str| {
             list.as_array()
                 .is_some_and(|a| a.iter().any(|s| s.as_str() == Some(word)))
@@ -193,6 +212,22 @@ impl Continuation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_follows_capacity_and_explicit_caps_independently_of_output() {
+        for meta in [
+            json!({"max_model_len":262144}),
+            json!({"max_input_tokens":262144,"max_tokens":32768}),
+            json!({"max_context_length":"262144","max_output_tokens":32768}),
+            json!({"top_provider":{"context_length":262144}}),
+            json!({"meta":{"n_ctx":262144, "n_ctx_train":1048576}}),
+        ] {
+            let window = Limits::from_metadata(&meta, false).context;
+            assert_eq!(effective_window(window, None), Some(262144));
+            assert_eq!(effective_window(window, Some(16384)), Some(16384));
+        }
+        assert_eq!(Limits::context_from_metadata(&json!({"max_output_tokens":32768})), None);
+    }
 
     #[test]
     fn shared_context_is_not_an_output_limit() {
