@@ -764,6 +764,8 @@ pub struct RunLimits {
     pub calls: u32,
     pub tokens: u64,
     pub minutes: u32,
+    /// Opt into a hard stop instead of automatically renewing the token allowance.
+    pub pause_at_tokens: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -772,7 +774,7 @@ pub struct RunUsage {
     pub started_at: i64,
     pub calls: u32,
     pub tokens: u64,
-    /// Extra tokens explicitly approved for this run, independent of account limits.
+    /// Manual or automatic renewals for this run, independent of account limits.
     pub extra_tokens: u64,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub(crate) billing: BTreeMap<String, RouteUsage>,

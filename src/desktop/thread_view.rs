@@ -1725,7 +1725,7 @@ mod tests {
         app.view.state.thread.archived = true;
         app.analytics = Default::default();
         let saved = frame(&mut app, &ctx, vec![]);
-        for text in ["Project analytics · 1 chat", "28 tokens · By model", "archived model", "Archived conversations"] {
+        for text in ["Project analytics · 1 chat", "28 tokens", "archived model", "Input 21", "Output 7", "Archived conversations"] {
             assert!(saved.contains_key(text), "Missing {text} among {:?}", saved.keys());
         }
     }

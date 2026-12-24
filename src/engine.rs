@@ -1914,6 +1914,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     self.revoke_app_control(busy);
                 }
                 self.state.preferences = pref;
+                run_limits::release_token_holds(&mut self.state);
                 Ok("Preferences saved".into())
             }
             "/cli-helper" => {
@@ -12587,6 +12588,7 @@ impl Engine {
         // Resolve legacy unbound tasks once, before the user navigates elsewhere.
         for task in &mut self.state.queue { task.origin.get_or_insert(self.state.chat_id); }
         automation::recover_runs(&mut self.state);
+        run_limits::release_token_holds(&mut self.state);
         let mut notice_chat = None;
         let mut job: Option<tokio::task::JoinHandle<crate::execution::JobDone>> = None;
         let mut connecting: Option<(String, JoinHandle<Result<Provider>>)> = None;

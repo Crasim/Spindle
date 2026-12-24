@@ -895,7 +895,7 @@ impl Desktop {
                     .range(0..=u32::MAX)).changed();
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("Total tokens per run");
+                ui.label(if prefs.run_limits.pause_at_tokens { "Total tokens per run" } else { "Token allowance" });
                 changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.tokens)
                     .speed(100.).range(0..=1_000_000_000_u64)).changed();
                 if prefs.run_limits.tokens > 0 && ui.small_button("Remove token cap").clicked() {
@@ -903,7 +903,18 @@ impl Desktop {
                     changed = true;
                 }
             });
-            ui.weak("Counts input and output across every call, including replayed history. The model’s context window applies separately to each call.");
+            if prefs.run_limits.tokens > 0 {
+                let mut renew = !prefs.run_limits.pause_at_tokens;
+                if ui.checkbox(&mut renew, "Automatically continue at the token limit").changed() {
+                    prefs.run_limits.pause_at_tokens = !renew;
+                    changed = true;
+                }
+                ui.weak(if renew {
+                    "Renews as needed within account budgets and household reserves. Call and time limits still apply."
+                } else {
+                    "Pause for approval when the next step cannot fit. Includes input, replayed history and output."
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Elapsed minutes");
                 changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.minutes)

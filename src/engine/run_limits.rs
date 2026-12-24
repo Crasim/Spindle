@@ -36,11 +36,31 @@ pub(super) fn pause(state: &mut State, reason: &str) -> bool {
 
 /// Stop before packing history or preparing attachments into an empty window.
 pub(super) fn exhausted(state: &State, task: &Task) -> Option<String> {
+    if !state.preferences.run_limits.pause_at_tokens {
+        return None;
+    }
     let id = task.run_id();
     let limit = token_cap(state, id);
     let used = state.run_usage.get(&id)?.tokens;
     (limit > 0 && used >= limit)
         .then(|| format!("{TOKEN_HOLD} Progress saved. Run #{id} used {used} of {limit} tokens."))
+}
+
+/// Requeue only token pauses from the previous version or manual mode. No
+/// provider, trust or account decisions are carried over from the old attempt.
+pub(super) fn release_token_holds(state: &mut State) {
+    let limits = state.preferences.run_limits;
+    if limits.pause_at_tokens && limits.tokens > 0 {
+        return;
+    }
+    for task in &mut state.queue {
+        if held(task) && task.retry_at.is_none() {
+            task.hold_reason = None;
+            if let Some(used) = state.run_usage.get_mut(&task.run_id()) {
+                used.reason = None;
+            }
+        }
+    }
 }
 
 pub(super) fn extend(state: &mut State, args: &str) -> Result<String> {
@@ -194,7 +214,17 @@ pub(super) fn fit_history(
     schema: u64,
     messages: &mut [Message],
 ) -> u64 {
-    let remaining = enhancement::TokenBudget::remaining(state, task).saturating_sub(schema);
+    // A renewing allowance can fit a fresh interval of history even when the
+    // last call exhausted the previous one. Keep optional helpers conservative.
+    let limits = state.preferences.run_limits;
+    let remaining = if limits.pause_at_tokens {
+        enhancement::TokenBudget::remaining(state, task)
+    } else if limits.tokens > 0 {
+        limits.tokens
+    } else {
+        u64::MAX
+    }
+    .saturating_sub(schema);
     if remaining >= window {
         return window;
     }
@@ -231,7 +261,8 @@ pub(super) fn fit_history(
                 .replace_range(offset + head..offset + tail, GAP);
         }
     }
-    if remaining < input.saturating_add(1024).saturating_mul(2)
+    if limits.pause_at_tokens
+        && remaining < input.saturating_add(1024).saturating_mul(2)
         && crate::generation::message_tokens(messages) + 256 < room
     {
         messages[0].content.push_str("\nLittle run budget remains. Finish from the evidence available when possible. State any unfinished work clearly. Avoid unnecessary tool calls.");
@@ -297,7 +328,10 @@ pub(super) fn reserve(
             "Run #{id} reached its model call limit ({} of {}). Start a new request to continue.",
             used.calls, limits.calls
         ))
-    } else if limits.tokens > 0 && tokens.saturating_add(u64::from(calls)) > limits.tokens {
+    } else if limits.pause_at_tokens
+        && limits.tokens > 0
+        && tokens.saturating_add(u64::from(calls)) > limits.tokens
+    {
         Some(format!(
             "{TOKEN_HOLD} Progress saved. Run #{id} used {} of {} tokens. The next input needs about {input}.",
             used.tokens, limits.tokens
@@ -311,7 +345,20 @@ pub(super) fn reserve(
     }
     used.calls = used.calls.saturating_add(calls);
     used.tokens = tokens;
-    let output = (limits.tokens > 0).then(|| (limits.tokens - tokens) / u64::from(calls.max(1)));
+    // Routing checked the account before this reservation. Extend in place,
+    // never re-dispatch a request or reset its time, call or usage counters.
+    let interval = state.preferences.run_limits.tokens;
+    if !limits.pause_at_tokens && interval > 0 {
+        let deficit = tokens
+            .saturating_add(u64::from(calls))
+            .saturating_sub(limits.tokens);
+        let extra = deficit.div_ceil(interval).saturating_mul(interval);
+        used.extra_tokens = used.extra_tokens.saturating_add(extra);
+    }
+    // In automatic mode a provider can finish the response across an interval
+    // boundary. Its reported usage is reconciled before the next reservation.
+    let output = (limits.pause_at_tokens && limits.tokens > 0)
+        .then(|| (limits.tokens - tokens) / u64::from(calls.max(1)));
     Ok(Charge {
         id,
         input,
@@ -407,11 +454,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renews_in_place_without_resetting_counters_or_releasing_other_holds() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut e = super::super::tests::fixture(tmp.path());
+        e.command("Build", false)?;
+        let s = &mut e.state;
+        let run = s.queue[0].run_id();
+        s.preferences.run_limits =
+            serde_json::from_str(r#"{"tokens":41150,"calls":3,"minutes":1}"#)?;
+        reserve(s, run, 1, 41_150, 10)?;
+        assert!(exhausted(s, &s.queue[0]).is_none());
+        let follow = reserve(s, run, 1, 3325, 11)?;
+        assert!(follow.output.is_none());
+        assert_eq!(token_cap(s, run), 82_300);
+        assert_eq!(s.run_usage[&run].tokens, 44_475);
+        reserve(s, run, 1, 100_000, 12)?;
+        assert_eq!(token_cap(s, run), 164_600);
+        assert!(
+            reserve(s, run, 1, 50_000, 13)
+                .unwrap_err()
+                .to_string()
+                .contains("call limit")
+        );
+        assert!(
+            reserve(s, run, 1, 50_000, 70)
+                .unwrap_err()
+                .to_string()
+                .contains("elapsed")
+        );
+        assert_eq!(s.run_usage[&run].calls, 3);
+        assert_eq!(token_cap(s, run), 164_600);
+        s.queue[0].hold_reason = Some(CHAT_PAUSED.into());
+        release_token_holds(s);
+        assert!(automation::manual_hold(&s.queue[0]));
+        Ok(())
+    }
+
+    #[test]
     fn exhausted_run_keeps_its_step_and_requires_one_explicit_grant() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut e = super::super::tests::fixture(tmp.path());
         e.command("Build the prototype", false)?;
         let s = &mut e.state;
+        s.preferences.run_limits.pause_at_tokens = true;
         s.preferences.run_limits.tokens = 41_150;
         let run = s.queue[0].run_id();
         let id = s.queue[0].id;
@@ -470,6 +555,7 @@ mod tests {
         let mut engine = super::super::tests::fixture(tmp.path());
         engine.command("Check the build", false)?;
         let s = &mut engine.state;
+        s.preferences.run_limits.pause_at_tokens = true;
         let id = s.queue[0].run_id();
         s.preferences.run_limits.tokens = 41_150;
         reserve(s, id, 1, 35_976, 10)?;
@@ -612,6 +698,7 @@ mod tests {
     fn retries_and_parallel_calls_share_one_ledger() -> Result<()> {
         let mut s = State::default();
         s.preferences.run_limits = RunLimits {
+            pause_at_tokens: true,
             calls: 3,
             tokens: 100,
             minutes: 0,

@@ -278,6 +278,15 @@ async fn usage_resume_retries_a_real_http_429_once_then_finishes_the_original_tu
     engine.state.model = model.into();
     engine.state.tuning.entry(model.into()).or_default().context = Some(8192);
     engine.command("Report progress once", false)?;
+    // A saved beta.149 token pause should resume through the provider's real
+    // quota gate. The HTTP 429 must still delay the retry until its reset.
+    engine.state.preferences.run_limits.tokens = 41_150;
+    let run = engine.state.queue[0].run_id();
+    engine.state.run_usage.insert(run,RunUsage {
+        tokens: 41_150, calls: 1, started_at: automation::now(), ..Default::default()
+    });
+    assert!(run_limits::pause(&mut engine.state,"Run token limit reached. Progress saved."));
+    engine.state.held = true;
     let id = engine.state.queue[0].id;
     let (input, commands) = channel::unbounded_channel();
     let (output, views) = mpsc::channel::<View>();
@@ -289,6 +298,7 @@ async fn usage_resume_retries_a_real_http_429_once_then_finishes_the_original_tu
                     assert_eq!(q.id, id);
                     if automation::usage_wait(q) { deadline = q.retry_at; }
                 } else if view.state.history.last().is_some_and(|m| m.content == "Resumed successfully.") {
+                    assert_eq!(view.state.run_usage[&run].extra_tokens, 41_150);
                     assert_eq!(view.state.history.iter().filter(|m| m.content == "Report progress once").count(), 1);
                     let (start, prompt) = observed.try_recv().unwrap();
                     let (retry, second) = observed.try_recv().unwrap();

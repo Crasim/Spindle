@@ -105,35 +105,34 @@ impl Usage {
 
     fn display(&mut self, ui: &mut egui::Ui, state: &State) {
         let elapsed = format_time(self.elapsed());
-        ui.label(format!(
-            "{} messages   ·   {} Spindle turns   ·   {elapsed}   ·   {} in / {} out",
-            self.messages,
-            self.calls,
-            number(self.input),
-            number(self.output)
-        ));
-        if !self.models.is_empty() {
-            ui.strong(format!("{} tokens · By model", self.input.unwrap_or_default().saturating_add(self.output.unwrap_or_default())))
-                .on_hover_text("Reported usage on saved turns. Cached tokens are part of input. Forks exclude inherited turns. Overlapping request times count once.");
-            for (model, counts) in &self.models {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(if model.is_empty() {
-                        "Unknown model".into()
-                    } else {
-                        state.model_label(model)
-                    })
-                    .on_hover_text(model);
-                    let cached = counts
-                        .cached
-                        .map_or_else(String::new, |n| format!(" · {n} cached"));
-                    ui.weak(format!(
-                        "{} total · {} in · {} out{cached}",
-                        counts.input.saturating_add(counts.output),
-                        counts.input,
-                        counts.output
-                    ));
-                });
-            }
+        let total = self
+            .input
+            .unwrap_or_default()
+            .saturating_add(self.output.unwrap_or_default());
+        ui.horizontal_wrapped(|ui| {
+            let tokens = if self.input.is_some() {
+                grouped(total)
+            } else {
+                "—".into()
+            };
+            ui.strong(format!("{tokens} tokens")).on_hover_text(
+                "Reported usage on saved turns. Inherited turns on branches are excluded.",
+            );
+            ui.weak(format!(
+                "{} messages · {} turns · {elapsed}",
+                self.messages, self.calls
+            ));
+        });
+        let mut rows: Vec<_> = self.models.iter().collect();
+        rows.sort_by_key(|(_, counts)| std::cmp::Reverse(counts.total()));
+        let peak = rows.first().map_or(1, |(_, counts)| counts.total().max(1));
+        for (model, counts) in rows {
+            let label = if model.is_empty() {
+                "Unknown model".into()
+            } else {
+                state.model_label(model)
+            };
+            counts.chart(ui, &label, peak, total);
         }
         if self.sources != 0 {
             ui.weak(format!(
@@ -145,6 +144,109 @@ impl Usage {
         }
     }
 }
+fn grouped(n: u64) -> String {
+    let mut digits = n.to_string();
+    for i in (1..digits.len()).rev().skip(2).step_by(3) {
+        digits.insert(i, ',');
+    }
+    digits
+}
+
+impl Tokens {
+    fn total(&self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    // Cached tokens are already included in input. Only subtract reported
+    // hits, so partial cache reporting cannot inflate the model's bar.
+    fn parts(&self) -> [u64; 3] {
+        let cached = self.cached.unwrap_or_default().min(self.input);
+        [self.input - cached, cached, self.output]
+    }
+
+    fn chart(&self, ui: &mut egui::Ui, name: &str, peak: u64, total: u64) {
+        use egui::{Color32, Rect, Sense, pos2, vec2};
+        let colors = if ui.visuals().dark_mode {
+            [
+                Color32::from_rgb(106, 177, 253),
+                Color32::from_rgb(70, 210, 169),
+                Color32::from_rgb(251, 177, 87),
+            ]
+        } else {
+            [
+                Color32::from_rgb(39, 105, 196),
+                Color32::from_rgb(0, 135, 101),
+                Color32::from_rgb(191, 96, 15),
+            ]
+        };
+        let parts = self.parts();
+        ui.add_space(3.);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let share = 100. * self.total() as f64 / total.max(1) as f64;
+                ui.strong(format!("{} · {share:.0}%", grouped(self.total())));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(name).truncate())
+                        .on_hover_text(name);
+                });
+            });
+        });
+        let (track, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 10.), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(track, 3, ui.visuals().faint_bg_color);
+        let mut left = track.left();
+        let mut sum = 0_u64;
+        for (i, count) in parts.iter().enumerate() {
+            sum = sum.saturating_add(*count);
+            let right = track.left() + track.width() * (sum as f64 / peak as f64) as f32;
+            if right > left {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom())),
+                    2,
+                    colors[i],
+                );
+            }
+            left = right;
+        }
+        response.on_hover_text(format!(
+            "{name} · {} input including reported cache hits · {} output",
+            grouped(self.input),
+            grouped(self.output)
+        ));
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in ["Input", "Cached", "Output"].iter().enumerate() {
+                let value = if i == 1 && self.cached.is_none() {
+                    "—".into()
+                } else {
+                    grouped(parts[i])
+                };
+                let label = if i == 0 && parts[1] > 0 {
+                    "Other input"
+                } else {
+                    label
+                };
+                let text = format!("{label} {value}");
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        text.clone(),
+                        egui::TextStyle::Small.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x;
+                ui.allocate_ui(vec2(width + 14., 15.), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4., colors[i]);
+                    ui.small(text);
+                });
+            }
+        });
+    }
+}
+
 fn number(n: Option<u64>) -> String {
     n.map_or_else(|| "—".into(), |v| v.to_string())
 }
@@ -226,6 +328,26 @@ impl Analytics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chart_legend_matches_stacked_segments() {
+        let row = Tokens {
+            input: 1_250,
+            output: 300,
+            cached: Some(250),
+        };
+        assert_eq!(row.parts(), [1000, 250, 300]);
+        assert_eq!(row.parts().iter().sum::<u64>(), row.total());
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(grouped(123), "123");
+        assert_eq!(
+            Tokens {
+                cached: None,
+                ..row
+            }
+            .parts(),
+            [1250, 0, 300]
+        );
+    }
     #[test]
     fn models_exclude_fork_prefix_and_separate_cached_input() {
         let mut u = Usage::default();
