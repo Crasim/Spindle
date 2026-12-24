@@ -2,6 +2,48 @@ use super::*;
 use crate::state::{HelperRun, HelperStatus, State};
 use std::collections::HashMap;
 
+// Both lists open the same helper conversation. Receipts stay owned by the
+// parent chat, including while new tool steps arrive or the chat syncs.
+pub(super) fn toggle(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> bool {
+    if runs.is_empty() { return false; }
+    let id = egui::Id::new(("nested-subagents", chat));
+    let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    let button = egui::Button::new(if expanded { "▾" } else { "▸" })
+        .frame(false).min_size(egui::vec2(24., 30.));
+    if ui.add(button).on_hover_text(if expanded { "Collapse subagents" } else { "Show subagents" }).clicked() {
+        expanded = !expanded;
+        ui.data_mut(|data| data.insert_temp(id, expanded));
+    }
+    expanded
+}
+
+pub(super) fn children(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Option<String> {
+    let mut picked = None;
+    ui.indent(("subagents", chat), |ui| {
+        for group in conversations(runs) {
+            if group.row(ui).clicked() {
+                picked = Some(group.first.conversation_id().to_owned());
+            }
+        }
+    });
+    picked
+}
+
+impl Desktop {
+    pub(super) fn open_subagent(&mut self, chat: u64, key: String) {
+        self.drawer = false;
+        self.page = Page::Chat;
+        self.overview = None;
+        self.pending_helper = None;
+        if chat == self.view.state.chat_id {
+            self.reader.open_helper(chat, key);
+        } else {
+            self.send(format!("/open {chat}"));
+            self.pending_helper = Some((chat, key));
+        }
+    }
+}
+
 pub(super) struct Conversation<'a> {
     name: String,
     pub first: &'a HelperRun,

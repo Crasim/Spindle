@@ -300,6 +300,8 @@ pub struct Desktop {
     handles_system_back: bool,
     reported_view: Option<u64>,
     opening_thread: Option<(u64, std::time::Instant)>,
+    pending_helper: Option<(u64, String)>,
+    analytics: crate::project_usage::Analytics,
     message_editors: message_edit::MessageEditors,
     paste_drafts: paste::PasteDrafts,
     attachment_picker: notebook::AttachmentPicker,
@@ -1413,6 +1415,8 @@ impl Desktop {
             handles_system_back: false,
             reported_view: None,
             opening_thread: None,
+            pending_helper: None,
+            analytics: Default::default(),
             ollama_address: None,
             ollama_key: String::new(),
             sync_tab: false,
@@ -2048,6 +2052,23 @@ impl Desktop {
                     .find(|task| task.origin.unwrap_or(chat) == chat)
                     .filter(|task| crate::automation::usage_wait(task))
                     .map(|task| (task.id, task.hold_reason.clone().unwrap_or_default()));
+                let token_wait = self.view.state.queue.iter()
+                    .find(|t| t.origin.unwrap_or(chat) == chat && crate::engine::run_limits::held(t))
+                    .map(|t| (t.id, t.hold_reason.clone().unwrap_or_default()));
+                if let Some((task, reason)) = &token_wait {
+                    let cap = self.view.state.preferences.run_limits.tokens;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(reason);
+                        let label = if cap == 0 { "Continue".into() } else { format!("Continue · +{cap} tokens") };
+                        if ui.button(label).on_hover_text("Extend this run only. Account budgets, reserves, time and call limits still apply.").clicked() {
+                            self.send(format!("/extend-run {task} {cap}"));
+                        }
+                        if ui.button("Cancel").clicked() { self.send(format!("/queue remove {task}")); }
+                    });
+                } else if crate::engine::run_limits::legacy_stop(&self.view.state)
+                    && ui.button("Continue interrupted request").on_hover_text("Start a new run using the saved conversation.").clicked() {
+                    self.send("/resume");
+                }
                 if let Some((task, reason)) = &usage_wait {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(reason);
@@ -2285,7 +2306,7 @@ impl Desktop {
                                 if small(ui, Icon::Stop, "Stop the running task") {
                                     self.send(target.command());
                                 }
-                            } else if usage_wait.is_none() && (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && !crate::engine::preflight::held(t) && (crate::automation::manual_hold(t) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
+                            } else if token_wait.is_none() && usage_wait.is_none() && (self.view.state.held || self.view.state.queue.iter().any(|t| t.origin == Some(self.view.state.chat_id) && !crate::engine::preflight::held(t) && (crate::automation::manual_hold(t) || t.retry_at.is_some()))) && ui.button("Resume").clicked() {
                                 self.send("/resume");
                             }
                             if active && plain && ui.add_enabled_ui(ready, |ui| small(ui, Icon::Queue, queue_hint)).inner {
@@ -3857,6 +3878,15 @@ impl eframe::App for Desktop {
             #[cfg(any(windows, target_os = "linux", target_os = "android"))]
             self.updates.initialize();
             self.view = v;
+            self.analytics = Default::default();
+            if let Some((chat, _)) = &self.pending_helper
+                && *chat == self.view.state.chat_id
+                && let Some((chat, key)) = self.pending_helper.take()
+                && self.page == Page::Chat
+                && self.view.state.thread.helper_runs.iter().any(|r| r.conversation_id() == key)
+            {
+                self.reader.open_helper(chat, key);
+            }
             if started_views.elapsed() >= std::time::Duration::from_millis(8) {
                 ctx.request_repaint();
                 break;

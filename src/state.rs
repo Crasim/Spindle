@@ -772,6 +772,8 @@ pub struct RunUsage {
     pub started_at: i64,
     pub calls: u32,
     pub tokens: u64,
+    /// Extra tokens explicitly approved for this run, independent of account limits.
+    pub extra_tokens: u64,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub(crate) billing: BTreeMap<String, RouteUsage>,
     pub reason: Option<String>,

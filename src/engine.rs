@@ -1058,11 +1058,17 @@ impl Engine {
                 .and_then(|payload| self.submit_pastes(payload))
                 .context("Pasted files"),
             "/project-prompt" => {
-                let (path, prompt): (PathBuf, String) = serde_json::from_str(args)?;
+                let (path, prompt, model): (PathBuf, String, String) = serde_json::from_str(args)
+                    .or_else(|_| serde_json::from_str::<(PathBuf, String)>(args)
+                        .map(|(p, text)| (p, text, self.state.model.clone())))?;
+                ensure!(model == self.state.model || self.models.contains(&model),
+                    "The selected project model is unavailable. Choose another model.");
                 let project = crate::projects::existing(&path)?.context("Choose an existing Spindle project")?;
                 let previous = self.state.clone();
                 self.state.switch_chat(None)?;
                 self.state.thread.project = Some(project.path);
+                self.state.thread.select_model(&self.state.model, &model);
+                self.state.model = model;
                 match self.enqueue(&prompt, Mode::Chat, String::new()) {
                     Ok(notice) => Ok(notice),
                     Err(err) => {
@@ -2499,6 +2505,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 }
             }
             "/sync-message" => preflight::choose(&mut self.state, args),
+            "/extend-run" => run_limits::extend(&mut self.state, args),
             "/resume-run" => {
                 // The run list is a snapshot. Never release another chat, a quota
                 // pause or a different task if the queue changed after rendering.
@@ -2519,6 +2526,15 @@ The user denied this action. Continue with other work or explain the denial. Do 
             }
             "/resume" => {
                 let chat = self.state.chat_id;
+                if run_limits::legacy_stop(&self.state) && !self.jobs.owns(chat) {
+                    let model = self.state.model.clone();
+                    let at = self.state.queue.len();
+                    queue_followup_at(&mut self.state, chat, &model, 0,
+                        "The previous run stopped at its token limit. Continue the original request from saved progress. Inspect existing work before making changes. Do not repeat completed actions.".into(), at);
+                    return Ok("Continuing the interrupted request in a new run".into());
+                }
+                ensure!(!self.state.queue.iter().any(|q| q.origin.unwrap_or(chat)==chat && run_limits::held(q)),
+                    "Use Continue in this chat to approve the extra run allowance.");
                 ensure!(!self.state.queue.iter().any(|q| q.origin.unwrap_or(chat)==chat && preflight::held(q)),
                     "Choose Check again or Send with local history in this chat.");
                 let checkpoint = self.state.thread.turns.get(&self.state.history.len().saturating_sub(1))
@@ -2561,7 +2577,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 }
                 self.state.automation.wake = None;
                 if self.state.held {
-                    if let Some(task) = self.state.queue.front_mut().filter(|q| !preflight::held(q)) {
+                    if let Some(task) = self.state.queue.front_mut().filter(|q| !preflight::held(q) && !run_limits::held(q)) {
                         task.hold_reason = None;
                         if task.continuation.pending() {
                             task.continuation.segments = 1;
@@ -11374,6 +11390,25 @@ mod tests {
     }
 
     #[test]
+    fn project_chats_pick_the_first_model_before_enqueue() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?;
+        crate::projects::create(&path, "Plans")?;
+        let mut e = fixture(&path);
+        e.state.thread.started = true;
+        let old = e.state.chat_id;
+        let prompt = |model:&str| format!("/project-prompt {}",serde_json::json!([path,"hello",model]));
+        assert!(e.command(&prompt("missing"),false).is_err());
+        assert_eq!(e.state.chat_id,old);
+        e.command(&prompt("two"),false)?;
+        assert_eq!(e.state.model,"two");
+        assert_eq!(e.state.queue[0].model,"two");
+        assert_eq!(e.state.thread.project.as_ref(),Some(&path));
+        assert_eq!(e.state.chats[&old].thread.model,"one");
+        Ok(())
+    }
+
+    #[test]
     fn project_chats_save_files_in_their_project_and_can_leave_it() {
         use crate::threads::Action;
         let tmp = tempfile::tempdir().unwrap();
@@ -12881,6 +12916,13 @@ impl Engine {
                 }
                 if let Some(task) = self.state.queue.front() {
                     let origin = task.origin.unwrap_or(self.state.chat_id);
+                    if let Some(reason) = run_limits::exhausted(&self.state, task) {
+                        run_limits::pause(&mut self.state, &reason);
+                        notice_chat = Some(origin);
+                        notice = reason;
+                        if background { break; }
+                        continue;
+                    }
                     let _time = crate::diagnostics::Timing::start("Prompt preparation on command loop");
                     match request_model(&self.state, task) {
                         Err(e) => {
@@ -13094,7 +13136,12 @@ impl Engine {
                                         Ok(charge) => charge,
                                         Err(error) => {
                                             notice_chat = Some(origin);
-                                            notice = stop_failed_task(&mut self.state, &error.to_string());
+                                            let reason = error.to_string();
+                                            notice = if run_limits::pause(&mut self.state, &reason) {
+                                                reason
+                                            } else {
+                                                stop_failed_task(&mut self.state, &reason)
+                                            };
                                             if background { break; }
                                             continue;
                                         }

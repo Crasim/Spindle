@@ -17,7 +17,7 @@ impl TokenBudget {
     // Check the same ledger even when a later step reuses existing notes
     // and is ineligible for a fresh round of planning.
     pub fn remaining(state: &crate::state::State, task: &crate::state::Task) -> u64 {
-        let limit = state.preferences.run_limits.tokens;
+        let limit = super::super::run_limits::token_cap(state, task.run_id());
         if limit == 0 {
             return u64::MAX;
         }

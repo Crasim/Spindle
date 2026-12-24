@@ -2,7 +2,10 @@
 use crate::state::{State, ThreadInfo};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -14,13 +17,20 @@ pub struct Imported {
 }
 
 #[derive(Default)]
+struct Tokens {
+    input: u64,
+    output: u64,
+    cached: Option<u64>,
+}
+
+#[derive(Default)]
 struct Usage {
+    threads: usize,
+    models: BTreeMap<String, Tokens>,
     calls: usize,
     messages: usize,
     input: Option<u64>,
     output: Option<u64>,
-    cached: Option<u64>,
-    cache_reports: usize,
     spans: Vec<(i64, i64)>,
     imported: Imported,
     sources: usize,
@@ -33,6 +43,7 @@ fn add(sum: &mut Option<u64>, n: Option<u64>) {
 
 impl Usage {
     fn record(&mut self, t: &ThreadInfo, messages: usize) {
+        self.threads += 1;
         self.messages += messages;
         if t.imported_from.is_some() {
             self.sources += 1;
@@ -45,9 +56,21 @@ impl Usage {
         let first = t.forked_from.map_or(0, |(_, prefix)| prefix);
         for (_, turn) in t.turns.range(first..) {
             self.calls += 1;
-            if let Some(n) = turn.cached_input {
-                add(&mut self.cached, Some(n));
-                self.cache_reports += 1;
+            if turn.input > 0
+                || turn.output > 0
+                || turn.earlier_output > 0
+                || turn.cached_input.is_some()
+            {
+                let counts = match self.models.get_mut(&turn.model) {
+                    Some(c) => c,
+                    None => self.models.entry(turn.model.clone()).or_default(),
+                };
+                counts.input = counts.input.saturating_add(turn.input);
+                counts.output = counts
+                    .output
+                    .saturating_add(turn.output)
+                    .saturating_add(turn.earlier_output);
+                add(&mut counts.cached, turn.cached_input);
             }
             if turn.input > 0 || turn.output > 0 || turn.earlier_output > 0 {
                 add(&mut self.input, Some(turn.input));
@@ -80,7 +103,7 @@ impl Usage {
         Some(seconds.saturating_add(end.abs_diff(start)))
     }
 
-    fn display(&mut self, ui: &mut egui::Ui) {
+    fn display(&mut self, ui: &mut egui::Ui, state: &State) {
         let elapsed = format_time(self.elapsed());
         ui.label(format!(
             "{} messages   ·   {} Spindle turns   ·   {elapsed}   ·   {} in / {} out",
@@ -89,11 +112,28 @@ impl Usage {
             number(self.input),
             number(self.output)
         ));
-        if let Some(n) = self.cached {
-            ui.weak(format!(
-                "{n} cached input tokens reported across {} of {} turns",
-                self.cache_reports, self.calls
-            ));
+        if !self.models.is_empty() {
+            ui.strong(format!("{} tokens · By model", self.input.unwrap_or_default().saturating_add(self.output.unwrap_or_default())))
+                .on_hover_text("Reported usage on saved turns. Cached tokens are part of input. Forks exclude inherited turns. Overlapping request times count once.");
+            for (model, counts) in &self.models {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if model.is_empty() {
+                        "Unknown model".into()
+                    } else {
+                        state.model_label(model)
+                    })
+                    .on_hover_text(model);
+                    let cached = counts
+                        .cached
+                        .map_or_else(String::new, |n| format!(" · {n} cached"));
+                    ui.weak(format!(
+                        "{} total · {} in · {} out{cached}",
+                        counts.input.saturating_add(counts.output),
+                        counts.input,
+                        counts.output
+                    ));
+                });
+            }
         }
         if self.sources != 0 {
             ui.weak(format!(
@@ -115,34 +155,110 @@ fn format_time(n: Option<u64>) -> String {
     )
 }
 
-pub fn show(ui: &mut egui::Ui, state: &State, path: &Path) {
-    ui.collapsing("Project analytics",|ui|{
-        let mut total=Usage::default();
-        let mut rows=Vec::new();
-        for id in std::iter::once(state.chat_id).chain(state.chats.keys().copied().filter(|&id|id!=state.chat_id)){
-            if let Some((t,h))=state.thread_data(id) && t.project.as_deref()==Some(path){
-                let n=h.iter().enumerate().filter(|(i,m)|matches!(m.role.as_str(),"user"|"assistant")&&!t.tool_results.contains(i)).count();
-                total.record(t,n);
-                let mut row=Usage::default();
-                row.record(t,n);
-                rows.push((id,t.label(h).to_owned(),t,row));
+fn messages(t: &ThreadInfo, h: &crate::state::History) -> usize {
+    h.iter()
+        .enumerate()
+        .filter(|(i, m)| {
+            matches!(m.role.as_str(), "user" | "assistant") && !t.tool_results.contains(i)
+        })
+        .count()
+}
+
+// A view snapshot is immutable. Don't rescan long histories on every frame.
+#[derive(Default)]
+pub(crate) struct Analytics {
+    projects: BTreeMap<PathBuf, Usage>,
+    chats: BTreeMap<u64, Usage>,
+    indexed: bool,
+}
+
+impl Analytics {
+    pub(crate) fn project(&mut self, ui: &mut egui::Ui, state: &State, path: &Path) {
+        if !self.indexed {
+            for id in std::iter::once(state.chat_id).chain(
+                state
+                    .chats
+                    .keys()
+                    .copied()
+                    .filter(|&id| id != state.chat_id),
+            ) {
+                if let Some((t, h)) = state.thread_data(id)
+                    && let Some(p) = &t.project
+                {
+                    self.projects
+                        .entry(p.clone())
+                        .or_default()
+                        .record(t, messages(t, h));
+                }
             }
+            self.indexed = true;
         }
-        ui.strong(format!("{} threads including archived",rows.len()));
-        total.display(ui);
-        ui.weak("Time covers queued requests through replies, counting overlaps once. Imported activity sums message gaps up to 15 minutes per thread. Token totals include available counts only. A dash means unavailable.");
-        for (id,title,thread,mut row) in rows{
-            ui.separator();
-            ui.strong(format!("#{id}   {title}{}",if thread.archived{"   ·   archived"}else{""}));
-            if let Some(i)=&thread.imported_usage && !i.model.is_empty(){ui.weak(format!("Original model · {}",i.model));}
-            row.display(ui);
+        if let Some(total) = self.projects.get_mut(path) {
+            let unit = if total.threads == 1 { "chat" } else { "chats" };
+            ui.strong(format!("Project analytics · {} {unit}", total.threads))
+                .on_hover_text(
+                    "Includes archived conversations. A dash means no data was reported.",
+                );
+            total.display(ui, state);
+        } else {
+            ui.weak("Project analytics · No conversations yet");
         }
-    });
+    }
+
+    pub(crate) fn chat(&mut self, ui: &mut egui::Ui, state: &State, id: u64) {
+        let Some((t, h)) = state.thread_data(id) else {
+            return;
+        };
+        let row = self.chats.entry(id).or_insert_with(|| {
+            let mut row = Usage::default();
+            row.record(t, messages(t, h));
+            row
+        });
+        if let Some(i) = &t.imported_usage
+            && !i.model.is_empty()
+        {
+            ui.weak(format!("Original model · {}", i.model));
+        }
+        row.display(ui, state);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn models_exclude_fork_prefix_and_separate_cached_input() {
+        let mut u = Usage::default();
+        let mut t = ThreadInfo::default();
+        t.forked_from = Some((1, 2));
+        for (i, model) in ["original", "original", "one", "two", "one"]
+            .into_iter()
+            .enumerate()
+        {
+            t.turns.insert(
+                i,
+                crate::state::Turn {
+                    model: model.into(),
+                    input: 100,
+                    output: 6,
+                    earlier_output: 4,
+                    cached_input: Some(40),
+                    ..Default::default()
+                },
+            );
+        }
+        u.record(&t, 5);
+        assert_eq!(u.models.len(), 2);
+        assert_eq!(
+            (
+                u.models["one"].input,
+                u.models["one"].output,
+                u.models["one"].cached
+            ),
+            (200, 20, Some(80))
+        );
+        assert_eq!((u.input, u.output), (Some(300), Some(30)));
+    }
     #[test]
     fn overlapping_turns_and_unknown_history_are_separate() {
         let mut u = Usage::default();

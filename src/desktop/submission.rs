@@ -227,8 +227,8 @@ impl Desktop {
         self.focus = true;
     }
 
-    pub(super) fn submit_project_prompt(&mut self, path: PathBuf, text: String) {
-        let command = format!("/project-prompt {}", serde_json::json!([path, text]));
+    pub(super) fn submit_project_prompt(&mut self, path: PathBuf, text: String, model: String) {
+        let command = format!("/project-prompt {}", serde_json::json!([path, text, model]));
         self.start_submission(
             command,
             Draft {

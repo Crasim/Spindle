@@ -602,6 +602,7 @@ impl Desktop {
         // Chats with work in progress show a spinner instead of their options icon; chats
         // waiting for an approval show a dot.
         let waiting = crate::attention::waiting(&self.view);
+        let mut helper = None;
         let render_rows = |ui: &mut egui::Ui| {
             for entry in entries {
                 let (id, pinned, _, _, title, unread, in_project) = match entry {
@@ -753,11 +754,14 @@ impl Desktop {
                 let working = self.view.working_in(id)
                     || families.get(&id).is_some_and(|family| working_families.contains(family));
                 ui.push_id(id, |ui| {
+                    let runs = state.thread_data(id).map_or(&[][..], |(t, _)| t.helper_runs.as_slice());
+                    let mut expanded = false;
                     let options = ui
                         .horizontal(|ui| {
                             if in_project.is_some() {
                                 ui.add_space(18.);
                             }
+                            expanded = super::helper_activity::toggle(ui, id, runs);
                             unread_dot(ui, unread);
                             let label = Text::new(&title).size(14.);
                             let label = if unread {
@@ -892,6 +896,9 @@ impl Desktop {
                     if edit == Some(id) || self.threads.reader == Some(id) {
                         close_row_options(ui);
                     }
+                    if expanded && let Some(key) = super::helper_activity::children(ui, id, runs) {
+                        helper = Some((id, key));
+                    }
                 });
             }
         };
@@ -900,6 +907,7 @@ impl Desktop {
         } else {
             render_rows(ui);
         }
+        if let Some((id, key)) = helper { self.open_subagent(id, key); }
         if toggle_projects {
             self.threads.projects_hidden = !self.threads.projects_hidden;
         }
@@ -1073,6 +1081,9 @@ impl Desktop {
                                     );
                                     ui.end_row();
                                 });
+                            ui.add_space(12.);
+                            heading(ui, "Conversation analytics");
+                            self.analytics.chat(ui, state, id);
                             ui.add_space(12.);
                             heading(ui, "Context compaction");
                             let default = state.default_compaction(id);
@@ -1386,7 +1397,13 @@ mod tests {
         };
         let output = ctx.run(input, |ctx| {
             app.sidebar(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| app.thread_windows(ui));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if app.page == Page::Project {
+                    app.project_home(ui);
+                } else {
+                    app.thread_windows(ui);
+                }
+            });
         });
         fn collect(shape: &egui::Shape, labels: &mut BTreeMap<String, Pos2>) {
             match shape {
@@ -1433,6 +1450,30 @@ mod tests {
     }
 
     #[test]
+    fn nested_subagents_open_from_the_parent_row() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let state = &mut app.view.state;
+        let chat = state.chat_id;
+        state.thread.started = true;
+        let key = state.start_helper(chat, 1, "fixture", "Verify the result").unwrap();
+        state.thread.helper_runs[0].name = Some("Rowan".into());
+        frame(&mut app, &ctx, vec![]);
+        let folded = frame(&mut app, &ctx, vec![]);
+        assert!(!folded.keys().any(|s| s.contains("Rowan")));
+        let expanded = click(&mut app, &ctx, folded["▸"], PointerButton::Primary);
+        let child = *expanded.iter().find(|(s,_)|s.contains("Rowan")).unwrap().1;
+        click(&mut app, &ctx, child, PointerButton::Primary);
+        assert_eq!(app.reader.helper, Some((chat, key)));
+    }
+
+    #[test]
     fn pending_thread_opens_its_settings_and_confirms_deletion() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
@@ -1460,6 +1501,7 @@ mod tests {
             "Model",
             "+  No project",
             "Section",
+            "Conversation analytics",
             "Context compaction",
             "Save",
             "Delete…",
@@ -1649,6 +1691,43 @@ mod tests {
             serde_json::from_str(sent[0].strip_prefix("/preferences ").unwrap()).unwrap();
         let width = prefs.sidebar_width.unwrap();
         assert!((290..=310).contains(&width), "{width}");
+    }
+
+    #[test]
+    fn project_home_shows_first_model_and_usage_without_expanding_a_report() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        app.page = Page::Project;
+        let path = dir.path().join("plans");
+        app.projects.home = Some(crate::projects::Project {
+            name: "Plans".into(), requirements: Default::default(), path: path.clone(),
+            description: String::new(), instructions: String::new(),
+        });
+        app.view.state.model = "first model".into();
+        app.view.models = vec!["first model".into(), "second model".into()];
+        frame(&mut app, &ctx, vec![]);
+        let new = frame(&mut app, &ctx, vec![]);
+        assert!(new.contains_key("Model"));
+        let models = click(&mut app, &ctx, new["+  first model"], PointerButton::Primary);
+        let selected = click(&mut app, &ctx, models["second model"], PointerButton::Primary);
+        assert!(selected.contains_key("+  second model"), "{:?}", selected.keys());
+        assert_eq!(app.view.state.model, "first model");
+        app.view.state.thread.project = Some(path);
+        app.view.state.thread.turns.insert(1, crate::state::Turn {
+            model: "archived model".into(), input: 21, output: 7, ..Default::default()
+        });
+        app.view.state.thread.archived = true;
+        app.analytics = Default::default();
+        let saved = frame(&mut app, &ctx, vec![]);
+        for text in ["Project analytics · 1 chat", "28 tokens · By model", "archived model", "Archived conversations"] {
+            assert!(saved.contains_key(text), "Missing {text} among {:?}", saved.keys());
+        }
     }
 
     #[test]

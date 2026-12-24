@@ -3,6 +3,92 @@ use super::*;
 
 const RECENT: usize = 100;
 
+const TOKEN_HOLD: &str = "Run token limit reached.";
+
+pub(crate) fn held(task: &Task) -> bool {
+    task.hold_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(TOKEN_HOLD))
+}
+
+pub(super) fn token_cap(state: &State, run: u64) -> u64 {
+    let cap = state.preferences.run_limits.tokens;
+    if cap == 0 {
+        return 0;
+    }
+    cap.saturating_add(state.run_usage.get(&run).map_or(0, |u| u.extra_tokens))
+}
+
+pub(super) fn pause(state: &mut State, reason: &str) -> bool {
+    if !reason.starts_with(TOKEN_HOLD) {
+        return false;
+    }
+    let Some(task) = state.queue.front_mut() else {
+        return false;
+    };
+    task.hold_reason = Some(reason.to_owned());
+    task.retry_at = None;
+    state
+        .automation
+        .update_run(task.run_id(), automation::RunStatus::WaitingInput, reason);
+    true
+}
+
+/// Stop before packing history or preparing attachments into an empty window.
+pub(super) fn exhausted(state: &State, task: &Task) -> Option<String> {
+    let id = task.run_id();
+    let limit = token_cap(state, id);
+    let used = state.run_usage.get(&id)?.tokens;
+    (limit > 0 && used >= limit)
+        .then(|| format!("{TOKEN_HOLD} Progress saved. Run #{id} used {used} of {limit} tokens."))
+}
+
+pub(super) fn extend(state: &mut State, args: &str) -> Result<String> {
+    let (id, offered) = args.split_once(' ').context("Missing run allowance")?;
+    let (id, offered) = (id.parse::<u64>()?, offered.parse::<u64>()?);
+    ensure!(
+        offered == state.preferences.run_limits.tokens,
+        "The run limit changed. Review it before continuing."
+    );
+    let chat = state.chat_id;
+    let task = state
+        .queue
+        .iter_mut()
+        .find(|q| q.id == id && q.origin.unwrap_or(chat) == chat && held(q))
+        .context("This request is no longer waiting for tokens.")?;
+    let used = state
+        .run_usage
+        .get_mut(&task.run_id())
+        .context("Missing run history")?;
+    used.extra_tokens = used.extra_tokens.saturating_add(offered);
+    used.reason = None;
+    task.hold_reason = None;
+    Ok("Continuing from the saved step".into())
+}
+
+/// Older versions committed token stops as failed turns and dropped the queue item.
+pub(crate) fn legacy_stop(state: &State) -> bool {
+    let chat = state.chat_id;
+    let Some(row) = state.history.len().checked_sub(1) else {
+        return false;
+    };
+    if !state
+        .thread
+        .turns
+        .get(&row)
+        .is_some_and(|t| t.failed && !t.subagent)
+        || state.bobbins.runs.contains_key(&chat)
+        || state.queue.iter().any(|q| q.origin.unwrap_or(chat) == chat)
+        || state.requests.iter().any(|p| p.chat == chat)
+    {
+        return false;
+    }
+    let text = &state.history[row].content;
+    text.starts_with("Request stopped: Run #")
+        && (text.contains("cumulative run token limit")
+            || text.contains("cannot fit another reply in its token limit"))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Charge {
     id: u64,
@@ -197,7 +283,8 @@ pub(super) fn reserve(
         trim(state);
     }
     let elapsed = expired(state, id, now);
-    let limits = state.preferences.run_limits;
+    let mut limits = state.preferences.run_limits;
+    limits.tokens = token_cap(state, id);
     let used = state
         .run_usage
         .get_mut(&id)
@@ -212,9 +299,8 @@ pub(super) fn reserve(
         ))
     } else if limits.tokens > 0 && tokens.saturating_add(u64::from(calls)) > limits.tokens {
         Some(format!(
-            "Run #{id} has {} tokens left in its cumulative run token limit of {}. The next input alone needs about {input} tokens. This limit counts all calls in the run, separate from the model's context window. Start a new request to continue.",
-            limits.tokens.saturating_sub(used.tokens),
-            limits.tokens
+            "{TOKEN_HOLD} Progress saved. Run #{id} used {} of {} tokens. The next input needs about {input}.",
+            used.tokens, limits.tokens
         ))
     } else {
         None
@@ -319,6 +405,64 @@ pub(super) async fn until_deadline<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_run_keeps_its_step_and_requires_one_explicit_grant() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut e = super::super::tests::fixture(tmp.path());
+        e.command("Build the prototype", false)?;
+        let s = &mut e.state;
+        s.preferences.run_limits.tokens = 41_150;
+        let run = s.queue[0].run_id();
+        let id = s.queue[0].id;
+        s.queue[0].text = "Tool result · Files created".into();
+        s.queue[0].tool_result = true;
+        reserve(s, run, 1, 41_149, 10)?;
+        s.run_usage.get_mut(&run).unwrap().tokens += 1;
+        let reason = reserve(s, run, 1, 3325, 11).unwrap_err().to_string();
+        assert!(pause(s, &reason));
+        assert!(automation::manual_hold(&s.queue[0]));
+        let mut saved: State = serde_json::from_slice(&serde_json::to_vec(s)?)?;
+        saved.held = true;
+        automation::recover_runs(&mut saved);
+        assert!(!saved.held);
+        assert!(exhausted(&saved, &saved.queue[0]).is_some());
+        assert!(held(&saved.queue[0]));
+        assert!(extend(&mut saved, &format!("{id} 555")).is_err());
+        let grant = format!("{id} 41150");
+        extend(&mut saved, &grant)?;
+        assert!(exhausted(&saved, &saved.queue[0]).is_none());
+        assert!(extend(&mut saved, &grant).is_err());
+        assert_eq!(saved.queue[0].text, "Tool result · Files created");
+        assert!(!automation::manual_hold(&saved.queue[0]));
+        assert_eq!(token_cap(&saved, run + 1), 41_150);
+        assert_eq!(reserve(&mut saved, run, 1, 3325, 12)?.output, Some(37_825));
+        assert_eq!(saved.run_usage[&run].calls, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn old_stop_can_start_a_fresh_followup_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut e = super::super::tests::fixture(tmp.path());
+        e.command("Build the prototype", false)?;
+        let run = e.state.queue[0].run_id();
+        stop_failed_task(
+            &mut e.state,
+            "Run #1110 has 0 tokens left in its cumulative run token limit of 41150.",
+        );
+        assert!(legacy_stop(&e.state));
+        e.command("/resume", false)?;
+        assert!(!legacy_stop(&e.state));
+        assert_ne!(e.state.queue[0].run_id(), run);
+        assert!(
+            e.state
+                .history
+                .iter()
+                .any(|m| m.content == "Build the prototype")
+        );
+        Ok(())
+    }
 
     #[test]
     fn large_model_preserves_active_question_and_reply_room_in_run_1107() -> Result<()> {

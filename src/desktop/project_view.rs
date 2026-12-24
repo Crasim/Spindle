@@ -13,6 +13,7 @@ pub(super) struct ProjectScreen {
     /// The project whose page is open.
     pub(super) home: Option<Project>,
     pub(super) composers: std::collections::BTreeMap<PathBuf, String>,
+    composer_models: std::collections::BTreeMap<PathBuf, String>,
     details: Option<(String, String)>,
     instructions: Option<String>,
     creating: Option<NewProject>,
@@ -420,6 +421,7 @@ impl Desktop {
                     ui.label(Text::new(&p.name).strong());
                 });
                 ui.weak(display_path(&p.path));
+                self.analytics.project(ui, &self.view.state, &p.path);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Open project").clicked() { project_home = Some(p.path.clone()); }
                     if ui.button("New chat").clicked() { new_chat = Some(p.path.clone()); }
@@ -454,13 +456,13 @@ impl Desktop {
         }
     }
 
-    fn project_chats(&self, path: &Path) -> Vec<(u64, String)> {
+    fn project_chats(&self, path: &Path, archived: bool) -> Vec<(u64, String)> {
         let state = &self.view.state;
         let mut chats: Vec<_> = std::iter::once(state.chat_id)
             .chain(state.chats.keys().copied())
             .filter_map(|id| {
                 let (t, h) = state.thread_data(id)?;
-                (t.project.as_deref() == Some(path) && !t.archived)
+                (t.project.as_deref() == Some(path) && t.archived == archived)
                     .then(|| (id, t.label(h).to_owned()))
             })
             .collect();
@@ -473,7 +475,8 @@ impl Desktop {
             self.page = Page::Projects;
             return;
         };
-        let chats = self.project_chats(&project.path);
+        let chats = self.project_chats(&project.path, false);
+        let archived = self.project_chats(&project.path, true);
         self.project_note_section(ui, &project.path);
         let wide = ui.available_width() > 900.;
         let main_width = if wide {
@@ -483,6 +486,7 @@ impl Desktop {
         };
         let mut send = None;
         let mut open = None;
+        let mut helper = None;
         let mut bobbin_prompt = None;
         let sending = self.awaiting_submission();
         #[cfg(target_os = "android")]
@@ -531,6 +535,24 @@ impl Desktop {
                     };
                     let enter = r.has_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                    let state = &self.view.state;
+                    let model = screen.composer_models.entry(project.path.clone())
+                        .or_insert_with(|| state.model.clone());
+                    if model.is_empty() { model.clone_from(&state.model); }
+                    let label = if model.is_empty() { "Choose model".into() } else { state.model_label(model) };
+                    ui.horizontal(|ui| {
+                        ui.label("Model");
+                        crate::widgets::InlineChoice::from_id_salt(("project-chat-model", &project.path))
+                            .selected_text(label)
+                            .width(ui.available_width().min(380.))
+                            .show_ui(ui, |ui| {
+                                for id in &self.view.models {
+                                    if !state.hidden_models.contains(id) || id == model {
+                                        ui.selectable_value(model, id.clone(), state.model_label(id));
+                                    }
+                                }
+                            });
+                    });
                     ui.add(egui::Label::new(Text::new(
                         "Files from this project's chats go to its artifacts folder",
                     ).weak()).wrap());
@@ -543,19 +565,23 @@ impl Desktop {
                             if (ui.add_enabled(ready, egui::Button::new("Start chat")).clicked() || enter)
                                 && ready
                             {
-                                send = Some(std::mem::take(draft));
+                                send = Some((std::mem::take(draft), model.clone()));
                             }
                         });
                     });
                 });
             ui.add_space(18.);
-            crate::project_usage::show(ui, &self.view.state, &project.path);
+            self.analytics.project(ui, &self.view.state, &project.path);
+            ui.separator();
             ui.label(Text::new("Chats").strong().color(muted()));
             if chats.is_empty() {
                 ui.weak("No conversations yet. Start one above.");
             }
             for (id, title) in &chats {
+                let runs = self.view.state.thread_data(*id).map_or(&[][..], |(t, _)| t.helper_runs.as_slice());
+                let mut expanded = false;
                 ui.horizontal(|ui| {
+                    expanded = super::helper_activity::toggle(ui, *id, runs);
                     super::thread_view::unread_dot(ui, self.view.state.unread.contains(id));
                     if self.view.working_in(*id) {
                         ui.add(egui::Spinner::new().size(12.).color(accent()))
@@ -568,6 +594,18 @@ impl Desktop {
                         open = Some(*id);
                     }
                 });
+                self.analytics.chat(ui, &self.view.state, *id);
+                if expanded && let Some(key) = super::helper_activity::children(ui, *id, runs) {
+                    helper = Some((*id, key));
+                }
+            }
+            if !archived.is_empty() {
+                ui.separator();
+                ui.strong("Archived conversations");
+                for (id, title) in &archived {
+                    ui.weak(format!("#{id}   {title}"));
+                    self.analytics.chat(ui, &self.view.state, *id);
+                }
             }
         };
         let mut action = None;
@@ -826,8 +864,9 @@ impl Desktop {
             let _ = self.tx.send(format!("/open {id}"));
             self.page = Page::Chat;
         }
-        if let Some(text) = send {
-            self.submit_project_prompt(project.path, text);
+        if let Some((id, key)) = helper { self.open_subagent(id, key); }
+        if let Some((text, model)) = send {
+            self.submit_project_prompt(project.path, text, model);
         }
     }
 
@@ -994,7 +1033,7 @@ impl Desktop {
             .projects
             .deleting
             .as_ref()
-            .map_or(0, |d| self.project_chats(&d.project.path).len());
+            .map_or(0, |d| self.project_chats(&d.project.path, false).len());
         let paired = self.view.state.space.is_some();
         if let Some(DeleteProject { project, typed, everywhere, files }) = &mut self.projects.deleting {
             let ime = &mut self.android_ime;

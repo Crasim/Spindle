@@ -396,7 +396,8 @@ pub(crate) fn usage_wait(task: &Task) -> bool {
 
 pub(crate) fn manual_hold(task: &Task) -> bool {
     task.hold_reason.as_deref().is_some_and(|reason|
-        reason == crate::engine::CHAT_PAUSED || (usage_wait(task) && task.retry_at.is_none()) || crate::engine::preflight::held(task))
+        reason == crate::engine::CHAT_PAUSED || (usage_wait(task) && task.retry_at.is_none())
+            || crate::engine::preflight::held(task) || crate::engine::run_limits::held(task))
 }
 
 /// Keep the original request, tool results, and partial continuation in the same queue slot.
@@ -454,7 +455,7 @@ pub(crate) fn recover_runs(state: &mut State) {
     };
     // A quota timer must not replay unrelated requests interrupted by shutdown.
     // Give those requests their own manual hold before releasing the startup lock.
-    if state.held && state.queue.iter().any(usage_wait) {
+    if state.held && state.queue.iter().any(|q| usage_wait(q) || crate::engine::run_limits::held(q)) {
         for task in &mut state.queue {
             if !recoverable(task) && task.hold_reason.is_none() {
                 task.hold_reason = Some(crate::engine::CHAT_PAUSED.into());
