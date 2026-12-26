@@ -121,6 +121,48 @@ fn device_button(ui: &mut egui::Ui, device: &str, remote: bool) -> egui::Respons
         .on_hover_text(title)
 }
 
+pub(super) fn indicator(ui:&mut egui::Ui,view:&crate::engine::View,scope:Scope){
+    let state=&view.state;
+    let (active,default)=match &scope {
+        Scope::Chat(id)=>(view.remote_threads.get(id),state.chat_host(*id)),
+        Scope::Project(path)=>(view.remote_threads.iter().find(|(id,_)|state.thread_data(**id)
+            .is_some_and(|(t,_)|t.project.as_ref()==Some(path))).map(|(_,w)|w),state.project_host(path)),
+    };
+    let Some(id)=active.map(|r|r.host.as_str()).or(default) else{return;};
+    let name=view.sync_devices.iter().find(|m|m.0==id).map(|m|m.1.clone())
+        .unwrap_or_else(||target_label(state,Some(&Target::Device(id.into()))));
+    let (rect,response)=ui.allocate_exact_size(egui::vec2(18.,22.),egui::Sense::hover());
+    draw_with(ui.painter(),Icon::Screen,egui::Rect::from_center_size(rect.center(),egui::Vec2::splat(16.)),accent());
+    if let Some(r)=active {
+        ui.painter().circle_filled(rect.right_top()+egui::vec2(-1.,3.),3.,accent());
+        response.on_hover_text(format!("{name} · {}",if r.reconnecting{"Reconnecting"}else{&r.work.status}));
+    }else{response.on_hover_text(format!("Run on · {name}"));}
+}
+
+pub(super) fn project_picker(ui:&mut egui::Ui,view:&crate::engine::View,path:&std::path::Path)->Option<Selection>{
+    let state=&view.state;
+    if state.space.is_none() && state.project_host(path).is_none(){return None;}
+    let device=state.project_host(path);
+    let name=device.map(|id|view.sync_devices.iter().find(|d|d.0==id).map(|m|m.1.clone())
+        .unwrap_or_else(||target_label(state,Some(&Target::Device(id.into()))))).unwrap_or_else(||LOCAL_DEVICE.into());
+    let mut selected=state.placement.project_default(path).cloned();
+    let before=selected.clone();
+    let label=if selected.is_none(){format!("Last active · {name}")}else{name};
+    ui.horizontal(|ui|{
+        ui.label("Run on");
+        crate::widgets::InlineChoice::from_id_salt(("project-host",path)).width(ui.available_width().min(380.))
+            .selected_text(label).show_ui(ui,|ui|{
+                ui.selectable_value(&mut selected,None,"Last active device");
+                ui.selectable_value(&mut selected,Some(Target::Local),LOCAL_DEVICE);
+                for (id,title,removed,local) in &view.sync_devices{
+                    if !removed && !local {ui.selectable_value(&mut selected,Some(Target::Device(id.clone())),title);}
+                }
+            });
+    });
+    if device.is_some(){ui.weak("Project files and tools stay on the host. Conversation history syncs here.");}
+    (selected!=before).then(||Selection::ProjectDevice{project:path.to_owned(),device:selected})
+}
+
 impl Desktop {
     pub(super) fn run_on_picker(&mut self, ui: &mut egui::Ui) {
         use settings::ComposerMenu;
@@ -131,7 +173,7 @@ impl Desktop {
             .remote_threads
             .get(&chat)
             .map(|r| r.host.as_str())
-            .or(state.placement.host(chat));
+            .or(state.chat_host(chat));
         let members = &self.view.sync_devices;
         let label = self.composer_destination();
         let busy = self.awaiting_submission()
@@ -149,6 +191,7 @@ impl Desktop {
             menu.open_if_requested(ui, &button, &mut self.requested_composer_menu);
         }
         let mut pick = None;
+        let mut follow = false;
         menu.show(ui, &button, 280., |ui, height| {
             // Size the list in a child UI. Resetting the parent height would move the
             // first device back over the menu title when the list grows after pairing.
@@ -158,6 +201,9 @@ impl Desktop {
                     .max_height(height)
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                        if ui.add_enabled(!busy,egui::SelectableLabel::new(!state.placement.pinned(chat),"Follow project or last active device")).clicked(){
+                            follow=true;
+                        }
                             if ui
                                 .add_enabled(
                                     !busy,
@@ -190,14 +236,17 @@ impl Desktop {
                     });
             });
         });
-        if let Some(device) = pick {
+        if follow {
+            self.save_execution_selection(Selection::FollowLast{follow:chat});
+            ComposerMenu::dismiss(ui.ctx());
+        } else if let Some(device) = pick {
             self.save_execution_selection(Selection::ChatDevice { chat, device });
             ComposerMenu::dismiss(ui.ctx());
         }
     }
 
 
-    fn save_execution_selection(&mut self, selection: Selection) {
+    pub(super) fn save_execution_selection(&mut self, selection: Selection) {
         self.send(format!(
             "/run-on {}",
             serde_json::to_string(&selection).expect("Serializable execution selection")

@@ -74,8 +74,86 @@ Effort is relative to Spindle’s current code. Small work stays inside one surf
 | 8 | **Unify recovery.** Offer conversation only, tracked files only, or both. Preview the diff, support cancel, and offer a branch summary. | Medium | Tests cover an external edit, a missing snapshot and a branch switch. Untracked shell changes and external actions such as sent email are clearly excluded. |
 | 9 | **Isolate parallel coding work.** Offer one Git worktree per task with a review and handoff screen. Add a token-limited repository map for large projects. | Large | Two Bobbins can edit the same file independently. The user sees conflicts before applying either change. Ignore generated directories and enforce repository access restrictions. |
 | 10 | **Add an ACP adapter.** Keep the existing CLI helpers, negotiate supported operations and route approvals through Spindle. | Large | Two different agents share one task and event format. Unsupported features are disabled with a reason. Installation, sign-in and usage ownership are visible before enabling a provider. |
-| 11 | **Make approvals explainable.** Show what grant allowed a call, its scope, where it ran and when it expires. | Small | A read grant for one project never extends to another path, a write, or a remote device. Revocation is visible in the next request. |
+| 11 | **Reduce repeated approval prompts.** Offer [session and conversation approvals](#session-and-conversation-approvals) and show what each grant covers, where it applies and when it expires. | Medium | A read grant for one project never extends to another path, a write, or a remote device. Revocation is visible in the next request. |
 | 12 | **Explain project time.** Split active, waiting, model and tool time. Show overlaps, retries, source coverage and per-thread totals. | Medium | Concurrent helpers do not double-count elapsed time. Imported sessions with missing timestamps or usage are labeled partial. Totals reconcile with individual runs. |
+
+### Session and conversation approvals
+
+**Interruption log · a few minutes of one Godot task**
+
+| What appeared | Count | Examples |
+| --- | ---: | --- |
+| PowerShell approval | 2 | Project file search, then a command listing additional folders |
+| Sandbox review notice | 2 | Eight pending changes, then five |
+| Apply-to-project approval | 2 | Batches showing `export_presets.cfg` and `debug_topology.py` |
+| Resume unfinished checks | 1 | Tool step limit during validation |
+
+Four approval prompts, two review notices and one resume button appeared during the same task. The first activity summary also showed six permissions already allowed. Those are excluded from the count because the screenshots may overlap. Count each distinct prompt once, even when shown in multiple screenshots.
+
+**Beta.151** adds session and conversation choices for eligible local shell requests. Exact grants match the reviewed command, executable, working folder, model and trust. They cannot authorize a modified command or a remote job. Session grants are omitted from the saved permission list. Use the project's Permissions section or `/permissions` and `/revoke ID`. The preview flags common external paths and variables. It cannot resolve every expression in a script. A grant never treats a shell prefix as folder access.
+
+The following acceptance criteria preserve the original problem and longer-term requests. Individual folder selection for arbitrary PowerShell expressions remains open. Use structured file tools for folder-scoped reads.
+
+- Keep **Allow once** and **Deny**. Add **Allow for this session** and **Allow for this conversation** for eligible actions. Show the operation, folder, device and duration before approval.
+- Let users inspect and revoke grants. Session grants expire when Spindle exits. Conversation grants stay with that chat across restarts and never carry into a different conversation.
+- Verify that repeating an approved file search skips the prompt. A write, a different project or device, or an unrelated PowerShell command must still pass its own permission check.
+
+#### Repeated PowerShell prompts for folders outside the project
+
+The same Godot project showed another **Allow once** or **Deny** prompt under Full control. The visible command lists Downloads, Desktop, LocalAppData and Temp as possible search roots. The screenshot cuts off the rest of the command.
+
+- Show the complete command and identify which folders fall outside the current grant. Explain why another approval is needed.
+- For a verified read-only search, offer session or conversation access to selected folders. Test that repeating the search within those folders skips the prompt, while adding a new folder or switching to a write requires a fresh permission check. Never infer access to arbitrary PowerShell commands from a shared command prefix.
+
+#### Sandbox review during multi-step work
+
+The Godot prototype run showed 31 steps, six failed steps and six allowed permissions. The assistant said it was applying fixes while the chat offered **Review and apply** for eight sandbox changes. Check whether work was still running, waiting on a decision or already finished.
+
+- While work continues, show a compact pending-change count with optional review. Batch the final changes into one review when approval is needed. Explain what is blocking automatic application.
+- Keep **Allow once**, **Allow for this conversation**, **Allow for this project** and **Deny** on the final apply screen. Add **Allow for this session** for eligible edits. Reuse the existing automatic apply and Undo path. Keep shell approval separate from permission to write project files.
+- Check the two-stage review seen when adding `export_presets.cfg` to the Godot project. **Review and apply** runs `/apply`, where `request_sandbox_apply` queues a fresh approval without checking existing grants. Keep the diff available for inspection. When an existing grant covers a non-destructive change, let the user apply it without granting permission again. When approval is required, present the diff and scope choices together.
+- Test two successive batches with the same model and project under each grant. Verify that the second batch respects the first choice and that the UI explains any new approval request.
+- Test with automatic apply on and off. Verify that subsequent eligible edits within scope need no further approval, deletions still get reviewed, and conflicting changes never overwrite newer work.
+
+#### Tool step limit during sandbox validation
+
+**Beta.151** continues a distinct pending tool step after a successful step in an ordinary chat. It preserves the run ID, accounting, approval checks and limits on model calls and elapsed time. A repeat among the last eight steps, failure or hard stop prevents renewal. Scheduled work, helpers and Bobbins keep their own limits. A paused run names the next tool. Applying a batch does not resume the run.
+
+- Show which check is pending and whether work can continue in the sandbox. Keep the change count visible without suggesting that applying edits will resume the checks.
+- Offer automatic continuation for unfinished checks that are making progress and already have permission. Keep explicit hard limits, budget checks and repeated-failure safeguards. Ask once if the next step needs a new permission.
+- Test reaching the step limit with five pending edits. Resume from the unexecuted step without repeating completed actions, applying files prematurely or treating permission to validate as permission to launch an executable.
+- The next screen requested permission to apply a batch containing a new `debug_topology.py` file. Reproduce the sequence with the earlier `export_presets.cfg` batch and each approval scope. Check whether validation can run entirely in the sandbox and leave temporary diagnostics there. If the script belongs in the project, honor a matching write grant or explain why another decision is needed.
+
+### Remote threads, projects and selective sync
+
+**Beta.151** adds [remote project defaults and one-item invitations](projects-and-sync.md#run-on-and-item-invitations). Invites share text through a shared folder or hosted store. Remote execution and permissions stay with paired devices.
+
+- Default **Run on** to the device that last ran work for that conversation. For a new thread or one with no execution history, use the project's last working device. Opening or reading a thread elsewhere should leave this choice unchanged. Keep the manual device picker available.
+- Show a small device icon beside remote threads in the sidebar, with a separate activity indicator while work runs remotely. Show the host name on hover or tap. Extend both indicators to project rows.
+- Let a project live on a remote device. Keep its files there and run tools, edits and builds on that host without requiring a local project copy.
+- Share a single thread or project with selected devices or participants. Sync only that item across the selected endpoints. Sharing one thread leaves sibling chats and the rest of the project private.
+- Offer an optional hosted intermediary for syncing the selected item when peers cannot connect directly. Keep direct device-to-device sync available.
+
+### Turn recurring failures across the fleet into regression tests
+
+**Beta.151** adds a read-only review of conversations already available here, anonymized JSON examples and an [offline case runner](failure-review.md). No remote computer is contacted for a review. Full model and tool reproduction requires a curated fixture when historical evidence is incomplete.
+
+- Review available conversation and tool history across authorized devices. Group recurring failures by cause and frequency, and link representative examples to their original runs.
+- Turn each example into an editable, isolated test case. Capture the relevant conversation, model settings, system prompt, project and agent instructions, skills, tools, permissions and workspace state. Remove secrets and simulate external side effects.
+- Define the expected result and the specific failure observed. Replay the original setup first and confirm it fails in the same way. Flag cases that cannot be reproduced separately.
+- Use the baseline to improve prompts, skills and tools. Rerun the same cases after each change, compare scores and retain the cases to catch regressions.
+
+### Investigate Cua for computer use improvements
+
+**Reviewed in beta.151.** See [prioritized computer use recommendations](computer-use-and-sync-review.md#computer-use). Click and typing receipts now tell the model to verify their effects before repeating the action or claiming success.
+
+### Review data transfer and sync efficiency
+
+**Reviewed in beta.151.** See [protocol decisions and local benchmarks](computer-use-and-sync-review.md#sync-decisions). Physical network and battery measurements remain follow-ups.
+
+- Measure time to reflect a change, bytes transferred, round trips, idle traffic, CPU and battery use on a LAN, over the internet and on unreliable mobile connections.
+- Test whether improvements such as sending only changes, batching, compression or resumable transfers solve each bottleneck before proposing a protocol change.
+- Recommend what to keep or change for each operation. Include measured gains, migration cost, compatibility with older devices, privacy and recovery after conflicting edits or interrupted transfers.
 
 ## Setup rule for new features
 

@@ -15,6 +15,8 @@ use tokio::{sync::mpsc as channel, task::JoinHandle};
 pub(crate) mod cli_helpers;
 mod enhancement;
 pub(crate) mod run_limits;
+mod grants;
+pub(crate) mod regression;
 pub(crate) mod media;
 mod follow_up;
 pub(crate) mod helper_activity;
@@ -864,7 +866,7 @@ impl Engine {
             "/run-on" => {
                 use crate::sync::placement::{Selection, Target, target_label};
                 if args.is_empty() {
-                    let host = self.state.placement.host(self.state.chat_id).map(|id| Target::Device(id.into()));
+                    let host = self.state.chat_host(self.state.chat_id).map(|id| Target::Device(id.into()));
                     return Ok(target_label(&self.state, host.as_ref()));
                 }
                 let selection = serde_json::from_str::<Selection>(args)?;
@@ -1117,7 +1119,7 @@ impl Engine {
                 let id: u64 = id
                     .trim_start_matches('#')
                     .parse()
-                    .context("Use /approve <request> once|conversation|project|always")?;
+                    .context("Use /approve <request> once|session|conversation|project|always")?;
                 let at = self.state.requests.iter().position(|p| p.id == id && !p.approved)
                     .context("No such request is waiting")?;
                 let p = &self.state.requests[at];
@@ -1150,6 +1152,7 @@ impl Engine {
                     let capability = crate::trust::Capability::of(p.risk, &p.call.call);
                     ensure!(!crate::trust::always_asks(&p.call.call), "This action asks every time");
                     if chat_choice {
+                        ensure!(!matches!(p.call.call, crate::tools::Call::HostShell{..}),"Use conversation for the exact shell command");
                         ensure!(p.permit == Some(crate::trust::Permit::Chat), "Allowing this for the chat isn't offered at this trust level");
                         let thread = self.state.thread_mut(chat)?;
                         if !thread.chat_permits.iter().any(|(m, c)| *m == model && *c == capability) {
@@ -1163,10 +1166,11 @@ impl Engine {
                 let level = if chat_choice || raise_choice || save_model_trust { "once" } else { level };
                 let level = match level {
                     "" | "once" => crate::policy::Level::Once,
+                    "session" => crate::policy::Level::Session,
                     "conversation" => crate::policy::Level::Conversation,
                     "project" => crate::policy::Level::Project,
                     "always" => crate::policy::Level::Always,
-                    _ => bail!("Use once, chat, raise, conversation, project or always"),
+                    _ => bail!("Use once, session, chat, raise, conversation, project or always"),
                 };
                 let p = &self.state.requests[at];
                 let access = if let crate::tools::Call::BrowserTab(action) = &p.call.call {
@@ -1178,7 +1182,7 @@ impl Engine {
                     Some(format!("Reach {}", spec.origin()?))
                 } else if let crate::tools::Call::ComfyUi(action) = &p.call.call {
                     Some(format!("Reach {}", crate::comfy_api::origin(&action.base(&self.state.preferences.comfyui)?)?))
-                } else { None };
+                } else { grants::access(p) };
                 ensure!(
                     p.offered(&self.state.preferences.approvals).contains(&level),
                     "{} isn't offered for this action under the current approval settings",
@@ -1186,6 +1190,7 @@ impl Engine {
                 );
                 let holder = match level {
                     crate::policy::Level::Once => None,
+                    crate::policy::Level::Session => Some(crate::policy::Holder::Session(p.approval_root().to_owned())),
                     crate::policy::Level::Conversation => {
                         Some(crate::policy::Holder::Conversation(p.chat))
                     }
@@ -1194,7 +1199,7 @@ impl Engine {
                             p.project.clone().context("Attach this chat to a project first")?
                         } else if p.risk == crate::policy::Risk::Network {
                             p.project.clone().unwrap_or_else(|| p.root.clone())
-                        } else { p.root.clone() };
+                        } else { p.approval_root().to_owned() };
                         Some(crate::policy::Holder::Project(project))
                     }
                     crate::policy::Level::Always => Some(crate::policy::Holder::Always),
@@ -1206,7 +1211,8 @@ impl Engine {
                     "Allowed for this chat by you".into()
                 } else if raise_choice {
                     format!("Allowed by you; model trusted as {} for this chat", p.raise.as_deref().map(|id| crate::trust::find(&self.state.preferences.trust_levels, id).name).unwrap_or_default())
-                } else if level == crate::policy::Level::Conversation && p.permit == Some(crate::trust::Permit::Chat) {
+                } else if level == crate::policy::Level::Conversation && p.permit == Some(crate::trust::Permit::Chat)
+                    && !matches!(p.call.call, crate::tools::Call::HostShell { .. }) {
                     let capability = crate::trust::Capability::of(p.risk, &p.call.call);
                     let (chat, model) = (p.chat, p.model.clone());
                     let thread = self.state.thread_mut(chat)?;
@@ -1219,7 +1225,7 @@ impl Engine {
                     let grant = crate::policy::Grant {
                         id: gid,
                         risk: p.risk,
-                        scope: crate::policy::scope_for(p.risk, p.permission_target(), Some(&p.root)),
+                        scope: crate::policy::scope_for(p.risk, p.permission_target(), Some(p.approval_root())),
                         holder,
                         trust: p.trust,
                         created: automation::now(),
@@ -1304,9 +1310,8 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 ensure!(self.state.grants.len() < before, "No permission #{id}");
                 let mut revoked = vec![];
                 for request in &mut self.state.requests {
-                    if matches!(request.risk, crate::policy::Risk::Browser | crate::policy::Risk::SandboxBuild)
-                        && (request.reason == format!("Allowed by permission #{id}")
-                        || request.reason.ends_with(&format!("(permission #{id})"))) {
+                    if request.reason == format!("Allowed by permission #{id}")
+                        || request.reason.ends_with(&format!("(permission #{id})")) {
                         revoked.push((request.chat, request.permission_row, request.permission_event(PermissionDecision::Revoked)));
                         request.approved = false;
                         request.reason.clear();
@@ -1595,6 +1600,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 let chat = self.state.chat_id;
                 self.require_idle_sandbox(chat, busy)?;
                 request_sandbox_apply(&mut self.state, chat)?;
+                self.dispatch_ready(busy)?;
                 Ok(String::new())
             }
             "/discard" => {
@@ -3721,7 +3727,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         if mentions(&["shell", "powershell", "command prompt", "cmd.exe", "bash", "terminal", "timezone", "time zone", "system settings", "run a command", "run this command", "cargo", "git status", "git --version", "git version", "rustc"]) {
             let shells = crate::host_shell::available();
             if !shells.is_empty() {
-                tools.push(format!(r#"- For an explicitly requested system task on this device, request one-time approval for the exact command: {{"name":"host_shell","args":{{"shell":"SHELL","command":"COMMAND"}}}}. Available shells: {shells}. Use sandbox tools for ordinary project work. Use find_tools for local capabilities."#));
+                tools.push(format!(r#"- For an explicitly requested system task on this device use {{"name":"host_shell","args":{{"shell":"SHELL","command":"COMMAND"}}}} directly. Spindle checks permissions and requests approval when needed. Available shells: {shells}. Prefer list and search for project files, sandbox tools for project work, and find_tools for local capabilities."#));
             }
         }
         if testing_running_app || mentions(&["desktop", "computer use", "drive the computer", "open app", "open the app", "open windows settings", "window", "on the computer", "system settings", "click", "gui", "test the editor", "test the app"]) {
@@ -3943,7 +3949,7 @@ fn offer_sandbox_apply(state: &mut State, chat: u64, project: PathBuf, copy: Pat
     };
     let model = state.thread_model(chat).to_owned();
     let row = permission_row(state, chat);
-    let pending = Pending {
+    let mut pending = Pending {
         level: String::new(), permit: None, raise: None,
         id: next_action_id(state), chat, project: Some(project.clone()), root: copy,
         call: crate::tools::Envelope {
@@ -3955,7 +3961,11 @@ fn offer_sandbox_apply(state: &mut State, chat: u64, project: PathBuf, copy: Pat
         sandbox_prerequisite: None, approved: false, reason: String::new(), preview,
         rewrite_base: None, remote: None, chat_read_only: false,
     };
-    record_permission(state, chat, row, pending.permission_event(PermissionDecision::Requested));
+    if risk == Risk::Write && let Some(id) = grants::apply(state,chat,&pending.target,&pending.root).map(|g| g.id) {
+        grants::mark_used(state, &mut pending, id);
+    } else {
+        record_permission(state, chat, row, pending.permission_event(PermissionDecision::Requested));
+    }
     state.requests.push(pending);
 }
 
@@ -4495,6 +4505,15 @@ fn failed_status(status: &str) -> bool {
     ["fail", "not ", "couldn't", "denied", "stopped", "can't", "block"]
         .iter()
         .any(|w| s.contains(w))
+}
+
+fn step_succeeded(last:&Turn)->bool {
+    !last.failed && !last.stopped_at_tool_limit && last.tool.as_ref().is_some_and(|t|
+        !failed_status(&t.status) && !t.status.is_empty())
+}
+
+fn renew_step(hard:bool, successful:bool, distinct:bool)->bool {
+    !hard && successful && distinct
 }
 
 /// Find the receipt for this specific failed call, even if another tool ran in between.
@@ -5581,6 +5600,9 @@ Error: {detail}",
             trust,
         },
     );
+    if let Some(g) = grants::shell(state, &pending) {
+        decision = crate::policy::Decision::Allow(Some(g.id));
+    }
     let protected = matches!(risk, crate::policy::Risk::Write | crate::policy::Risk::WriteOutside
         | crate::policy::Risk::Sandboxed | crate::policy::Risk::Destructive) && crate::policy::protected(&pending.target);
     let automatic;
@@ -5626,7 +5648,7 @@ Error: {detail}",
     }
     if ask_permission
         && !matches!(pending.call.call, crate::tools::Call::CallModel { .. })
-        && matches!(decision, crate::policy::Decision::Allow(_))
+        && matches!(decision, crate::policy::Decision::Allow(None))
     {
         decision = crate::policy::Decision::Ask;
     }
@@ -5635,11 +5657,7 @@ Error: {detail}",
             if let Some(grant) = grant
                 && let Some(saved) = state.grants.iter().find(|saved| saved.id == grant)
             {
-                let scope = match saved.holder {
-                    crate::policy::Holder::Conversation(_) => crate::policy::Level::Conversation,
-                    crate::policy::Holder::Project(_) => crate::policy::Level::Project,
-                    crate::policy::Holder::Always => crate::policy::Level::Always,
-                };
+                let scope = saved.holder.level();
                 record_permission(state, chat, row, pending.permission_event(PermissionDecision::UsedGrant { scope, grant }));
             }
             pending.approved = true;
@@ -6640,7 +6658,7 @@ fn finish_turn(
         }
         _ => answer,
     };
-    let task = state.queue.pop_front().unwrap();
+    let mut task = state.queue.pop_front().unwrap();
     let listing = worklist::active(state, &task).map(|list| list.phase);
     turn.run_id = Some(task.run_id());
     turn.subagent = task.subagent;
@@ -7064,9 +7082,25 @@ fn finish_turn(
     turn.model_selection = thread.take_model_selection(&task.model);
     turn.request_at = task.queued_at;
     turn.reply_at = Some(automation::now());
+    // Keep the same run and dispatch the pending call exactly once through
+    // normal authorization. Only a successful, distinct step earns more work.
+    if !is_bobbin && !task.subagent
+        && task.schedule.is_none() && listing.is_none() && matches!(task.mode, Mode::Chat)
+        && task.steps >= state.preferences.tool_steps.for_run(false) && task.tool_result
+        && !repeated && !report_only && matches!(&call, Some(Ok(_)))
+        && let Some(last) = thread.turns.values().next_back()
+        && last.run_id == turn.run_id && turn.call.is_some()
+        && renew_step(state.preferences.tool_steps.pause_at_limit,step_succeeded(last),
+            !thread.turns.values().rev().take(8).any(|t| t.run_id == turn.run_id && t.call == turn.call))
+    {
+        task.steps = 0;
+    }
     turn.stopped_at_tool_limit = !repeated && call.is_some() && matches!(task.mode, Mode::Chat)
         && !is_bobbin && !task.subagent && task.schedule.is_none()
         && task.steps >= state.preferences.tool_steps.for_run(false);
+    if !turn.failed && !task.subagent && let Some(sync)=state.space.as_ref() {
+        state.placement.remember(origin,thread.project.as_deref(),turn.reply_at.unwrap_or_default(),&sync.identity.device.id);
+    }
     thread.turns.insert(history.len() + 1, turn);
     if task.tool_result {
         thread.tool_results.insert(history.len());
@@ -7204,10 +7238,20 @@ fn finish_turn(
                 else { state.chats.get(&origin).is_some_and(|c| !c.goal.is_empty()) };
         match can_continue.then(|| follow_up(state, origin, &answer, was_nudge)).flatten() {
             Some(note) => continue_with(state, origin, &model, task.steps + 1, note, false),
-            None if state.preferences.auto_apply && !stalled(&answer)
+            None if !stalled(&answer)
                 && (!unfinished_goal || state.thread_data(origin).is_some_and(|(t, _)| t.goal_done))
                 && !answer.starts_with(crate::generation::LOOPED)
-                && !answer.to_ascii_uppercase().contains("NEEDS USER") => auto_apply(state, origin),
+                && !answer.to_ascii_uppercase().contains("NEEDS USER") => {
+                if state.preferences.auto_apply && !state.preferences.approvals.manual(crate::policy::Risk::Write) {
+                    auto_apply(state, origin);
+                } else if let Some(project) = state.thread_data(origin).and_then(|(t,_)|t.project.as_deref())
+                    && let Some(copy) = sandbox_copy(origin,project)
+                    && grants::apply(state,origin,project,&copy).is_some()
+                {
+                    // Grant-driven merges also go through the journal and Undo path.
+                    let _ = request_sandbox_apply(state, origin);
+                }
+            }
             None => {}
         }
     }
@@ -9012,7 +9056,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_requested_host_shell_requires_one_time_approval() -> Result<()> {
+    fn a_requested_host_shell_offers_scoped_approval() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let mut engine = fixture(&root);
@@ -9026,8 +9070,10 @@ mod tests {
         assert!(approval.remote.is_none() && !approval.approved);
         assert_eq!(approval.risk, crate::policy::Risk::Native);
         assert!(approval.preview.contains("Write-Output shell-approval-fixture"));
+        assert_eq!(approval.offered(&engine.state.preferences.approvals), [crate::policy::Level::Once,crate::policy::Level::Session,crate::policy::Level::Conversation]);
         let id = approval.id;
         assert!(engine.command(&format!("/approve {id} always"), false).is_err());
+        assert!(engine.command(&format!("/approve {id} chat"), false).is_err());
         engine.command(&format!("/deny {id}"), false)?;
         assert!(engine.jobs.started.is_none());
         Ok(())
@@ -12662,6 +12708,7 @@ impl Engine {
         let mut model_relay = crate::sync::model_relay::Service::new();
         let mut remote = remote_thread::Live::default();
         let mut next_live = tokio::time::Instant::now();
+        let mut shares = crate::sync::item_share::Worker::default();
         let mut next_sync_devices = next_sync;
         let mut preload = if mode == SessionMode::Window { crate::sync::live::preload(&self.state) } else { None };
         let mut first_view = mode == SessionMode::Window;
@@ -13309,6 +13356,7 @@ impl Engine {
                 next_live = tokio::time::Instant::now() + remote.interval();
             } else if !live_enabled { remote.clear(); }
             composer_receipts.append(&mut remote.delivered);
+            if may_work && !background {shares.tick(&mut self.state);}
             if output
                 .send(View {
                     reasoning: self.reasoning_models(),
@@ -13395,9 +13443,11 @@ impl Engine {
             }
             #[cfg(target_os = "android")]
             cpu.set(exchange.is_some() || !active.is_empty() || job.is_some() || !self.jobs.searches.is_empty() || !follow_ups.jobs.is_empty() || model_relay.busy());
+            let next_tick = automation::next_tick(&self.state,time);
             tokio::select! {
                 biased;
                 Some(event) = model_relay.rx.recv() => model_relay.handle(&mut self,&sync_devices,event),
+                _ = shares.wake(&mut self.state), if may_work && !background => {}
                 _ = async {
                     #[cfg(target_os = "android")]
                     { let _ = android.changed().await; }
@@ -13495,7 +13545,7 @@ impl Engine {
                 }
                 _=tokio::time::sleep_until(next_sync.into()),if may_work && syncing=>{}
                 _=tokio::time::sleep_until(sync_after_open),if browsing_chats=>{}
-                _=tokio::time::sleep(automation::next_tick(&self.state,time)),if may_work && !background=>{}
+                _=tokio::time::sleep(next_tick),if may_work && !background=>{}
                 line = input.recv() => {
                     let Some(input) = line else {break};
                     let (tag, line) = split(&input);
@@ -13520,6 +13570,7 @@ impl Engine {
                         continue;
                     }
                     notice_chat = None;
+                    let mut project_remote = false;
                     let result: Result<String> = async {
                         if let Some(args)=line.strip_prefix("/continue-here ") {
                             let (chat,host,run):(u64,String,String)=serde_json::from_str(args)?;
@@ -13547,7 +13598,29 @@ impl Engine {
                             return Ok("Refreshing Ollama Cloud usage".into());
                         }
                         let (cmd,args)=split(line);
-                        if submission.is_some() && self.state.placement.host(self.state.chat_id).is_some() &&
+                        if cmd=="/item-share" {
+                            ensure!(submission.is_none() && matches!(mode,SessionMode::Window),"Manage shared items from Sync settings");
+                            return shares.start(&mut self.state,serde_json::from_str(args)?);
+                        }
+                        if let Some(args) = line.strip_prefix("/project-prompt ") && submission.is_some() {
+                            let (path,prompt,model):(PathBuf,String,String)=serde_json::from_str(args)?;
+                            if let Some(host)=self.state.project_host(&path).map(str::to_owned) {
+                                let member = sync_devices.iter().find(|m| m.0 == host && !m.2 && !m.3)
+                                    .context("Project host is unavailable. Your draft was kept.")?;
+                                ensure!(!prompt.trim().is_empty() && crate::projects::existing(&path)?.is_some(),"Choose a project and enter a prompt");
+                                let previous=self.state.clone();
+                                self.state.switch_chat(None)?;
+                                self.state.thread.project=Some(path);
+                                self.state.thread.started=true;
+                                self.state.model=model;
+                                let chat=self.state.chat_id;
+                                let result=remote.start(&mut self.state,chat,&host,&member.1,crate::sync::thread_live::Action::Queue(prompt),submission);
+                                if result.is_err(){self.state=previous;} else {project_remote=true;}
+                                next_live=tokio::time::Instant::now();
+                                return result;
+                            }
+                        }
+                        if submission.is_some() && self.state.chat_host(self.state.chat_id).is_some() &&
                             (!cmd.starts_with('/') || matches!(cmd,"/send-images"|"/send-pastes"|"/follow-up"|"/steer"|"/queue")) {
                             bail!("The conversation destination changed. Send the message again to the selected device.");
                         }
@@ -13676,7 +13749,7 @@ impl Engine {
                     }.await;
                     let accepted = result.is_ok();
                     notice = result.unwrap_or_else(|err| format!("Error: {err:#}"));
-                    if let Some(id) = submission.filter(|_| !accepted || !line.starts_with("/on-host ")) {
+                    if let Some(id) = submission.filter(|_| !accepted || (!project_remote && !line.starts_with("/on-host "))) {
                         composer_receipts.push((id, accepted, if accepted { String::new() } else { notice.clone() }));
                     }
                 }

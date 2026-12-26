@@ -77,7 +77,7 @@ impl Live {
     }
 
     pub fn start(&mut self, state: &mut State, chat: u64, host: &str, name: &str, action: Action, form: Option<u64>) -> Result<String> {
-        ensure!(state.placement.host(chat) == Some(host), "The chat destination changed. Your draft was kept.");
+        ensure!(state.chat_host(chat) == Some(host), "The chat destination changed. Your draft was kept.");
         ensure!(thread_live::permitted(state, host, chat), "Enable background conversation sync with {name} first");
         ensure!(!self.watching.contains_key(&chat), "This chat is already running. Send your message to that run.");
         ensure!(matches!(action, Action::Queue(_) | Action::Attach { .. }), "Send a message to start a remote conversation");

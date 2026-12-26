@@ -875,7 +875,7 @@ impl Desktop {
                 });
             ui.add_space(14.);
             ui.heading("Tool step limits");
-            ui.weak("Maximum number of tool steps per request before Spindle stops.");
+            ui.weak("Check progress after this many steps. Bobbins always stop at their limit.");
             ui.horizontal_wrapped(|ui| {
                 ui.label("Conversations");
                 changed |= ui.add(egui::DragValue::new(&mut prefs.tool_steps.conversation)
@@ -887,6 +887,11 @@ impl Desktop {
                     .range(1..=u32::MAX)).changed();
             });
             ui.add_space(14.);
+            let mut resume_steps = !prefs.tool_steps.pause_at_limit;
+            if ui.checkbox(&mut resume_steps, "Continue conversations while tools are making progress").changed() {
+                prefs.tool_steps.pause_at_limit = !resume_steps;
+                changed = true;
+            }
             ui.heading("Run limits");
             ui.weak("Set a limit for each conversation request or Bobbin run. Zero means unlimited.");
             ui.horizontal_wrapped(|ui| {
@@ -1605,6 +1610,31 @@ impl Desktop {
     fn troubleshooting(&mut self, ui: &mut egui::Ui) {
         use crate::diagnostics::{ReportOptions, review_report};
         let state = &self.view.state;
+        ui.strong("Recurring failures");
+        ui.weak("Check local and synced chats, including archived work. Examples omit messages, paths and model names. No tools or models run.");
+        if self.reviewing.as_ref().is_some_and(|t|t.is_finished()) {
+            self.failure_review=self.reviewing.take().and_then(|t|t.join().ok());
+            if self.failure_review.is_none(){ui.label("Couldn’t read the conversation history.");}
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.reviewing.is_some(){
+                ui.spinner();
+                ui.label("Reviewing chats…");
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else if ui.button("Analyze recurring failures").clicked() {
+                let snapshot=state.clone();
+                self.reviewing=Some(std::thread::spawn(move||crate::engine::regression::review(&snapshot)));
+                ui.ctx().request_repaint();
+            }
+            if let Some(r)=&self.failure_review && ui.button("Copy editable cases").clicked(){
+                ui.ctx().copy_text(r.json());
+            }
+        });
+        if let Some(r)=&self.failure_review {
+            ui.label(r.summary());
+            ui.weak("Counts are signals and can overlap. Replay saved JSON with spindle --replay-cases FILE.");
+        }
+        ui.separator();
         let now = crate::automation::now();
         let capture = state.diagnostic_capture.as_ref();
         let active = capture.is_some_and(|capture| capture.active(now));

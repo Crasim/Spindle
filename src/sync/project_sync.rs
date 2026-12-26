@@ -426,7 +426,7 @@ fn remove_local_project(state: &mut State, sync: &mut SyncState, path: &Path, id
     }
     state
         .grants
-        .retain(|g| g.holder != crate::policy::Holder::Project(path.to_owned()));
+        .retain(|g| !matches!(&g.holder, crate::policy::Holder::Project(p) | crate::policy::Holder::Session(p) if p == path));
     state
         .memories
         .retain(|m| m.project.as_deref() != Some(path));

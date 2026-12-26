@@ -70,7 +70,11 @@ pub enum Target {
     Device(String),
 }
 
-pub const LOCAL_DEVICE: &str = if cfg!(target_os = "android") { "This device" } else { "This computer" };
+pub const LOCAL_DEVICE: &str = if cfg!(target_os = "android") {
+    "This device"
+} else {
+    "This computer"
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,7 +86,17 @@ pub enum Scope {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Selection {
-    ChatDevice { chat: u64, device: Target },
+    ChatDevice {
+        chat: u64,
+        device: Target,
+    },
+    ProjectDevice {
+        project: PathBuf,
+        device: Option<Target>,
+    },
+    FollowLast {
+        follow: u64,
+    },
     Route(Scope, Kind, Option<Target>),
 }
 
@@ -90,14 +104,49 @@ impl Selection {
     pub fn apply(self, state: &mut State) -> Result<()> {
         match self {
             Self::Route(scope, kind, target) => set(state, scope, kind, target),
+            Self::FollowLast { follow } => {
+                state.placement.hosts.remove(&follow);
+                state.placement.local.remove(&follow);
+                Ok(())
+            }
+            Self::ProjectDevice { project, device } => {
+                if let Some(target) = device {
+                    if let Target::Device(id) = &target {
+                        let sync = state.space.as_ref().context("Pair a device first")?;
+                        ensure!(
+                            id != &sync.identity.device.id
+                                && sync.project_conversations(Some(&project))
+                                && !sync.source_paused(id),
+                            "Enable project conversation sync first"
+                        );
+                    }
+                    state.placement.defaults.insert(project, target);
+                } else {
+                    state.placement.defaults.remove(&project);
+                }
+                Ok(())
+            }
             Self::ChatDevice { chat, device } => {
-                ensure!(state.thread_data(chat).is_some(), "Conversation no longer exists");
+                ensure!(
+                    state.thread_data(chat).is_some(),
+                    "Conversation no longer exists"
+                );
                 match device {
-                    Target::Local => { state.placement.hosts.remove(&chat); }
+                    Target::Local => {
+                        state.placement.hosts.remove(&chat);
+                        state.placement.local.insert(chat);
+                    }
                     Target::Device(id) => {
-                        let sync = state.space.as_ref().context("Pair a device in Settings › Sync first")?;
-                        ensure!(id != sync.identity.device.id && super::thread_live::permitted(state, &id, chat),
-                            "Enable conversation sharing with this device in Settings › Sync");
+                        let sync = state
+                            .space
+                            .as_ref()
+                            .context("Pair a device in Settings › Sync first")?;
+                        ensure!(
+                            id != sync.identity.device.id
+                                && super::thread_live::permitted(state, &id, chat),
+                            "Enable conversation sharing with this device in Settings › Sync"
+                        );
+                        state.placement.local.remove(&chat);
                         state.placement.hosts.insert(chat, id);
                         super::live::want(state, super::adapter::Want::Now);
                     }
@@ -112,6 +161,14 @@ type Routes = BTreeMap<Kind, Target>;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Placement {
+    #[serde(default)]
+    local: std::collections::BTreeSet<u64>,
+    #[serde(default)]
+    defaults: BTreeMap<PathBuf, Target>,
+    #[serde(default)]
+    recent: BTreeMap<u64, (i64, String)>,
+    #[serde(default)]
+    project_recent: BTreeMap<PathBuf, (i64, String)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hosts: BTreeMap<u64, String>,
     #[serde(default)]
@@ -120,9 +177,83 @@ pub struct Placement {
     projects: BTreeMap<PathBuf, Routes>,
 }
 
+impl State {
+    pub fn project_host(&self, path: &std::path::Path) -> Option<&str> {
+        let p = &self.placement;
+        match p.defaults.get(path) {
+            Some(Target::Local) => None,
+            Some(Target::Device(id)) => Some(id),
+            None => p
+                .project_recent
+                .get(path)
+                .and_then(|(_, id)| self.other_host(id)),
+        }
+    }
+
+    fn other_host<'a>(&self, id: &'a str) -> Option<&'a str> {
+        let sync = self.space.as_ref()?;
+        (sync.identity.device.id != id && !id.is_empty()).then_some(id)
+    }
+
+    pub fn chat_host(&self, id: u64) -> Option<&str> {
+        let p = &self.placement;
+        if p.local.contains(&id) {
+            return None;
+        }
+        if let Some(host) = p.host(id) {
+            return Some(host);
+        }
+        let project = self.thread_data(id)?.0.project.as_deref();
+        if let Some(path) = project
+            && p.defaults.contains_key(path)
+        {
+            return self.project_host(path);
+        }
+        if let Some((_, host)) = p.recent.get(&id) {
+            return self.other_host(host);
+        }
+        project.and_then(|path| self.project_host(path))
+    }
+}
+
 impl Placement {
+    pub(crate) fn remember(
+        &mut self,
+        id: u64,
+        path: Option<&std::path::Path>,
+        when: i64,
+        host: &str,
+    ) {
+        if host.is_empty() || when <= 0 {
+            return;
+        }
+        if self.recent.get(&id).is_none_or(|(at, _)| *at <= when) {
+            self.recent.insert(id, (when, host.into()));
+        }
+        if let Some(path) = path
+            && self
+                .project_recent
+                .get(path)
+                .is_none_or(|(at, _)| *at <= when)
+        {
+            self.project_recent
+                .insert(path.to_owned(), (when, host.into()));
+        }
+    }
+    pub fn pinned(&self, chat: u64) -> bool {
+        self.local.contains(&chat) || self.hosts.contains_key(&chat)
+    }
+    pub fn project_default(&self, project: &std::path::Path) -> Option<&Target> {
+        self.defaults.get(project)
+    }
     pub fn is_empty(&self) -> bool {
-        self.hosts.is_empty() && self.chats.is_empty() && self.projects.is_empty()
+        self.hosts.is_empty()
+            && self.chats.is_empty()
+            && self.projects.is_empty()
+            && self.local.is_empty()
+            && self.recent.is_empty()
+            && self.project_recent.is_empty()
+            && self.defaults.is_empty()
     }
 
     pub fn host(&self, chat: u64) -> Option<&str> {
@@ -149,6 +280,8 @@ impl Placement {
     }
 
     pub fn forget_chat(&mut self, id: u64) {
+        self.local.remove(&id);
+        self.recent.remove(&id);
         self.hosts.remove(&id);
         self.chats.remove(&id);
     }
@@ -221,6 +354,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn run_on_picks_last_success_until_overridden() -> Result<()> {
+        let mut state = State::default();
+        let ident = crate::sync::space::Space::create("a", None)?.id;
+        let here = ident.device.id.clone();
+        state.space = Some(crate::sync::adapter::SyncState::new(ident));
+        let path = PathBuf::from("project");
+        state.thread.project = Some(path.clone());
+        let chat = state.chat_id;
+        state.placement.remember(9, Some(&path), 5, "remote");
+        assert_eq!(state.chat_host(chat), Some("remote"));
+        state.placement.remember(chat, Some(&path), 6, &here);
+        state.placement.remember(chat, Some(&path), 4, "stale");
+        state.placement.remember(9, Some(&path), 7, "elsewhere");
+        assert_eq!(state.chat_host(chat), None);
+        assert_eq!(state.project_host(&path), Some("elsewhere"));
+        state
+            .placement
+            .defaults
+            .insert(path, Target::Device("chosen".into()));
+        assert_eq!(state.chat_host(chat), Some("chosen"));
+        state.placement.local.insert(chat);
+        assert_eq!(state.chat_host(chat), None);
+        Ok(())
+    }
+
+    #[test]
     fn conversation_override_beats_project_routes_and_can_be_removed() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let project = crate::projects::create(temp.path(), "Project")?;
@@ -279,14 +438,23 @@ mod tests {
             Some(&desktop)
         );
         // The conversation host and optional per-operation routes are independent.
-        let pick = |device| Selection::ChatDevice { chat: saved.chat_id, device };
+        let pick = |device| Selection::ChatDevice {
+            chat: saved.chat_id,
+            device,
+        };
         pick(desktop.clone()).apply(&mut state)?;
         assert_eq!(state.placement.host(saved.chat_id), Some("desktop"));
-        assert_eq!(state.placement.effective(&state, &chat, Kind::Apk), Some(&phone));
+        assert_eq!(
+            state.placement.effective(&state, &chat, Kind::Apk),
+            Some(&phone)
+        );
         pick(Target::Local).apply(&mut state)?;
         assert!(state.placement.host(saved.chat_id).is_none());
         set(&mut state, chat.clone(), Kind::Default, None)?;
-        assert_eq!(state.placement.effective(&state, &chat, Kind::Apk), Some(&phone));
+        assert_eq!(
+            state.placement.effective(&state, &chat, Kind::Apk),
+            Some(&phone)
+        );
         Ok(())
     }
 }

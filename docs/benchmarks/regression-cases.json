@@ -1,0 +1,110 @@
+{
+  "cases": [
+    {
+      "cause": "Run 1107",
+      "test": {
+        "kind": "token_limit",
+        "limit": 41150,
+        "used": 35976,
+        "input": 9782
+      },
+      "expected": true
+    },
+    {
+      "cause": "Run 1110",
+      "test": {
+        "kind": "token_limit",
+        "limit": 41150,
+        "used": 41150,
+        "input": 3325
+      },
+      "expected": true
+    },
+    {
+      "cause": "User chose a hard limit",
+      "test": {
+        "kind": "token_limit",
+        "limit": 41150,
+        "used": 41150,
+        "input": 3325,
+        "hard": true
+      },
+      "expected": false
+    },
+    {
+      "cause": "Continue a new check",
+      "test": {
+        "kind": "tool_limit",
+        "successful": true,
+        "distinct": true
+      },
+      "expected": true
+    },
+    {
+      "cause": "Stop after failure",
+      "test": {
+        "kind": "tool_limit",
+        "successful": false,
+        "distinct": true
+      },
+      "expected": false
+    },
+    {
+      "cause": "Stop a repeated check",
+      "test": {
+        "kind": "tool_limit",
+        "successful": true,
+        "distinct": false
+      },
+      "expected": false
+    },
+    {
+      "cause": "Reuse a write grant",
+      "test": {
+        "kind": "approval",
+        "same_folder": true,
+        "same_chat": true,
+        "deletion": false
+      },
+      "expected": true
+    },
+    {
+      "cause": "Review deletions",
+      "test": {
+        "kind": "approval",
+        "same_folder": true,
+        "same_chat": true,
+        "deletion": true
+      },
+      "expected": false
+    },
+    {
+      "cause": "Review new project",
+      "test": {
+        "kind": "approval",
+        "same_folder": false,
+        "same_chat": true,
+        "deletion": false
+      },
+      "expected": false
+    },
+    {
+      "cause": "Review new chat",
+      "test": {
+        "kind": "approval",
+        "same_folder": true,
+        "same_chat": false,
+        "deletion": false
+      },
+      "expected": false
+    },
+    {
+      "cause": "Recognize a tool",
+      "test": {
+        "kind": "parse_tool",
+        "reply": "{\"name\":\"list\",\"args\":{\"path\":\".\"}}"
+      },
+      "expected": true
+    }
+  ]
+}

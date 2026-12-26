@@ -149,7 +149,12 @@ pub fn run(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String> {
     #[cfg(any(windows, target_os = "linux"))]
-    return platform::run(action, target, chat, cancel);
+    return platform::run(action, target, chat, cancel).map(|mut result| {
+        if matches!(action,Action::Click{..}|Action::Type{..}) {
+            result.push_str("\nEffect unverified. Inspect the same window to confirm the change before reporting success or repeating input.");
+        }
+        result
+    });
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (action, target, chat, cancel);

@@ -334,6 +334,7 @@ pub(super) fn permission_label(event: &crate::state::PermissionEvent) -> String 
     let decision = match &event.decision {
         PermissionDecision::Requested => "Permission requested",
         PermissionDecision::Approved(Level::Once) => "Approved once",
+        PermissionDecision::Approved(Level::Session) => "Approved until Spindle exits",
         PermissionDecision::Approved(Level::Conversation) => "Approved for this chat",
         PermissionDecision::Approved(Level::Project) => "Approved for this project",
         PermissionDecision::Approved(Level::Always) => "Approved always",
@@ -581,7 +582,8 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                     });
             }
             let offered = req.offered(preferences);
-            let per_chat = req.permit == Some(crate::trust::Permit::Chat);
+            let per_chat = req.permit == Some(crate::trust::Permit::Chat)
+                && !matches!(req.call.call, crate::tools::Call::HostShell { .. });
             ui.horizontal_wrapped(|ui| {
                 for level in &offered {
                     if req.risk == crate::policy::Risk::Browser && req.project.is_none() && *level == Level::Project {
@@ -617,6 +619,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                     if button.clicked() {
                         let word = match level {
                             Level::Once => "once",
+                            Level::Session => "session",
                             Level::Conversation => "conversation",
                             Level::Project => "project",
                             Level::Always => "always",
@@ -651,8 +654,8 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                 } else {
                     ui.weak("Allow once covers only this request.");
                 }
-            } else if matches!(req.call.call, crate::tools::Call::HostShell { .. }) && per_chat {
-                ui.weak("Allow for this chat lets this model run shell commands without asking until the chat ends.");
+            } else if matches!(req.call.call, crate::tools::Call::HostShell { .. }) && offered.contains(&Level::Session) {
+                ui.weak("No matching permission covers this exact command, shell, model and working folder. A session ends when Spindle exits. Commands can act outside this folder.");
             } else if matches!(req.call.call, crate::tools::Call::HostShell { .. }) {
                 ui.weak("Approval applies only to the command shown above.");
             } else if matches!(req.call.call, crate::tools::Call::DesktopControl(_)) {
@@ -981,7 +984,7 @@ pub(super) fn permissions_section(
         .grants
         .iter()
         .filter(|g| match &g.holder {
-            Holder::Project(p) => p == project,
+            Holder::Project(p) | Holder::Session(p) => p == project,
             Holder::Conversation(id) => chats.contains(id),
             Holder::Always => false,
         })

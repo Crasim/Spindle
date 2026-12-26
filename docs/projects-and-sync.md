@@ -18,6 +18,22 @@ For a phone, choose **Export phone companion** in Projects. Open the exported HT
 
 Spindle encrypts the full local session for the signed-in Windows user, including queued prompts and attachment snapshots. Opening an earlier session migrates it atomically. Shared revisions use a random project salt, PBKDF2-HMAC-SHA256 (600,000 iterations) and AES-256-GCM. Keep the passphrase for recovery. Anyone with the passphrase and revision files can read the synced conversations. Credentials and executable queues stay on the originating device. Earlier explicitly published plaintext snapshots remain available under **Earlier plaintext shares**. Project output files, OS backups and copies of earlier sessions have their own storage protections.
 
+## Run on and item invitations
+
+**Run on** follows the last device that produced a reply in this chat. A new conversation inherits its project's last working device. Explicit chat choices take priority over explicit project choices, which take priority over these defaults. Reading a conversation leaves its destination alone. Select **Last active device** to follow execution again. A screen symbol marks a remote destination. Its dot signals current remote activity. Hover for the host name and status.
+
+For work that belongs on another computer, open the project there and enable conversation sync between paired devices. On the controlling device, open the synced project and choose that host under **Run on**. The host must be available, recognize the same project and permit the work. Tools operate on the host's files. The controller keeps project metadata and conversation history. An offline host cannot execute a task. Selecting a different machine does not move the files.
+
+### Share a single item
+
+1. Open a conversation, then **Settings › Sync › Share one item › Create or join a share**.
+2. Supply the path of a shared folder, or the HTTPS address of a Spindle sync server in store or both mode. The server admin token is needed for creation only. Use the existing server command under [Sync across devices](#sync-across-devices) behind HTTPS. Use a dedicated folder without unrelated data.
+3. Choose **Share this thread** or **Share project chats**. The latter includes archived and future project conversations. Review titles and message text for personal information before sharing. The share excludes file contents stored separately, attached images, tool receipts, account credentials, models, settings and grants. Anything pasted into an ordinary message can still be shared.
+4. **Copy invitation** and give the destination and code privately to each participant. Anyone with both can read and contribute. Do not send the server admin token. Devices may use different local paths for the same folder.
+5. On another device enter the destination, paste the code, and select **Join shared item**. Set a projects folder first when joining a project. Spindle creates a separate local project for the chats. Use **Sync now** to check immediately. Normal refresh runs while Spindle is active. Concurrent lines of conversation can appear as branches.
+
+The invitation has no authority to run tools. A received transcript stays outside the recipient's ordinary device pool. Creating a share does not turn off the sender's existing sync settings. A participant may still copy text elsewhere. **Stop here** disconnects this installation only. It does not recall earlier messages, erase other devices' copies or revoke an invitation. For a changed audience, stop using the old share and create a fresh one. Use normal paired-device sync for direct live work.
+
 ## Sharing models between devices
 
 On the device with the provider configured, open **Settings › Sync › Devices**, manage the receiving device, and select models under **Share my models with this device**. Either device can host. After syncing, the recipient can select those models in the normal model picker. Provider credentials stay on the host. Tools and files belong to the device running the chat. To run the whole chat on the host, choose that device under **Run on**.

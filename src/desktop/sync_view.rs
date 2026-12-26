@@ -4,6 +4,9 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct SyncForm {
+    share_endpoint: String,
+    share_password: String,
+    share_code: String,
     name: Option<String>,
     server: String,
     admin: String,
@@ -181,7 +184,63 @@ fn device_icon(ui: &mut egui::Ui, os: &str) {
 }
 
 impl Desktop {
+    fn item_share_panel(&mut self, ui:&mut egui::Ui) {
+        use crate::sync::item_share::Command;
+        let state=&self.view.state;
+        let shares=&state.item_shares;
+        let form=&mut self.sync_form;
+        let mut command=None;
+        ui.heading("Share one item");
+        ui.weak("Invites share titles and message text, including any private details in them. Files, tool receipts and permissions stay here. Project invites include archived chats and future conversations.");
+        if !shares.status.is_empty(){ui.label(&shares.status);}
+        ui.add_enabled_ui(!shares.busy,|ui|{
+            for link in &shares.links {
+                ui.push_id(link.id(),|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.strong(&link.name);
+                        ui.weak(&link.status);
+                        if ui.small_button("Sync now").clicked(){command=Some(Command::Sync(link.id().into()));}
+                        if !link.invite.is_empty() && ui.small_button("Copy invitation").on_hover_text("Send privately. Anyone with the code and destination can join.").clicked(){
+                            ui.ctx().copy_text(link.invite.clone());
+                        }
+                        if ui.small_button("Stop here").on_hover_text("Stop syncing on this device only. Other copies keep their access.").clicked(){
+                            command=Some(Command::Leave(link.id().into()));
+                        }
+                    });
+                });
+            }
+            ui.collapsing("Create or join a share",|ui|{
+                ui.label("Shared folder path or hosted Spindle server URL");
+                ui.add(egui::TextEdit::singleline(&mut form.share_endpoint).desired_width(f32::INFINITY));
+                let destination=form.share_endpoint.trim().to_owned();
+                let online=destination.starts_with("https://")||destination.starts_with("http://");
+                ui.weak("Send the destination and invitation privately. Anyone with both can read and contribute. Use a separate folder or server from the main sync pool.");
+                ui.separator();
+                ui.label(format!("Current chat · {}",state.thread.label(&state.history)));
+                if online {
+                    ui.add(egui::TextEdit::singleline(&mut form.share_password).password(true).hint_text("Server admin token for creation only"));
+                }
+                ui.horizontal_wrapped(|ui|{
+                    for (project,label) in [(false,"Share this thread"),(true,"Share project chats")] {
+                        if project && state.thread.project.is_none(){continue;}
+                        if ui.add_enabled(!destination.is_empty(),egui::Button::new(label)).on_hover_text(if project{"All current and future conversations in this project, including archived ones"}else{"Only this conversation and future replies"}).clicked(){
+                            command=Some(Command::Create{chat:state.chat_id,project,destination:destination.clone(),admin:std::mem::take(&mut form.share_password)});
+                        }
+                    }
+                });
+                ui.separator();
+                ui.add(egui::TextEdit::singleline(&mut form.share_code).password(true).hint_text("Paste an item invitation"));
+                if ui.add_enabled(!destination.is_empty()&&!form.share_code.is_empty(),egui::Button::new("Join shared item")).clicked(){
+                    command=Some(Command::Join{destination,invite:std::mem::take(&mut form.share_code)});
+                }
+            });
+        });
+        ui.separator();
+        if let Some(cmd)=command {self.send(format!("/item-share {}",serde_json::to_string(&cmd).unwrap()));}
+    }
+
     pub(super) fn sync_settings(&mut self, ui: &mut egui::Ui) {
+        self.item_share_panel(ui);
         let mut send: Vec<String> = vec![];
         let mut pick_projects_folder = false;
         let state = &self.view.state;

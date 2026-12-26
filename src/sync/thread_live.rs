@@ -220,7 +220,9 @@ pub(crate) fn permitted(state: &State, peer: &str, chat: u64) -> bool {
         return false;
     };
     let project = thread.project.as_deref();
-    !sync.paused
+    !state.item_shares.received.contains(&chat)
+        && !project.is_some_and(|path| state.item_shares.projects.contains(path))
+        && !sync.paused
         && sync.switches.background
         && sync.project_conversations(project)
         && !sync.device_rules.get(peer).is_some_and(|rule| {

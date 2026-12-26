@@ -88,7 +88,7 @@ impl Desktop {
         let questions = match self.view.remote_threads.get(&state.chat_id) {
             Some(remote) if remote.same_branch && !remote.ambiguous && !remote.reconnecting => &remote.work.questions,
             Some(_) => return Ok(None),
-            None if state.placement.host(state.chat_id).is_some() => return Ok(None),
+            None if state.chat_host(state.chat_id).is_some() => return Ok(None),
             None => &state.thread.questions,
         };
         match questions.as_slice() {
@@ -103,7 +103,7 @@ impl Desktop {
         let state = &self.view.state;
         if let Some(remote) = self.view.remote_threads.get(&state.chat_id) {
             &remote.name
-        } else if let Some(host) = state.placement.host(state.chat_id) {
+        } else if let Some(host) = state.chat_host(state.chat_id) {
             self.view.sync_devices.iter().find(|device| device.0 == host)
                 .map_or("Paired device", |device| device.1.as_str())
         } else {
@@ -117,7 +117,7 @@ impl Desktop {
         }
         let thread = self.view.state.chat_id;
         let watching = self.view.remote_threads.get(&thread);
-        let host = watching.map(|remote| remote.host.as_str()).or(self.view.state.placement.host(thread));
+        let host = watching.map(|remote| remote.host.as_str()).or(self.view.state.chat_host(thread));
         let is_command = self.draft.trim_start().starts_with('/');
         let steer = intent == Intent::Steer && !is_command && !self.followup_needs_attachments();
         let has_files = self.paste_drafts.files.contains_key(&thread);

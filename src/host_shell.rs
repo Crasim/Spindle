@@ -115,8 +115,20 @@ pub fn preview(shell: Shell, command: &str, root: &Path) -> Result<String> {
     } else {
         "Runs outside the sandbox with the current account’s permissions, without requesting elevation."
     };
+    // This is a display aid only. Shell expressions can construct other paths at
+    // runtime. Never use a text match as evidence that a command is read-only.
+    let mut outside=Vec::new();
+    for part in command.split(['"', '\'', ' ', '\t', '\n', '\r', ',', ';', '(', ')', '=']) {
+        let path=Path::new(part);
+        let env=part.to_ascii_lowercase().starts_with("$env:");
+        if (env || (path.is_absolute() && !path.starts_with(root)) || part.starts_with("..\\") || part.starts_with("../"))
+            && !outside.contains(&part) && outside.len()<8 {outside.push(part);}
+    }
+    let hints=if outside.is_empty(){String::new()} else {
+        format!("\nPotential locations outside this folder · {}",outside.join(", "))
+    };
     Ok(format!(
-        "Run on This device · {}\n{}\nWorking folder: {}\n\n{command}\n\n{limits} Output is returned to the selected model.",
+        "Run on This device · {}\n{}\nWorking folder: {}{hints}\n\n{command}\n\n{limits} Output is returned to the selected model.",
         shell.name(),
         program.display(),
         crate::projects::display_path(root)

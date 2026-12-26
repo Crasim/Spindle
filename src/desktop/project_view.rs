@@ -418,6 +418,7 @@ impl Desktop {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     symbol(ui, Icon::Folder, accent());
+                    super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Project(p.path.clone()));
                     ui.label(Text::new(&p.name).strong());
                 });
                 ui.weak(display_path(&p.path));
@@ -487,6 +488,7 @@ impl Desktop {
         let mut send = None;
         let mut open = None;
         let mut helper = None;
+        let mut destination = None;
         let mut bobbin_prompt = None;
         let sending = self.awaiting_submission();
         #[cfg(target_os = "android")]
@@ -512,6 +514,7 @@ impl Desktop {
                     ui.label(Text::new(&project.description).color(muted()));
                 }
             }
+            destination=super::remote_work::project_picker(ui,&self.view,&project.path);
             ui.add_space(14.);
             egui::Frame::new()
                 .fill(raised())
@@ -582,6 +585,7 @@ impl Desktop {
                 let mut expanded = false;
                 ui.horizontal(|ui| {
                     expanded = super::helper_activity::toggle(ui, *id, runs);
+                    super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Chat(*id));
                     super::thread_view::unread_dot(ui, self.view.state.unread.contains(id));
                     if self.view.working_in(*id) {
                         ui.add(egui::Spinner::new().size(12.).color(accent()))
@@ -864,6 +868,7 @@ impl Desktop {
             let _ = self.tx.send(format!("/open {id}"));
             self.page = Page::Chat;
         }
+        if let Some(selection)=destination {self.save_execution_selection(selection);}
         if let Some((id, key)) = helper { self.open_subagent(id, key); }
         if let Some((text, model)) = send {
             self.submit_project_prompt(project.path, text, model);

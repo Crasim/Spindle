@@ -1049,6 +1049,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         if crate::projects::prefer_folder(path, home) { *home = path.clone(); }
     }
     for path in paths {
+        if state.item_shares.projects.contains(&path) { continue; }
         let Ok(Some(p)) = crate::projects::existing(&path) else {
             continue;
         };
@@ -1084,7 +1085,8 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         let Some((thread, history)) = state.thread_data(id) else {
             continue;
         };
-        if history.is_empty() && thread.title.is_empty() && state.placement.host(id).is_none() && !state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==id) {
+        if state.item_shares.received.contains(&id) || thread.project.as_ref().is_some_and(|p|state.item_shares.projects.contains(p)) {continue;}
+        if history.is_empty() && thread.title.is_empty() && !thread.started && state.chat_host(id).is_none() && !state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==id) {
             continue;
         }
         if !sync.project_conversations(thread.project.as_deref()) {
@@ -1317,7 +1319,7 @@ fn synced_summary(
 
 /// Keep the project hint on each part for per-device filtering. The first part
 /// carries the changed metadata. Remaining parts only claim to change turns.
-fn publish_chat_updates(
+pub(super) fn publish_chat_updates(
     space: &mut Space,
     id: &str,
     mut metadata: Value,
@@ -2090,8 +2092,11 @@ fn import_with(
             crate::diagnostics::synced_title(state, id, local.is_none());
         }
         // What's shown now matches what's published: don't publish it back unchanged.
-        let turns = chat_turns(state, id);
-        let _ = turns;
+        if let Some(last) = view.main.iter().rev().find(|p|p.turn.role=="assistant" && p.turn.info["failed"]!=true && p.turn.info["subagent"]!=true) {
+            let path = state.thread_data(id).and_then(|(t,_)|t.project.clone());
+            let at = last.turn.info["reply_at"].as_i64().unwrap_or((last.clock.wall/1000) as i64);
+            state.placement.remember(id,path.as_deref(),at.min(crate::automation::now()),&last.device);
+        }
         n += 1;
     }
     Ok(n)

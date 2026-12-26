@@ -1,4 +1,5 @@
 pub mod adapter;
+pub(crate) mod item_share;
 pub mod remote;
 pub mod placement;
 pub mod chat;

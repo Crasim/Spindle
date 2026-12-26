@@ -426,6 +426,13 @@ impl Pending {
         if self.remote.as_ref().is_some_and(|r| r.delegated()) {
             return vec![Level::Once];
         }
+        if matches!(self.call.call, crate::tools::Call::HostShell { .. }) {
+            return if preferences.manual(self.risk) || self.permit == Some(Permit::Deny) {
+                vec![Level::Once]
+            } else {
+                vec![Level::Once, Level::Session, Level::Conversation]
+            };
+        }
         if let crate::tools::Call::CallModel { model, assignment, trust, .. } = &self.call.call {
             if crate::engine::cli_helpers::Cli::from_id(model).is_some() && !assignment.trim().is_empty() {
                 return vec![Level::Once];
@@ -434,7 +441,7 @@ impl Pending {
                 vec![Level::Once, Level::Conversation]
             } else { vec![Level::Once] };
         }
-        match self.permit {
+        let mut offered = match self.permit {
             Some(Permit::Chat) => {
                 let mut offered = vec![Level::Once, Level::Conversation];
                 for level in preferences.levels(self.risk, self.trust) {
@@ -452,6 +459,20 @@ impl Pending {
                 offered
             }
             None => preferences.levels(self.risk, self.trust).to_vec(),
+        };
+        if matches!(self.risk, crate::policy::Risk::Write | crate::policy::Risk::ReadOutside | crate::policy::Risk::SandboxBuild)
+            && !preferences.manual(self.risk) && offered.contains(&Level::Conversation)
+        {
+            offered.insert(1, Level::Session);
+        }
+        offered
+    }
+
+    pub(crate) fn approval_root(&self) -> &Path {
+        if matches!(self.call.call, crate::tools::Call::Apply {}) || self.risk == crate::policy::Risk::SandboxBuild {
+            self.project.as_deref().unwrap_or(&self.root)
+        } else {
+            &self.root
         }
     }
     /// The project or private chat folder stays the same when build inputs use a sandbox copy.
@@ -554,6 +575,8 @@ pub struct State {
     pub bobbins: crate::bobbins::Registry,
     #[serde(default, skip_serializing_if = "crate::sync::placement::Placement::is_empty")]
     pub placement: crate::sync::placement::Placement,
+    #[serde(default)]
+    pub(crate) item_shares: crate::sync::item_share::Shares,
     #[serde(skip)]
     pub browser_session: Option<crate::browser_link::Paired>,
     #[serde(skip)]
@@ -608,7 +631,7 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<crate::sandbox::Report>,
     /// Standing permissions the user gave (see `policy.rs`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", serialize_with = "crate::policy::persistent_grants")]
     pub grants: Vec<crate::policy::Grant>,
     /// Tool calls waiting for the user's decision, and approved calls waiting to run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -755,6 +778,7 @@ impl Tuning {
 pub struct ToolStepLimits {
     pub conversation: u32,
     pub bobbins: u32,
+    pub pause_at_limit: bool,
 }
 
 /// Zero leaves that particular limit disabled.
@@ -797,7 +821,7 @@ pub(crate) struct RouteUsage {
 
 impl Default for ToolStepLimits {
     fn default() -> Self {
-        Self { conversation: 30, bobbins: 12 }
+        Self { conversation: 30, bobbins: 12, pause_at_limit: false }
     }
 }
 
@@ -1650,6 +1674,16 @@ fn resolve_workspace_storage(base: &Path) -> PathBuf {
 }
 
 impl Store {
+    /// Read an atomic snapshot without acquiring ownership, migrating, or saving.
+    pub(crate) fn read_snapshot(dir:&Path)->Result<State>{
+        let bytes=fs::read(dir.join("session.json"))?;
+        if let Some(manifest)=bytes.strip_prefix(pages::MAGIC) {
+            return Ok(pages::Paged::open(dir,manifest)?.0);
+        }
+        let sealed=bytes.strip_prefix(SESSION_MAGIC).context("Upgrade this workspace in Spindle first")?;
+        Ok(serde_json::from_slice(&crate::vault::local(sealed,false)?)?)
+    }
+
     pub(crate) fn troubleshooting(root: &Path) -> Result<crate::diagnostics::SavedDiagnostics> {
         // The owner publishes session snapshots by atomic replacement. Reading one here
         // doesn't need the workspace lock and never starts a second owner.
@@ -1724,6 +1758,14 @@ impl Store {
             }
         }
         for request in &mut state.requests {
+            // A queued operation can outlive the grant that approved it.
+            if request.approved && let Some(id) = request.reason.strip_prefix("Allowed by permission #")
+                .or_else(|| request.reason.split_once("(permission #").map(|(_,tail)|tail.trim_end_matches(')')))
+                .and_then(|n|n.parse::<u64>().ok())
+                && !state.grants.iter().any(|g|g.id==id) {
+                request.approved=false;
+                request.reason.clear();
+            }
             if !request.approved && request.remote.is_none() && request.call.call.native()
                 && request.risk == crate::policy::Risk::Native
             {

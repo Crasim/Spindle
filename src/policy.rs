@@ -183,6 +183,7 @@ impl Risk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
     Once,
+    Session,
     Conversation,
     Project,
     Always,
@@ -192,6 +193,7 @@ impl Level {
     pub fn label(self) -> &'static str {
         match self {
             Level::Once => "Allow once",
+            Level::Session => "Allow for this session",
             Level::Conversation => "Allow for this conversation",
             Level::Project => "Allow for this project",
             Level::Always => "Allow always",
@@ -223,6 +225,7 @@ pub fn levels(risk: Risk, trust: Trust) -> &'static [Level] {
 /// A warning shown with a broad approval.
 pub fn warning(risk: Risk, level: Level) -> Option<&'static str> {
     match (risk, level) {
+        (_, Level::Session) => Some("For this workspace on this device until Spindle exits. Revoke sooner in Permissions."),
         (Risk::WriteOutside, Level::Project) => Some(
             "Every chat in this project, with a model this trusted or more, could change files in this folder without asking.",
         ),
@@ -241,6 +244,8 @@ pub fn warning(risk: Risk, level: Level) -> Option<&'static str> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Holder {
+    #[serde(skip)]
+    Session(PathBuf),
     Conversation(u64),
     Project(PathBuf),
     Always,
@@ -260,6 +265,22 @@ pub struct Grant {
     pub access: Option<String>,
 }
 
+// Session decisions remain in the audit trail, but never restore the authority.
+pub(crate) fn persistent_grants<S: serde::Serializer>(grants: &[Grant], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(grants.iter().filter(|g| !matches!(g.holder, Holder::Session(_))))
+}
+
+impl Holder {
+    pub fn level(&self) -> Level {
+        match self {
+            Self::Session(_) => Level::Session,
+            Self::Conversation(_) => Level::Conversation,
+            Self::Project(_) => Level::Project,
+            Self::Always => Level::Always,
+        }
+    }
+}
+
 impl Grant {
     pub fn covers(
         &self,
@@ -273,7 +294,7 @@ impl Grant {
             // One server exactly: never a broader address.
             self.scope == target
         } else if risk == Risk::SandboxBuild {
-            self.scope == target && matches!(self.holder, Holder::Conversation(_))
+            self.scope == target && matches!(self.holder, Holder::Conversation(_) | Holder::Session(_))
         } else {
             target.starts_with(&self.scope)
         };
@@ -282,13 +303,14 @@ impl Grant {
             && in_scope
             && match &self.holder {
                 Holder::Conversation(id) => *id == chat,
-                Holder::Project(p) => project == Some(p.as_path()),
+                Holder::Project(p) | Holder::Session(p) => project == Some(p.as_path()),
                 Holder::Always => true,
             }
     }
 
     pub fn describe(&self) -> String {
         let place = match &self.holder {
+            Holder::Session(_) => "this workspace until Spindle exits",
             Holder::Conversation(_) => "this conversation",
             Holder::Project(_) => "this project",
             Holder::Always => "all chats on this workspace",

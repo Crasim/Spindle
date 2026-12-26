@@ -407,6 +407,8 @@ pub struct Desktop {
     chat_search: chat_search::ChatSearch,
     recovery: Option<recovery_panel::Recovery>,
     diagnostic_models: bool,
+    reviewing: Option<std::thread::JoinHandle<crate::engine::regression::Report>>,
+    failure_review: Option<crate::engine::regression::Report>,
     memory: notes::MemoryPage,
     git: notes::GitPane,
     components: notes::ComponentsPane,
@@ -1494,6 +1496,8 @@ impl Desktop {
             chat_search: Default::default(),
             recovery: None,
             diagnostic_models: false,
+            reviewing: None,
+            failure_review: None,
             memory: Default::default(),
             git: Default::default(),
             components: Default::default(),
@@ -2080,10 +2084,13 @@ impl Desktop {
                         }
                     });
                 }
-                if self.view.state.thread.turns.values().next_back().is_some_and(|t| t.stopped_at_tool_limit)
-                    && !self.view.state.queue.iter().any(|t| t.origin.unwrap_or(chat) == chat)
-                    && ui.button("Resume unfinished checks").on_hover_text("Continue this request with a fresh tool step budget").clicked() {
-                    self.send("/resume");
+                let paused_step=self.view.state.thread.turns.values().next_back().filter(|t|t.stopped_at_tool_limit);
+                if let Some(t)=paused_step
+                    && !self.view.state.queue.iter().any(|t| t.origin.unwrap_or(chat) == chat) {
+                    let name=t.call.as_deref().and_then(|c|crate::tools::extract(c).1?.ok()).map(|e|e.call.name()).unwrap_or("check");
+                    if ui.button(format!("Tool step limit · Resume {name}")).on_hover_text("This step has not run. Resume from the saved results. Applying edits does not resume a check.").clicked() {
+                        self.send("/resume");
+                    }
                 }
                 if let Some(snapshot) = self.view.prompt_context.as_deref()
                     && snapshot.model == self.view.state.model
@@ -2972,7 +2979,22 @@ impl Desktop {
                     || state.requests.iter().any(|request| request.chat == state.chat_id)
                     || state.browser_reads.contains_key(&state.chat_id)
                     || state.queue.iter().any(|t|t.origin.unwrap_or(state.chat_id)==state.chat_id);
-                let changes: &[String]=if live {&[]} else {&state.thread.sandbox_changes};
+                let changes: &[String]=if live {
+                    let n = state.thread.sandbox_changes.len();
+                    if n > 0 && !applying { ui.weak(format!("{n} pending sandbox edits · Review after work finishes")).on_hover_text(state.thread.sandbox_changes.join("\n")); }
+                    &[]
+                } else {
+                    if !applying && !state.thread.sandbox_changes.is_empty() {
+                        if state.thread.turns.values().next_back().is_some_and(|t| t.stopped_at_tool_limit) {
+                            ui.weak("Checks paused. Resume to continue in the sandbox before applying edits.");
+                        } else if state.preferences.approvals.manual(crate::policy::Risk::Write) {
+                            ui.weak("Your approval settings require a review of project writes.");
+                        } else if !state.preferences.auto_apply {
+                            ui.weak("Automatic apply is off. Review this batch or grant access for future edits.");
+                        }
+                    }
+                    &state.thread.sandbox_changes
+                };
                 let image_progress = self.view.image_progress.as_ref()
                     .filter(|_| self.view.job_chat == Some(state.chat_id)).map(|progress| progress.borrow().clone());
                 if let Some(c)=notes::sandbox_bar(ui,changes,self.view.job_in(state.chat_id),image_progress.as_ref(),state.chat_id,applying,&mut self.discarding) {decision=Some(c);}

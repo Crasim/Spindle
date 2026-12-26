@@ -680,6 +680,7 @@ impl Desktop {
                                     } else {
                                         format!("{name}  ·  {count}")
                                     };
+                                    super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Project(path.clone()));
                                     let row = left_label_with(
                                         ui,
                                         Text::new(label).size(14.).strong(),
@@ -762,6 +763,7 @@ impl Desktop {
                                 ui.add_space(18.);
                             }
                             expanded = super::helper_activity::toggle(ui, id, runs);
+                            super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Chat(id));
                             unread_dot(ui, unread);
                             let label = Text::new(&title).size(14.);
                             let label = if unread {

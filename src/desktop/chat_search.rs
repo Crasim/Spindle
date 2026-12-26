@@ -113,7 +113,7 @@ impl ChatSearch {
                     .filters
                     .device
                     .as_deref()
-                    .is_some_and(|d| state.placement.host(id).unwrap_or_default() != d)
+                    .is_some_and(|d| state.chat_host(id).unwrap_or_default() != d)
                 || self
                     .filters
                     .source
@@ -247,7 +247,7 @@ impl Desktop {
         for id in chats(state) {
             if let Some((t, _)) = state.thread_data(id) {
                 sources.insert(source(t));
-                devices.insert(state.placement.host(id).unwrap_or_default());
+                devices.insert(state.chat_host(id).unwrap_or_default());
                 if let Some(p) = &t.project {
                     projects.insert(p);
                 }

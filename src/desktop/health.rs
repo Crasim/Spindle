@@ -167,7 +167,7 @@ fn providers_panel(ui: &mut egui::Ui, view: &View) {
         view.vision.len()
     ));
     let local_chat = !view.remote_threads.contains_key(&state.chat_id)
-        && state.placement.host(state.chat_id).is_none();
+        && state.chat_host(state.chat_id).is_none();
     if view.connecting {
         subtitle(ui, "Checking a provider connection…");
     } else if view.models.is_empty() {
