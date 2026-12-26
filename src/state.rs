@@ -51,7 +51,6 @@ impl History {
         self.write_from(self.len()).push(message);
     }
 
-    #[cfg(test)]
     pub(crate) fn extend(&mut self, rows: impl IntoIterator<Item = Message>) {
         let history = self.write_from(self.len());
         for row in rows { history.push(row); }

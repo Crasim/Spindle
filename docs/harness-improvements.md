@@ -90,7 +90,7 @@ Effort is relative to Spindle’s current code. Small work stays inside one surf
 
 Four approval prompts, two review notices and one resume button appeared during the same task. The first activity summary also showed six permissions already allowed. Those are excluded from the count because the screenshots may overlap. Count each distinct prompt once, even when shown in multiple screenshots.
 
-**Beta.151** adds session and conversation choices for eligible local shell requests. Exact grants match the reviewed command, executable, working folder, model and trust. They cannot authorize a modified command or a remote job. Session grants are omitted from the saved permission list. Use the project's Permissions section or `/permissions` and `/revoke ID`. The preview flags common external paths and variables. It cannot resolve every expression in a script. A grant never treats a shell prefix as folder access.
+**Beta.152** adds session and conversation choices for eligible local shell requests. Exact grants match the reviewed command, executable, working folder, model and trust. They cannot authorize a modified command or a remote job. Session grants are omitted from the saved permission list. Use the project's Permissions section or `/permissions` and `/revoke ID`. The preview flags common external paths and variables. It cannot resolve every expression in a script. A grant never treats a shell prefix as folder access.
 
 The following acceptance criteria preserve the original problem and longer-term requests. Individual folder selection for arbitrary PowerShell expressions remains open. Use structured file tools for folder-scoped reads.
 
@@ -117,7 +117,7 @@ The Godot prototype run showed 31 steps, six failed steps and six allowed permis
 
 #### Tool step limit during sandbox validation
 
-**Beta.151** continues a distinct pending tool step after a successful step in an ordinary chat. It preserves the run ID, accounting, approval checks and limits on model calls and elapsed time. A repeat among the last eight steps, failure or hard stop prevents renewal. Scheduled work, helpers and Bobbins keep their own limits. A paused run names the next tool. Applying a batch does not resume the run.
+**Beta.152** continues a distinct pending tool step after a successful step in an ordinary chat. It preserves the run ID, accounting, approval checks and limits on model calls and elapsed time. A repeat among the last eight steps, failure or hard stop prevents renewal. Scheduled work, helpers and Bobbins keep their own limits. A paused run names the next tool. Applying a batch does not resume the run.
 
 - Show which check is pending and whether work can continue in the sandbox. Keep the change count visible without suggesting that applying edits will resume the checks.
 - Offer automatic continuation for unfinished checks that are making progress and already have permission. Keep explicit hard limits, budget checks and repeated-failure safeguards. Ask once if the next step needs a new permission.
@@ -126,7 +126,7 @@ The Godot prototype run showed 31 steps, six failed steps and six allowed permis
 
 ### Remote threads, projects and selective sync
 
-**Beta.151** adds [remote project defaults and one-item invitations](projects-and-sync.md#run-on-and-item-invitations). Invites share text through a shared folder or hosted store. Remote execution and permissions stay with paired devices.
+**Beta.152** adds [remote project defaults and one-item invitations](projects-and-sync.md#run-on-and-item-invitations). Invites share text through a shared folder or hosted store. Remote execution and permissions stay with paired devices.
 
 - Default **Run on** to the device that last ran work for that conversation. For a new thread or one with no execution history, use the project's last working device. Opening or reading a thread elsewhere should leave this choice unchanged. Keep the manual device picker available.
 - Show a small device icon beside remote threads in the sidebar, with a separate activity indicator while work runs remotely. Show the host name on hover or tap. Extend both indicators to project rows.
@@ -136,7 +136,7 @@ The Godot prototype run showed 31 steps, six failed steps and six allowed permis
 
 ### Turn recurring failures across the fleet into regression tests
 
-**Beta.151** adds a read-only review of conversations already available here, anonymized JSON examples and an [offline case runner](failure-review.md). No remote computer is contacted for a review. Full model and tool reproduction requires a curated fixture when historical evidence is incomplete.
+**Beta.152** adds a read-only review of conversations already available here, anonymized JSON examples and an [offline case runner](failure-review.md). No remote computer is contacted for a review. Full model and tool reproduction requires a curated fixture when historical evidence is incomplete.
 
 - Review available conversation and tool history across authorized devices. Group recurring failures by cause and frequency, and link representative examples to their original runs.
 - Turn each example into an editable, isolated test case. Capture the relevant conversation, model settings, system prompt, project and agent instructions, skills, tools, permissions and workspace state. Remove secrets and simulate external side effects.
@@ -145,11 +145,11 @@ The Godot prototype run showed 31 steps, six failed steps and six allowed permis
 
 ### Investigate Cua for computer use improvements
 
-**Reviewed in beta.151.** See [prioritized computer use recommendations](computer-use-and-sync-review.md#computer-use). Click and typing receipts now tell the model to verify their effects before repeating the action or claiming success.
+**Reviewed in beta.152.** See [prioritized computer use recommendations](computer-use-and-sync-review.md#computer-use). Click and typing receipts now tell the model to verify their effects before repeating the action or claiming success.
 
 ### Review data transfer and sync efficiency
 
-**Reviewed in beta.151.** See [protocol decisions and local benchmarks](computer-use-and-sync-review.md#sync-decisions). Physical network and battery measurements remain follow-ups.
+**Reviewed in beta.152.** See [protocol decisions and local benchmarks](computer-use-and-sync-review.md#sync-decisions). Physical network and battery measurements remain follow-ups.
 
 - Measure time to reflect a change, bytes transferred, round trips, idle traffic, CPU and battery use on a LAN, over the internet and on unreliable mobile connections.
 - Test whether improvements such as sending only changes, batching, compression or resumable transfers solve each bottleneck before proposing a protocol change.
