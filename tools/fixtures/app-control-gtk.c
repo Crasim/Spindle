@@ -17,6 +17,12 @@ int main(int argc, char **argv) {
     GtkWidget *entry = gtk_entry_new();
     atk_object_set_name(gtk_widget_get_accessible(entry), "Fixture field");
     gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 8);
+    GtkWidget *check = gtk_check_button_new_with_label("Sample flag");
+    gtk_box_pack_start(GTK_BOX(box), check, FALSE, FALSE, 8);
+    GtkWidget *private_field = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(private_field), FALSE);
+    atk_object_set_name(gtk_widget_get_accessible(private_field), "Protected");
+    gtk_box_pack_start(GTK_BOX(box), private_field, FALSE, FALSE, 8);
     g_signal_connect(entry, "changed", G_CALLBACK(save_entry), argv[1]);
     gtk_widget_show_all(window);
     gtk_widget_grab_focus(entry);

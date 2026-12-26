@@ -425,6 +425,9 @@ impl Pending {
         if self.remote.as_ref().is_some_and(|r| r.delegated()) {
             return vec![Level::Once];
         }
+        if matches!(self.call.call, crate::tools::Call::DesktopControl(_)) {
+            return vec![Level::Once];
+        }
         if matches!(self.call.call, crate::tools::Call::HostShell { .. }) {
             return if preferences.manual(self.risk) || self.permit == Some(Permit::Deny) {
                 vec![Level::Once]

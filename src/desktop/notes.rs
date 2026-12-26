@@ -659,7 +659,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
             } else if matches!(req.call.call, crate::tools::Call::HostShell { .. }) {
                 ui.weak("Approval applies only to the command shown above.");
             } else if matches!(req.call.call, crate::tools::Call::DesktopControl(_)) {
-                ui.weak("Approve only this action. Press Esc to revoke desktop access and invalidate pending approvals.");
+                ui.weak("Approve only the actions shown. Press Esc to revoke desktop access and invalidate pending approvals.");
             } else if req.risk == crate::policy::Risk::SandboxBuild {
                 ui.weak("Review saved approvals with /permissions. Revoke with /revoke.");
             } else if req.risk == crate::policy::Risk::Native {

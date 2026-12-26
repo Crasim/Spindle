@@ -1954,6 +1954,8 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     "inspect" => &mut access.inspect,
                     "click" => &mut access.click,
                     "type" => &mut access.type_text,
+                    "foreground" => &mut access.foreground,
+                    "snapshot" => &mut access.snapshot,
                     _ => bail!("Unknown app control permission."),
                 };
                 if *field != allowed {
@@ -3737,7 +3739,11 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
                 } else {
                     r#"- For a test of a running app, start with {"name":"desktop_control","args":{"action":"windows"}}. Inspect the matching window by title. Select file dialogs by their own title."#
                 };
-                tools.insert(0, desktop.into());
+                let mode=if state.preferences.app_control.foreground {"Foreground click/type interrupt the user. Request them only if explicitly needed."}else{"Foreground click/type are disabled. Never substitute shell input."};
+                if cfg!(windows) && state.preferences.app_control.snapshot{
+                    tools.push(r#"- For visual context only when essential, desktop_control action snapshot sends an approved image of the named window with its accessibility controls. Prefer inspect for labels."#.into());
+                }
+                tools.insert(0, format!(r#"{desktop} Prefer background control. Inspect first, then use {{"name":"desktop_control","args":{{"action":"background","window":"exact title","view":"returned ID","steps":[{{"element":1,"op":"set_value","text":"value"}},{{"element":2,"op":"invoke","expect":"Saved"}}]}}}}. Only use listed controls. Set_value replaces the field. A toggle changes a checkbox. Invoke must be last. Use an expected new label only when known. Confirm results from readback. On partial or unverified effects inspect first and never replay a submission. {mode}"#));
             } else {
                 tools.push("- Desktop control is off or unsupported on this device. Explain where to check in Settings › Computer use › Control desktop apps. Respect the user's setting.".into());
             }
@@ -5268,7 +5274,7 @@ fn route_resolved_call(
             continue_tool_result(state, chat, model, steps, chat_read_only, result, false);
             return;
         }
-        state.preferences.app_control.check(action).and_then(|()| crate::computer_use::preview(action)).map(|(target, text)| {
+        state.preferences.app_control.check(action).and_then(|()| crate::computer_use::preview(action,chat)).map(|(target, text)| {
             preview = text;
             (crate::policy::Risk::Native, target)
         })
@@ -6139,6 +6145,8 @@ impl Engine {
                         Some("Open this chat in the Spindle desktop window and approve the action there.".to_owned())
                     } else if let Err(error) = self.state.preferences.app_control.check(action) {
                         Some(error.to_string())
+                    } else if matches!(action,crate::computer_use::Action::Snapshot{..}) && !self.sees(&p.model) {
+                        Some("This model cannot read window images. Use inspect for labels and controls.".into())
                     } else if !crate::computer_use::approval_is_current(&p.target) {
                         record_permission(&mut self.state, p.chat, p.permission_row, p.permission_event(PermissionDecision::Revoked));
                         Some(DESKTOP_REVOKED.to_owned())

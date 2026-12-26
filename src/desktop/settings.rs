@@ -1580,7 +1580,22 @@ impl Desktop {
         });
         ui.add_space(10.);
         ui.strong("Permissions");
-        ui.weak("Spindle asks for one-time approval before each allowed action.");
+        ui.weak("Background control uses accessible fields, checkboxes and buttons. Review up to six actions together. Spindle checks each result and stops if the window changes or a result is uncertain.");
+        let mut foreground=settings.foreground;
+        if ui.checkbox(&mut foreground,"Allow foreground mouse and keyboard input").changed() {
+            crate::computer_use::stop(None);
+            self.set_app_access("foreground", foreground);
+        }
+        ui.weak(if foreground{"Foreground actions can interrupt you and require separate approval."}else{"Background only. Unsupported controls stay untouched. The app itself may open a dialog."});
+        #[cfg(windows)]
+        {
+            let mut snapshot=settings.snapshot;
+            if ui.checkbox(&mut snapshot,"Allow requests for a window screenshot").changed() {
+                crate::computer_use::stop(None);
+                self.set_app_access("snapshot",snapshot);
+            }
+            if snapshot{ui.weak("Each image requires approval. Window contents go to the vision model and may be saved and synced with chat history.");}
+        }
         for (setting, label, mut allowed) in [
             ("list", "List open app windows", settings.list),
             ("inspect", "Read labels and positions in a window", settings.inspect),
@@ -1605,6 +1620,18 @@ impl Desktop {
             self.send("/desktop-release");
         }
         ui.weak("Press Esc to end control. New actions require fresh approval.");
+        ui.separator();
+        ui.strong("Test background control");
+        ui.weak("Use simulated controls to check the safeguards without opening applications, moving the pointer or calling a model.");
+        if ui.button("Run isolated checks").clicked(){
+            self.app_control_results=crate::computer_use::background::fixture::run_checks();
+        }
+        if !self.app_control_results.is_empty(){
+            let n=self.app_control_results.iter().filter(|(_,ok)|*ok).count();
+            ui.collapsing(format!("{n}/{} checks passed",self.app_control_results.len()),|ui|{
+                for &(name,ok) in &self.app_control_results{ui.label(format!("{} · {name}",if ok{"Passed"}else{"Failed"}));}
+            });
+        }
     }
 
     fn troubleshooting(&mut self, ui: &mut egui::Ui) {

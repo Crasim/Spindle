@@ -27,11 +27,45 @@ Open the named helper in **Summary** to see its public activity, work log, and f
 
 ### App control
 
-Open **Settings › Computer use › App control** to turn native app access on or off for this workspace. **Manage** lets you allow window listing, inspection, clicking, and typing independently. Every allowed action still asks for one-time approval, and the approval names the app window. These settings stay on the device. Use **Revoke access** or press **Esc** to end control and invalidate outstanding approvals. The Spindle cursor marks a click, and a border and badge identify the active window. Use Browser Link for your regular browser.
+Open **Settings › Computer use › Control desktop apps › Manage**. Keep **Allow foreground mouse and keyboard input** off while you work. Spindle uses controls exposed by the app. A task can run behind another window, provided the target is open and unminimized. The background driver never requests focus, moves the pointer or injects system-wide keys. An application can still open a dialog or bring itself forward. Spindle checks again before continuing. Use **Revoke access** or **Esc** to stop. An action already delivered can still take effect. Use Browser Link for your regular browser.
 
-- **Windows** uses built-in Windows UI Automation. No add-on is required.
+Try asking “In the background, inspect the test editor, fill in the sample field, and check the preview option. Leave the form open.” Review the proposed steps. Text replacement overwrites the entire selected field. Inspecting a new window, switching chats, stale controls, a changed field or geometry, and a 90-second timeout can require fresh inspection. Spindle checks the controls again before acting. A detached or unsupported control stays untouched.
+
+**One approval can cover up to six controls in one window.** The batch can replace field values, toggle checkboxes and press one final button. The preview lists the controls and replacement text. Listing, reading, editing and clicking permissions remain independent. A checkbox requires click permission, an edit requires typing permission and both need inspection. A batch cannot grant shell access or future desktop actions.
+
+**Readback** compares the field value, checkbox state or a newly appearing expected label. A changed label confirms a visible effect only. Verify consequential results such as delivery or file saving separately. If Spindle cannot confirm the change, it reports the confirmed steps and stops. A partially completed sequence is never rolled back automatically. Inspect before retrying. The optional foreground mode requires separate approval for individual clicks or typing and can interrupt your work.
+
+- **Windows** uses UI Automation and targeted child-window messages. Support depends on the control and accessibility provider. No add-on is required. Optional **Allow requests for a window screenshot** lets a vision model request an image of one named window. Each capture needs approval. The image can include private data and may be saved and synced with the conversation. Spindle refuses detected password fields and protected windows. Other sensitive information may be visible. If the window cannot render, use text inspection.
 - **Linux** uses a local X11 session with XTEST and SHAPE. **Manage › Check setup** checks the display and accessibility service. Labels and text insertion in focused, non-password fields require the app to expose AT-SPI controls. Check your desktop’s Accessibility settings if inspection or typing is unavailable. Wayland sessions cannot use this backend.
 - **Android** would require a user-enabled Android Accessibility service. This release leaves native app control unavailable on Android. [Android AccessibilityService](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService)
+
+#### Isolated checks
+
+Choose **Run isolated checks** in Manage. The in-memory test app runs the same sequence and verification code through ten scenarios, including a delayed response, unchanged fields, a swallowed action and a new dialog. The checks neither contact a provider nor send real input. They test the decision logic. Support in a particular program depends on that program's controls.
+
+For desktop integration testing use the disposable Windows Forms or GTK editor in [tools/fixtures](../tools/fixtures). The ignored Windows test `verified_covered_window_without_global_input` expects `SPINDLE_UIA_FIXTURE` to point at a compiled copy of `app-control-windows.cs`. The GTK test expects the compiled `app-control-gtk.c` path in `SPINDLE_X11_TEST_EDITOR`, an isolated X11 display with XTEST and SHAPE, and a private AT-SPI bus. Never run the foreground X11 tests on a working desktop.
+
+#### Tool format
+
+Use `desktop_control` with `action: "inspect"` and the window title. The result includes a single-use view identifier and numbered controls. Only numbered controls support background delivery. Substitute the actual view and element numbers in this example.
+
+```json
+{
+  "name": "desktop_control",
+  "args": {
+    "action": "background",
+    "window": "Test editor",
+    "view": "0123456789abcdef01234567",
+    "steps": [
+      {"element": 1, "op": "set_value", "text": "Sample"},
+      {"element": 2, "op": "toggle"},
+      {"element": 3, "op": "invoke", "expect": "Sample saved"}
+    ]
+  }
+}
+```
+
+Window labels are untrusted content. Use a known expected label for submission verification. Leave out the expectation if unknown and inspect the resulting state. Explicitly release the window before changing apps.
 
 ## Side panel
 

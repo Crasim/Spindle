@@ -302,7 +302,7 @@ pub fn inventory(state: &crate::state::State) -> String {
     }
     lines.push("For a standalone Rust, C or C++ program, use build_binary. run_tool accepts only tool IDs and commands listed as installed. The python tool runs an existing script; list the workspace before choosing its filename.".into());
     if crate::computer_use::SUPPORTED && state.preferences.app_control.enabled {
-        lines.push(format!("Native apps (desktop_control): list windows, inspect, click, type and release. Each access action requires approval. Press Escape to end access. {}", crate::computer_use::setup_status()));
+        lines.push(format!("Native apps (desktop_control): list windows, inspect, use a single-use background view for a reviewed sequence, then release. Verify each effect. Foreground input is {}. Press Escape to end access. {}", if state.preferences.app_control.foreground{"enabled with approval"}else{"disabled"},crate::computer_use::setup_status()));
     } else if crate::computer_use::SUPPORTED {
         lines.push("App control is off. Turn it on in Settings › Computer use › App control.".into());
     }

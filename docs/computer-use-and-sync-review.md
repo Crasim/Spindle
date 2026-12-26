@@ -2,6 +2,8 @@
 
 ## Computer use
 
+**Beta.153 implementation** — see [App control](computer-use.md#app-control) for background delivery, one-shot control selection, readback, optional window screenshots, bounded batches and isolated tests. The table records the original recommendations.
+
 Spindle already ties desktop actions to a selected window, checks focus and click position, offers an emergency release and checks a permission epoch. The implementation lives in [computer_use.rs](../src/computer_use.rs) and its platform modules. Retain these checks. Spindle can adopt ideas from [Cua's open source project](https://github.com/trycua/cua) without installing a second automation service.
 
 | Priority | User benefit | Proposed change | Platforms and effort | Acceptance test |

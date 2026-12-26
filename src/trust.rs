@@ -331,7 +331,8 @@ pub struct ProjectRule {
 /// Actions that ask at every level: messages and account changes go out under the user's
 /// name.
 pub fn always_asks(call: &crate::tools::Call) -> bool {
-    matches!(call, crate::tools::Call::AccountAction(_) | crate::tools::Call::GitHubProject(_))
+    matches!(call, crate::tools::Call::AccountAction(_) | crate::tools::Call::GitHubProject(_) |
+        crate::tools::Call::DesktopControl(crate::computer_use::Action::Click{..}|crate::computer_use::Action::Type{..}|crate::computer_use::Action::Background{..}|crate::computer_use::Action::Snapshot{..}))
 }
 
 /// The decision for an action: what the level allows, applied to the broker's answer

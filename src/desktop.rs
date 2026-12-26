@@ -365,6 +365,7 @@ pub struct Desktop {
     integration_tab: Option<settings::IntegrationTab>,
     browser_setup: settings::BrowserSetup,
     app_control_manage: bool,
+    app_control_results: Vec<(&'static str,bool)>,
     #[cfg(target_os = "linux")]
     app_control_check: Option<std::sync::mpsc::Receiver<String>>,
     #[cfg(target_os = "linux")]
@@ -1465,6 +1466,7 @@ impl Desktop {
             integration_tab: None,
             browser_setup: Default::default(),
             app_control_manage: false,
+            app_control_results: Vec::new(),
             #[cfg(target_os = "linux")]
             app_control_check: None,
             #[cfg(target_os = "linux")]
