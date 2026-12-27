@@ -21,6 +21,7 @@ mod image_tasks;
 mod message_edit;
 mod notes;
 mod trust_settings;
+mod supervision;
 mod notebook;
 mod chat_search;
 mod recovery_panel;
@@ -329,6 +330,7 @@ pub struct Desktop {
     tx: UnboundedSender<String>,
     root: PathBuf,
     view: View,
+    supervisor: supervision::Panel,
     page: Page,
     draft: String,
     notice: String,
@@ -1434,6 +1436,7 @@ impl Desktop {
             tx,
             root,
             view,
+            supervisor: Default::default(),
             page: Page::Chat,
             draft: String::new(),
             notice: "Connecting to Ollama…".into(),
@@ -1976,6 +1979,9 @@ impl Desktop {
                         Page::Project => self.projects.home_title(),
                     }.to_owned();
                     let label = |s: &'static str| if compact { "" } else { s };
+                    if self.page == Page::Chat && small(ui,Icon::Shield,"Trust and activity · Supervise this task") {
+                        self.supervisor.open(&self.view.state,&self.draft);
+                    }
                         if (!mobile_navigation(ctx) || self.page != Page::Settings) && control(
                             ui,
                             Icon::Reader,
@@ -4086,6 +4092,7 @@ impl eframe::App for Desktop {
             self.sidebar(ctx);
         }
         if !focused_chat { self.header(ctx); }
+        self.supervision(ctx);
         self.show_notice(ctx);
         if self.page == Page::Settings && self.reader.open && mobile_navigation(ctx) {
             self.close_reader();

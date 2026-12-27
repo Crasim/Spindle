@@ -5,7 +5,7 @@
 ## Working in the desktop app
 
 - Start a conversation, select a model, and type a message. Enter sends it and Shift+Enter inserts a line break. Responses appear as Ollama generates them. Recent chats reopen from the sidebar.
-- Every chat can use Spindle's workspace and image tools. Tool permissions still apply.
+- Open the shield in chat to choose [normal access, supervise a task or pop out the activity monitor](supervised-mode.md). Tool availability depends on the model and workspace permissions.
 - Choose **Draft a plan** or enter `/plan <task>`. Use `/plan revise <change>` and `/plan accept <revision>` to work from a specific draft. `/goal <objective>` sets a continuing objective for the chat.
 - While a chat is working, **Enter** sends a follow-up and **Ctrl+Enter** queues it for later. Swap these shortcuts in **Settings → Preferences → Conversation**. With enhancement workflows off, sending a follow-up by keyboard steers the next model step. You can always type `/steer <correction>` or `/queue add <task>` to choose when Spindle should act. **Stop** cancels inference and holds remaining work. The Work queue lets you remove or promote a waiting message.
 - Open **Response settings** beside the model picker or under **+** in narrow chats. Turn on **Enhancements** by clicking anywhere on the row. You can also use **Settings → Preferences → Conversation**, or **Settings → Models → Advanced** followed by **Save**. The switch applies to all models in this workspace on this device. You can change a model’s **Thinking** level independently, including setting it to **Off**.

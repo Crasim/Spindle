@@ -3098,6 +3098,9 @@ impl Desktop {
                         }
                     });
                 ui.weak(crate::trust::find(custom, &current).describe());
+                if super::supervision::access_controls(ui,&self.view.state,model) {
+                    let _=self.tx.send("/supervision".to_owned());
+                }
                 ui.add_space(8.);
                 let mut priced = tuning.price_in.is_some();
                 if ui

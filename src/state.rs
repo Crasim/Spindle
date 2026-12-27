@@ -432,7 +432,7 @@ impl Pending {
             return if preferences.manual(self.risk) || self.permit == Some(Permit::Deny) {
                 vec![Level::Once]
             } else {
-                vec![Level::Once, Level::Session, Level::Conversation]
+                vec![Level::Once, Level::Task, Level::Session, Level::Conversation]
             };
         }
         if let crate::tools::Call::CallModel { model, assignment, trust, .. } = &self.call.call {
@@ -466,6 +466,9 @@ impl Pending {
             && !preferences.manual(self.risk) && offered.contains(&Level::Conversation)
         {
             offered.insert(1, Level::Session);
+            if self.remote.is_none() && !matches!(self.call.call,crate::tools::Call::Apply {}) {
+                offered.insert(1,Level::Task);
+            }
         }
         offered
     }
@@ -545,6 +548,15 @@ pub struct BrowserRead {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    /// Owner settings and restricted run markers are local. Live permissions never deserialize.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) model_access: BTreeMap<String, crate::engine::supervision::Profile>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) limited_runs: std::collections::BTreeSet<u64>,
+    #[serde(skip)]
+    pub(crate) monitor: crate::engine::supervision::Monitor,
+    #[serde(skip)]
+    pub(crate) task_choices: Vec<crate::engine::grants::Choice>,
     #[serde(skip)]
     pub(crate) storage_error: pages::ReadFailure,
     /// Local to this workspace. Never inherited from a provider or a sync peer.

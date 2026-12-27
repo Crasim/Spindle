@@ -79,6 +79,8 @@ Effort is relative to Spindle’s current code. Small work stays inside one surf
 
 ### Session and conversation approvals
 
+The [beta.153 approval proposal](approval-proposal.md) compares the historical log below with the current implementation and outlines how to reduce interruptions while keeping sensitive actions explicit.
+
 **Interruption log · a few minutes of one Godot task**
 
 | What appeared | Count | Examples |
@@ -111,7 +113,7 @@ The Godot prototype run showed 31 steps, six failed steps and six allowed permis
 
 - While work continues, show a compact pending-change count with optional review. Batch the final changes into one review when approval is needed. Explain what is blocking automatic application.
 - Keep **Allow once**, **Allow for this conversation**, **Allow for this project** and **Deny** on the final apply screen. Add **Allow for this session** for eligible edits. Reuse the existing automatic apply and Undo path. Keep shell approval separate from permission to write project files.
-- Check the two-stage review seen when adding `export_presets.cfg` to the Godot project. **Review and apply** runs `/apply`, where `request_sandbox_apply` queues a fresh approval without checking existing grants. Keep the diff available for inspection. When an existing grant covers a non-destructive change, let the user apply it without granting permission again. When approval is required, present the diff and scope choices together.
+- Check the two-stage review seen when adding `export_presets.cfg` to the Godot project. **Review and apply** runs `/apply`. As of beta.153, `offer_sandbox_apply` checks existing grants for non-destructive edits. Keep the diff available for inspection and verify that an eligible grant avoids another prompt. When approval is required, present the diff and scope choices together.
 - Test two successive batches with the same model and project under each grant. Verify that the second batch respects the first choice and that the UI explains any new approval request.
 - Test with automatic apply on and off. Verify that subsequent eligible edits within scope need no further approval, deletions still get reviewed, and conflicting changes never overwrite newer work.
 

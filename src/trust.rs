@@ -424,17 +424,19 @@ pub fn effective(state: &crate::state::State, model: &str, chat: u64, project: O
         why = "trusted more for this chat".into();
     }
     if let Some(rule) = project.and_then(|p| state.preferences.project_trust.get(p)) {
+        if let Some(min) = rule.at_least.as_deref().map(|id| find(custom, id))
+            && level.rank() < min.rank()
+            && model_level(state,model)!=UNTRUSTED
+        {
+            level = min;
+            why = "raised by this project".into();
+        }
+        // A project minimum cannot enroll an unknown model, or override a ceiling.
         if let Some(max) = rule.at_most.as_deref().map(|id| find(custom, id))
             && level.rank() > max.rank()
         {
             level = max;
             why = "capped by this project".into();
-        }
-        if let Some(min) = rule.at_least.as_deref().map(|id| find(custom, id))
-            && level.rank() < min.rank()
-        {
-            level = min;
-            why = "raised by this project".into();
         }
     }
     (level, why)
@@ -596,7 +598,10 @@ mod tests {
         let (level, why) = effective(&state, model, state.chat_id, Some(&project));
         assert_eq!((level.id.as_str(), why.as_str()), ("medium", "capped by this project"));
         state.preferences.project_trust.insert(project.clone(), ProjectRule { at_most: None, at_least: Some("full".into()) });
-        assert_eq!(effective(&state, "other/model", state.chat_id, Some(&project)).0.id, "full");
+        assert_eq!(effective(&state, "other/model", state.chat_id, Some(&project)).0.id, UNTRUSTED);
+        assert_eq!(effective(&state, model, state.chat_id, Some(&project)).0.id, "full");
+        state.preferences.project_trust.get_mut(&project).unwrap().at_most = Some("medium".into());
+        assert_eq!(effective(&state, model, state.chat_id, Some(&project)).0.id, "medium");
         assert_eq!(next_allowing(&[], Capability::Shell, &shell("npm install"), &find(&[], "low")).unwrap().id, "full");
         assert_eq!(migrated(Trust::Standard, crate::policy::ApprovalMode::Ask), "low");
         let mut old = crate::state::State::default();

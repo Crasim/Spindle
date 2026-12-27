@@ -183,6 +183,7 @@ impl Risk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
     Once,
+    Task,
     Session,
     Conversation,
     Project,
@@ -193,6 +194,7 @@ impl Level {
     pub fn label(self) -> &'static str {
         match self {
             Level::Once => "Allow once",
+            Level::Task => "Allow for this task",
             Level::Session => "Allow for this session",
             Level::Conversation => "Allow for this conversation",
             Level::Project => "Allow for this project",
@@ -225,6 +227,7 @@ pub fn levels(risk: Risk, trust: Trust) -> &'static [Level] {
 /// A warning shown with a broad approval.
 pub fn warning(risk: Risk, level: Level) -> Option<&'static str> {
     match (risk, level) {
+        (_, Level::Task) => Some("This request and its continuations on this device only. Ends when work finishes or Spindle exits."),
         (_, Level::Session) => Some("For this workspace on this device until Spindle exits. Revoke sooner in Permissions."),
         (Risk::WriteOutside, Level::Project) => Some(
             "Every chat in this project, with a model this trusted or more, could change files in this folder without asking.",
@@ -374,7 +377,7 @@ pub fn decide(grants: &[Grant], r: &Request) -> Decision {
     }
     match grants
         .iter()
-        .find(|g| g.covers(r.risk, r.target, r.chat, r.project, r.trust))
+        .find(|g| !(r.risk==Risk::ReadOutside && g.access.is_some()) && g.covers(r.risk, r.target, r.chat, r.project, r.trust))
     {
         Some(g) => Decision::Allow(Some(g.id)),
         None => Decision::Ask,

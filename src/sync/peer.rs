@@ -965,6 +965,10 @@ mod tests {
         // Simulate restoring yesterday's copy on the middle device. The sender still
         // remembers its previous upload and must rediscover the missing record.
         assert!(!list_dir(&inbox(dir.path())).is_empty());
+        // Actually simulate loss on the temporary peer. With the original inbox
+        // still present, avoiding a duplicate upload is the correct behaviour.
+        std::fs::rename(inbox(dir.path()),dir.path().join("before-restore")).unwrap();
+        assert!(list_dir(&inbox(dir.path())).is_empty());
         let t = link(&sender.id);
         assert!(sync(&mut sender, &t, &mut sent).await.unwrap().sent > 0);
         drop(t);

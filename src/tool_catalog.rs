@@ -234,6 +234,16 @@ pub(crate) fn installed_plugins() -> Vec<Tool> {
 fn host_program_hint(name: &str) -> Option<String> {
     let name = name.trim().to_ascii_lowercase();
     let program = name.strip_suffix(".exe").unwrap_or(&name);
+    if matches!(program,"godot"|"godot4"|"python"|"python3"|"node"|"ffmpeg") {
+        let suffix=std::env::consts::EXE_SUFFIX;
+        if let Some(path)=std::env::var_os("PATH").into_iter().flat_map(|s|std::env::split_paths(&s).collect::<Vec<_>>())
+            .filter(|dir|dir.is_absolute()).map(|dir|dir.join(format!("{program}{suffix}"))).find(|p|p.is_file()) {
+            return Some(format!("Found {} on this device. File name only, no version or execution verified.",path.display()));
+        }
+        if matches!(program,"godot"|"godot4"){
+            return Some("Not found on PATH. Use search with query filename:godot inside a selected folder. No program has been run.".into());
+        }
+    }
     if !matches!(program, "git" | "cargo" | "rustc") { return None; }
     use crate::host_shell::Shell;
     let shell = if cfg!(windows) { Shell::Cmd } else { Shell::Sh };

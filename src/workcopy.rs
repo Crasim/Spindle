@@ -278,6 +278,25 @@ pub(crate) fn deletion_preview(changes: &[Change]) -> Option<String> {
     (!paths.is_empty()).then(|| format!("Apply the sandbox changes and delete these project files?\n\n{}", paths.join("\n")))
 }
 
+/// Bind a decision to the complete staged revision, including files beyond the preview.
+pub(crate) fn review_revision(copy:&Path,changes:&[Change])->Result<[u8;32]>{
+    use ring::digest::{Context,SHA256};
+    let mut hash=Context::new(&SHA256);
+    hash.update(&std::fs::read(copy.join(MANIFEST))?);
+    let mut items=changes.iter().collect::<Vec<_>>();
+    items.sort_by_key(|c|c.path());
+    for c in items{
+        hash.update(c.label().as_bytes());
+        hash.update(&[0]);
+        if !matches!(c,Change::Deleted(_)){
+            let (path,inside)=crate::tools::resolve(copy,c.path())?;
+            ensure!(inside && path.is_file(),"Review the new staged files first");
+            hash.update(ring::digest::digest(&SHA256,&std::fs::read(path)?).as_ref());
+        }
+    }
+    Ok(hash.finish().as_ref().try_into().expect("SHA-256 length"))
+}
+
 pub(crate) fn apply_approved(copy: &Path, confirmed: Option<&str>, keep: &Path) -> Result<crate::state::Applied> {
     let found = changes(copy)?;
     ensure!(deletion_preview(&found).as_deref() == confirmed, "Project deletions require confirmation for the current list of files");

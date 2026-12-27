@@ -1844,6 +1844,10 @@ pub(crate) fn classify_resolved(root: &Path, call: &Call, sandboxed: bool, path:
         ensure!(inside, "Scripts and tests must be inside the project");
         return Ok((Risk::Run, path));
     }
+    if let Call::Search{query,..}=call && let Some(file)=query.strip_prefix("filename:"){
+        ensure!(path.is_dir() && !crate::policy::protected(&path) && !file.trim().is_empty()
+            && file.len()<=120 && !file.contains(['/', '\\',':','*','?']),"Use a folder and a plain file name or part of a name");
+    }
     let risk = match (call.writes(), inside) {
         (false, true) => Risk::Read,
         (false, false) => Risk::ReadOutside,
@@ -1862,6 +1866,37 @@ pub fn hash(bytes: &[u8]) -> String {
 const MAX_RESULT: usize = 6_000;
 pub(crate) const MAX_READ: u64 = 2 * 1024 * 1024;
 const READ_PAGE_BYTES: usize = 48 * 1024;
+
+fn matching_filenames(root:&Path,name:&str,visible:fn(&str)->bool)->Result<String>{
+    let needle=name.trim().to_lowercase();
+    ensure!(!needle.is_empty() && root.is_dir() && !crate::policy::protected(root),"Choose a folder and name");
+    let mut stack=vec![root.to_path_buf()];
+    let mut hits=vec![];
+    let mut visited=0;
+    let start=std::time::Instant::now();
+    let mut stopped=false;
+    'walk:while let Some(folder)=stack.pop(){
+        if folder.canonicalize().ok().as_deref()!=Some(folder.as_path()){continue}
+        let Ok(entries)=std::fs::read_dir(folder) else{continue};
+        for e in entries.flatten(){
+            visited+=1;
+            if visited>20000 || hits.len()>=50 || start.elapsed().as_millis()>750{stopped=true;break 'walk}
+            let file=e.file_name().to_string_lossy().into_owned();
+            if !visible(&file)||file.starts_with('.')||file==crate::workcopy::MANIFEST{continue}
+            let Ok(kind)=e.file_type() else{continue};
+            if kind.is_symlink(){continue}
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if !e.metadata().is_ok_and(|m|m.file_attributes()&0x400==0){continue}
+            }
+            if kind.is_dir() && !skip_dir(&file){stack.push(e.path());}
+            if kind.is_file() && file.to_lowercase().contains(&needle){hits.push(e.path().strip_prefix(root)?.display().to_string());}
+        }
+    }
+    hits.sort();
+    Ok(format!("{} matching names under {}{}\n{}",hits.len(),root.display(),if stopped{" (partial results)"}else{""},hits.join("\n")))
+}
 
 fn skip_dir(name: &str) -> bool {
     matches!(
@@ -2098,6 +2133,9 @@ pub(crate) fn run_scoped(root: &Path, call: &Call, path: &Path, replace_file: bo
             }
         }
         Call::Search { query, .. } => {
+            if let Some(name)=query.strip_prefix("filename:"){
+                return matching_filenames(path,name,visible);
+            }
             ensure!(
                 !query.is_empty() && query.len() <= 200,
                 "Search for 1 to 200 characters"

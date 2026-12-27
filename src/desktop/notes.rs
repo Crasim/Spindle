@@ -334,6 +334,7 @@ pub(super) fn permission_label(event: &crate::state::PermissionEvent) -> String 
     let decision = match &event.decision {
         PermissionDecision::Requested => "Permission requested",
         PermissionDecision::Approved(Level::Once) => "Approved once",
+        PermissionDecision::Approved(Level::Task) => "Approved for this task",
         PermissionDecision::Approved(Level::Session) => "Approved until Spindle exits",
         PermissionDecision::Approved(Level::Conversation) => "Approved for this chat",
         PermissionDecision::Approved(Level::Project) => "Approved for this project",
@@ -591,6 +592,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                     }
                     let installing = req.risk == crate::policy::Risk::Install;
                     let text = match (&req.call.call, level, installing) {
+                        (crate::tools::Call::Apply{},Level::Once,_)=>"Apply changes".to_owned(),
                         (crate::tools::Call::CallModel { trust: Some(id), .. }, Level::Once, _) => {
                             let name = crate::trust::all(trust_levels).into_iter()
                                 .find(|level| level.id.eq_ignore_ascii_case(id))
@@ -619,6 +621,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                     if button.clicked() {
                         let word = match level {
                             Level::Once => "once",
+                            Level::Task => "task",
                             Level::Session => "session",
                             Level::Conversation => "conversation",
                             Level::Project => "project",
@@ -641,7 +644,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
                         choice = Some(format!("/approve {} raise", req.id));
                     }
                 }
-                let deny = if req.risk == crate::policy::Risk::Install { "Not now" } else { "Deny" };
+                let deny = if matches!(req.call.call,crate::tools::Call::Apply{}) { "Keep staged" } else if req.risk == crate::policy::Risk::Install { "Not now" } else { "Deny" };
                 if ui.button(deny).clicked() {
                     choice = Some(format!("/deny {}", req.id));
                 }

@@ -645,7 +645,7 @@ impl Desktop {
                     ui.label("Model trust");
                 })
                 .response
-                .on_hover_text("Cap trust in a sensitive project, or raise it for a throwaway one. Applies to every model working here.");
+                .on_hover_text("Cap trust here or set a minimum for trusted models. A minimum cannot elevate Untrusted models or override normal access restrictions.");
                 let levels = crate::trust::all(custom);
                 for (label, slot) in [("At most", &mut rule.at_most), ("At least", &mut rule.at_least)] {
                     ui.horizontal(|ui| {
