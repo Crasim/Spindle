@@ -78,7 +78,7 @@ impl JobDone {
 
 /// What an audio tool produced.
 pub enum Heard {
-    Spoken(Vec<u8>),
+    Spoken(Vec<u8>, String),
     Transcript(String),
 }
 
@@ -527,9 +527,13 @@ impl Engine {
         let pending = Box::new(p);
         self.jobs.started = Some(tokio::spawn(async move {
             let result = match job {
-                Ok(text) => crate::speech::speak(&settings, &text)
-                    .await
-                    .map(Heard::Spoken),
+                Ok(text) => match crate::speech::speak(&settings, &text).await {
+                    Ok(wav) => {
+                        let review = crate::media_quality::check_words(&settings, &text, &wav).await;
+                        Ok(Heard::Spoken(wav, review))
+                    }
+                    Err(e) => Err(e),
+                },
                 Err(audio) => crate::speech::transcribe(&settings, audio, &name)
                     .await
                     .map(Heard::Transcript),
@@ -1469,7 +1473,8 @@ impl Engine {
                         crate::engine::produced(&mut self.state, p.chat, names);
                         crate::engine::refresh_changes(&mut self.state, p.chat);
                         (
-                            format!("Saved {list} using {} in {} s. Use ![Caption](filename.png) with the actual saved name to place a preview in your reply. Other images appear below it.", image.checkpoint, image.seconds),
+                            format!("Saved {list} using {} in {} s. {} Use ![Caption](filename.png) with the actual saved name to place a preview in your reply. Other images appear below it.", image.checkpoint, image.seconds,
+                                crate::media_quality::visual_review(!images.is_empty(), image.images.len())),
                             format!("Made in {} s", image.seconds),
                             true,
                         )
@@ -1517,7 +1522,7 @@ impl Engine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let (text, note, ok) = match result {
-                    Ok(Heard::Spoken(wav)) => match crate::file_history::write(&p.target, &wav, p.confirmed_change()) {
+                    Ok(Heard::Spoken(wav, review)) => match crate::file_history::write(&p.target, &wav, p.confirmed_change()) {
                         Ok(_) => {
                             if p.project.is_none() {
                                 crate::engine::produced(
@@ -1537,9 +1542,9 @@ impl Engine {
                                 .unwrap_or(0.);
                             (
                                 format!(
-                                    "Saved {name} ({secs:.0} s of speech). It shows up for the user by itself."
+                                    "Saved {name} ({secs:.0} s of speech). Signal checked. {review}."
                                 ),
-                                format!("{secs:.0} s of speech"),
+                                format!("{secs:.0} s of speech · {review}"),
                                 true,
                             )
                         }

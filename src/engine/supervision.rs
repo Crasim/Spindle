@@ -620,7 +620,7 @@ pub(super) fn messages(s: &State, t: &Task, model: &str) -> Result<Vec<Message>>
         if lab.preset.scope != Scope::Read {
             system.push_str(r#" To stage changes use {"name":"create","args":{"path":"file","content":"text"}} or {"name":"patch","args":{"path":"file","hash":"hash from read","find":"exact","replace":"new"}}."#);
         }
-        if lab.preset.scope == Scope::Checks {
+        if lab.preset.scope == Scope::Checks && !super::Bounds::parse(&lab.prompt).execution_off {
             system.push_str(r#" For isolated Python unittest discovery use {"name":"test","args":{}}. No path or arguments."#);
         }
         if lab.workflow.is_some() {
@@ -797,7 +797,11 @@ pub(super) fn finish(s: &mut State, t: Task, answer: String, mut turn: Turn) -> 
                 match attempted
                     .as_ref()
                     .map_err(|_| anyhow::anyhow!("Invalid tool format"))
-                    .and_then(|a| describe(&a.call, lab.preset.scope).map(|d| (a, d)))
+                    .and_then(|a| {
+                        let bounds = super::Bounds::parse(&lab.prompt);
+                        ensure!(!bounds.blocks(&a.call) && bounds.path_allowed(&a.call), "Blocked by task scope");
+                        describe(&a.call, lab.preset.scope).map(|d| (a, d))
+                    })
                 {
                     Ok((a, (mut detail, changes))) => {
                         if let Some(flow) = &lab.workflow

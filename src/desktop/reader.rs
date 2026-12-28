@@ -6,6 +6,8 @@ use crate::documents::EXTENSIONS;
 use anyhow::Result;
 use std::sync::mpsc::{self, TryRecvError};
 
+mod review;
+
 #[derive(Default)]
 pub(super) struct ReaderPane {
     pub open: bool,
@@ -40,6 +42,7 @@ pub(super) struct ReaderPane {
     pub(super) prompt_context: Option<std::sync::Arc<crate::compaction::PromptSnapshot>>,
     pub(super) browser: side_tabs::BrowserPane,
     library: side_tabs::Library,
+    reviews: review::Reviews,
     /// This chat's files and the library folder, set by the desktop before each frame.
     pub(super) chat_files: Vec<side_tabs::ChatFile>,
     pub(super) library_root: Option<(PathBuf, String)>,
@@ -89,6 +92,8 @@ impl ReaderPane {
             file: disk.unwrap_or_default(),
             browser: std::mem::take(&mut self.browser),
             library: std::mem::take(&mut self.library),
+            reviews: std::mem::take(&mut self.reviews),
+            chat_files: std::mem::take(&mut self.chat_files),
             ..Default::default()
         };
     }
@@ -111,6 +116,8 @@ impl ReaderPane {
                 error,
                 browser: std::mem::take(&mut self.browser),
                 library: std::mem::take(&mut self.library),
+                reviews: std::mem::take(&mut self.reviews),
+                chat_files: std::mem::take(&mut self.chat_files),
                 ..Default::default()
             };
             return;
@@ -127,6 +134,8 @@ impl ReaderPane {
             file: file.clone(),
             browser: std::mem::take(&mut self.browser),
             library: std::mem::take(&mut self.library),
+            reviews: std::mem::take(&mut self.reviews),
+            chat_files: std::mem::take(&mut self.chat_files),
             ..Default::default()
         };
         self.tab = side_tabs::Tab::Viewer;
@@ -153,6 +162,8 @@ impl ReaderPane {
             snapshot_text: Some(text.clone()),
             browser: std::mem::take(&mut self.browser),
             library: std::mem::take(&mut self.library),
+            reviews: std::mem::take(&mut self.reviews),
+            chat_files: std::mem::take(&mut self.chat_files),
             ..Default::default()
         };
         let (tx, rx) = mpsc::channel();
@@ -895,16 +906,8 @@ impl ReaderPane {
                         return;
                     }
                     side_tabs::Tab::Viewer => {}
-                    side_tabs::Tab::Files => {
-                        self.picked = side_tabs::files_tab(ui, &self.chat_files);
-                        return;
-                    }
-                    side_tabs::Tab::Library => {
-                        let (folder, label) = self
-                            .library_root
-                            .clone()
-                            .unwrap_or_else(|| (root.to_owned(), "Workspace".into()));
-                        self.picked = self.library.show(ui, &folder, &label, || file_versions::recorded::paths(state));
+                    side_tabs::Tab::Files | side_tabs::Tab::Library => {
+                        self.browse(ui, root, state);
                         return;
                     }
                     side_tabs::Tab::Browser => {
@@ -1770,6 +1773,8 @@ fn markdown_blocks(ui: &egui::Ui, text: &str, files: &[String], images: bool) ->
                         });
                         if let Some(file) = file {
                             link = Some((file.clone(), String::new(), true));
+                        } else if let Some(prefix) = review::linked_folder(local, files) {
+                            link = Some((prefix, String::new(), true));
                         } else if relative_html_link(local) || crate::native::download_name(local).is_some() {
                             link = Some((local.to_owned(), String::new(), true));
                         } else if url.starts_with("https://") || url.starts_with("http://") {

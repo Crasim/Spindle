@@ -74,6 +74,7 @@ pub struct Outcome {
     /// Saved files, relative to the working folder, with their sizes.
     pub files: Vec<(String, u64)>,
     pub texts: Vec<String>,
+    checks: Vec<String>,
     pub seconds: u64,
     pub prompt_id: String,
 }
@@ -228,7 +229,7 @@ pub(crate) async fn get_json(http: &reqwest::Client, url: &str, limit: usize) ->
 }
 
 /// The address that answers ComfyUI's API: the base, or the base with /api.
-async fn endpoint(http: &reqwest::Client, base: &str) -> Result<String> {
+pub(crate) async fn endpoint(http: &reqwest::Client, base: &str) -> Result<String> {
     for url in std::iter::once(base.to_owned()).chain(crate::comfy::alternate_api(base)) {
         if get_json(http, &format!("{url}/system_stats"), 1 << 20).await.is_ok_and(|v| v["system"].is_object()) {
             return Ok(url);
@@ -954,13 +955,21 @@ pub async fn run(action: &Action, base: &str, root: &Path, cancel: &AtomicBool) 
         );
     }
     let id = queued["prompt_id"].as_str().context("ComfyUI didn't return a prompt id")?.to_owned();
-    let limit = Duration::from_secs(60 * action.timeout_minutes.unwrap_or(DEFAULT_MINUTES));
+    let mut limit = Duration::from_secs(60 * action.timeout_minutes.unwrap_or(DEFAULT_MINUTES));
     let mut silent_since: Option<Instant> = None;
     let entry = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = http.post(format!("{url}/queue")).json(&json!({"delete": [id]})).send().await;
             let _ = http.post(format!("{url}/interrupt")).json(&json!({"prompt_id": id})).send().await;
             bail!("Stopped");
+        }
+        // Only extend the default for this exact job, never an explicit deadline.
+        if started.elapsed() >= limit && action.timeout_minutes.is_none()
+            && limit.as_secs() < 3600 && silent_since.is_none()
+            && let Ok(queue) = get_json(&http, &format!("{url}/queue"), 8 << 20).await
+            && queued_here(&queue, &id)
+        {
+            limit += Duration::from_secs(600);
         }
         ensure!(
             started.elapsed() < limit,
@@ -1018,6 +1027,7 @@ pub async fn run(action: &Action, base: &str, root: &Path, cancel: &AtomicBool) 
     let dir = crate::net_request::save_path(root, &format!("{folder}/x"))?.parent().unwrap().to_owned();
     std::fs::create_dir_all(&dir)?;
     let mut saved = vec![];
+    let mut checks = Vec::new();
     let mut total = 0u64;
     for (name, sub, kind) in files.into_iter().take(MAX_OUTPUT_FILES) {
         ensure!(!cancel.load(Ordering::Relaxed), "Stopped");
@@ -1040,12 +1050,24 @@ pub async fn run(action: &Action, base: &str, root: &Path, cancel: &AtomicBool) 
             std::io::Write::write_all(tmp.as_file_mut(), &chunk)?;
         }
         tmp.as_file().sync_all()?;
+        let file = tmp.path().to_owned();
+        let label = name.clone();
+        let result = tokio::task::spawn_blocking(move || crate::media_quality::download(&file, &label, size))
+            .await?.with_context(|| format!("Invalid ComfyUI output {name} (prompt {id})"))?;
+        ensure!(!cancel.load(Ordering::Relaxed), "Stopped");
         let path = unused(&dir.join(leaf));
+        let detail = result.unwrap_or_else(|| "File received, content unverified".into());
+        checks.push(format!("{} · {detail}", path.file_name().unwrap().to_string_lossy()));
         tmp.persist_noclobber(&path)?;
         saved.push((path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/"), size));
     }
     ensure!(!saved.is_empty() || !texts.is_empty(), "The workflow finished without any output");
-    Ok(Outcome { files: saved, texts, seconds: started.elapsed().as_secs(), prompt_id: id })
+    Ok(Outcome { files: saved, checks, texts, seconds: started.elapsed().as_secs(), prompt_id: id })
+}
+
+pub(crate) fn queued_here(queue: &Value, id: &str) -> bool {
+    ["queue_running", "queue_pending"].iter().any(|kind|
+        queue[*kind].as_array().is_some_and(|jobs| jobs.iter().any(|job| job[1].as_str() == Some(id))))
 }
 
 impl Outcome {
@@ -1054,6 +1076,7 @@ impl Outcome {
         for (path, size) in &self.files {
             lines.push(format!("Saved {path} ({})", human(*size)));
         }
+        lines.extend(self.checks.iter().cloned());
         for text in &self.texts {
             lines.push(format!("Text output: {text}"));
         }
@@ -1072,6 +1095,13 @@ fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queue_extension_is_bound_to_our_job() {
+        let queue = json!({"queue_running": [[1, "other"]], "queue_pending": [[2, "our-job"]]});
+        assert!(queued_here(&queue, "our-job"));
+        assert!(!queued_here(&queue, "missing"));
+        assert!(!queued_here(&Value::Null, "our-job"));
+    }
 
     fn info() -> Value {
         json!({

@@ -5,7 +5,7 @@
 //! local servers (Speaches, Kokoro-FastAPI, LocalAI). By default Spindle uses the Ollama
 //! server it already talks to and picks models by their capabilities.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
 /// Whether a text-to-speech and a speech-to-text model are available, kept up to date by the
@@ -286,6 +286,60 @@ fn chunks(text: &str) -> Vec<String> {
     out
 }
 
+// Keep short connection failures separate from cold model loads. Wait on the same
+// HTTP exchange (including download) so extending a deadline never submits twice.
+fn loopback(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|host| host.eq_ignore_ascii_case("localhost")
+            || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+    })
+}
+
+fn speech_seconds(local: bool, chars: usize, busy: bool) -> u64 {
+    if !local { return 300; }
+    // Leave room for cold weights and longer passages. Cap a stuck request at 20 min.
+    (480 + chars.min(420) as u64 + if busy { 300 } else { 0 }).min(1200)
+}
+
+async fn synthesize(request: reqwest::RequestBuilder, local: bool, chars: usize, service: &str) -> Result<Vec<u8>> {
+    let start = tokio::time::Instant::now();
+    let response = async {
+        let mut response = request.send().await.with_context(|| format!("Couldn't connect to {service}"))?;
+        let status = response.status();
+        let cap = if status.is_success() { 128 << 20 } else { 4096 };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if !status.is_success() {
+                bytes.extend_from_slice(&chunk[..chunk.len().min(cap)]);
+                break;
+            }
+            ensure!(bytes.len() + chunk.len() <= cap, "Speech response exceeds 128 MiB");
+            bytes.extend_from_slice(&chunk);
+        }
+        ensure!(status.is_success(), "{service} couldn't speak it ({status}): {}",
+            message(&String::from_utf8_lossy(&bytes)));
+        Ok(bytes)
+    };
+    tokio::pin!(response);
+    if local {
+        tokio::select! {
+            result = &mut response => return result,
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+        }
+    }
+    // Sample only for a slow loopback request. No device details leave the process.
+    let busy = if local {
+        tokio::select! {
+            result = &mut response => return result,
+            sample = tokio::time::timeout(Duration::from_secs(3),
+                tokio::task::spawn_blocking(crate::device_status::media_pressure)) => matches!(sample, Ok(Ok(true))),
+        }
+    } else { false };
+    let seconds = speech_seconds(local, chars, busy);
+    tokio::time::timeout_at(start + Duration::from_secs(seconds), response).await
+        .with_context(|| format!("{service} did not finish in {seconds} seconds. The job may still be running. No duplicate request was sent."))?
+}
+
 /// Read text aloud: a WAV file.
 pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
     if let Some(voice) = &s.tts_local {
@@ -308,7 +362,8 @@ pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
     );
     let text = text.trim();
     ensure!(!text.is_empty(), "Nothing to read aloud");
-    let http = client(300)?;
+    let local = loopback(s.tts_fish.as_ref().map_or(&s.url, |fish| &fish.url));
+    let http = client(speech_seconds(local, CHUNK, true) + 10)?;
     let mut parts = vec![];
     if let Some(fish) = &s.tts_fish {
         for piece in chunks(text) {
@@ -318,39 +373,20 @@ pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
             if !s.voice.is_empty() {
                 body["reference_id"] = serde_json::json!(s.voice);
             }
-            let response = fish
+            let request = fish
                 .auth(http.post(format!("{}/v1/tts", fish.url)))
                 .header("model", &s.tts_model)
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("Couldn't reach Fish Audio at {}", fish.url))?;
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                bail!(
-                    "Fish Audio couldn't speak it ({status}): {}",
-                    message(&body)
-                );
-            }
-            parts.push(response.bytes().await?.to_vec());
+                .json(&body);
+            parts.push(synthesize(request, local, piece.chars().count(), "Fish Audio").await?);
         }
         return join_wav(&parts);
     }
     for piece in chunks(text) {
-        let response = auth(http.post(format!("{}/v1/audio/speech", s.url)), &s.key)
+        let request = auth(http.post(format!("{}/v1/audio/speech", s.url)), &s.key)
             .json(&serde_json::json!({
                 "model": s.tts_model, "input": piece, "voice": s.voice, "response_format": "wav"
-            }))
-            .send()
-            .await
-            .with_context(|| format!("Couldn't reach the speech server at {}", s.url))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            bail!("Text to speech failed ({status}): {}", message(&body));
-        }
-        parts.push(response.bytes().await?.to_vec());
+            }));
+        parts.push(synthesize(request, local, piece.chars().count(), "Speech server").await?);
     }
     join_wav(&parts)
 }
@@ -630,10 +666,11 @@ pub fn parse_wav(bytes: &[u8]) -> Result<Wav> {
         let mut len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into()?) as usize;
         let body = at + 8;
         // Streamed WAVs may give a placeholder length for the data chunk.
-        if id == b"data" && (len == 0 || len == u32::MAX as usize || body + len > bytes.len()) {
+        if id == b"data" && (len == 0 || len == u32::MAX as usize) {
             len = bytes.len() - body;
         }
-        let end = (body + len).min(bytes.len());
+        ensure!(len <= bytes.len() - body, "Truncated WAV chunk");
+        let end = body + len;
         match id {
             b"fmt " if len >= 16 => fmt = Some(&bytes[body..end]),
             b"data" => data = Some(&bytes[body..end]),
@@ -672,14 +709,11 @@ pub fn wav(channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
 
 /// Join WAV pieces of the same format into one file.
 fn join_wav(parts: &[Vec<u8>]) -> Result<Vec<u8>> {
-    // Rewritten even when there's one piece: a streamed WAV can carry placeholder lengths
-    // that some players reject. Anything that isn't a WAV passes through untouched.
-    if parts.len() == 1 && parse_wav(&parts[0]).is_err() {
-        return Ok(parts[0].clone());
-    }
+    // Rewrite placeholder lengths after checking each piece, including a single response.
     let mut first: Option<Wav> = None;
     for p in parts {
         let w = parse_wav(p)?;
+        crate::media_quality::signal(&w)?;
         match &mut first {
             None => first = Some(w),
             Some(f) => {
@@ -727,6 +761,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speech_limits_and_invalid_outputs() {
+        assert!(loopback("http://[::1]:8080"));
+        assert!(loopback("http://127.0.0.1:8080"));
+        assert!(!loopback("https://localhost.example"));
+        assert_eq!(speech_seconds(false, 3500, true), 300);
+        assert!(speech_seconds(true, 150, true) > speech_seconds(true, 150, false));
+        assert_eq!(speech_seconds(true, 3500, true), 1200);
+        assert!(join_wav(&[b"not audio".to_vec()]).is_err());
+        assert!(join_wav(&[wav(1, 22050, 16, &[0; 100])]).is_err());
+        assert!(join_wav(&[wav(1, 22050, 16, &[1, 0, 2, 0, 3])]).is_err());
+        let mut broken = wav(1, 22050, 16, &[1, 0, 2, 0]);
+        broken.truncate(21);
+        assert!(parse_wav(&broken).is_err());
+    }
+
+    /// Opt-in end-to-end fixture. Never reads personal settings, voices or credentials.
+    #[tokio::test]
+    #[ignore = "requires SPINDLE_TEST_MEDIA and a local speech engine"]
+    async fn field_narration() -> Result<()> {
+        let base = std::path::PathBuf::from(std::env::var_os("SPINDLE_TEST_MEDIA").context("Missing fixture directory")?);
+        let fish = std::env::var_os("SPINDLE_TEST_FISH").is_some();
+        let (label, settings) = if fish {
+            ("Fish", Settings { tts_model: FISH_TTS.into(), tts_fish: Some(Fish {
+                url: "http://127.0.0.1:8080".into(), key: String::new(),
+            }), ..Default::default() })
+        } else {
+            ("Windows", Settings { tts_model: "built-in system".into(), tts_local: Some("system".into()), ..Default::default() })
+        };
+        let mut rendered = 0;
+        for name in ["glm", "ergo", "deepseek"] {
+            let path = base.join("main").join(name).join("reef/work/files/scenes.json");
+            let data: serde_json::Value = serde_json::from_str(std::fs::read_to_string(path)?.trim_start_matches('\u{feff}'))?;
+            let dir = base.join("media").join(name);
+            std::fs::create_dir_all(&dir)?;
+            for n in 0..2usize {
+                let text = data[n]["narration"].as_str().context("Missing narration")?;
+                ensure!(text.len() <= 450 && !text.contains('<'), "Unexpected narration");
+                let out = dir.join(format!("{}.wav", n + 1));
+                let now = std::time::Instant::now();
+                let bytes = speak(&settings, text).await?;
+                let seconds = crate::media_quality::signal(&parse_wav(&bytes)?)?;
+                println!("{label} {name} scene {} · {seconds:.1}s of speech in {:.1}s", n + 1, now.elapsed().as_secs_f32());
+                ensure!((1.0..=90.0).contains(&seconds), "Implausible narration length");
+                std::fs::write(&out, bytes)?;
+                std::fs::write(out.with_extension("engine.txt"), label)?;
+                rendered += 1;
+            }
+        }
+        assert_eq!(rendered, 6);
+        Ok(())
+    }
+
+    #[test]
     fn replies_are_made_speakable() {
         let said = speakable(
             "## Done\n\nI fixed **two** things in [the page](snake.html):\n\n```js\nlet x = 1;\n```\n- the `loop`\n\nSaved file: snake.html",
@@ -747,9 +834,9 @@ mod tests {
     #[test]
     fn wav_pieces_join() {
         let a = wav(1, 24000, 16, &[1, 0, 2, 0]);
-        let b = wav(1, 24000, 16, &[3, 0]);
+        let b = wav(1, 24000, 16, &[3, 0, 4, 0]);
         let joined = parse_wav(&join_wav(&[a, b]).unwrap()).unwrap();
-        assert_eq!(joined.data, vec![1, 0, 2, 0, 3, 0]);
+        assert_eq!(joined.data, vec![1, 0, 2, 0, 3, 0, 4, 0]);
         assert_eq!(joined.rate, 24000);
     }
 

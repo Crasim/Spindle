@@ -78,6 +78,7 @@ pub(super) enum Pick {
     PanelResult { id: u64, snapshot: Option<serde_json::Value>, error: String },
     /// Open a chat file: from disk if it's there, or else its snapshot.
     ChatFile {
+        input: bool,
         name: String,
         disk: Option<PathBuf>,
         text: String,
@@ -89,7 +90,10 @@ pub(super) enum Pick {
     Reveal(PathBuf),
 }
 
-pub(super) fn files_tab(ui: &mut egui::Ui, files: &[ChatFile]) -> Option<Pick> {
+pub(super) fn files_tab(
+    ui: &mut egui::Ui, files: &[ChatFile], folder: Option<&str>,
+    selected: Option<(bool, &str)>, reveal: bool,
+) -> Option<Pick> {
     let mut pick = None;
     if files.is_empty() {
         ui.add_space(12.);
@@ -98,11 +102,12 @@ pub(super) fn files_tab(ui: &mut egui::Ui, files: &[ChatFile]) -> Option<Pick> {
         return None;
     }
     egui::ScrollArea::vertical()
-        .id_salt("chat-files")
+        .id_salt(("chat-files", folder))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (input, heading) in [(true, "Inputs"), (false, "Outputs")] {
-                let group: Vec<&ChatFile> = files.iter().filter(|f| f.input == input).collect();
+                let group: Vec<&ChatFile> = files.iter().filter(|f| f.input == input
+                    && folder.is_none_or(|prefix| !input && f.name.replace('\\', "/").starts_with(prefix))).collect();
                 if group.is_empty() {
                     continue;
                 }
@@ -116,9 +121,14 @@ pub(super) fn files_tab(ui: &mut egui::Ui, files: &[ChatFile]) -> Option<Pick> {
                     ui.push_id(("chat-file", input, &f.name), |ui| {
                         let filename = f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name);
                         let file = FileRow { name: filename, path_label: &f.name, size: f.size as u64, disk: f.disk.as_deref(), changed: f.changed };
-                        if let Some(p) = file.show(ui, FILE_ROW_HEIGHT, |_| false) {
+                        let active = selected == Some((input, f.name.as_str()));
+                        if active && reveal {
+                            ui.scroll_to_cursor(Some(egui::Align::Center));
+                        }
+                        if let Some(p) = file.show(ui, FILE_ROW_HEIGHT, active, |_| false) {
                             pick = Some(match p {
                                 RowAction::Open => Pick::ChatFile {
+                                    input,
                                     name: f.name.clone(),
                                     disk: f.disk.clone(),
                                     text: f.text.clone(),
@@ -155,6 +165,7 @@ impl FileRow<'_> {
         self,
         ui: &mut egui::Ui,
         row_height: f32,
+        selected: bool,
         leading: impl FnOnce(&mut egui::Ui) -> bool,
     ) -> Option<RowAction> {
         let background = ui.painter().add(egui::Shape::Noop);
@@ -236,10 +247,10 @@ impl FileRow<'_> {
             ui.input(|i| i.pointer.hover_pos().is_some_and(|p| ui.clip_rect().intersect(bounds).contains(p)))
                 && row.inner.is_tooltip_open()
         };
-        if row.inner.has_focus() || row.response.contains_pointer() || under_own_tooltip() {
+        if selected || row.inner.has_focus() || row.response.contains_pointer() || under_own_tooltip() {
             ui.painter().set(
                 background,
-                egui::Shape::rect_filled(bounds, 6, crate::widgets::raised()),
+                egui::Shape::rect_filled(bounds, 6, if selected { accent().gamma_multiply(0.22) } else { crate::widgets::raised() }),
             );
         }
         action
@@ -1133,7 +1144,7 @@ mod tests {
                         let gap = ui.spacing().item_spacing.x;
                         buttons = [egui::pos2(row.right() - 48. - gap, center), egui::pos2(row.right() - 16., center)];
                         let file = FileRow { name, path_label: &path_label, size, disk: Some(&path), changed: true };
-                        action = file.show(ui, FILE_ROW_HEIGHT, |_| false);
+                        action = file.show(ui, FILE_ROW_HEIGHT, false, |_| false);
                         assert!(ui.min_rect().right() <= row.right() + 1.);
                     });
                 });

@@ -347,6 +347,9 @@ pub struct Ollama(
     Option<Arc<Binding>>,
     pub(crate) Arc<Mutex<std::collections::BTreeMap<String, crate::sync::model_relay::Client>>>,
     pub(crate) Arc<Mutex<capacity::History>>,
+    /// Inference with a queue, cold weights or large prefill can pause before output.
+    /// Metadata calls and warm local turns keep the shorter idle timeout.
+    Client,
 );
 
 #[derive(Default)]
@@ -441,6 +444,15 @@ pub fn think_info(show: &Value) -> Option<ThinkInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inference_wait_does_not_change_general_requests() {
+        assert!(!Ollama::slow_prefill(false, false, 512));
+        assert!(Ollama::slow_prefill(true, false, 512));
+        assert!(Ollama::slow_prefill(false, true, 512));
+        assert!(Ollama::slow_prefill(false, false, 128 * 1024));
+    }
+
+
     #[tokio::test]
     async fn quantized_alias_changes_invalidate_metadata_and_learning() -> Result<()> {
         use axum::{Json, Router, routing::{get, post}};
@@ -633,28 +645,30 @@ impl Ollama {
     pub(crate) const DEFAULT_CONTEXT: u64 = crate::compaction::UNKNOWN_WINDOW;
 
     pub fn new() -> Result<Self> {
-        Ok(Self::with_client(
-            Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .read_timeout(Duration::from_secs(180))
-                .timeout(Duration::from_secs(300))
-                .build()?,
-        ))
+        let client = |idle| Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(idle))
+            .timeout(Duration::from_secs(300))
+            .build();
+        let mut api = Self::with_client(client(180)?);
+        api.9 = client(420)?;
+        Ok(api)
     }
 
     pub(crate) fn with_client(client: Client) -> Self {
         Self(
+            client.clone(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            None,
+            Default::default(),
+            Default::default(),
             client,
-            None,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            None,
-            Default::default(),
-            Default::default(),
         )
     }
 
@@ -665,8 +679,16 @@ impl Ollama {
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
-        let Some(binding) = &self.6 else { return request(&self.0, method, path); };
-        let request = self.0.request(method, format!("{}/api/{path}", binding.base));
+        self.request_with(&self.0, method, path)
+    }
+
+    fn slow_prefill(remote: bool, cold: bool, input_bytes: usize) -> bool {
+        remote || cold || input_bytes >= 128 * 1024
+    }
+
+    fn request_with(&self, client: &Client, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
+        let Some(binding) = &self.6 else { return request(client, method, path); };
+        let request = client.request(method, format!("{}/api/{path}", binding.base));
         Ok(if binding.key.is_empty() { request } else { request.bearer_auth(&binding.key) })
     }
 
@@ -1019,8 +1041,10 @@ impl Ollama {
             eval_duration: Option<u64>,
         }
         let preview_start = self.1.as_ref().map_or(0, |p| p.borrow().text.len());
+        let bytes = messages.iter().map(|m| m.content.len()).sum();
+        let http = if Self::slow_prefill(remote, cold, bytes) { &self.9 } else { &self.0 };
         'attempt: loop {
-            let mut response = self.request(reqwest::Method::POST, "chat")?
+            let mut response = self.request_with(http, reqwest::Method::POST, "chat")?
                 .timeout(Duration::from_secs(3600))
                 .json(&body)
                 .send()

@@ -67,6 +67,20 @@ struct Sample {
     power: Power,
 }
 
+/// Only a coarse local scheduling hint. Never copy counters into the model context.
+pub(crate) fn media_pressure() -> bool {
+    let root = std::env::temp_dir();
+    #[cfg(windows)]
+    let data = windows::sample(&root);
+    #[cfg(unix)]
+    let data = unix::sample(&root);
+    #[cfg(not(any(unix, windows)))]
+    let data = Sample::default();
+    data.gpu_busy_percent.is_some_and(|v| v >= 50.0)
+        || data.cpu_used_percent.is_some_and(|v| v >= 75.0)
+        || data.ram.is_some_and(|v| v.used_percent >= 85.0)
+}
+
 pub(crate) fn snapshot(root: &Path, project: bool) -> String {
     #[cfg(windows)]
     let data = windows::sample(root);

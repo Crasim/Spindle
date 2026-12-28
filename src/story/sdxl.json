@@ -1,0 +1,235 @@
+{
+  "20": {
+    "class_type": "LocalStoryScene",
+    "inputs": {
+      "story_name": "Lantern Passage SDXL",
+      "action": "Continue",
+      "take": 1,
+      "story_notes": "",
+      "next_scene": "Mara, an adult lighthouse keeper with short dark curls, a rust-red scarf and an ochre raincoat, lifts a brass lantern on the foggy stone pier. Medium portrait. A gouache storybook illustration in deep teal and amber, with textured paper and warm light."
+    }
+  },
+  "21": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "20",
+        6
+      ]
+    }
+  },
+  "9": {
+    "class_type": "LocalSaveStoryScene",
+    "inputs": {
+      "images": [
+        "8",
+        0
+      ],
+      "turn": [
+        "20",
+        5
+      ]
+    }
+  },
+  "6": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 896,
+      "height": 1024,
+      "batch_size": 1
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 124318,
+      "steps": 25,
+      "cfg": 5.0,
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "denoise": 1.0,
+      "model": [
+        "33",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "6",
+        0
+      ]
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": [
+        "20",
+        0
+      ],
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "juggernautXL_ragnarokBy.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "CLIPVisionLoader",
+    "inputs": {
+      "clip_name": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "IPAdapterModelLoader",
+    "inputs": {
+      "ipadapter_file": "ip-adapter-plus-face_sdxl_vit-h.safetensors"
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "distorted eyes, duplicate face, watermark, text, blurry",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "22": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "upscale_method": "lanczos",
+      "megapixels": 0.5,
+      "resolution_steps": 16,
+      "image": [
+        "20",
+        1
+      ]
+    }
+  },
+  "30": {
+    "class_type": "IPAdapterAdvanced",
+    "inputs": {
+      "weight": 0.68,
+      "weight_type": "linear",
+      "combine_embeds": "concat",
+      "start_at": 0.0,
+      "end_at": 0.85,
+      "embeds_scaling": "V only",
+      "model": [
+        "1",
+        0
+      ],
+      "ipadapter": [
+        "3",
+        0
+      ],
+      "image": [
+        "22",
+        0
+      ],
+      "clip_vision": [
+        "2",
+        0
+      ]
+    }
+  },
+  "32": {
+    "class_type": "ComfySwitchNode",
+    "inputs": {
+      "switch": [
+        "20",
+        3
+      ],
+      "on_false": [
+        "1",
+        0
+      ],
+      "on_true": [
+        "30",
+        0
+      ]
+    }
+  },
+  "23": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {
+      "upscale_method": "lanczos",
+      "megapixels": 0.5,
+      "resolution_steps": 16,
+      "image": [
+        "20",
+        2
+      ]
+    }
+  },
+  "31": {
+    "class_type": "IPAdapterAdvanced",
+    "inputs": {
+      "weight": 0.24,
+      "weight_type": "linear",
+      "combine_embeds": "concat",
+      "start_at": 0.0,
+      "end_at": 0.85,
+      "embeds_scaling": "V only",
+      "model": [
+        "32",
+        0
+      ],
+      "ipadapter": [
+        "3",
+        0
+      ],
+      "image": [
+        "23",
+        0
+      ],
+      "clip_vision": [
+        "2",
+        0
+      ]
+    }
+  },
+  "33": {
+    "class_type": "ComfySwitchNode",
+    "inputs": {
+      "switch": [
+        "20",
+        4
+      ],
+      "on_false": [
+        "32",
+        0
+      ],
+      "on_true": [
+        "31",
+        0
+      ]
+    }
+  }
+}

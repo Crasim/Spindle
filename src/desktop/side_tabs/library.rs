@@ -223,6 +223,7 @@ pub(in crate::desktop) struct Library {
     deepest_row: usize,
     recorded: HashSet<PathBuf>,
     records_dirty: bool,
+    pub(in crate::desktop) revision: u64,
     disk_epoch: u64,
 }
 
@@ -252,6 +253,7 @@ impl Library {
     }
 
     fn update_rows(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         let collapsed = &self.collapsed[self.folder_view() as usize];
         (self.visible, self.file_count) = self.tree.rows(&self.filter, self.changed_only, collapsed);
         self.deepest_row = self
@@ -274,7 +276,16 @@ impl Library {
 
     pub(in crate::desktop) fn invalidate_records(&mut self) { self.records_dirty = true; }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, root: &Path, label: &str, recorded: impl FnOnce() -> HashSet<PathBuf>) -> Option<Pick> {
+    /// Follow the exact visible order, including search, change and collapse filters.
+    pub(in crate::desktop) fn siblings(&self, path: &Path) -> Vec<PathBuf> {
+        let Some(dir) = path.strip_prefix(&self.root).ok().and_then(Path::parent) else { return Vec::new() };
+        self.visible.iter().map(|&i| &self.tree.entries[i])
+            .filter(|e| !e.is_folder() && e.relative.parent() == Some(dir))
+            .map(|e| self.root.join(&e.relative)).collect()
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, root: &Path, label: &str, selected: Option<&Path>,
+        reveal: bool, recorded: impl FnOnce() -> HashSet<PathBuf>) -> Option<Pick> {
         if self.root != root {
             self.root = root.to_owned();
             self.recorded.clear();
@@ -378,6 +389,12 @@ impl Library {
         if query_changed || (mode_changed && self.changed_only) {
             scroll = scroll.vertical_scroll_offset(0.);
         }
+        if reveal && let Some(path) = selected.and_then(|p| p.strip_prefix(root).ok())
+            && let Some(i) = self.visible.iter().position(|&j| self.tree.entries[j].relative == path)
+        {
+            let top = i as f32 * (row_height + ui.spacing().item_spacing.y);
+            scroll = scroll.vertical_scroll_offset((top - ui.available_height() * 0.45).max(0.));
+        }
         scroll.show_rows(ui, row_height, self.visible.len(), |ui, rows| {
             for &index in &self.visible[rows] {
                 let entry = &self.tree.entries[index];
@@ -396,7 +413,7 @@ impl Library {
                     if let Some(bytes) = entry.bytes {
                         let relative = entry.relative.to_string_lossy();
                         let file = FileRow { name: &name, path_label: &relative, size: bytes, disk: Some(&path), changed: entry.changed };
-                        match file.show(ui, row_height, |ui| {
+                        match file.show(ui, row_height, selected == Some(path.as_path()), |ui| {
                             if indent > 0. {
                                 ui.add_space(indent);
                             }
@@ -549,7 +566,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    pick = library.show(ui, root, "Project", &recorded);
+                    pick = library.show(ui, root, "Project", None, false, &recorded);
                 });
             },
         );

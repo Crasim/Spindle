@@ -20,6 +20,9 @@ Spindle is a local-first workspace for AI chats and projects. Run models through
 | --- | --- |
 | Features, controls and platform support, with links to their implementation | [Spindle feature inventory](docs/feature-inventory.md) |
 | Models, chats, files, and automations | [Using Spindle](docs/user-guide.md) |
+| Reviewing files and paired image metadata without leaving the folder | [Review files](docs/review-files.md) |
+| Continuing, retrying, and branching illustrated stories in ComfyUI | [Story scenes](docs/story-scenes.md) |
+| Limiting tasks to project files and checking generated media | [File-only tasks and media checks](docs/file-only-and-media.md) |
 | Context windows, reply limits, and quantization | [How Spindle sizes a reply](docs/token-capacity.md) |
 | Watch mode, staged edits, and isolated build checks | [Supervised development](docs/supervised-development.md) |
 | Project folders, device pairing, and encrypted sync | [Projects and sync](docs/projects-and-sync.md) |

@@ -24,6 +24,7 @@ mod cli;
 mod claude_console;
 mod comfy;
 mod comfy_api;
+mod media_quality;
 mod connectors;
 mod conversation_import;
 #[cfg(not(target_os = "android"))]
@@ -74,6 +75,7 @@ mod scan;
 mod service;
 mod speech;
 mod state;
+mod story;
 mod sync;
 mod threads;
 mod tool_catalog;

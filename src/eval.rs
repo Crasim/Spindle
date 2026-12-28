@@ -2,6 +2,7 @@
 //! [--goal] [--enhance] [--allow-setup] [--seed DIR] PROMPT`. Repeat --follow-up to send
 //! additional messages to the same chat. --escalate-to switches models for the final one.
 //! --workspace-only restricts approvals to fixture files and local browser checks.
+//! --files-only uses normal Low read/sandbox permissions in a file-only fixture. Any approval fails the test.
 //! --assert-browser PAGE SCRIPT independently checks the final artifact. Setup and package installs
 //! are denied unless --allow-setup. Runs one chat end to end with no window, approving every request once
 //! (it's meant for a throwaway folder), then writes a report of every reply, tool call and
@@ -32,6 +33,7 @@ pub fn main(args: &[String]) -> Result<()> {
     let mut enhance = false;
     let mut allow_setup = false;
     let mut workspace_only = false;
+    let mut files_only = false;
     let mut followups = std::collections::VecDeque::new();
     let mut escalate_to = None;
     let mut browser_assertion = None;
@@ -58,6 +60,7 @@ pub fn main(args: &[String]) -> Result<()> {
             "--allow-setup" => allow_setup = true,
             "--seed" => seed = it.next().map(PathBuf::from),
             "--workspace-only" => workspace_only = true,
+            "--files-only" => { files_only = true; workspace_only = true; }
             "--follow-up" => followups.push_back(it.next().context("--follow-up needs a message")?.clone()),
             "--escalate-to" => escalate_to = Some(it.next().context("--escalate-to needs the model for the final follow-up")?.clone()),
             "--assert-browser" => {
@@ -74,6 +77,12 @@ pub fn main(args: &[String]) -> Result<()> {
     if prompt.trim().is_empty() {
         bail!("Give the prompt after the options");
     }
+    let prompt = if files_only {
+        for text in &mut followups {
+            text.insert_str(0, "@files-only ");
+        }
+        format!("@files-only {prompt}")
+    } else { prompt };
     let dir = match dir {
         Some(d) => d,
         None => crate::runtime::data_dir()
@@ -112,12 +121,19 @@ pub fn main(args: &[String]) -> Result<()> {
     state.tuning.entry(model.clone()).or_default().thinking = thinking;
     if workspace_only {
         use crate::trust::{Capability, Permit};
+        if files_only {
+            anyhow::ensure!(!goal && browser_assertion.is_none() && !allow_setup, "--files-only requires a plain file task");
+        }
         let mut level = crate::trust::find(&[], "low");
         level.id = "eval-workspace".into();
         level.name = "Evaluation workspace".into();
-        level.permits.clear();
-        for capability in [Capability::ReadProject, Capability::Sandbox, Capability::ChangeProject, Capability::Browser] {
-            level.permits.insert(capability, Permit::Ask);
+        if files_only {
+            level.permits.retain(|c, _| matches!(c, Capability::ReadProject | Capability::Sandbox));
+        } else {
+            level.permits.clear();
+            for capability in [Capability::ReadProject, Capability::Sandbox, Capability::ChangeProject, Capability::Browser] {
+                level.permits.insert(capability, Permit::Ask);
+            }
         }
         for name in std::iter::once(&model).chain(escalate_to.iter()) {
             state.tuning.entry(name.clone()).or_default().trust_level = Some(level.id.clone());
@@ -159,7 +175,7 @@ pub fn main(args: &[String]) -> Result<()> {
     }
     let chat_id = state.chat_id;
     let expected_turns = followups.len() + 1;
-    let verify_chain = expected_turns > 1 || browser_assertion.is_some();
+    let verify_chain = files_only || expected_turns > 1 || browser_assertion.is_some();
     let final_model = escalate_to.clone().unwrap_or_else(|| model.clone());
     let engine = Engine {
         root: dir.clone(),
@@ -207,7 +223,7 @@ pub fn main(args: &[String]) -> Result<()> {
                         use crate::tools::Call;
                         let workspace_action = matches!(r.call.call, Call::List { .. } | Call::Read { .. } | Call::Search { .. }
                             | Call::Patch { .. } | Call::Create { .. } | Call::Browser { .. });
-                        if (workspace_only && !workspace_action) || (setup && !allow_setup) {
+                        if files_only || (workspace_only && !workspace_action) || (setup && !allow_setup) {
                             println!("  deny · {}", r.call.call.summary());
                             send(format!("/deny {}", r.id));
                         } else {
@@ -275,6 +291,11 @@ pub fn main(args: &[String]) -> Result<()> {
     println!("{report}");
     println!("Report: {}", file.display());
     drop(runner);
+    println!("Approval requests: {}", approved.len());
+    if files_only {
+        anyhow::ensure!(approved.is_empty(), "Unexpected permission request in files-only evaluation");
+        anyhow::ensure!(!timed_out, "Files-only evaluation timed out");
+    }
     if !verify_chain { return Ok(()); }
     anyhow::ensure!(!timed_out, "Evaluation exceeded its time limit");
     let (thread, history) = view.state.thread_data(chat_id).context("Evaluation chat disappeared")?;

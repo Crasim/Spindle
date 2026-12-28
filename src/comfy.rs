@@ -2311,6 +2311,7 @@ fn png_image(bytes: Vec<u8>, r: &Request, match_dimensions: bool) -> Result<Vec<
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let mut image = reader.decode()?;
+    crate::media_quality::picture(&image)?;
     if r.transparent {
         ensure!(
             image.color().has_alpha() && image.to_rgba8().pixels().any(|p| p[3] < 255),
@@ -2575,7 +2576,7 @@ mod tests {
         let polls = Arc::new(AtomicUsize::new(0));
         let resumed = Arc::new(AtomicBool::new(false));
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(16, 16).write_to(&mut png, image::ImageFormat::Png)?;
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(16, 16, |x, y| image::Rgb([x as u8, y as u8, 0]))).write_to(&mut png, image::ImageFormat::Png)?;
         let png = png.into_inner();
         let route = Router::new()
             .route("/prompt", post({
@@ -2870,7 +2871,7 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(16, 24)
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(16, 24, |x, y| image::Rgb([x as u8, y as u8, 0])))
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         let bytes = png.into_inner();

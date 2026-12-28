@@ -18,6 +18,7 @@ mod audio_settings;
 mod html_preview;
 mod images;
 mod image_tasks;
+mod story;
 mod message_edit;
 mod notes;
 mod trust_settings;
@@ -315,6 +316,7 @@ pub struct Desktop {
     bobbins: bobbins::Screen,
     reader: reader::ReaderPane,
     images: images::ImagesForm,
+    stories: story::Studio,
     voice: audio::Voice,
     sync_form: sync_view::SyncForm,
     sync_tab: bool,
@@ -1411,6 +1413,7 @@ impl Desktop {
             build_scan: Default::default(),
             reader_scan: Default::default(),
             images: Default::default(),
+            stories: Default::default(),
             voice: Default::default(),
             sync_form: Default::default(),
             drawer: false,
@@ -1692,6 +1695,14 @@ impl Desktop {
         if matches!(text.trim(), "/automation" | "/runs") {
             self.page = Page::Automations;
             self.tasks.tab = if text.trim() == "/runs" { 3 } else { 0 };
+            return Dispatch::Handled;
+        }
+        if let Some(scene) = text.trim().strip_prefix("/story")
+            && (scene.is_empty() || scene.starts_with(char::is_whitespace))
+        {
+            self.page = Page::Chat;
+            self.drawer = false;
+            self.stories.open(&self.root, self.view.state.chat_id, scene);
             return Dispatch::Handled;
         }
         if text.trim() == "/bobbins" {
@@ -3853,7 +3864,10 @@ impl eframe::App for Desktop {
             if v.state.chat_id != self.view.state.chat_id || v.state.model != self.view.state.model {
                 settings::ComposerMenu::dismiss(ctx);
             }
-            if switched_version || v.state.chat_id != self.view.state.chat_id { self.reader.helper = None; }
+            if switched_version || v.state.chat_id != self.view.state.chat_id {
+                self.reader.helper = None;
+                self.reader.clear_reviews();
+            }
             if switched_version {
                 self.chat_selection = Default::default();
                 self.reader.history = None;
@@ -4167,7 +4181,7 @@ impl eframe::App for Desktop {
                 let command = if replace_goal { "/goal replace" } else { "/plan revise" };
                 self.send(format!("{command} {change}"));
             }
-            side_tabs::Pick::ChatFile { name, disk, text } => {
+            side_tabs::Pick::ChatFile { name, disk, text, .. } => {
                 let html = crate::html_preview::is_html(Path::new(&name));
                 let source = || {
                     disk.as_ref()
@@ -4284,6 +4298,9 @@ impl eframe::App for Desktop {
                 }
             });
         conversation_ui::dismiss_hidden_popup(ctx);
+        if self.page == Page::Chat {
+            self.stories.show(ctx, &self.root, self.view.state.chat_id, &self.view.state.preferences.comfyui);
+        }
         if !focused_chat { self.nearby_bobbins(ctx); }
         let panel_dismissed = ctx.data_mut(|data| {
             data.remove::<bool>(egui::Id::new(PANEL_BACK));
@@ -4381,6 +4398,10 @@ fn super_download(
 impl Desktop {
     fn open_reply_file(&mut self, ctx: &egui::Context, click: reply_files::Click) {
         use reader::FileAction::*;
+        if click.action == Open && click.name.ends_with('/') {
+            self.reader.open_chat_folder(&click.name);
+            return;
+        }
         if let Some((_, index)) = attachments::slot(&click.name)
             && let Some(Some(image)) = self.transcript.file_images.get(&click.name) {
             self.reader.open_image(format!("Attached image {}", index.saturating_add(1)), image.clone(), None);
@@ -6071,10 +6092,12 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/fork", "Branch this conversation into a new chat"),
     ("/rename", "Rename this conversation"),
     ("/settings", "Conversation settings"),
+    ("/story", "Illustrate a story with SDXL or FLUX.3"),
     ("/open", "Open a document in the reader"),
     ("/init", "Set up this project's instructions"),
     ("/share", "Copy this conversation as Markdown"),
     ("/plan ", "Draft a plan for a task"),
+    ("/files-only ", "Limit this request to reading and editing workspace files"),
     ("/worklist ", "Plan once and work through one item and step at a time"),
     ("/worklist files ", "Audit each project file with verified read coverage"),
     ("/remember ", "Save something to memory"),
