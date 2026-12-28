@@ -288,7 +288,7 @@ fn chunks(text: &str) -> Vec<String> {
 
 // Keep short connection failures separate from cold model loads. Wait on the same
 // HTTP exchange (including download) so extending a deadline never submits twice.
-fn loopback(url: &str) -> bool {
+pub(crate) fn loopback(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|u| {
         u.host_str().is_some_and(|host| host.eq_ignore_ascii_case("localhost")
             || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
@@ -393,6 +393,10 @@ pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
 
 /// Write down what was said in a recording (WAV, MP3 and the like).
 pub async fn transcribe(s: &Settings, audio: Vec<u8>, name: &str) -> Result<String> {
+    transcribe_with_client(s, audio, name, None).await
+}
+
+pub(crate) async fn transcribe_with_client(s: &Settings, audio: Vec<u8>, name: &str, local: Option<reqwest::Client>) -> Result<String> {
     if let Some(size) = &s.stt_local {
         ensure!(
             !s.stt_model.is_empty(),
@@ -460,7 +464,7 @@ pub async fn transcribe(s: &Settings, audio: Vec<u8>, name: &str) -> Result<Stri
                 .mime_str(mime)?,
         );
     let response = auth(
-        client(600)?.post(format!("{}/v1/audio/transcriptions", s.url)),
+        match local { Some(c) => c, None => client(600)? }.post(format!("{}/v1/audio/transcriptions", s.url)),
         &s.key,
     )
     .multipart(form)

@@ -38,6 +38,7 @@ pub enum JobDone {
     Image {
         pending: Box<Pending>,
         result: Result<crate::comfy::Image>,
+        review: crate::media_quality::VisualCheck,
     },
     /// Speech or a transcript the model asked for.
     Audio {
@@ -49,7 +50,7 @@ pub enum JobDone {
         chat: u64,
         text: String,
         path: PathBuf,
-        result: Result<Vec<u8>>,
+        result: Result<(Vec<u8>, String)>,
     },
     /// An image the user asked for with /image.
     UserImage {
@@ -442,7 +443,26 @@ impl Engine {
             settings.ready(),
             "Set an image server in Settings › Model providers › Image."
         );
-        let request = crate::comfy::Request::configured(prompt, options, &settings)?;
+        let mut request = crate::comfy::Request::configured(prompt, options, &settings)?;
+        let direct = self.sees(&p.model);
+        let reviewers: Vec<_> = self.models.iter().filter(|m| {
+            !direct && !self.state.hidden_models.contains(*m)
+                && crate::providers::route(m).0 == "ollama" && self.sees(m)
+        }).cloned().collect();
+        let previous = self.state.thread_data(p.chat).and_then(|(thread, _)| {
+            crate::media_quality::previous_scene(p.call.call.raw_path(), source.as_deref(),
+                &thread.produced, options.new_scene)
+        }).and_then(|name| crate::artifacts::existing_file(
+            &self.state.files_root(&self.root, p.chat), p.chat, &name).ok());
+        if matches!(request.task, crate::comfy::Task::Edit | crate::comfy::Task::New) {
+            request.new_scene = options.new_scene.unwrap_or_else(|| {
+                previous.is_some() && source.as_deref().and_then(crate::media_quality::scene_number)
+                    .zip(crate::media_quality::scene_number(p.call.call.raw_path()))
+                    .is_some_and(|(before, after)| before != after)
+            });
+        } else {
+            request.new_scene = false;
+        }
         let source = source.clone();
         let mask = options.mask.clone();
         let chat = p.chat;
@@ -479,9 +499,15 @@ impl Engine {
                     Ok((source.as_deref().map(load).transpose()?, mask.as_deref().map(load).transpose().context("Couldn't read the mask image")?))
                 }).await??;
                 ensure!(!cancel.load(Ordering::Relaxed), "Image generation stopped");
-                crate::comfy::run(&settings, &request, source, mask, cancel, Some(&progress)).await
+                crate::comfy::run(&settings, &request, source, mask, cancel.clone(), Some(&progress)).await
             }.await;
-            JobDone::Image { result, pending }
+            let review = if let Ok(image) = &result
+                && let Some(first) = image.images.first()
+                && !cancel.load(Ordering::Relaxed)
+            {
+                crate::media_quality::check_image(first, &request.prompt, direct, &reviewers, previous).await
+            } else { Default::default() };
+            JobDone::Image { result, pending, review }
         }));
         Ok(())
     }
@@ -563,8 +589,13 @@ impl Engine {
         self.jobs.running = Some("Reading aloud".into());
         let text = text.trim().to_owned();
         self.jobs.started = Some(tokio::spawn(async move {
+            let result = async {
+                let wav = crate::speech::speak(&settings, &text).await?;
+                let review = crate::media_quality::check_words(&settings, &text, &wav).await;
+                Ok((wav, review))
+            }.await;
             JobDone::UserSpeech {
-                result: crate::speech::speak(&settings, &text).await,
+                result,
                 chat,
                 text,
                 path,
@@ -1439,7 +1470,7 @@ impl Engine {
                 self.report_after(false, text.clone());
                 text
             }
-            JobDone::Image { pending, result } => {
+            JobDone::Image { pending, result, review } => {
                 let p = *pending;
                 let summary = p.call.call.summary();
                 let mut images = vec![];
@@ -1463,18 +1494,24 @@ impl Engine {
                 });
                 let (text, note, ok) = match saved {
                     Ok((image, names)) => {
-                        if self.sees(&p.model)
-                            && let Some(first) = image.images.first().filter(|bytes| bytes.len() <= crate::comfy::MAX_SOURCE_BYTES)
-                        {
-                            use base64::Engine as _;
-                            images.push(base64::engine::general_purpose::STANDARD.encode(first));
+                        if self.sees(&p.model) && let Some(first) = review.preview {
+                            images.push(first);
+                        }
+                        let mut assessment = review.note;
+                        if !assessment.starts_with("Local visual estimate") {
+                            assessment.insert_str(0, crate::media_quality::visual_review(!images.is_empty(), image.images.len()));
+                        } else if image.images.len() > 1 {
+                            assessment.push_str(" Remaining images have only pixel checks.");
+                        }
+                        if names.iter().any(|name| name.contains("-take-")) {
+                            assessment.push_str(" Retake saved separately. The earlier image is intact. Use the actual new filename if preferred, then continue with remaining work.");
                         }
                         let list = names.join(", ");
                         crate::engine::produced(&mut self.state, p.chat, names);
                         crate::engine::refresh_changes(&mut self.state, p.chat);
                         (
                             format!("Saved {list} using {} in {} s. {} Use ![Caption](filename.png) with the actual saved name to place a preview in your reply. Other images appear below it.", image.checkpoint, image.seconds,
-                                crate::media_quality::visual_review(!images.is_empty(), image.images.len())),
+                                assessment),
                             format!("Made in {} s", image.seconds),
                             true,
                         )
@@ -1576,8 +1613,8 @@ impl Engine {
                 text,
                 path,
                 result,
-            } => match result.and_then(|wav| Ok(std::fs::write(&path, wav)?)) {
-                Ok(()) => {
+            } => match result.and_then(|(wav, review)| { std::fs::write(&path, wav)?; Ok(review) }) {
+                Ok(review) => {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -1587,7 +1624,7 @@ impl Engine {
                         chat,
                         "Speech",
                         format!("/speak {text}"),
-                        format!("Saved file: {name}"),
+                        format!("{review}.\n\nSaved file: {name}"),
                         vec![name.clone()],
                     );
                     format!("Speech saved: {name}")

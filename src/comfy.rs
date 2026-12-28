@@ -699,6 +699,9 @@ fn scalar(value: &Value) -> bool {
 pub struct Options {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
+    /// A new composition rather than a correction to a reference image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_scene: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -898,6 +901,7 @@ pub struct Request {
     pub parameters: BTreeMap<String, Value>,
     use_source_dimensions: bool,
     explicit_size: bool,
+    pub new_scene: bool,
     pub task: Task,
     /// Outpaint padding: left, top, right, bottom.
     pub pad: [u32; 4],
@@ -920,6 +924,7 @@ impl Request {
             parameters: BTreeMap::new(),
             use_source_dimensions: true,
             explicit_size: false,
+            new_scene: false,
             task: Task::New,
             pad: [0; 4],
             scale: 2.0,
@@ -931,6 +936,7 @@ impl Request {
         (request.width, request.height) = options.dimensions(&settings.aspect_ratio)?;
         request.use_source_dimensions = options.aspect_ratio.is_none() && options.width.is_none();
         request.explicit_size = !request.use_source_dimensions;
+        request.new_scene = options.new_scene.unwrap_or_default();
         request.preset = options.preset;
         request.count = options.count.unwrap_or(settings.count.max(1));
         ensure!(
@@ -1443,7 +1449,7 @@ fn builtin(checkpoint: &str, r: &Request, source: Option<&str>) -> Value {
             graph["12"] = json!({"class_type":"RepeatLatentBatch","inputs":{"samples":["5",0],"amount":r.count}});
             graph["3"]["inputs"]["latent_image"] = json!(["12", 0]);
         }
-        graph["3"]["inputs"]["denoise"] = json!(0.6);
+        graph["3"]["inputs"]["denoise"] = json!(if r.new_scene { 0.84 } else { 0.6 });
     }
     graph
 }
@@ -2234,7 +2240,7 @@ async fn stable_diffusion(
     }
     let command = if let Some(source) = source {
         input["init_images"] = json!([STANDARD.encode(source.bytes)]);
-        input["denoising_strength"] = json!(0.6);
+        input["denoising_strength"] = json!(if r.new_scene { 0.84 } else { 0.6 });
         "img2img"
     } else {
         "txt2img"
@@ -2855,6 +2861,9 @@ mod tests {
         assert_eq!(edit["10"]["inputs"]["image"], "uploads/source.png");
         assert_eq!(edit["5"]["class_type"], "VAEEncode");
         assert_eq!(edit["3"]["inputs"]["denoise"], 0.6);
+        let mut scene = Request::new("A different moment");
+        scene.new_scene = true;
+        assert_eq!(builtin("sdxl", &scene, Some("source.png"))["3"]["inputs"]["denoise"], 0.84);
         assert_eq!(
             fill(
                 &json!({"image":"{{image}}"}),

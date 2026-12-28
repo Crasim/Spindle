@@ -3064,6 +3064,7 @@ const WEB_SEARCH_EXAMPLE: &str =
     r#"- Search public pages: {"name":"web_search","args":{"query":"public search terms"}}"#;
 const IMAGE_TOOL_EXAMPLES: &str = r#"- List image models and workflows: {"name":"image_models","args":{}}.
 - Generate or edit images with {"name":"image","args":{"prompt":"description"}}. Optional: path, model, workflow, parameters, source (saved image path or "attached"), aspect_ratio or width and height, transparent, count (1–4).
+- For separate story scenes lead each prompt with the essential action and object, then consistent character features and style. Change framing, pose and background. Prefer a fresh composition for a different moment. For a reference-based scene use source with new_scene:true. Reusing your own generated path saves a numbered take and keeps the original. Check the returned filename. If a required element is missing, try one focused correction, then move on to every remaining deliverable. Report uncertainty and link the best take.
 - Other image tasks take a source: {"name":"image","args":{"task":"remove_background","source":"fox.png"}}; "upscale" with optional scale; "inpaint" with prompt and mask (white where it changes); "outpaint" with prompt and extend {"right":256}. Use image tools for illustrations or assets the task needs. Confirm actual files from the tool result."#;
 
 const COMFY_TOOL_EXAMPLES: &str = r#"- Full ComfyUI access for anything the image tool can't do (3D meshes, video, audio, custom pipelines): {"name":"comfyui","args":{"action":"nodes","search":"3d"}} finds installed nodes; add "names":["NodeType"] to see their inputs and outputs. {"action":"models","folder":"checkpoints"} lists model files. Then {"name":"comfyui","args":{"action":"run","workflow":{"1":{"class_type":"...","inputs":{}}},"inputs":{"ref":"photo.png"}}} queues a workflow in ComfyUI API format (or a .json file in the working folder); refer to uploaded files as "{{input:ref}}". Use only installed nodes and models; Spindle checks the graph first, returns problems to fix, and saves every output in comfyui/."#;
@@ -3706,7 +3707,7 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
         ])
     {
         tools.push(if speech.0 {
-            r#"- Read text aloud: {"name":"speak","args":{"text":"what to say","path":"speech.wav"}}"#.into()
+            r#"- Read text aloud: {"name":"speak","args":{"text":"what to say","path":"speech.wav"}}. Narrate the saved wording exactly. Report any local verification warnings. Never claim perfect pronunciation from a transcript."#.into()
         } else {
             "- Speech needs a text-to-speech model. Choose one in Settings › Model providers › Voice.".into()
         });
@@ -5292,6 +5293,23 @@ fn route_resolved_call(
         root.clone()
     };
     let contained = tools_root != root || !project_chat;
+    // A model can refine its own output in a private chat/work copy without
+    // replacing a single byte. Classify the actual new path, including its grants.
+    if contained && !is_bobbin && destination.is_none() && !ask_permission
+        && let crate::tools::Call::Image { path: Some(path), .. } = &mut env.call
+        && let Some((thread, _)) = state.thread_data(chat)
+        && let Some(take) = crate::media_quality::next_take(&tools_root, path, &thread.produced)
+    {
+        if crate::media_quality::retakes_used(path, &thread.produced) >= 2 {
+            set_tool_note(state, chat, summary, "Two retakes saved · moving on");
+            continue_tool_result(state, chat, model, steps, chat_read_only,
+                format!("Tool result {} · Retake limit reached. No image was submitted. Keep the best existing take. Do not request this scene again. Complete the remaining scenes, narration or other work now, then report any missing details.", env.id),
+                false);
+            return;
+        }
+        *path = take;
+    }
+    let summary = tool_summary(state, chat, &env.call);
     let mut preview = String::new();
     let mut remote = None;
     let classified = if is_bobbin
@@ -11943,6 +11961,65 @@ mod tests {
         assert!(engine.command(&format!("/import-local-project {request}"), false)?.contains("2 already imported"));
         assert_eq!(engine.state.chats.len(), 2);
         assert_eq!(std::fs::read_to_string(project.join("existing.txt"))?, "Original workspace file");
+        Ok(())
+    }
+
+    #[test]
+    fn generated_image_retake_budget_is_per_image_and_request() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        e.state.tuning.entry("one".into()).or_default().trust_level = Some("low".into());
+        e.state.preferences.comfyui = "http://127.0.0.1:8188".into();
+        e.command("Illustrate a story", false)?;
+        let chat = e.state.chat_id;
+        let dir = crate::artifacts::folder(&e.state.files_root(root.path(), chat), chat)?;
+        let names: Vec<String> = ["scene1.png","scene1-take-2.png","scene1-take-5.png","scene2.png"]
+            .into_iter().map(String::from).collect();
+        assert_eq!(crate::media_quality::retakes_used("scene2.png", &names), 0);
+        assert_eq!(crate::media_quality::retakes_used("scene1-take-5.png", &names), 2);
+        assert_eq!(crate::media_quality::retakes_used("scene1.png", &[]), 0);
+        for name in &names { std::fs::write(dir.join(name), b"keep")?; }
+        produced(&mut e.state, chat, names.clone());
+        finish_turn(&mut e.state, serde_json::json!({"name":"image","args":{
+            "path":"scene1.png","prompt":"try again"
+        }}).to_string(), Turn::default(), Some(root.path()))?;
+        assert!(e.state.requests.is_empty());
+        assert!(e.state.queue.iter().any(|t| t.tool_result && t.text.contains("Retake limit reached")));
+        for name in names { std::fs::remove_file(dir.join(name))?; }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_image_retake_only_redirects_a_contained_new_output() -> Result<()> {
+        for generated in [true, false] {
+            let root = tempfile::tempdir()?;
+            let mut e = fixture(root.path());
+            e.state.tuning.entry("one".into()).or_default().trust_level = Some("low".into());
+            e.state.preferences.comfyui = "http://127.0.0.1:8188".into();
+            e.command("Illustrate two scenes", false)?;
+            let chat = e.state.chat_id;
+            let dir = crate::artifacts::folder(&e.state.files_root(root.path(), chat), chat)?;
+            let first = dir.join("scene1.png");
+            std::fs::write(&first, b"keep")?;
+            if generated {
+                produced(&mut e.state, chat, vec!["scene1.png".into()]);
+            }
+            finish_turn(&mut e.state, serde_json::json!({"name":"image","args":{
+                "path":"scene1.png","source":"scene1.png","task":"edit","prompt":"Add the missing object"
+            }}).to_string(), Turn::default(), Some(root.path()))?;
+            let pending = e.state.requests.last().context("Expected image request")?;
+            assert_eq!(pending.approved, generated);
+            if generated {
+                assert_eq!(pending.risk, crate::policy::Risk::Sandboxed);
+                assert_eq!(pending.target, dir.join("scene1-take-2.png"));
+                assert!(matches!(&pending.call.call, crate::tools::Call::Image {source:Some(s),..} if s=="scene1.png"));
+            } else {
+                assert_eq!(pending.risk, crate::policy::Risk::Destructive);
+                assert_eq!(pending.target, first);
+            }
+            assert_eq!(std::fs::read(&first)?, b"keep");
+            std::fs::remove_file(&first)?;
+        }
         Ok(())
     }
 

@@ -775,6 +775,7 @@ pub fn definitions() -> serde_json::Value {
                 "preset": {"type":"string","enum":["preview","final"],"description":"Render preset for a registered ComfyUI workflow"},
                 "parameters":{"type":"object","description":"Named workflow options from image_models"},
                 "aspect_ratio":{"type":"string","enum":crate::comfy::ASPECT_RATIOS},
+                "new_scene":{"type":"boolean","description":"Change the composition for a different story moment while keeping the character and art style. Leave off for corrections."},
                 "width":{"type":"integer"},"height":{"type":"integer"},"count":{"type":"integer","minimum":1,"maximum":4},
                 "transparent":{"type":"boolean"}
             }),
@@ -1358,7 +1359,7 @@ fn normalize(value: &mut serde_json::Value) {
                 }
                 let mut options = args.remove("options").unwrap_or_else(|| serde_json::json!({}));
                 if let Some(options) = options.as_object_mut() {
-                    for key in ["aspect_ratio", "width", "height", "count", "transparent", "model", "workflow", "preset", "parameters", "task", "mask", "extend", "scale"] {
+                    for key in ["aspect_ratio", "new_scene", "width", "height", "count", "transparent", "model", "workflow", "preset", "parameters", "task", "mask", "extend", "scale"] {
                         if let Some(value) = args.remove(key) {
                             options.insert(key.into(), value);
                         }

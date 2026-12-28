@@ -155,7 +155,7 @@ pub(crate) fn request(client: &Client, method: reqwest::Method, path: &str) -> R
     request_for(client, method, &endpoint(), path)
 }
 
-fn request_for(client: &Client, method: reqwest::Method, base: &str, path: &str) -> Result<reqwest::RequestBuilder> {
+pub(crate) fn request_for(client: &Client, method: reqwest::Method, base: &str, path: &str) -> Result<reqwest::RequestBuilder> {
     let request = client.request(method, format!("{base}/api/{path}"));
     let mut keys = KEYS.lock().unwrap();
     let key = match keys.entry(base.to_owned()) {
@@ -298,6 +298,12 @@ struct Tag {
 }
 
 impl Tag {
+    fn remote(&self) -> bool {
+        self.remote_model.as_deref().is_some_and(|s| !s.is_empty())
+            || self.remote_host.as_deref().is_some_and(|s| !s.is_empty())
+            || self.name.ends_with(":cloud") || self.name.ends_with("-cloud")
+    }
+
     fn catalog_id(&self, provider: Option<&str>) -> Option<(String, bool)> {
         if self
             .capabilities
@@ -306,10 +312,7 @@ impl Tag {
         {
             return None;
         }
-        let remote = self.remote_model.as_deref().is_some_and(|s| !s.is_empty())
-            || self.remote_host.as_deref().is_some_and(|s| !s.is_empty())
-            || self.name.ends_with(":cloud")
-            || self.name.ends_with("-cloud");
+        let remote = self.remote();
         let id = if let Some(provider) = provider {
             format!("@{provider}/{}", self.name)
         } else if remote {
@@ -319,6 +322,18 @@ impl Tag {
         };
         Some((id, remote))
     }
+}
+
+/// Recheck the current catalog, including remote aliases with a local-looking tag.
+/// Choose a smaller local reviewer first to limit contention with the renderer.
+pub(crate) async fn local_review_models(client: &Client, base: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Catalog { models: Vec<Tag> }
+    let mut tags = request_for(client, reqwest::Method::GET, base, "tags")?
+        .send().await?.error_for_status()?.json::<Catalog>().await?.models;
+    tags.sort_by_key(|t| t.metadata.get("size").and_then(Value::as_u64).unwrap_or(u64::MAX));
+    Ok(tags.into_iter().filter(|t| !t.remote() && !t.name.starts_with('@'))
+        .map(|t| t.name).collect())
 }
 
 struct Binding {
