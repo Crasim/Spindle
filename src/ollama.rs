@@ -1,4 +1,6 @@
 use crate::generation::{Continuation, Limits};
+use crate::generation::capacity;
+use crate::generation::quant::Quantization;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -288,6 +290,8 @@ pub fn image_type(data: &str) -> &'static str {
 #[derive(Deserialize)]
 struct Tag {
     name: String,
+    #[serde(flatten)]
+    metadata: serde_json::Map<String, Value>,
     remote_model: Option<String>,
     remote_host: Option<String>,
     capabilities: Option<Vec<String>>,
@@ -333,7 +337,7 @@ pub(crate) struct ReplyPreview {
 pub struct Ollama(
     pub(crate) Client,
     pub(crate) Option<tokio::sync::watch::Sender<ReplyPreview>>,
-    Arc<Mutex<HashMap<String, (Instant, Limits)>>>,
+    Arc<Mutex<ModelMetadata>>,
     /// Catalog IDs whose Ollama capabilities include "thinking".
     Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Thinking levels reported by /api/show, by catalog ID.
@@ -342,7 +346,44 @@ pub struct Ollama(
     Arc<Mutex<HashMap<String, Vec<String>>>>,
     Option<Arc<Binding>>,
     pub(crate) Arc<Mutex<std::collections::BTreeMap<String, crate::sync::model_relay::Client>>>,
+    pub(crate) Arc<Mutex<capacity::History>>,
 );
+
+#[derive(Default)]
+struct ModelMetadata {
+    limits: HashMap<String, (Instant, Limits, Option<Quantization>)>,
+    catalog: Arc<HashMap<String,Quantization>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Allocation {
+    quant: Quantization,
+    context: Option<u64>,
+    size: Option<u64>,
+    vram: Option<u64>,
+}
+
+impl Allocation {
+    fn window(self, reported: Option<u64>, configured: Option<u64>) -> Option<u64> {
+        use crate::generation::effective_window;
+        effective_window(effective_window(reported, configured), self.context)
+    }
+
+    fn describe(self, remote: bool, reported: Option<u64>) -> String {
+        let model = reported.map_or_else(|| "unreported".to_owned(), |n| n.to_string());
+        if remote { return format!("Ollama Cloud · model context {model}"); }
+        let mut source = format!("Ollama · model context {model}");
+        if let Some(n) = self.context {
+            source.push_str(&format!(" · loaded context {n}"));
+        } else {
+            source.push_str(" · allocation unreported");
+        }
+        if let (Some(size), Some(vram)) = (self.size, self.vram) {
+            source.push_str(&format!(" · {} of {} MiB in VRAM", vram >> 20, size >> 20));
+        }
+        source
+    }
+}
 
 /// A model's thinking levels from /api/show: exact values `think` accepts, in order.
 /// `true` and `false` appear as "true" and "false".
@@ -400,6 +441,139 @@ pub fn think_info(show: &Value) -> Option<ThinkInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn quantized_alias_changes_invalidate_metadata_and_learning() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let index = Arc::new(AtomicUsize::new(0));
+        let tags = index.clone();
+        let show = index.clone();
+        let app = Router::new()
+            .route("/api/tags", get(move || {
+                let variant = tags.load(SeqCst);
+                async move { Json(json!({"models":[{
+                    "name":"alias:cloud", "digest":if variant == 0 {"first"} else {"second"},
+                    "details":{"quantization_level":if variant <= 1 {"Q4_K_M"} else {"Q8_0"}}
+                }]})) }
+            }))
+            .route("/api/show",post(move || {
+                let variant = show.load(SeqCst);
+                async move { Json(json!({"context_length":131072,
+                    "max_output_tokens":if variant == 2 {Some(4096)} else {None}})) }
+            }))
+            .route("/api/chat", post(|Json(body):Json<Value>| async move {
+                Json(json!({"done":true,"done_reason":"length","message":{"role":"assistant","content":"partial"},
+                    "prompt_eval_count":100,"eval_count":body["options"]["num_predict"]}))
+            }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base=format!("http://{}",listener.local_addr()?);
+        let server=tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+        let api=Ollama::new()?.scoped("qa",&base,String::new());
+        for (variant,expected) in [(0,16384),(0,32768),(1,16384),(2,4096)] {
+            index.store(variant,SeqCst);
+            let mut obs=crate::automation::Observation::default();
+            api.chat_metered("@qa/alias:cloud",&[Message::new("user","Test")],100,&mut obs).await?;
+            assert_eq!(obs.output_budget,Some(expected));
+            let label=if variant==2 {"Weights Q8_0"} else {"Weights Q4_K_M"};
+            assert!(obs.prompt_resources.iter().any(|s|s.contains(label)));
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "reads metadata from locally installed Ollama models without loading or generating"]
+    async fn quant_live_catalog() -> Result<()> {
+        let api=Ollama::new()?.scoped("qa","http://127.0.0.1:11434",String::new());
+        let mut count=0;
+        for (id,remote,variant) in api.catalog().await? {
+            if remote {continue;}
+            let model=crate::providers::route(&id).1;
+            let limits=api.limits_for(&id,Some(variant)).await;
+            let quant=variant.fallback(limits.quant).with_name(model);
+            println!("{model} · {}", quant.summary());
+            count+=1;
+            if count==12 {break;}
+        }
+        assert!(count>0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capacity_follows_live_allocations_and_cold_start_is_server_managed() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let active = Arc::new(AtomicU64::new(0));
+        let server_size = active.clone();
+        let preload = active.clone();
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/api/generate", post(move |Json(body): Json<Value>| {
+                assert_eq!(body,json!({"model":"fixture:latest","stream":false}));
+                preload.store(98304, Ordering::Relaxed);
+                async { Json(json!({"done":true,"done_reason":"load"})) }
+            }))
+            .route("/api/tags", get(|| async { Json(json!({"models":[{"name":"fixture:latest"}]})) }))
+            .route("/api/show", post(|| async { Json(json!({"context_length":131072, "max_output_tokens":65536})) }))
+            .route("/api/ps", get(move || {
+                let n = server_size.load(Ordering::Relaxed);
+                async move { Json(json!({"models":[{"name":"unrelated","context_length":1024},
+                    {"name":"fixture:latest","context_length":n,"size":8388608,"size_vram":4194304}]})) }
+            }))
+            .route("/api/chat", post({
+                let active = active.clone();
+                move |Json(body): Json<Value>| {
+                    tx.send(body).unwrap();
+                    if active.load(Ordering::Relaxed)==0 { active.store(98304,Ordering::Relaxed); }
+                    async { Json(json!({"message":{"role":"assistant","content":"Ready"},"done":true,"eval_count":1})) }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}",listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+        let api = Ollama::new()?.scoped("gpu",&origin,String::new());
+        let id = "@gpu/fixture:latest";
+        let messages=[Message::new("user","Hello")];
+        let mut obs = crate::automation::Observation::default();
+        assert_eq!(api.context_window(id,None).await,Some(Ollama::DEFAULT_CONTEXT));
+        assert_eq!(active.load(Ordering::Relaxed),0);
+        assert_eq!(api.probe_window(id,None,true).await,Some(98304));
+        assert!(requests.try_recv().is_err());
+        active.store(0,Ordering::Relaxed);
+        api.chat_metered(id,&messages,100,&mut obs).await?;
+        assert!(requests.try_recv()?["options"].get("num_ctx").is_none());
+        assert_eq!(obs.window,Some(98304));
+        assert!(obs.prompt_resources.iter().any(|s| s.contains("4 of 8 MiB") && s.contains("98304")));
+        for (size, allowed) in [(98304,65536),(8192,8192-78),(131072,65536)] {
+            active.store(size,Ordering::Relaxed);
+            api.chat_metered(id,&messages,100,&mut obs).await?;
+            let body=requests.try_recv()?;
+            assert_eq!(body["options"]["num_predict"],allowed);
+            assert_eq!(obs.window,Some(size));
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Ollama with the selected model, makes one short model request"]
+    async fn capacity_live_ollama() -> Result<()> {
+        let tag=std::env::var("SPINDLE_CAPACITY_MODEL")?;
+        let api = Ollama::new()?.scoped("qa","http://127.0.0.1:11434",String::new());
+        let id=format!("@qa/{tag}");
+        let mut obs = crate::automation::Observation::default();
+        obs.tuning.thinking=crate::state::Thinking::Off;
+        let messages=[Message::new("user","Reply with exactly the single word READY.")];
+        let before=api.context_window(&id,None).await;
+        obs.window=api.probe_window(&id,None,true).await;
+        let result=api.chat_metered(&id,&messages,100,&mut obs).await?;
+        println!("{id} window before {before:?}, after {:?}, input {}, output {}, length stop {}, {:?}",
+            obs.window,obs.input,obs.output,obs.output_limited,obs.prompt_resources);
+        assert!(!result.trim().is_empty() && !obs.output_limited && !obs.rejected);
+        assert!(obs.output_budget.is_some_and(|n| n>0));
+        Ok(())
+    }
+
     #[test]
     fn ollama_key_applies_only_to_its_server() {
         let first = "http://127.0.0.1:61001";
@@ -448,13 +622,15 @@ mod tests {
 
 impl Ollama {
     pub(crate) fn clear_model_metadata(&self) {
-        self.2.lock().unwrap().clear();
+        *self.2.lock().unwrap() = ModelMetadata::default();
         self.3.lock().unwrap().clear();
         self.4.lock().unwrap().clear();
         self.5.lock().unwrap().clear();
+        self.8.lock().unwrap().clear();
     }
 
-    pub(crate) const DEFAULT_CONTEXT: u64 = 16_384;
+    // For packing only, never a request to allocate memory on a cold server.
+    pub(crate) const DEFAULT_CONTEXT: u64 = crate::compaction::UNKNOWN_WINDOW;
 
     pub fn new() -> Result<Self> {
         Ok(Self::with_client(
@@ -478,6 +654,7 @@ impl Ollama {
             Default::default(),
             None,
             Default::default(),
+            Default::default(),
         )
     }
 
@@ -494,10 +671,14 @@ impl Ollama {
     }
 
     pub async fn models(&self) -> Result<Vec<String>> {
-        Ok(self.catalog().await?.into_iter().map(|(model, _)| model).collect())
+        Ok(self.catalog().await?.into_iter().map(|(model, _, _)| model).collect())
     }
 
-    async fn catalog(&self) -> Result<Vec<(String, bool)>> {
+    pub(crate) fn model_quants(&self) -> Arc<HashMap<String,Quantization>> {
+        self.2.lock().unwrap().catalog.clone()
+    }
+
+    async fn catalog(&self) -> Result<Vec<(String, bool, Quantization)>> {
         if self.6.is_none() && !enabled() {
             return Ok(vec![]);
         }
@@ -531,7 +712,7 @@ impl Ollama {
                 {
                     thinking.insert(id.clone());
                 }
-                Some((id, remote))
+                Some((id, remote, Quantization::read(&Value::Object(t.metadata))))
             })
             .collect();
         {
@@ -543,7 +724,15 @@ impl Ollama {
             known.extend(thinking);
         }
         self.5.lock().unwrap().extend(reported);
-        models.sort();
+        {
+            let mut metadata = self.2.lock().unwrap();
+            for (id,_,quant) in &models {
+                if metadata.catalog.get(id) != Some(quant) {
+                    Arc::make_mut(&mut metadata.catalog).insert(id.clone(),*quant);
+                }
+            }
+        }
+        models.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(models)
     }
 
@@ -567,49 +756,82 @@ impl Ollama {
         self.3.lock().unwrap().clone()
     }
 
-    async fn running_context(&self, tag: &str) -> Option<u64> {
+    async fn allocation(&self, tag: &str) -> Option<Allocation> {
         let data: Value = self.request(reqwest::Method::GET, "ps").ok()?
             .timeout(Duration::from_secs(2)).send().await.ok()?
             .error_for_status().ok()?.json().await.ok()?;
-        data["models"].as_array()?.iter()
-            .find(|m| m["name"] == tag || m["model"] == tag)?["context_length"]
-            .as_u64().filter(|n| *n > 0)
+        // Distinguish an idle server from a server without a working /ps.
+        let Some(m) = data["models"].as_array()?.iter()
+            .find(|m| m["name"] == tag || m["model"] == tag) else {
+            return Some(Allocation::default());
+        };
+        Some(Allocation {
+            quant: Quantization::read(m),
+            context: capacity::positive(&m["context_length"]),
+            size: capacity::positive(&m["size"]),
+            vram: m["size_vram"].as_u64(),
+        })
     }
 
-    async fn planned_window(&self, tag: &str, remote: bool, reported: Option<u64>, configured: Option<u64>) -> Option<u64> {
-        if remote || configured.is_some() {
-            return crate::generation::effective_window(reported, configured);
+    async fn planned_window(&self, tag: &str, remote: bool, reported: Option<u64>, configured: Option<u64>, sending: bool) -> Option<u64> {
+        if remote { return crate::generation::effective_window(reported, configured); }
+        let slot = self.allocation(tag).await;
+        let mut loaded = slot.unwrap_or_default();
+        if sending && configured.is_none() && slot.is_some() && loaded.context.is_none()
+            && let Ok(request) = self.request(reqwest::Method::POST, "generate")
+        {
+            // The empty load request lets the *server* size the KV cache. Never
+            // send a prompt, pre-load a cloud alias, or load on picker changes.
+            if request.timeout(Duration::from_secs(90)).json(&json!({"model":tag,"stream":false}))
+                .send().await.is_ok_and(|r| r.status().is_success()) {
+                loaded = self.allocation(tag).await.unwrap_or_default();
+            }
         }
-        // Keep the server's loaded allocation. A model's theoretical maximum
-        // can be much larger than memory permits on a cold start.
-        let loaded = self.running_context(tag).await.unwrap_or(Self::DEFAULT_CONTEXT);
-        crate::generation::effective_window(reported, Some(loaded))
+        loaded.window(reported, configured.or_else(|| loaded.context.is_none().then_some(Self::DEFAULT_CONTEXT)))
     }
 
+    #[cfg(test)]
     pub(crate) async fn context_window(&self, id: &str, configured: Option<u64>) -> Option<u64> {
-        let reported = self.limits(id).await.context;
-        if self.6.is_none() {
+        self.probe_window(id, configured, false).await
+    }
+
+    pub(crate) async fn probe_window(&self, id: &str, configured: Option<u64>, sending: bool) -> Option<u64> {
+        if self.6.is_none() && (!sending || crate::providers::route(id).0 == "ollama-cloud") {
             let (scope, tag) = crate::providers::route(id);
-            return self.planned_window(tag, scope == "ollama-cloud", reported, configured).await;
+            let reported = self.limits(id).await.context;
+            return self.planned_window(tag, scope == "ollama-cloud", reported, configured, false).await;
         }
         // Named Ollama connections can serve local models and remote aliases together.
         let remote = tokio::time::timeout(Duration::from_secs(2), self.catalog()).await.ok()
             .and_then(Result::ok)
-            .and_then(|models| models.into_iter().find(|(model, _)| model == id))
-            .map(|(_, remote)| remote);
+            .and_then(|models| models.into_iter().find(|(model, _, _)| model == id));
         match remote {
-            Some(remote) => self.planned_window(crate::providers::route(id).1, remote, reported, configured).await,
-            None => crate::generation::effective_window(reported, configured),
+            Some((_, remote, quant)) => {
+                let reported = self.limits_for(id, Some(quant)).await.context;
+                self.planned_window(crate::providers::route(id).1, remote, reported, configured, sending).await
+            }
+            None => crate::generation::effective_window(self.limits(id).await.context, configured.or(Some(Self::DEFAULT_CONTEXT))),
         }
     }
 
     pub(crate) async fn limits(&self, id: &str) -> Limits {
-        if let Some((_, limits)) = self
+        let variant = self.2.lock().unwrap().catalog.get(id).copied();
+        self.limits_for(id, variant).await
+    }
+
+    async fn limits_for(&self, id: &str, variant: Option<Quantization>) -> Limits {
+        let server = self.6.as_ref().map_or_else(endpoint, |b| b.base.clone());
+        let cache_key = format!("{server}\n{id}");
+        if let Some((_, limits, _)) = self
             .2
             .lock()
             .unwrap()
-            .get(id)
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+            .limits
+            .get(&cache_key)
+            // The picker may finish /show before /tags. An empty tag adds
+            // no identity information, so it must not trigger a second probe.
+            .filter(|(at, _, cached)| at.elapsed() < Duration::from_secs(300)
+                && cached.unwrap_or_default() == variant.unwrap_or_default())
         {
             return *limits;
         }
@@ -649,10 +871,9 @@ impl Ollama {
                     .collect(),
             );
         }
-        self.2
-            .lock()
-            .unwrap()
-            .insert(id.to_owned(), (Instant::now(), limits));
+        if result.is_some() {
+            self.2.lock().unwrap().limits.insert(cache_key, (Instant::now(), limits, variant));
+        }
         limits
     }
 
@@ -666,8 +887,14 @@ impl Ollama {
         loop {
             let mut request = messages.to_vec();
             request.extend(draft.messages(usize::MAX));
-            let mut obs = crate::automation::Observation::default();
+            let mut obs = crate::automation::Observation {
+                retry_output: draft.retry_output,
+                ..Default::default()
+            };
             let answer = self.chat_metered(id, &request, 100, &mut obs).await?;
+            if obs.output_limited {
+                draft.note_limit(obs.output_budget, obs.output);
+            }
             if let Some(complete) = draft.accept(answer, obs.output_limited, obs.output)? {
                 return Ok(complete);
             }
@@ -680,16 +907,23 @@ impl Ollama {
         threshold: u32,
         obs: &mut crate::automation::Observation,
     ) -> Result<String> {
-        let (_, remote) = self.catalog().await?.into_iter().find(|(model, _)| model == id)
+        let (_, remote, variant) = self.catalog().await?.into_iter().find(|(model, _, _)| model == id)
             .with_context(|| format!("Model changed or is unavailable in this Ollama catalog: {id}"))?;
         let model = crate::providers::route(id).1;
-        let limits = self.limits(id).await;
-        let window = self.planned_window(model, remote, limits.context, obs.tuning.context).await;
-        let local_context = if remote { None } else { window };
-        obs.window = crate::generation::effective_window(window, obs.window);
-        let allowance = limits.allowance(obs.window, messages).min(obs.max_output_tokens.unwrap_or(u64::MAX));
-        obs.output_budget = Some(allowance);
-        let mut options = json!({"num_predict": allowance});
+        let limits = self.limits_for(id, Some(variant)).await;
+        let server = self.6.as_ref().map_or_else(endpoint, |b| b.base.clone());
+        let loaded = if remote { Allocation::default() } else { self.allocation(model).await.unwrap_or_default() };
+        let listed = variant.fallback(limits.quant);
+        obs.quant = loaded.quant.fallback(listed).with_name(model);
+        let requested = obs.tuning.context.or(loaded.context);
+        let local_context = if remote { None } else {
+            requested.and_then(|n| crate::generation::effective_window(limits.context, Some(n)))
+        };
+        // A live allocation supersedes a stale packing estimate, in both directions.
+        let cold = !remote && requested.is_none();
+        let configured = if cold { Some(Self::DEFAULT_CONTEXT) } else { obs.tuning.context };
+        obs.window = loaded.window(limits.context, configured).or(obs.window);
+        let mut options = json!({});
         if let Some(n) = local_context {
             options["num_ctx"] = json!(n);
         }
@@ -738,6 +972,14 @@ impl Ollama {
                 body["tools"] = json!(offered);
             }
         }
+        let schema = body["tools"].as_array().map_or(0, |tools| crate::providers::schema_tokens(tools));
+        let plan = limits.prepare(&self.8.lock().unwrap(), &server, id, obs, messages, schema)?;
+        let allowance = plan.allowance()?;
+        obs.output_budget = Some(allowance);
+        let mut source = loaded.describe(remote, limits.context);
+        if cold { source.push_str(" · cold start estimate"); }
+        plan.describe(obs, &source);
+        body["options"]["num_predict"] = json!(allowance);
         match obs.tuning.thinking {
             // A level the model itself reported, sent exactly as given.
             _ if obs.tuning.think_value.is_some() => {
@@ -860,7 +1102,7 @@ impl Ollama {
                             trace(&body, &answer, &native_calls, &"stopped: repeating");
                             return Ok(format!("{}{line}", crate::generation::LOOPED));
                         }
-                        ensure!(answer.len() <= 128 * 1024, "Model answer exceeds capacity");
+                        ensure!(answer.len() <= crate::generation::MAX_REPLY_BYTES, "Model answer exceeds capacity");
                         if let Some(preview) = &self.1 {
                             preview.send_modify(|p| p.text.push_str(&reply_message.content));
                         }
@@ -872,10 +1114,21 @@ impl Ollama {
                             .eval_duration
                             .filter(|n| *n > 0 && obs.output > 0)
                             .map(|n| obs.output as f64 * 1e9 / n as f64);
-                        if !remote {
-                            obs.window = crate::generation::effective_window(self.running_context(model).await, obs.window);
+                        let mut stable = true;
+                        if !remote && let Some(actual) = self.allocation(model).await {
+                            if actual.context.is_some() {
+                                obs.window = actual.window(limits.context, obs.tuning.context);
+                            }
+                            let observed = actual.quant.fallback(listed).with_name(model);
+                            stable = observed == obs.quant;
+                            if actual.context != loaded.context || !stable {
+                                obs.quant = observed;
+                                plan.describe(obs, &format!("{source} · after load {}", actual.describe(false, limits.context)));
+                            }
                         }
                         obs.output_limited = reply.done_reason.as_deref() == Some("length");
+                        // Do not assign a cutoff to either variant during a model swap.
+                        if stable { self.8.lock().unwrap().record(&server, id, obs); }
                         // Only when the reply text doesn't already carry the call.
                         if crate::tools::extract(&answer).1.is_none()
                             && let Some(block) = crate::tools::from_native(&native_calls)

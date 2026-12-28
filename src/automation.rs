@@ -150,6 +150,8 @@ pub struct Meter {
 }
 #[derive(Default)]
 pub struct Observation {
+    /// Resolved for this dispatch, including the actual weights and cache formats.
+    pub(crate) quant: crate::generation::quant::Quantization,
     pub(crate) run: Option<crate::engine::run_limits::Charge>,
     pub(crate) billing_route: Option<String>,
     pub(crate) cached_input: Option<u64>,
@@ -163,6 +165,8 @@ pub struct Observation {
     pub helper_references: usize,
     /// Optional output limit supplied by an inference client.
     pub max_output_tokens: Option<u64>,
+    /// Soft target for a continuation of this reply only. Never overrides a cap.
+    pub(crate) retry_output: Option<u64>,
     pub output_budget: Option<u64>,
     pub output_limited: bool,
     pub rate: Option<f64>,

@@ -3053,6 +3053,12 @@ impl Desktop {
                         ui.label("These change how this model behaves in every chat. The defaults suit most models. A wrong value can make replies fail, ramble or get cut off. Reset to defaults any time.");
                     });
                 ui.add_space(8.);
+                let quant = self.view.model_quants.get(model).copied()
+                    .or_else(||self.view.state.providers.iter().find(|p|p.id == provider).map(|p|p.catalog_quant(name)))
+                    .unwrap_or_default().with_name(name);
+                if !quant.empty() {
+                    ui.weak(format!("Catalog · {}",quant.summary()));
+                }
                 ui.label(Text::new("Context compaction").strong());
                 ui.weak("How early older messages are summarized for this model. Compact sooner on costly models to keep token use down.");
                 let mut own = tuning.compaction.is_some();
@@ -3169,6 +3175,8 @@ impl Desktop {
                         } else {
                             "Spindle uses this window to size prompts and source-file guidance. A lower provider limit still applies. Change the server’s own context in its settings."
                         });
+                    } else if local_ollama {
+                        ui.weak("Auto uses the window Ollama loads on the serving computer. Spindle checks it when you send a message.");
                     }
                 }
                 ui.separator();

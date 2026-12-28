@@ -12,6 +12,11 @@ pub(super) struct Panel {
     chat: u64,
     preset: Preset,
     paths: String,
+    #[cfg(windows)]
+    editors: std::path::PathBuf,
+    #[cfg(windows)]
+    templates: std::path::PathBuf,
+    kit: Option<guard::godot::Kit>,
     save: bool,
     error: String,
     target: usize,
@@ -27,6 +32,13 @@ impl Panel {
         self.preset = guard::profile(s, &s.model).preset.unwrap_or_default();
         self.save = false;
         self.paths.clear();
+        self.kit = None;
+        #[cfg(windows)]
+        if self.templates.as_os_str().is_empty()
+            && let Some(dir) = std::env::var_os("APPDATA")
+        {
+            self.templates = std::path::PathBuf::from(dir).join("Godot/export_templates");
+        }
         self.error.clear();
         self.target = 0;
         let mut hub = s.monitor.0.lock().unwrap();
@@ -207,18 +219,71 @@ fn setup(ui: &mut egui::Ui, p: &mut Panel, state: &crate::state::State) -> bool 
     }
     ui.label("What can it do?");
     ui.horizontal_wrapped(|ui| {
-        for scope in [Scope::Read, Scope::Edit, Scope::Checks] {
+        for scope in [Scope::Read, Scope::Edit, Scope::Checks, Scope::Godot] {
+            if scope == Scope::Godot && !cfg!(windows) {
+                continue;
+            }
             ui.selectable_value(&mut p.preset.scope, scope, scope.label());
         }
     });
-    let unavailable = p.preset.scope == Scope::Checks && !crate::execution::ready(state);
+    let needs_tools = matches!(p.preset.scope, Scope::Checks | Scope::Godot);
+    let unavailable = needs_tools && !crate::execution::ready(state);
+    if unavailable {
+        ui.colored_label(
+            egui::Color32::LIGHT_RED,
+            crate::execution::unavailable(state),
+        );
+    }
     if p.preset.scope == Scope::Checks {
         ui.weak("Only Python unittest discovery runs, in an isolated copy.");
-        if unavailable {
-            ui.colored_label(
-                egui::Color32::LIGHT_RED,
-                crate::execution::unavailable(state),
-            );
+    }
+    #[cfg(windows)]
+    if p.preset.scope == Scope::Godot {
+        ui.weak("Uses selected text only. Imports, repairs, runs the scene and SceneTree scripts in tests/, then exports and smoke-tests a standalone Windows build. All commands run in isolation. The build stays on this PC.");
+        if let Some(root) = &state.thread.project
+            && ui.button("Select Godot project files").clicked()
+        {
+            match guard::godot::sources(root) {
+                Ok(paths) => {
+                    p.paths = paths;
+                    p.target = 1;
+                    p.error.clear();
+                }
+                Err(e) => p.error = e.to_string(),
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (label, path) in [
+                ("Editor folder…", &mut p.editors),
+                ("Export templates…", &mut p.templates),
+            ] {
+                if ui.button(label).clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    *path = dir;
+                    p.kit = None;
+                }
+                ui.weak(path.display().to_string());
+            }
+        });
+        if ui.button("Find matching Godot tools").clicked() {
+            match guard::godot::discover(&p.editors, &p.templates) {
+                Ok(kit) => {
+                    p.kit = Some(kit);
+                    p.error.clear();
+                }
+                Err(e) => {
+                    p.kit = None;
+                    p.error = e.to_string();
+                }
+            }
+        }
+        if let Some(kit) = &p.kit {
+            ui.label(format!(
+                "Approve for this session\n{}\n{}",
+                kit.editor.display(),
+                kit.template.display()
+            ));
         }
     }
     ui.horizontal_wrapped(|ui| {
@@ -236,7 +301,10 @@ fn setup(ui: &mut egui::Ui, p: &mut Panel, state: &crate::state::State) -> bool 
     }
     if ui
         .add_enabled(
-            !unavailable && !post && !p.task.trim().is_empty(),
+            !unavailable
+                && !post
+                && !p.task.trim().is_empty()
+                && (p.preset.scope != Scope::Godot || p.kit.is_some() && p.target == 1),
             egui::Button::new("Start supervised session"),
         )
         .clicked()
@@ -247,6 +315,7 @@ fn setup(ui: &mut egui::Ui, p: &mut Panel, state: &crate::state::State) -> bool 
                 let mut h = state.monitor.0.lock().unwrap();
                 if h.owner.is_none() {
                     h.owner = Some(Owner::Begin {
+                        godot: p.kit.clone(),
                         chat: p.chat,
                         model: p.model.clone(),
                         prompt: p.task.clone(),
@@ -357,6 +426,18 @@ fn activity(ui: &mut egui::Ui, p: &mut Panel, state: &crate::state::State) {
             ui.colored_label(color, &l.status);
             ui.weak(format!("This device · {} files", l.files.len()));
         });
+        ui.collapsing("Workflow", |ui| {
+            ui.label(l.plan());
+        });
+        if let Some(flow) = &l.workflow {
+            if let Some(path) = &flow.build {
+                ui.strong("Windows build · review before running outside isolation");
+                ui.label(path.display().to_string());
+                if ui.button("Copy build path").clicked() {
+                    ui.ctx().copy_text(path.display().to_string());
+                }
+            }
+        }
         ui.collapsing("Task and boundaries",|ui|{
             display(ui,&l.prompt);
             ui.weak("Private text copy. No host commands, desktop control, accounts or automatic merge.");

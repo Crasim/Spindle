@@ -46,6 +46,7 @@ pub struct View {
     pub speech: std::collections::BTreeSet<String>,
     /// Thinking levels a model reported about itself.
     pub think_levels: std::collections::HashMap<String, crate::ollama::ThinkInfo>,
+    pub(crate) model_quants: std::sync::Arc<std::collections::HashMap<String,crate::generation::quant::Quantization>>,
     pub context: Option<u64>,
     pub(crate) prompt_context: Option<std::sync::Arc<crate::compaction::PromptSnapshot>>,
     pub state: State,
@@ -89,7 +90,7 @@ pub struct View {
 pub enum SessionMode { Window, Service, Headless, Background }
 
 type WindowKey = (String, Option<u64>);
-type WindowFetch = futures_util::future::BoxFuture<'static, (WindowKey, Option<u64>)>;
+type WindowFetch = futures_util::future::BoxFuture<'static, (WindowKey, Option<u64>, bool)>;
 
 #[derive(Default)]
 struct ModelWindows {
@@ -101,15 +102,17 @@ struct ModelWindows {
 impl ModelWindows {
     // The picker and queued replies share a probe, including its negative result.
     // Return None while it runs so the engine can service commands or another chat.
-    fn lookup(&mut self, engine: &Engine, model: &str, configured: Option<u64>) -> Option<Option<u64>> {
+    fn lookup(&mut self, engine: &Engine, model: &str, configured: Option<u64>, sending: bool) -> Option<Option<u64>> {
         let key = (model.to_owned(), configured);
-        self.ready.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(300));
+        // A server may unload or resize a model between turns. Catalog metadata
+        // is cached separately from the short-lived runtime allocation.
+        self.ready.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(20));
         if let Some((_, window)) = self.ready.get(&key) { return Some(*window); }
         if self.pending.insert(key.clone()) {
-            let probe = engine.model_window(model);
+            let probe = engine.model_window_for(model, sending);
             self.fetches.push(async move {
                 let _time = crate::diagnostics::Timing::start("Model context lookup");
-                (key, probe.await)
+                (key, probe.await, sending)
             }.boxed());
         }
         None
@@ -6511,22 +6514,34 @@ fn accept_segment(
     let task = state.queue.front_mut().context("Missing active task")?;
     turn.earlier_output = task.continuation.output;
     let chat = task.origin.unwrap_or(state.chat_id);
+    let answer = if limited && answer.trim().is_empty() { String::new() } else { answer };
+    let mut detail = String::new();
+    if limited {
+        task.continuation.note_limit(turn.output_budget, turn.output);
+        detail = match (turn.output_budget, turn.output) {
+            (Some(n), 0) => format!("Spindle requested up to {n} tokens for this reply. No output count was reported."),
+            (Some(n), used) => format!("Spindle requested up to {n} tokens for this reply. The provider reported {used} output tokens."),
+            (None, 0) => "No output count was reported for this reply.".into(),
+            (None, used) => format!("The provider reported {used} output tokens for this reply."),
+        };
+    }
     if limited && answer.trim().is_empty() && task.continuation.needs_new_answer()
         && matches!(task.mode, Mode::Chat | Mode::Conversation)
         && !task.subagent && task.schedule.is_none() && !state.bobbins.runs.contains_key(&chat)
     {
         task.continuation.output = task.continuation.output.saturating_add(turn.output);
         task.hold_reason = Some(CHAT_PAUSED.into());
-        let budget = turn.output_budget.map(|n| format!(" of {n} requested")).unwrap_or_default();
-        let notice = format!("{} reached its output limit again without a usable reply ({}{} output tokens). Task #{} is paused. Resume in this chat to continue.", turn.model, turn.output, budget, task.id);
+        let notice = format!("{} returned no usable answer after two length stops. {detail} Task #{} is paused. Resume in this chat to continue.", turn.model, task.id);
+        supervision::reply_stop(&state.monitor, task.run_id(), &notice);
         state.automation.record(format!("Chat #{chat} · {notice}"));
         return Ok(notice);
     }
     match task.continuation.accept(answer, limited, turn.output)? {
-        None => Ok(format!(
-            "Continuing task #{} after the model’s output limit",
-            task.id
-        )),
+        None => {
+            let notice = format!("Continuing task #{} after a per-reply length stop. {detail}", task.id);
+            supervision::reply_stop(&state.monitor, task.run_id(), &notice);
+            Ok(notice)
+        }
         Some(answer) => {
             task.continuation = Default::default();
             finish_turn(state, answer, turn, root)
@@ -8411,6 +8426,56 @@ mod tests {
         server.abort();
         crate::ollama::configure(true, "");
         result
+    }
+
+    #[tokio::test]
+    async fn ollama_length_stop_grows_only_the_continued_reply() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use serde_json::{Value, json};
+        let (sent, mut requests) = channel::unbounded_channel();
+        let app = Router::new()
+            .route("/api/tags", get(|| async {
+                Json(json!({"models":[{"name":"fixture:cloud"}]}))
+            }))
+            .route("/api/show", post(|| async {
+                Json(json!({"context_length":131072}))
+            }))
+            .route("/api/chat", post(move |Json(body): Json<Value>| {
+                let n = body["options"]["num_predict"].as_u64().unwrap();
+                let retry = body["messages"].as_array().unwrap().len() > 2;
+                sent.send(body).unwrap();
+                async move {
+                    let response = if retry || n < 16384 {
+                        json!({"message":{"role":"assistant","content":"Complete."},
+                            "done":true,"done_reason":"stop","eval_count":3})
+                    } else {
+                        json!({"message":{"role":"assistant","content":""},
+                            "done":true,"done_reason":"length","eval_count":16384})
+                    };
+                    format!("{response}\n")
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = Ollama::new()?.scoped("fixture", &base, String::new());
+        let model = "@fixture/fixture:cloud";
+        let messages = [Message::new("system","Answer briefly"), Message::new("user","Check")];
+        let answer = api.chat(model, &messages).await?;
+        assert_eq!(answer, "Complete.");
+        let first = requests.try_recv()?;
+        let second = requests.try_recv()?;
+        assert_eq!(first["options"]["num_predict"], 16384);
+        assert_eq!(second["options"]["num_predict"], 32768);
+        assert!(second["messages"][2]["content"].as_str().unwrap().contains("next complete tool call"));
+        let mut obs = Observation { retry_output: Some(32768), max_output_tokens: Some(375), ..Default::default() };
+        api.chat_metered(model, &messages, 100, &mut obs).await?;
+        assert_eq!(requests.try_recv()?["options"]["num_predict"], 375);
+        assert_eq!(obs.output_budget, Some(375));
+        assert!(!obs.output_limited && !obs.rejected);
+        assert!(requests.try_recv().is_err());
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]
@@ -12670,6 +12735,10 @@ impl Engine {
     }
 
     fn model_window(&self, model: &str) -> impl std::future::Future<Output = Option<u64>> + use<> {
+        self.model_window_for(model, true)
+    }
+
+    fn model_window_for(&self, model: &str, sending: bool) -> impl std::future::Future<Output = Option<u64>> + use<> {
         let api = self.api.clone();
         let model = model.to_owned();
         let configured = self.state.tuning.get(&model).and_then(|t| t.context);
@@ -12679,15 +12748,15 @@ impl Engine {
             let (scope, tag) = route(&model);
             if scope.starts_with("relay-") { return crate::generation::effective_window(shared,configured); }
             if matches!(scope, "ollama-cloud" | "ollama") {
-                return api.context_window(&model, configured).await;
+                return api.probe_window(&model, configured, sending).await;
             }
             let Some(provider) = provider.as_ref() else { return configured; };
             if provider.protocol == crate::providers::Protocol::Ollama {
                 let base = crate::local_servers::address(&provider.base).ok()?;
                 return api.scoped(&provider.id, &base, provider.key().ok()?)
-                    .context_window(&model, configured).await;
+                    .probe_window(&model, configured, sending).await;
             }
-            let reported = crate::providers::context_window(&api.0, &model, Some(provider))
+            let reported = crate::providers::context_window(&api, &model, Some(provider))
                 .await
                 .or(provider.catalog_window(tag));
             crate::generation::effective_window(reported, configured)
@@ -12858,7 +12927,7 @@ impl Engine {
                 window_for = self.state.model.clone();
                 window_override = configured;
                 current_window = if window_for.is_empty() { None } else {
-                    windows.lookup(&self, &window_for, configured).flatten()
+                    windows.lookup(&self, &window_for, configured, false).flatten()
                 };
             }
             if self
@@ -13101,13 +13170,13 @@ impl Engine {
                                         .iter()
                                         .find(|p| p.id == route(&model).0)
                                         .cloned();
-                                    let Some(discovered) = windows.lookup(&self, &model, tuning.context) else {
+                                    let Some(discovered) = windows.lookup(&self, &model, tuning.context, true) else {
                                         waiting_windows.insert(id, (model, tuning.context));
                                         if background { break; }
                                         continue;
                                     };
                                     let known_window = if window_for == model && window_override == tuning.context {
-                                        current_window.or(discovered)
+                                        discovered.or(current_window)
                                     } else { discovered };
                                     let mut file_context = crate::compaction::FileContext::default();
                                     let mut omitted_images = 0;
@@ -13212,7 +13281,8 @@ impl Engine {
                                         }
                                         msgs[1].images = task.images.clone();
                                         let schema = provider.as_ref().map_or(0, |p| p.protocol.tool_prompt_tokens(&msgs[0]));
-                                        let mut history_window = window.saturating_sub(schema);
+                                        let input_limit = provider.as_ref().and_then(|p| p.input_limit(route(&model).1));
+                                        let mut history_window = window.min(input_limit.unwrap_or(u64::MAX)).saturating_sub(schema);
                                         if retry_shorter_history.contains(&id) {
                                             history_window = history_window.saturating_sub(history_window / 4);
                                         } else if task.continuation.needs_new_answer() {
@@ -13375,6 +13445,7 @@ impl Engine {
                                             system.content.split_once("\nSpindle skill: ").and_then(|(_, rest)| rest.lines().next()));
                                         if let Some(skill) = skill { prompt_resources.push(format!("Skill · {skill}")); }
                                     }
+                                    let retry_output = if preparing || consulting { None } else { task.continuation.retry_output };
                                     let single_call = single_assignment.as_deref().map(|assignment|
                                         follow_ups.activity.start_turn(&mut self.state, origin, id, &model, assignment)).transpose()?;
                                     if let Some(call) = &single_call { api.1 = Some(call.preview(&mut self.state, api.1.take())); }
@@ -13385,7 +13456,7 @@ impl Engine {
                                         Ok((assignment, call, worker_api))
                                     }).collect::<Result<Vec<_>>>()?;
                                     let handle = inference.spawn(async move {
-                                        let observation = || Observation { run: Some(charge), tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting,
+                                        let observation = || Observation { run: Some(charge), retry_output, tuning: tuning.clone(), window: request_window, preparing_brief: preparing && !consulting,
                                             reviewing_step: preparing && recovery.is_some(), helper_references, prompt_resources: prompt_resources.clone(), ..Default::default() };
                                         let result = if consulting {
                                             let run = |(assignment, receipt, worker_api): (String, helper_activity::Call, Ollama)| {
@@ -13456,6 +13527,7 @@ impl Engine {
                 .send(View {
                     reasoning: self.reasoning_models(),
                     think_levels: self.think_levels(),
+                    model_quants: self.api.model_quants(),
                     vision: self.models_with(
                         "vision",
                         crate::providers::Provider::sees,
@@ -13626,13 +13698,16 @@ impl Engine {
                 _=tokio::time::sleep_until(next_inbox),if may_work && !background=>{ inbox_only = true; }
                 _=tokio::time::sleep_until(next_live),if live_enabled=>{}
                 _=tokio::time::sleep_until(next_usage),if may_work && !background && usage_fetch.is_none()=>{}
-                Some((key, window)) = windows.fetches.next(), if !windows.fetches.is_empty() => {
+                Some((key, window, sending)) = windows.fetches.next(), if !windows.fetches.is_empty() => {
                     waiting_windows.retain(|_, waiting| *waiting != key);
                     // A fresh probe can expand or shrink a running model's window.
                     // Retain the last working size only when discovery failed.
                     if key.0 == window_for && key.1 == window_override { current_window = window.or(current_window); }
                     windows.pending.remove(&key);
-                    windows.ready.insert(key, (std::time::Instant::now(), window));
+                    // A picker estimate must not skip the first real allocation probe.
+                    if sending || window != Some(Ollama::DEFAULT_CONTEXT) {
+                        windows.ready.insert(key, (std::time::Instant::now(), window));
+                    }
                 }
                 snapshot=async{usage_fetch.as_mut().unwrap().await},if usage_fetch.is_some()=>{
                     usage_fetch=None;
@@ -13915,6 +13990,14 @@ impl Engine {
                             }
                         };
                         record_inference_usage(&mut self.state, &model, &obs);
+                        if obs.window.is_some() && (answer.is_ok() || answer.as_ref().is_err_and(|e| e.is::<crate::providers::PromptTooLong>())) {
+                            // Includes background threads, helpers and the first request
+                            // that made a cold model's real allocation observable.
+                            windows.ready.insert((model.clone(),obs.tuning.context), (std::time::Instant::now(),obs.window));
+                            if model == window_for && obs.tuning.context == window_override {
+                                current_window = obs.window;
+                            }
+                        }
                         if preparing {
                             let brief = if !obs.rejected && !obs.output_limited {
                                 answer.ok().and_then(|text| enhancement::Brief::parse(&text))
@@ -13941,9 +14024,6 @@ impl Engine {
                             && let Some(message) = fallback_after_disconnect(&mut self.state, &model, err)
                         {
                             return Ok(message);
-                        }
-                        if model == window_for && obs.tuning.context == window_override && obs.window.is_some() {
-                            current_window = obs.window;
                         }
                         let turn = Turn {model,input:obs.input,output:obs.output,cached_input:obs.cached_input,tokens_per_second:obs.rate,window:obs.window,window_override:obs.tuning.context,output_budget:obs.output_budget,enhancement_brief,prompt_resources:obs.prompt_resources,..Default::default()};
                         accept_segment(&mut self.state, answer?, obs.output_limited, turn, Some(&self.root))

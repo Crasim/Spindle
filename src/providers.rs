@@ -1,4 +1,5 @@
 use crate::{generation::Limits, ollama::{Message, Ollama}};
+use crate::generation::quant::Quantization;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, RequestBuilder, Url};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,10 @@ pub(crate) fn schema_tokens(tools: &[Value]) -> u64 {
 pub(crate) struct PromptTooLong(String);
 
 impl PromptTooLong {
+    pub(crate) fn no_room() -> Self {
+        Self("The prompt and its tools leave no usable reply space in the current token budget".into())
+    }
+
     pub(crate) fn from_relay() -> Self {
         Self("The shared model rejected a prompt larger than its available context".into())
     }
@@ -86,7 +91,11 @@ async fn polystrata_rejection(mut response: reqwest::Response) -> anyhow::Error 
 
 impl Protocol {
     pub(crate) fn tool_prompt_tokens(self, system: &Message) -> u64 {
-        if self == Self::PolyStrata { schema_tokens(&system.offered_tools()) } else { 0 }
+        match self {
+            Self::PolyStrata => schema_tokens(&system.offered_tools()),
+            Self::Responses | Self::ChatGpt => schema_tokens(&response_tools(system)),
+            _ => 0,
+        }
     }
 
     pub fn oauth(self) -> bool {
@@ -349,6 +358,14 @@ impl Provider {
 
     pub fn catalog_window(&self, tag: &str) -> Option<u64> {
         self.model_limits.get(tag).and_then(|m| m.context)
+    }
+
+    pub(crate) fn catalog_quant(&self, tag: &str) -> Quantization {
+        self.model_limits.get(tag).map(|m|m.quant).unwrap_or_default().with_name(tag)
+    }
+
+    pub(crate) fn input_limit(&self, tag: &str) -> Option<u64> {
+        self.model_limits.get(tag).and_then(|m| m.input)
     }
 
     pub async fn connect(
@@ -679,9 +696,11 @@ impl Provider {
             let api = Ollama::with_client(client.clone()).scoped(&self.id, &base, key.into());
             let models = api.models().await?;
             let reported = api.capabilities();
+            let quants = api.model_quants();
             return Ok(models.into_iter().map(|id| {
                 let supports = |name| reported.get(&id).is_some_and(|values| values.iter().any(|cap| cap == name));
                 let limits = Limits {
+                    quant: quants.get(&id).copied().unwrap_or_default(),
                     vision: supports("vision"), audio: supports("audio"), reasoning: supports("thinking"),
                     ..Default::default()
                 };
@@ -726,6 +745,21 @@ impl Provider {
         threshold: u32,
         obs: &mut crate::automation::Observation,
     ) -> Result<String> {
+        let result = self.chat_inner(api, model, messages, threshold, obs).await;
+        if result.is_ok() && self.protocol != Protocol::Ollama {
+            api.8.lock().unwrap().record(&self.base, &format!("@{}/{model}", self.id), obs);
+        }
+        result
+    }
+
+    async fn chat_inner(
+        &self,
+        api: &Ollama,
+        model: &str,
+        messages: &[Message],
+        threshold: u32,
+        obs: &mut crate::automation::Observation,
+    ) -> Result<String> {
         ensure!(
             self.models.iter().any(|s| s == model),
             "Model is missing from the provider catalog"
@@ -759,14 +793,27 @@ impl Provider {
         } else {
             self.model_limits.get(model).copied().unwrap_or_default()
         };
-        let available = crate::generation::effective_window(limits.context, obs.window);
+        // The queue normally probes before packing history. Direct callers
+        // (including shared inference) need the same runtime constraint.
+        let route_id = format!("@{}/{model}",self.id);
+        let runtime = if self.protocol == Protocol::ChatCompletions && local_host(Url::parse(&self.base)?.host_str().unwrap_or("")) {
+            let cached = api.8.lock().unwrap().runtime_quant(&self.base,&route_id);
+            let window = if obs.window.is_none() || cached.is_none() {
+                context_window(api, &route_id, Some(self)).await.or(obs.window)
+            } else { obs.window };
+            let live = api.8.lock().unwrap().runtime_quant(&self.base,&route_id).unwrap_or_default();
+            obs.quant = live.fallback(limits.quant).with_name(model);
+            window
+        } else {
+            obs.quant = limits.quant.with_name(model);
+            obs.window
+        };
+        let available = crate::generation::effective_window(limits.context, runtime);
         obs.window = crate::generation::effective_window(available, obs.tuning.context);
         let native_tools = if self.protocol == Protocol::PolyStrata {
             messages.first().filter(|m| m.role == "system").map(Message::offered_tools).unwrap_or_default()
         } else { Vec::new() };
         ensure!(self.protocol != Protocol::ChatGpt || obs.max_output_tokens.is_none(), "This sign-in provider does not support a caller-specified output limit");
-        let allowance = limits.allowance(obs.window.map(|w| w.saturating_sub(schema_tokens(&native_tools))), messages)
-            .min(obs.max_output_tokens.unwrap_or(u64::MAX));
         let (path, mut body) = match self.protocol {
             Protocol::Responses | Protocol::ChatGpt => (
                 "responses",
@@ -778,29 +825,10 @@ impl Provider {
             ),
             Protocol::Messages | Protocol::ClaudeConsole => (
                 "messages",
-                json!({"model":model,"system":messages.iter().filter(|m|m.role=="system").map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n"),"messages":wire_messages(self.protocol,messages.iter().filter(|m|m.role!="system")),"max_tokens":allowance,"stream":true}),
+                json!({"model":model,"system":messages.iter().filter(|m|m.role=="system").map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n"),"messages":wire_messages(self.protocol,messages.iter().filter(|m|m.role!="system")),"stream":true}),
             ),
             Protocol::Ollama => unreachable!("native Ollama requests are sent above"),
         };
-        if matches!(self.protocol, Protocol::Messages | Protocol::ClaudeConsole) {
-            obs.output_budget = Some(allowance);
-        }
-        if self.protocol == Protocol::Responses && (limits.output.is_some() || obs.max_output_tokens.is_some()) {
-            obs.output_budget = Some(allowance);
-            body["max_output_tokens"] = json!(allowance);
-        }
-        if chat_completions && (local || limits.output.is_some() || obs.max_output_tokens.is_some()) {
-            obs.output_budget = Some(allowance);
-            if local {
-                body["max_tokens"] = json!(allowance);
-            } else {
-                body["max_completion_tokens"] = json!(allowance);
-            }
-        }
-        apply_tuning(self.protocol, &obs.tuning, &mut body, allowance);
-        if let Some(cap) = obs.max_output_tokens && body["max_tokens"].as_u64().is_some_and(|n|n>cap) {
-            anyhow::bail!("The requested output limit is too low for this model's thinking setting");
-        }
         if !native_tools.is_empty() {
             body["tools"] = Value::Array(native_tools);
             body["parallel_tool_calls"] = json!(false);
@@ -831,6 +859,36 @@ impl Provider {
                 body["parallel_tool_calls"] = json!(false);
             }
         }
+        let schema = body["tools"].as_array().map_or(0, |tools| schema_tokens(tools));
+        let plan = limits.prepare(&api.8.lock().unwrap(), &self.base,
+            &format!("@{}/{model}",self.id),obs,messages,schema)?;
+        let allowance = plan.allowance()?;
+        obs.output_budget = None;
+        if matches!(self.protocol, Protocol::Messages | Protocol::ClaudeConsole) {
+            body["max_tokens"] = json!(allowance);
+            obs.output_budget = Some(allowance);
+        }
+        if self.protocol == Protocol::Responses && (limits.output.is_some() || obs.max_output_tokens.is_some()) {
+            obs.output_budget = Some(allowance);
+            body["max_output_tokens"] = json!(allowance);
+        }
+        if chat_completions && (local || limits.output.is_some() || obs.max_output_tokens.is_some()) {
+            obs.output_budget = Some(allowance);
+            if local {
+                body["max_tokens"] = json!(allowance);
+            } else {
+                body["max_completion_tokens"] = json!(allowance);
+            }
+        }
+        apply_tuning(self.protocol, &obs.tuning, &mut body, allowance);
+        if let Some(cap) = obs.max_output_tokens && body["max_tokens"].as_u64().is_some_and(|n|n>cap) {
+            anyhow::bail!("The requested output limit is too low for this model's thinking setting");
+        }
+        let mut source = if let Some(n) = limits.context {
+            format!("provider context {n}")
+        } else { "provider context unreported".to_owned() };
+        if let Some(n) = limits.input { source.push_str(&format!(" · input maximum {n}")); }
+        plan.describe(obs, &source);
         let mut tool_name = String::new();
         let mut tool_arguments = String::new();
         let mut reasoning = false;
@@ -1019,7 +1077,7 @@ impl Provider {
                 };
                 if let Some(text) = delta {
                     answer.push_str(text);
-                    ensure!(answer.len() <= 128 * 1024, "Response exceeds limit");
+                    ensure!(answer.len() <= crate::generation::MAX_REPLY_BYTES, "Response exceeds limit");
                     if let Some(tx) = preview {
                         tx.send_modify(|p| p.text.push_str(text));
                     }
@@ -1064,7 +1122,7 @@ impl Provider {
                 let event: Value = serde_json::from_str(data).context("Invalid Inkling completion event")?;
                 if let Some(error) = event.get("error") { bail!("Inkling generation failed: {error}"); }
                 if let Some(text) = event["content"].as_str() {
-                    ensure!(answer.len() + text.len() <= 128 * 1024, "Response exceeds limit");
+                    ensure!(answer.len() + text.len() <= crate::generation::MAX_REPLY_BYTES, "Response exceeds limit");
                     answer.push_str(text);
                     if let Some(tx) = preview { tx.send_modify(|p| p.text.push_str(text)); }
                 }
@@ -1137,7 +1195,7 @@ fn apply_tuning(
     let thinking = tuning.thinking;
     match protocol {
         Protocol::Messages | Protocol::ClaudeConsole => {
-            if let Some(effort) = thinking.effort() {
+            if let Some(effort) = thinking.effort().filter(|_| allowance >= 2048) {
                 let wanted: u64 = match effort {
                     "low" => 2_048,
                     "medium" => 8_192,
@@ -1145,7 +1203,7 @@ fn apply_tuning(
                 };
                 // The thinking budget must leave room for the answer inside max_tokens.
                 let budget = wanted.min(allowance.saturating_sub(1_024)).max(1_024);
-                body["max_tokens"] = json!(allowance.max(budget + 1_024));
+                body["max_tokens"] = json!(allowance);
                 body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
             } else if let Some(t) = tuning.temperature {
                 // Anthropic requires the default temperature while thinking.
@@ -1198,7 +1256,8 @@ fn apply_tuning(
     }
 }
 
-pub async fn context_window(client: &Client, id: &str, provider: Option<&Provider>) -> Option<u64> {
+pub async fn context_window(api: &Ollama, id: &str, provider: Option<&Provider>) -> Option<u64> {
+    let client = &api.0;
     let (_, tag) = route(id);
     let provider = provider?;
     if provider.protocol == Protocol::PolyStrata {
@@ -1225,29 +1284,77 @@ pub async fn context_window(client: &Client, id: &str, provider: Option<&Provide
             .await
             .ok()
     };
-    // llama.cpp and servers like it (Project Maya, for one).
-    if let Some(n) = get(url.join("/props").ok()?)
-        .await
-        .and_then(|p| p.pointer("/default_generation_settings/n_ctx")?.as_u64())
-        .filter(|n| *n > 0)
-    {
-        return Some(n);
-    }
-    // The model list: context_length (Maya, LM Studio, OpenRouter-style), max_model_len
-    // (vLLM), meta.n_ctx (llama.cpp).
+    // Use the actual slot for llama.cpp and the loaded instance for LM Studio.
+    // Never forward credentials to optional discovery routes.
     let base = provider.base.trim_end_matches('/');
-    let list = get(Url::parse(&format!("{base}/models")).ok()?).await?;
-    model_context(&list, tag)
+    let (props, native, catalog) = tokio::join!(
+        get(url.join("/props").ok()?),
+        get(url.join("/api/v1/models").ok()?),
+        get(Url::parse(&format!("{base}/models")).ok()?)
+    );
+    let live = native.as_ref().and_then(|list| loaded_context(list,tag));
+    let listed = catalog.as_ref().and_then(|list| model_context(list,tag));
+    let matching = props.as_ref().filter(|p| {
+        if let Some(alias) = p["model_alias"].as_str().filter(|s| !s.is_empty()) {
+            return alias == tag;
+        }
+        catalog.as_ref().and_then(|l| l["data"].as_array()).is_some_and(|items|
+            items.len()==1 && ["id","name","model"].iter().any(|&field|items[0][field]==tag))
+    });
+    let slot = matching.and_then(|p| {
+        crate::generation::capacity::positive(p.pointer("/default_generation_settings/n_ctx")?)
+    });
+    let quant = native.as_ref().and_then(|v|loaded_quant(v,tag))
+        .or_else(||matching.map(Quantization::read))
+        .unwrap_or_default();
+    api.8.lock().unwrap().note_runtime(&provider.base,id,quant);
+    crate::generation::effective_window(live.or(slot), listed)
+}
+
+fn loaded_quant(list: &Value, tag: &str) -> Option<Quantization> {
+    let mut matched = Vec::new();
+    for model in list["models"].as_array()? {
+        let Some(instances) = model["loaded_instances"].as_array() else { continue };
+        for instance in instances {
+            let exact = instance["id"] == tag;
+            if !exact && model["key"] != tag && model["id"] != tag { continue; }
+            let precision = Quantization::read(instance).fallback(Quantization::read(model));
+            if exact { return Some(precision); }
+            matched.push(precision);
+        }
+    }
+    // An alias may route to several instances. Never pick a variant arbitrarily.
+    let first = *matched.first()?;
+    matched.iter().all(|m| *m==first).then_some(first)
+}
+
+fn loaded_context(list: &Value, tag: &str) -> Option<u64> {
+    let items = list["models"].as_array()?;
+    let mut matched = None;
+    for model in items {
+        let Some(instances) = model["loaded_instances"].as_array() else { continue };
+        for instance in instances {
+            let Some(n) = crate::generation::capacity::positive(&instance["config"]["context_length"]) else { continue };
+            let bounded = crate::generation::effective_window(Some(n), Limits::context_from_metadata(model));
+            if instance["id"] == tag { return bounded; }
+            if model["key"] == tag || model["id"] == tag {
+                // When a model key can route to several instances, fit all of them.
+                matched = crate::generation::effective_window(matched,bounded);
+            }
+        }
+    }
+    matched
 }
 
 /// The context a model list reports for one model.
 fn model_context(list: &Value, tag: &str) -> Option<u64> {
+    if let Some(n) = loaded_context(list,tag) { return Some(n); }
     let items = list["data"].as_array().or(list["models"].as_array())?;
     let item = items
         .iter()
-        .find(|m| m["id"] == tag || m["name"] == tag || m["model"] == tag)
-        .or((items.len() == 1).then(|| &items[0]))?;
-    crate::generation::Limits::context_from_metadata(item)
+        .find(|m| m["id"] == tag || m["name"] == tag || m["model"] == tag || m["key"] == tag)
+        .or_else(|| (items.len() == 1 && list["data"].is_array()).then(|| &items[0]))?;
+    Limits::context_from_metadata(item)
 }
 
 /// This computer or the local network: loopback, private addresses, .local and .lan names.
@@ -1476,7 +1583,26 @@ mod tests {
                 if query == "pre-lit trees"));
     }
     #[test]
+    fn loaded_quant_uses_the_selected_instance_and_respects_ambiguity() {
+        let catalog=json!({"models":[{"key":"shared","quantization":{"name":"Q4_K_M"},
+            "loaded_instances":[
+                {"id":"one","config":{"kv_cache_dtype":"f16"}},
+                {"id":"two","config":{"quantization":"q8_0","kv_cache_dtype":"fp8"}}
+            ]}]});
+        assert_eq!(loaded_quant(&catalog,"one").unwrap().summary(),"Weights Q4_K_M · KV cache F16");
+        assert_eq!(loaded_quant(&catalog,"two").unwrap().summary(),"Weights Q8_0 · KV cache FP8");
+        assert!(loaded_quant(&catalog,"shared").is_none());
+        assert!(loaded_quant(&catalog,"other").is_none());
+    }
+
+    #[test]
     fn local_servers_report_their_context_in_the_model_list() {
+        let studio = json!({"models":[{"key":"a","max_context_length":262144,
+            "loaded_instances":[{"id":"a-1","config":{"context_length":8192}},
+                                {"id":"a-2","config":{"context_length":"32768"}}]}]});
+        assert_eq!(model_context(&studio,"a"),Some(8192));
+        assert_eq!(model_context(&studio,"a-2"),Some(32768));
+        assert_eq!(model_context(&studio,"b"),None);
         // Project Maya's /v1/models.
         let maya = json!({"object":"list","data":[{"id":"inkling-2-mini","meta":{"n_ctx":262144},"context_length":262144}]});
         assert_eq!(model_context(&maya, "inkling-2-mini"), Some(262144));
@@ -1607,6 +1733,10 @@ mod tests {
         assert_eq!(body["thinking"]["budget_tokens"], 3072);
         assert_eq!(body["max_tokens"], 4096);
         assert!(body.get("temperature").is_none());
+        let mut tiny = json!({"max_tokens":700});
+        apply_tuning(Protocol::Messages, &t, &mut tiny, 700);
+        assert_eq!(tiny["max_tokens"],700);
+        assert!(tiny.get("thinking").is_none());
         let mut body = json!({});
         apply_tuning(Protocol::ChatCompletions, &t, &mut body, 4096);
         assert_eq!(body["reasoning_effort"], "high");

@@ -3,6 +3,9 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) mod capacity;
+pub(crate) mod quant;
+
 pub(crate) const TEXT_BYTES_PER_TOKEN: u64 = 3;
 /// Approximate vision cost. Exact patch counts depend on the provider and resolution.
 pub(crate) const IMAGE_TOKENS: u64 = 1024;
@@ -26,13 +29,20 @@ pub(crate) fn token_sum<'a>(messages: impl IntoIterator<Item = &'a Message>) -> 
 }
 
 pub const DEFAULT_OUTPUT: u64 = 16_384;
-const MAX_REPLY_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_REPLY_BYTES: usize = 512 * 1024;
+// Keep a separate memory guard even for servers with no published maximum.
+const MAX_AUTO_OUTPUT: u64 = MAX_REPLY_BYTES as u64 / TEXT_BYTES_PER_TOKEN;
 const CONTEXT_TAIL: usize = 6_144;
 const AUTO_SEGMENTS: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Limits {
+    #[serde(default, skip_serializing_if = "quant::Quantization::empty")]
+    pub(crate) quant: quant::Quantization,
     pub output: Option<u64>,
+    /// A separate prompt ceiling. This does not include the generated reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
     pub context: Option<u64>,
     /// The provider reports that this model can reason before answering.
     #[serde(default)]
@@ -49,41 +59,61 @@ pub struct Limits {
 }
 
 impl Limits {
+    fn input_from_metadata(v: &Value) -> Option<u64> {
+        [
+            &v["max_input_tokens"], &v["max_prompt_tokens"], &v["limit"]["input"],
+            &v["limits"]["max_input_tokens"], &v["model_info"]["max_input_tokens"],
+            &v["capabilities"]["limits"]["max_prompt_tokens"],
+            &v["top_provider"]["max_input_tokens"],
+        ].into_iter().filter_map(capacity::positive).min()
+    }
+
     /// Catalog refreshes and live model probes must interpret capacity alike.
     /// A generation ceiling (max_tokens, max_output_tokens) isn't a window.
     pub(crate) fn context_from_metadata(v: &Value) -> Option<u64> {
         let info = &v["model_info"];
         let arch = info["general.architecture"].as_str().unwrap_or("");
-        [
+        let active = [
             &v["meta"]["n_ctx"],
             &v["max_model_len"],
             &v["context_length"],
             &v["context_window"],
             &v["max_context_length"],
+            &v["limit"]["context"],
+            &v["limits"]["context_length"],
+            &v["limits"]["max_context_window_tokens"],
+            &v["capabilities"]["limits"]["max_context_window_tokens"],
+            &info["context_length"],
+            &info["max_model_len"],
             &v["top_provider"]["context_length"],
             &info[format!("{arch}.context_length")],
-            // An input-only limit is a conservative fallback for packing.
-            &v["max_input_tokens"],
-            &v["meta"]["n_ctx_train"],
-        ].into_iter().find_map(|n| {
-            n.as_u64().or_else(|| n.as_str()?.parse().ok()).filter(|n| *n > 0)
-        })
+        ].into_iter().filter_map(capacity::positive).min();
+        // An input-only limit is a conservative fallback for packing.
+        active.or_else(|| Self::input_from_metadata(v))
+            .or_else(|| capacity::positive(&v["meta"]["n_ctx_train"]))
     }
 
     pub fn from_metadata(v: &Value, anthropic: bool) -> Self {
         let info = &v["model_info"];
         let arch = info["general.architecture"].as_str().unwrap_or("");
-        let positive = |v: &Value| v.as_u64().filter(|n| *n > 0);
         let output = [
             &v["max_output_tokens"],
             &v["max_completion_tokens"],
+            &v["top_provider"]["max_output_tokens"],
             &v["top_provider"]["max_completion_tokens"],
             &info["max_output_tokens"],
+            &info["max_completion_tokens"],
             &info[format!("{arch}.max_output_tokens")],
+            &info[format!("{arch}.max_completion_tokens")],
+            &v["limits"]["max_output_tokens"],
+            &v["limits"]["max_completion_tokens"],
+            &v["limit"]["output"],
+            &v["capabilities"]["limits"]["max_output_tokens"],
+            &v["capabilities"]["limits"]["max_completion_tokens"],
+            if anthropic { &v["max_tokens"] } else { &Value::Null },
         ]
         .into_iter()
-        .find_map(positive)
-        .or_else(|| anthropic.then(|| positive(&v["max_tokens"])).flatten());
+        .filter_map(capacity::positive).min();
         let context = Self::context_from_metadata(v);
         let listed = |list: &Value, word: &str| {
             list.as_array()
@@ -101,7 +131,9 @@ impl Limits {
                 || listed(&v["modalities"]["input"], word)
         };
         Self {
+            quant: quant::Quantization::read(v),
             output,
+            input: Self::input_from_metadata(v),
             context,
             reasoning,
             vision: listed(&v["capabilities"], "vision") || modality("image"),
@@ -117,14 +149,28 @@ impl Limits {
         }
     }
 
-    pub fn allowance(&self, context: Option<u64>, messages: &[Message]) -> u64 {
-        let mut budget = self.output.unwrap_or(DEFAULT_OUTPUT).min(DEFAULT_OUTPUT);
-        if let Some(window) = context.or(self.context) {
-            // Reserve prompt space in a shared context. The runtime owns the exact token count.
-            let estimated_input = message_tokens(messages) + 64;
-            budget = budget.min(window.saturating_sub(estimated_input).max(1));
+    /// All transports use the same learned evidence, prompt checks and target.
+    /// Only the wire format decides whether an output target can be sent.
+    pub(crate) fn prepare(
+        self, history: &capacity::History, endpoint: &str, id: &str,
+        obs: &crate::automation::Observation, messages: &[Message], schema: u64,
+    ) -> Result<capacity::Plan> {
+        if self.input.is_some_and(|cap| message_tokens(messages).saturating_add(schema).saturating_add(64) > cap) {
+            return Err(crate::providers::PromptTooLong::no_room().into());
         }
-        budget.max(1)
+        let evidence = history.get_for(endpoint, id, obs.window, obs.quant);
+        Ok(capacity::plan(self, obs, messages, schema, Some(evidence)))
+    }
+
+    #[cfg(test)]
+    pub fn allowance(&self, context: Option<u64>, messages: &[Message]) -> u64 {
+        self.reply_allowance(context, messages, None)
+    }
+
+    #[cfg(test)]
+    fn reply_allowance(&self, context: Option<u64>, messages: &[Message], retry: Option<u64>) -> u64 {
+        let obs = crate::automation::Observation { window: context, retry_output: retry, ..Default::default() };
+        self.prepare(&capacity::History::default(), "test", "model", &obs, messages, 0).unwrap().tokens
     }
 }
 
@@ -133,9 +179,19 @@ pub struct Continuation {
     pub text: String,
     pub segments: u8,
     pub output: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_output: Option<u64>,
 }
 
 impl Continuation {
+    // Only a length stop at the actual requested ceiling warrants raising
+    // Spindle's target. The next dispatch re-applies every hard limit.
+    pub fn note_limit(&mut self, requested: Option<u64>, used: u64) {
+        self.retry_output = requested
+            .filter(|n| *n >= DEFAULT_OUTPUT && used >= *n)
+            .map(|n| n.saturating_mul(2).min(MAX_AUTO_OUTPUT));
+    }
+
     pub fn pending(&self) -> bool {
         self.segments > 0 || !self.text.is_empty()
     }
@@ -214,6 +270,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn portable_capabilities_are_independent_of_model_and_transport() {
+        for value in [
+            json!({"limit":{"context":131072, "input":8192, "output":32768}}),
+            json!({"model_info":{"max_model_len":131072, "max_input_tokens":"8192", "max_output_tokens":32768}}),
+            json!({"context_length":131072,"max_input_tokens":8192,"top_provider":{"max_completion_tokens":32768}}),
+            json!({"capabilities":{"limits":{"max_context_window_tokens":131072,"max_prompt_tokens":8192,"max_output_tokens":32768}}}),
+        ] {
+            let limits = Limits::from_metadata(&value,false);
+            assert_eq!((limits.context,limits.input,limits.output),(Some(131072),Some(8192),Some(32768)));
+            let history = capacity::History::default();
+            let obs = crate::automation::Observation::default();
+            let prompt = [Message::new("user","x".repeat(21000))];
+            let plan = limits.prepare(&history,"runtime","id",&obs,&prompt,1024).unwrap();
+            assert_eq!(plan.tokens,32768);
+            assert!(limits.prepare(&history,"runtime","id",&obs,&prompt,2048).is_err());
+        }
+        let old: Limits = serde_json::from_value(json!({"context":65536,"output":null})).unwrap();
+        assert_eq!(old.input,None);
+    }
+
+    #[test]
     fn context_follows_capacity_and_explicit_caps_independently_of_output() {
         for meta in [
             json!({"max_model_len":262144}),
@@ -237,12 +314,35 @@ mod tests {
         );
         assert_eq!(ollama.output, None);
         assert_eq!(ollama.context, Some(1048576));
-        assert_eq!(ollama.allowance(None, &[]), 16_384);
+        let target = ollama.allowance(None, &[]);
+        assert!(target > 32_768 && target <= 65_536);
+        assert_eq!(ollama.output, None);
         let claude =
             Limits::from_metadata(&json!({"max_tokens":4096,"max_input_tokens":200000}), true);
         assert_eq!(claude.allowance(None, &[]), 4096);
         let local = ollama.allowance(Some(4096), &[Message::new("user", "x".repeat(600))]);
         assert!(local > 3000 && local < 4096);
+    }
+
+    #[test]
+    fn reply_growth_never_overrides_capacity_or_explicit_limits() {
+        let unknown = Limits::default();
+        let mut draft = Continuation::default();
+        draft.note_limit(Some(DEFAULT_OUTPUT), 120);
+        assert_eq!(draft.retry_output, None);
+        draft.note_limit(Some(DEFAULT_OUTPUT), DEFAULT_OUTPUT);
+        assert_eq!(draft.retry_output, Some(32_768));
+        assert_eq!(unknown.reply_allowance(None, &[], draft.retry_output), DEFAULT_OUTPUT);
+        assert_eq!(unknown.reply_allowance(Some(100_000), &[], draft.retry_output), 32_768);
+        let fixed = Limits::from_metadata(&json!({"max_output_tokens":"8192","context_length":50000}), false);
+        assert_eq!(fixed.reply_allowance(Some(100_000), &[], draft.retry_output), 8192);
+        let large = Limits::from_metadata(&json!({"top_provider":{"max_output_tokens":50000}}), false);
+        assert_eq!(large.allowance(Some(100_000), &[]), 50_000);
+        draft.note_limit(Some(32_768), 32_768);
+        assert_eq!(large.reply_allowance(Some(100_000), &[], draft.retry_output), 50_000);
+        assert_eq!(unknown.reply_allowance(Some(100_000), &[], draft.retry_output), 65_536);
+        let msgs = [Message::new("user", "x".repeat(600))];
+        assert_eq!(large.reply_allowance(Some(32_768), &msgs, draft.retry_output), 32_768 - 64 - 212);
     }
 
     #[test]

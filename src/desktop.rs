@@ -2444,7 +2444,7 @@ impl Desktop {
                     let last=state.thread.turns.values().rev().find(|t|t.model==state.model);
                     let cap=self.view.context.or_else(||last.and_then(|t|t.window));
                     let usage=last.filter(|t|t.input>0).map(|t|(t.input+t.output).to_string()).unwrap_or_else(||"—".into());
-                    let window=cap.map(|n|n.to_string()).unwrap_or_else(||if route(&state.model).0=="ollama" {"16384 requested".into()}else{"unreported".into()});
+                    let window=cap.map(|n|n.to_string()).unwrap_or_else(||"unreported".into());
                     let compaction=state.thread.compaction.unwrap_or(state.default_compaction(state.chat_id));
                     let threshold=compaction.effective(state.automation.pressure(&state.model))
                         .threshold(cap.unwrap_or(crate::compaction::UNKNOWN_WINDOW));
@@ -2918,7 +2918,9 @@ impl Desktop {
                                 let output = turn.output.saturating_add(turn.earlier_output);
                                 if output > 0 {
                                     let count = ui.weak(Text::new(format!("{output} output tokens")).small());
-                                    if let Some(n) = turn.output_budget {
+                                    if let Some(info) = turn.prompt_resources.iter().find(|s| s.starts_with(crate::generation::capacity::PREFIX)) {
+                                        count.on_hover_text(info.replace(" · ", "\n"));
+                                    } else if let Some(n) = turn.output_budget {
                                         count.on_hover_text(format!("Output allowance for the final request: {n} tokens"));
                                     }
                                 }

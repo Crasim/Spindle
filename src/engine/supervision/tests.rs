@@ -10,6 +10,7 @@ fn begin(e: &mut Engine, watch: Watch) -> Result<u64> {
         },
     );
     e.state.monitor.0.lock().unwrap().owner = Some(Owner::Begin {
+        godot: None,
         chat: e.state.chat_id,
         model: "one".into(),
         prompt: "Inspect test.txt and propose a correction".into(),
@@ -30,6 +31,76 @@ fn respond(e: &mut Engine, text: &str) -> Result<()> {
 }
 const CREATE: &str = r#"{"name":"create","args":{"path":"new.txt","content":"draft"}}"#;
 const LIST: &str = r#"{"name":"list","args":{}}"#;
+
+#[test]
+fn watch_continues_partial_json_once_and_rechecks_scope() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut e = fixture(dir.path());
+    let run = begin(&mut e, Watch::Live)?;
+    let (prefix, suffix) = CREATE.split_at(40);
+    let cutoff = Turn {
+        model: "one".into(),
+        output: 16384,
+        output_budget: Some(16384),
+        ..Turn::default()
+    };
+    accept_segment(&mut e.state, prefix.to_string(), true, cutoff, None)?;
+    pump(&mut e.state);
+    assert!(e.state.monitor.0.lock().unwrap().labs[&run].next.is_none());
+    let (_, messages) = request(&e.state, &e.state.queue[0])?;
+    assert_eq!(messages[messages.len() - 2].content, prefix);
+    assert_eq!(e.state.queue[0].continuation.retry_output, Some(32768));
+    accept_segment(
+        &mut e.state,
+        suffix.to_string(),
+        false,
+        Turn::default(),
+        None,
+    )?;
+    pump(&mut e.state);
+    assert_eq!(
+        e.state.monitor.0.lock().unwrap().labs[&run].files["new.txt"],
+        "draft"
+    );
+    assert_eq!(e.state.queue[0].continuation.retry_output, None);
+    assert!(e.state.requests.is_empty() && !dir.path().join("new.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn watch_empty_limit_changes_prompt_then_stops_without_approving() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut e = fixture(dir.path());
+    let run = begin(&mut e, Watch::Step)?;
+    for count in 1..=2 {
+        let cutoff = Turn {
+            model: "one".into(),
+            output: 16384,
+            output_budget: Some(16384),
+            ..Turn::default()
+        };
+        let notice = accept_segment(&mut e.state, "   ".into(), true, cutoff, None)?;
+        assert!(notice.contains("Spindle requested up to 16384"));
+        let t = &e.state.queue[0];
+        assert_eq!(t.continuation.output, 16384 * count);
+        if count == 1 {
+            let (_, msgs) = request(&e.state, t)?;
+            assert!(
+                msgs.last()
+                    .unwrap()
+                    .content
+                    .contains("next complete tool call")
+            );
+        } else {
+            assert_eq!(t.hold_reason.as_deref(), Some(CHAT_PAUSED));
+        }
+    }
+    let hub = e.state.monitor.0.lock().unwrap();
+    assert!(hub.labs[&run].status.contains("paused"));
+    assert!(hub.labs[&run].next.is_none());
+    assert_eq!(hub.labs[&run].files, hub.labs[&run].original);
+    Ok(())
+}
 
 #[test]
 fn step_by_step_copy_isolated_and_expires() -> Result<()> {
@@ -145,6 +216,7 @@ fn profile_owner_lock_and_plain_chat() -> Result<()> {
         },
     );
     e.state.monitor.0.lock().unwrap().owner = Some(Owner::Begin {
+        godot: None,
         model: "one".into(),
         chat: e.state.chat_id,
         preset: Default::default(),
@@ -249,5 +321,119 @@ fn supervision_live_sandbox_success_and_cancel() -> Result<()> {
     let error = worker.join().unwrap().unwrap_err().to_string();
     assert!(error.contains("stopped by the user"), "{error}");
     assert!(start.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+fn repeated_reads_are_suppressed_across_intervening_calls() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut e = fixture(dir.path());
+    let run = begin(&mut e, Watch::Live)?;
+    let read = r#"{"name":"read","args":{"path":"test.txt"}}"#;
+    for call in [read, LIST, read] {
+        respond(&mut e, call)?;
+        pump(&mut e.state);
+    }
+    let hub = e.state.monitor.clone();
+    let mut h = hub.0.lock().unwrap();
+    let lab = h.labs.get_mut(&run).unwrap();
+    assert_eq!(lab.repeats, 1);
+    assert_eq!(
+        lab.events
+            .iter()
+            .filter(|(_, k, s)| k == "Started" && s == "Read test.txt")
+            .count(),
+        1
+    );
+    lab.files.insert("test.txt".into(), "updated".into());
+    drop(h);
+    respond(&mut e, read)?;
+    pump(&mut e.state);
+    assert!(
+        hub.0.lock().unwrap().labs[&run]
+            .transcript
+            .last()
+            .unwrap()
+            .content
+            .contains("updated")
+    );
+    Ok(())
+}
+
+#[test]
+fn godot_scope_cannot_select_commands_or_patch_unselected_files() {
+    assert!(
+        describe(
+            &Call::Test {
+                path: Some("foreign.exe".into())
+            },
+            Scope::Godot
+        )
+        .is_err()
+    );
+    assert!(describe(&Call::Test { path: None }, Scope::Edit).is_err());
+    assert!(
+        godot::edit(
+            r#"{"path":"outside.gd","find":"a","replace":"b"}"#,
+            &Files::new()
+        )
+        .is_none()
+    );
+    assert!(
+        godot::edit(
+            r#"{"path":"inside.gd","find":"a","replace":"b","exec":"bad"}"#,
+            &Files::from([("inside.gd".into(), "a".into())])
+        )
+        .is_none()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a local editor, template and verified Windows sandbox"]
+fn godot_private_fixture() -> Result<()> {
+    let editor = PathBuf::from(std::env::var_os("SPINDLE_QA_EDITORS").context("editor folder")?);
+    let templates = PathBuf::from(std::env::var_os("SPINDLE_QA_TEMPLATES").context("templates")?);
+    let kit = godot::discover(&editor, &templates)?;
+    let files=Files::from([
+        ("project.godot".into(),"config_version=5\n[application]\nconfig/name=\"Check\"\nrun/main_scene=\"res://main.tscn\"\n[rendering]\nrenderer/rendering_method=\"gl_compatibility\"\n".into()),
+        ("main.tscn".into(),"[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n".into()),
+        ("tests/simple.gd".into(),"extends SceneTree\nfunc _init():\n    print(\"fixture passed\")\n    quit(0)\n".into()),
+    ]);
+    let mut flow = godot::Flow::new(kit, &files)?;
+    while *flow.step() != godot::Phase::Done {
+        let report = flow
+            .job()
+            .execute(files.clone(), Arc::new(AtomicBool::new(false)))?;
+        println!("{}", report.output);
+        ensure!(report.passed, "Fixture failed");
+        flow.accept(report)?;
+    }
+    assert!(flow.build.unwrap().is_file());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn repair_context_targets_one_diagnostic() -> Result<()> {
+    let kit = godot::Kit {
+        editor: "editor.exe".into(),
+        template: "template.exe".into(),
+        version: "4.7.stable".into(),
+    };
+    let files = Files::from([
+        ("project.godot".into(), String::new()),
+        ("unrelated.gd".into(), "unrelated source".into()),
+        (
+            "scene.gd".into(),
+            (1..=500).map(|n| format!("# line {n}\n")).collect(),
+        ),
+    ]);
+    let mut flow = godot::Flow::new(kit, &files)?;
+    flow.issue=Some("SCRIPT ERROR: Parse Error: Could not preload resource script res://unrelated.gd\nSCRIPT ERROR: Parse Error: Expected identifier\nat: GDScript::reload (res://scene.gd:245)".into());
+    let focused = flow.instruction(&files, "");
+    assert!(focused.contains("# line 245") && !focused.contains("# line 400"));
+    assert!(!focused.contains("unrelated source"));
+    assert!(focused.contains("Expected identifier"));
     Ok(())
 }
