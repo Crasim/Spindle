@@ -469,6 +469,48 @@ mod tests {
 
 
     #[tokio::test]
+    async fn empty_reply_stream_preserves_counts_and_tool_only_results() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        for (case, msg, reason) in [
+            ("reasoning", json!({"thinking":"private test fragment"}), "stop"),
+            ("blank", json!({"content":"   "}), "stop"),
+            ("refusal", json!({"refusal":"declined"}), "stop"),
+            ("limited", json!({}), "length"),
+            ("tool", json!({"tool_calls":[{"function":{"name":"list","arguments":{"path":"."}}}]}), "stop"),
+        ] {
+            let mut first = json!({"role":"assistant","content":""});
+            first.as_object_mut().unwrap().extend(msg.as_object().unwrap().clone());
+            let count = (case != "blank").then_some(791);
+            let wire = format!("{}\n{}\n", json!({"message":first,"done":false}),
+                json!({"done":true,"done_reason":reason,"prompt_eval_count":6530,"eval_count":count}));
+            let router = Router::new()
+                .route("/api/tags", get(|| async { Json(json!({"models":[{"name":"example:cloud"}]})) }))
+                .route("/api/show", post(|| async { Json(json!({"context_length":131072})) }))
+                .route("/api/chat", post(move || {let wire=wire.clone(); async move {wire}}));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let base = format!("http://{}",listener.local_addr()?);
+            let server = tokio::spawn(async move { axum::serve(listener,router).await.unwrap() });
+            let api = Ollama::new()?.scoped("qa",&base,String::new());
+            let mut obs = crate::automation::Observation::default();
+            let result = api.chat_metered("@qa/example:cloud",&[Message::new("user","Fixture")],100,&mut obs).await;
+            server.abort();
+            assert_eq!(obs.input,6530);
+            match case {
+                "limited" => assert!(result?.is_empty() && obs.output_limited),
+                "tool" => assert!(result?.contains("spindle-tool")),
+                _ => {
+                    let err = result.unwrap_err().downcast::<crate::generation::EmptyReply>()?;
+                    assert_eq!(err.retryable,case != "refusal");
+                    assert_eq!(err.detail.contains("reasoning only"),case == "reasoning");
+                    assert!(!err.detail.contains("private test fragment"));
+                    assert!(err.detail.contains(if count.is_some() {"output 791"} else {"output unreported"}));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn quantized_alias_changes_invalidate_metadata_and_learning() -> Result<()> {
         use axum::{Json, Router, routing::{get, post}};
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -1080,6 +1122,8 @@ impl Ollama {
             let mut answer = String::new();
             // Calls a model made in its own tool format: Ollama moves them out of the text.
             let mut native_calls: Vec<serde_json::Value> = vec![];
+            let mut reasoning = false;
+            let mut refused = false;
             loop {
                 let chunk = response.chunk().await?;
                 let eof = chunk.is_none();
@@ -1124,12 +1168,14 @@ impl Ollama {
                     let reply_message = reply
                         .message
                         .unwrap_or_else(|| Message::new("assistant", ""));
-                    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&record)
-                        && let Some(calls) = raw
-                            .pointer("/message/tool_calls")
-                            .and_then(|c| c.as_array())
-                    {
-                        native_calls.extend(calls.iter().cloned());
+                    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&record) {
+                        let msg = &raw["message"];
+                        reasoning |= ["thinking", "reasoning", "reasoning_content"].iter()
+                            .any(|k| msg[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
+                        refused |= !msg["refusal"].is_null() || !raw["refusal"].is_null();
+                        if let Some(calls) = msg["tool_calls"].as_array() {
+                            native_calls.extend(calls.iter().cloned());
+                        }
                     }
                     if !reply_message.content.is_empty() {
                         answer.push_str(&reply_message.content);
@@ -1174,10 +1220,11 @@ impl Ollama {
                         {
                             answer = format!("{}\n\n{block}", answer.trim_end());
                         }
-                        ensure!(
-                            obs.output_limited || !answer.trim().is_empty(),
-                            "Model returned an empty answer"
-                        );
+                        if !obs.output_limited && answer.trim().is_empty() {
+                            let reason = if refused { Some("refusal") } else { reply.done_reason.as_deref() };
+                            return Err(crate::generation::EmptyReply::new(reason, reasoning,
+                                reply.prompt_eval_count, reply.eval_count, obs.output_budget, status.as_u16()).into());
+                        }
                         trace(&body, &answer, &native_calls, &obs.output);
                         return Ok(answer);
                     }

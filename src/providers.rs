@@ -893,6 +893,9 @@ impl Provider {
         let mut tool_arguments = String::new();
         let mut reasoning = false;
         let mut finish_reason = String::new();
+        let mut refused = false;
+        let mut reported_input = None;
+        let mut reported_output = None;
         let mut request = self
             .authorize(client.post(format!("{}/{path}", self.base)), &key)
             .json(&body);
@@ -954,7 +957,7 @@ impl Provider {
                         answer = format!("{}\n\n```spindle-tool\n{call}\n```", answer.trim());
                     }
                     if answer.trim().is_empty() {
-                        if inkling && messages.iter().all(|m| m.images.is_empty())
+                        if inkling && !refused && messages.iter().all(|m| m.images.is_empty())
                             && matches!(finish_reason.as_str(), "stop" | "length" | "")
                             && !obs.rejected && obs.limit.is_none() {
                             return self.inkling_final(client, &key, &body, allowance, obs, preview).await;
@@ -962,8 +965,11 @@ impl Provider {
                         // A length stop is recoverable even when all generated tokens
                         // went to reasoning. The chat owns bounded continuation.
                         if !obs.output_limited {
-                            let detail = if reasoning { "reasoning but no final answer" } else { "no final answer text" };
-                            bail!("{model} returned {detail} (finish: {finish_reason}, {} output tokens)", obs.output);
+                            let finish = if refused { "refusal" } else if !tool_name.is_empty() || !tool_arguments.is_empty() {
+                                "tool_calls"
+                            } else { &finish_reason };
+                            return Err(crate::generation::EmptyReply::new(Some(finish), reasoning, reported_input,
+                                reported_output, obs.output_budget, response.status().as_u16()).into());
                         }
                         answer.clear();
                     }
@@ -992,6 +998,7 @@ impl Provider {
                     .and_then(Value::as_u64)
                 {
                     obs.input = n;
+                    reported_input = Some(n);
                 }
                 if let Some(n) = event
                     .pointer("/usage/output_tokens")
@@ -999,11 +1006,14 @@ impl Provider {
                     .and_then(Value::as_u64)
                 {
                     obs.output = n;
+                    reported_output = Some(n);
                 }
                 ensure!(
                     event.get("error").is_none(),
                     "Provider reported an inference error"
                 );
+                refused |= !event.pointer("/choices/0/delta/refusal").unwrap_or(&Value::Null).is_null()
+                    || matches!(event["type"].as_str(), Some("response.refusal.delta" | "response.refusal.done"));
                 let delta = match self.protocol {
                     Protocol::Responses | Protocol::ChatGpt => match event["type"].as_str() {
                         Some("response.completed" | "response.incomplete")
@@ -1026,6 +1036,18 @@ impl Provider {
                                 && let Some(block) = response_tool_call(&event["response"])
                             {
                                 return complete(block, false);
+                            }
+                            if !obs.output_limited && answer.trim().is_empty() {
+                                let output = &event["response"]["output"];
+                                let safe = output.as_array().is_some_and(|items| items.iter().all(|item|
+                                    item["type"] == "reasoning" || (item["type"] == "message"
+                                    && item["content"].as_array().is_some_and(|parts| parts.iter().all(|p| p["type"] == "output_text")))));
+                                let reason = if refused { "refusal" } else if safe { "completed" } else { "other" };
+                                return Err(crate::generation::EmptyReply::new(Some(reason),
+                                    output.as_array().is_some_and(|items| items.iter().any(|v| v["type"]=="reasoning")),
+                                    event.pointer("/response/usage/input_tokens").and_then(Value::as_u64),
+                                    event.pointer("/response/usage/output_tokens").and_then(Value::as_u64),
+                                    obs.output_budget, response.status().as_u16()).into());
                             }
                             return complete(answer, obs.output_limited);
                         }
@@ -1064,7 +1086,15 @@ impl Provider {
                         choice["delta"]["content"].as_str()
                     }
                     Protocol::Messages | Protocol::ClaudeConsole => {
+                        if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                            finish_reason = reason.to_owned();
+                        }
+                        reasoning |= event["delta"]["type"] == "thinking_delta";
                         if event["type"] == "message_stop" {
+                            if !obs.output_limited && answer.trim().is_empty() {
+                                return Err(crate::generation::EmptyReply::new(Some(&finish_reason), reasoning,
+                                    reported_input, reported_output, obs.output_budget, response.status().as_u16()).into());
+                            }
                             return complete(answer, obs.output_limited);
                         }
                         obs.output_limited |= matches!(

@@ -363,7 +363,11 @@ pub async fn speak(s: &Settings, text: &str) -> Result<Vec<u8>> {
     let text = text.trim();
     ensure!(!text.is_empty(), "Nothing to read aloud");
     let local = loopback(s.tts_fish.as_ref().map_or(&s.url, |fish| &fish.url));
-    let http = client(speech_seconds(local, CHUNK, true) + 10)?;
+    let timeout = speech_seconds(local, CHUNK, true) + 10;
+    let http = if local && s.tts_fish.is_some() {
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
+            .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(timeout)).build()?
+    } else { client(timeout)? };
     let mut parts = vec![];
     if let Some(fish) = &s.tts_fish {
         for piece in chunks(text) {

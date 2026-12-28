@@ -2923,6 +2923,10 @@ impl Desktop {
                             }
                             if state.thread.edited_messages.contains(&index) { ui.weak("Edited"); }
                             if let Some(turn) = turn.filter(|_| state.preferences.nerd_stats) {
+                                if let Some(first) = &turn.empty_retry {
+                                    ui.weak(Text::new("Retried empty reply").small())
+                                        .on_hover_text(format!("{} · {}", first.model, first.detail));
+                                }
                                 if let Some(rate) = turn.tokens_per_second {
                                     ui.weak(Text::new(format!("{rate:.1} tok/s")).small());
                                 }

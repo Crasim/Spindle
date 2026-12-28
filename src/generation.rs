@@ -174,6 +174,48 @@ impl Limits {
     }
 }
 
+/// A completed model stream with neither a final answer nor a usable tool call.
+/// Only keep protocol metadata. Never retain reasoning text or arbitrary server fields.
+#[derive(Debug)]
+pub(crate) struct EmptyReply {
+    pub(crate) retryable: bool,
+    pub(crate) detail: String,
+}
+
+impl EmptyReply {
+    pub(crate) fn new(reason: Option<&str>, reasoning: bool, input: Option<u64>, output: Option<u64>,
+                      budget: Option<u64>, status: u16) -> Self {
+        let finish = match reason {
+            Some("stop" | "end_turn" | "completed" | "content_filter" | "safety" | "refusal"
+                | "load" | "unload" | "tool_calls" | "tool_use") => reason.unwrap(),
+            Some("") | None => "unreported",
+            _ => "other",
+        };
+        let count = |n: Option<u64>| n.map_or_else(|| "unreported".to_owned(), |v| v.to_string());
+        let kind = if reasoning { "reasoning only" } else { "no text or tool call" };
+        Self {
+            retryable: matches!(finish, "stop" | "end_turn" | "completed" | "unreported"),
+            detail: format!("HTTP {status} · finish {finish} · {kind} · input {} · output {} · allowance {}",
+                count(input), count(output), count(budget)),
+        }
+    }
+}
+impl std::fmt::Display for EmptyReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Model returned an empty answer ({})", self.detail)
+    }
+}
+impl std::error::Error for EmptyReply {}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EmptyAttempt {
+    pub model: String,
+    pub detail: String,
+    pub input: u64,
+    pub output: u64,
+    pub cached: Option<u64>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Continuation {
     pub text: String,
@@ -181,6 +223,9 @@ pub struct Continuation {
     pub output: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_output: Option<u64>,
+    /// Persists across queue holds and restarts, until this model step finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) empty_retry: Option<EmptyAttempt>,
 }
 
 impl Continuation {

@@ -446,7 +446,7 @@ impl Engine {
         let mut request = crate::comfy::Request::configured(prompt, options, &settings)?;
         let direct = self.sees(&p.model);
         let reviewers: Vec<_> = self.models.iter().filter(|m| {
-            !direct && !self.state.hidden_models.contains(*m)
+            !self.state.hidden_models.contains(*m)
                 && crate::providers::route(m).0 == "ollama" && self.sees(m)
         }).cloned().collect();
         let previous = self.state.thread_data(p.chat).and_then(|(thread, _)| {
@@ -553,13 +553,8 @@ impl Engine {
         let pending = Box::new(p);
         self.jobs.started = Some(tokio::spawn(async move {
             let result = match job {
-                Ok(text) => match crate::speech::speak(&settings, &text).await {
-                    Ok(wav) => {
-                        let review = crate::media_quality::check_words(&settings, &text, &wav).await;
-                        Ok(Heard::Spoken(wav, review))
-                    }
-                    Err(e) => Err(e),
-                },
+                Ok(text) => crate::media_quality::narrate(&settings, &text).await
+                    .map(|(wav, review)| Heard::Spoken(wav, review)),
                 Err(audio) => crate::speech::transcribe(&settings, audio, &name)
                     .await
                     .map(Heard::Transcript),
@@ -589,11 +584,7 @@ impl Engine {
         self.jobs.running = Some("Reading aloud".into());
         let text = text.trim().to_owned();
         self.jobs.started = Some(tokio::spawn(async move {
-            let result = async {
-                let wav = crate::speech::speak(&settings, &text).await?;
-                let review = crate::media_quality::check_words(&settings, &text, &wav).await;
-                Ok((wav, review))
-            }.await;
+            let result = crate::media_quality::narrate(&settings, &text).await;
             JobDone::UserSpeech {
                 result,
                 chat,

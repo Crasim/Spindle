@@ -55,6 +55,15 @@ impl Usage {
         }
         let first = t.forked_from.map_or(0, |(_, prefix)| prefix);
         for (_, turn) in t.turns.range(first..) {
+            if let Some(first) = &turn.empty_retry {
+                self.calls += 1;
+                let counts = self.models.entry(first.model.clone()).or_default();
+                counts.input = counts.input.saturating_add(first.input);
+                counts.output = counts.output.saturating_add(first.output);
+                add(&mut counts.cached, first.cached);
+                add(&mut self.input, Some(first.input));
+                add(&mut self.output, Some(first.output));
+            }
             self.calls += 1;
             if turn.input > 0
                 || turn.output > 0

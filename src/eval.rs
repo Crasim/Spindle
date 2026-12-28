@@ -343,6 +343,9 @@ fn report(view: &View, dir: &std::path::Path, timed_out: bool) -> String {
         let who = if m.role == "user" { "User" } else { "Model" };
         let _ = writeln!(out, "## [{i}] {who}\n{}\n", m.content.trim());
         if let Some(t) = s.thread.turns.get(&i) {
+            if let Some(first) = &t.empty_retry {
+                let _ = writeln!(out, "Automatic retry after empty reply · {} · {}\n", first.model, first.detail);
+            }
             if let Some(brief) = &t.enhancement_brief {
                 let _ = writeln!(out, "Applied task brief\n\n{brief}\n");
             }
@@ -359,7 +362,7 @@ fn report(view: &View, dir: &std::path::Path, timed_out: bool) -> String {
             let _ = writeln!(
                 out,
                 "_{} output tokens{}_\n",
-                t.output,
+                if t.failed && t.output == 0 { "No confirmed".to_string() } else { t.output.to_string() },
                 t.tokens_per_second
                     .map(|r| format!(" · {r:.0} tok/s"))
                     .unwrap_or_default()

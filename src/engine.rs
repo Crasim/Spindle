@@ -3105,7 +3105,10 @@ fn needs_web_region(text: &str) -> bool {
         .iter().any(|phrase| text.contains(phrase))
 }
 
-fn request_messages(task: &Task, system: String, user: String) -> Vec<Message> {
+fn request_messages(task: &Task, mut system: String, user: String) -> Vec<Message> {
+    if task.continuation.empty_retry.is_some() {
+        system.push_str("\nThe last model response contained no usable answer. Continue from the last confirmed result. Do not repeat successful actions. Return exactly one complete tool call for the next unfinished step or a visible final answer.");
+    }
     let remaining = 13_500usize.saturating_sub(system.len() + user.len());
     let mut messages = vec![Message::new("system", system), Message::new("user", user)];
     messages.extend(task.continuation.messages(remaining));
@@ -5298,7 +5301,6 @@ fn route_resolved_call(
     if contained && !is_bobbin && destination.is_none() && !ask_permission
         && let crate::tools::Call::Image { path: Some(path), .. } = &mut env.call
         && let Some((thread, _)) = state.thread_data(chat)
-        && let Some(take) = crate::media_quality::next_take(&tools_root, path, &thread.produced)
     {
         if crate::media_quality::retakes_used(path, &thread.produced) >= 2 {
             set_tool_note(state, chat, summary, "Two retakes saved · moving on");
@@ -5307,7 +5309,9 @@ fn route_resolved_call(
                 false);
             return;
         }
-        *path = take;
+        if let Some(take) = crate::media_quality::next_take(&tools_root, path, &thread.produced) {
+            *path = take;
+        }
     }
     let summary = tool_summary(state, chat, &env.call);
     let mut preview = String::new();
@@ -6582,6 +6586,7 @@ fn accept_segment(
 ) -> Result<String> {
     let task = state.queue.front_mut().context("Missing active task")?;
     turn.earlier_output = task.continuation.output;
+    turn.empty_retry = task.continuation.empty_retry.clone();
     let chat = task.origin.unwrap_or(state.chat_id);
     let answer = if limited && answer.trim().is_empty() { String::new() } else { answer };
     let mut detail = String::new();
@@ -6670,7 +6675,33 @@ fn fallback_after_disconnect(state: &mut State, model: &str, error: &anyhow::Err
     Some(notice)
 }
 
+/// Requeue only the model inference. The queued input already holds the completed
+/// tool result. Normal dispatch checks the run, account and reserve again.
+fn retry_empty_reply(state: &mut State, model: &str, obs: &Observation, err: &anyhow::Error) -> Option<String> {
+    let empty = err.downcast_ref::<crate::generation::EmptyReply>()?;
+    let task = state.queue.front_mut()?;
+    if !empty.retryable || task.continuation.empty_retry.is_some() || obs.output_limited
+        || obs.rejected || obs.limit.is_some() || obs.preparing_brief || obs.helper
+        || !matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_))
+    {
+        return None;
+    }
+    task.continuation.empty_retry = Some(crate::generation::EmptyAttempt {
+        model: model.into(), detail: empty.detail.clone(), input: obs.input, output: obs.output, cached: obs.cached_input,
+    });
+    let chat = task.origin.unwrap_or(state.chat_id);
+    let message = format!("Empty reply from {model}. Retrying the current step once. {}", empty.detail);
+    supervision::reply_stop(&state.monitor, task.run_id(), &message);
+    state.automation.record(format!("Chat #{chat} · {message}"));
+    crate::diagnostics::log(state, chat, model, "model_request", crate::diagnostics::Reason::EmptyReply, false);
+    Some(message)
+}
+
 fn stop_failed_task(state: &mut State, reason: &str) -> String {
+    stop_failed_inference(state, reason, Turn::default())
+}
+
+fn stop_failed_inference(state: &mut State, reason: &str, measured: Turn) -> String {
     if let Some(notice) = swarm::failed_member(state, reason) { return notice; }
     if let Some(task) = state.queue.front() {
         crate::computer_use::stop(Some(task.origin.unwrap_or(state.chat_id)));
@@ -6723,11 +6754,13 @@ fn stop_failed_task(state: &mut State, reason: &str) -> String {
             request_at: task.queued_at,
             reply_at: Some(automation::now()),
             failed: true,
-            model: task.actual.clone().unwrap_or_default(),
+            model: task.actual.clone().unwrap_or_else(|| measured.model.clone()),
             model_selection,
             fallback_from,
             pastes: task.pastes,
-            ..Default::default()
+            earlier_output: task.continuation.output,
+            empty_retry: task.continuation.empty_retry,
+            ..measured
         });
         history.push(Message::new("assistant", &notice));
         state.note_thread_update(chat);
@@ -8495,6 +8528,99 @@ mod tests {
         server.abort();
         crate::ollama::configure(true, "");
         result
+    }
+
+    #[tokio::test]
+    async fn empty_reply_recovery_runs_once_through_the_dispatcher() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use serde_json::{Value, json};
+        for recover in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let mut engine = fixture(dir.path());
+            let (requests, mut observed) = channel::unbounded_channel();
+            let router = Router::new()
+                .route("/models", get(|| async { Json(json!({"data":[{"id":"test-agent","context_length":32768}]})) }))
+                .route("/chat/completions", post(move |Json(body): Json<Value>| {
+                    let retry = body["messages"].to_string().contains("last confirmed result");
+                    requests.send(body).unwrap();
+                    async move {
+                        let delta = if retry && recover {json!({"content":"Recovered."})}
+                            else {json!({"reasoning_content":"private placeholder"})};
+                        let chunk = json!({"choices":[{"delta":delta,"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":85,"completion_tokens":41}});
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                    }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let base = format!("http://{}", listener.local_addr()?);
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            engine.state.preferences.ollama_on = false;
+            engine.state.preferences.enhancement_workflows = false;
+            engine.state.providers.push(serde_json::from_value(json!({
+                "id":"fixture","name":"Fixture","base":base,"protocol":"ChatCompletions","models":["test-agent"]
+            }))?);
+            engine.models = vec!["@fixture/test-agent".into()];
+            engine.state.model = engine.models[0].clone();
+            engine.command("Continue after the existing result", false)?;
+            let (input, commands) = channel::unbounded_channel();
+            let (output, views) = mpsc::channel();
+            let scenario = async {
+                loop {
+                    if let Some(v) = views.try_iter().find(|v: &View| v.state.queue.is_empty() && !v.state.history.is_empty()) {
+                        let t = v.state.thread.turns.values().last().unwrap();
+                        assert_eq!(t.failed, !recover);
+                        assert_eq!((t.input,t.output),(85,41));
+                        let first = t.empty_retry.as_ref().unwrap();
+                        assert_eq!(first.output,41);
+                        assert!(first.detail.contains("reasoning only") && !first.detail.contains("placeholder"));
+                        assert_eq!(v.state.history.len(),2);
+                        assert!(v.state.history.last().unwrap().content.contains(if recover {"Recovered."} else {"empty answer"}));
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+                input.send("/exit".into()).unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+                tokio::join!(engine.run(commands, output, SessionMode::Headless), scenario)
+            }).await?;
+            server.abort();
+            result?;
+            let first = observed.try_recv()?;
+            let second = observed.try_recv()?;
+            assert_eq!(first["model"], second["model"]);
+            assert!(!first["messages"].to_string().contains("last confirmed result"));
+            assert!(second["messages"].to_string().contains("last confirmed result"));
+            assert!(observed.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_reply_recovery_keeps_tool_evidence_and_respects_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut e = fixture(dir.path());
+        e.command("Saved scene1.png", false)?;
+        e.state.queue[0].tool_result = true;
+        let task = e.state.queue[0].id;
+        let mut obs = Observation::default();
+        for reason in ["content_filter","safety","refusal","tool_use","load","unexpected"] {
+            let err = crate::generation::EmptyReply::new(Some(reason),false,None,None,None,200);
+            assert!(retry_empty_reply(&mut e.state,"one",&obs,&err.into()).is_none());
+        }
+        let err: anyhow::Error = crate::generation::EmptyReply::new(Some("stop"),false,Some(10),None,Some(123),200).into();
+        assert!(err.to_string().contains("output unreported"));
+        obs.rejected = true;
+        assert!(retry_empty_reply(&mut e.state,"one",&obs,&err).is_none());
+        obs.rejected = false;
+        assert!(retry_empty_reply(&mut e.state,"one",&obs,&err).is_some());
+        let saved = serde_json::to_vec(&e.state.queue[0])?;
+        e.state.queue[0] = serde_json::from_slice(&saved)?;
+        assert!(retry_empty_reply(&mut e.state,"one",&obs,&err).is_none());
+        assert_eq!(e.state.queue[0].id, task);
+        assert_eq!(e.state.queue[0].text,"Saved scene1.png");
+        assert!(e.state.queue[0].tool_result && e.state.requests.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -11981,7 +12107,7 @@ mod tests {
         for name in &names { std::fs::write(dir.join(name), b"keep")?; }
         produced(&mut e.state, chat, names.clone());
         finish_turn(&mut e.state, serde_json::json!({"name":"image","args":{
-            "path":"scene1.png","prompt":"try again"
+            "path":"scene1-take-4.png","prompt":"try again"
         }}).to_string(), Turn::default(), Some(root.path()))?;
         assert!(e.state.requests.is_empty());
         assert!(e.state.queue.iter().any(|t| t.tool_result && t.text.contains("Retake limit reached")));
@@ -14100,6 +14226,7 @@ impl Engine {
                         let chat = task.origin.unwrap_or(self.state.chat_id);
                         self.state.thread_data(chat).map(|(_, history)| (chat, history.len()))
                     });
+                    let mut failed_usage = Turn::default();
                     let outcome=result.context("Inference task stopped").and_then(|(model,inference_reply)|{
                         let (obs, answer) = match inference_reply {
                             InferenceReply::Model(obs, answer) => (obs, answer),
@@ -14149,12 +14276,20 @@ impl Engine {
                             return Ok("The provider rejected the prompt length. Retrying with less chat history.".into());
                         }
                         if let Err(err) = &answer
+                            && let Some(message) = retry_empty_reply(&mut self.state, &model, &obs, err)
+                        {
+                            return Ok(message);
+                        }
+                        if let Err(err) = &answer
                             && let Some(message) = fallback_after_disconnect(&mut self.state, &model, err)
                         {
                             return Ok(message);
                         }
                         let turn = Turn {model,input:obs.input,output:obs.output,cached_input:obs.cached_input,tokens_per_second:obs.rate,window:obs.window,window_override:obs.tuning.context,output_budget:obs.output_budget,enhancement_brief,prompt_resources:obs.prompt_resources,..Default::default()};
-                        accept_segment(&mut self.state, answer?, obs.output_limited, turn, Some(&self.root))
+                        match answer {
+                            Ok(text) => accept_segment(&mut self.state, text, obs.output_limited, turn, Some(&self.root)),
+                            Err(error) => { failed_usage = turn; Err(error) }
+                        }
                     });
                     match outcome {
                         Ok(msg) if preparing => notice = msg,
@@ -14177,7 +14312,7 @@ impl Engine {
                             } else {
                                 format!("{err:#}")
                             };
-                            notice = stop_failed_task(&mut self.state, &reason);
+                            notice = stop_failed_inference(&mut self.state, &reason, failed_usage);
                         }
                     }
                     if let Err(err) = self.dispatch_admitted(false, admitted) {

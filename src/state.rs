@@ -1326,6 +1326,8 @@ pub struct Turn {
     pub output_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub earlier_output: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) empty_retry: Option<crate::generation::EmptyAttempt>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub cached_input: Option<u64>,
     pub model: String,
