@@ -269,6 +269,7 @@ pub(super) struct BrowserSetup {
 
 #[derive(Default)]
 pub(super) struct ConnectorSetup {
+    finance: super::finance_import::Panel,
     selected: Option<ConnectorPage>,
     job: Option<ConnectorJob>,
     status: Option<(crate::connectors::Service, String)>,
@@ -2294,6 +2295,7 @@ impl Desktop {
             }
             return;
         }
+        form.finance.show(ui);
         for service in Service::ALL {
             let connected = service.connected();
             let blocker = service.sign_in_blocker();
@@ -3470,6 +3472,11 @@ impl Desktop {
             });
             ComposerMenu::PlanUsage.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
             ComposerMenu::PlanUsage.show(ui, &ring, 280., |ui, height| {
+                if ui.button("Open usage dashboard").clicked(){
+                    self.page=Page::Usage;
+                    crate::reporting::FOREGROUND.notify_one();
+                    ComposerMenu::dismiss(ui.ctx());
+                }
                 egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                     for w in &windows {
                         ui.label(format!("{}  {:.0}%", w.name, w.used * 100.));

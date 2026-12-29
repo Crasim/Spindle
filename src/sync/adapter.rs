@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+mod append;
 
 /// Global switches (Settings › Sync).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -111,6 +112,9 @@ pub struct Link {
 /// The sync state shown in the window.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Status {
+    /// Successful routes in this exchange, indexed by link. No peer polling per chat.
+    #[serde(skip)]
+    pub(super) checked: BTreeMap<usize,String>,
     /// A complete round in this session, including peers whose absence is normally silent.
     #[serde(skip)]
     pub all_checked: bool,
@@ -191,6 +195,13 @@ impl BranchInfo {
 /// Everything this device keeps about sync (inside Spindle's encrypted state).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SyncState {
+    #[serde(skip)]
+    linear:Option<append::Cursor>,
+    /// Local encrypted session data. Never included in shared settings.
+    #[serde(default)]
+    pub(crate) delivery: super::thread_live::delivery::Ledger,
+    #[serde(skip)]
+    pub(crate) confirmed: Option<Confirmation>,
     /// Membership at the start of an active exchange. Never store a worker's cache on disk.
     #[serde(skip)]
     pub(super) exchange_view: Option<std::sync::Arc<super::live::ExchangeView>>,
@@ -455,8 +466,23 @@ impl SyncState {
         self.chats.get(&chat).is_some_and(|gid| self.seen.contains_key(&format!("chat-gap:{gid}")))
     }
 
+    pub(crate) fn confirmed_contact<'a>(&'a self, state:&State, chat:u64, now:i64)->Option<&'a Confirmation>{
+        let c=self.confirmed.as_ref()?;
+        let (_,history)=state.thread_data(chat)?;
+        (c.chat==chat && !self.paused && self.links.iter().any(|l| l.place==c.place)
+            && (0..=150).contains(&now.saturating_sub(c.at))
+            && c.history.shares_storage(history) && !self.history_gap(chat)
+            && self.chats.get(&chat)==Some(&c.gid)
+            && !self.seen.contains_key(&format!("chat:held:{}", c.gid))
+            && state.chat_host(chat).is_none_or(|host| matches!(&c.place,Place::Peer{device:Some(id),..} if id==host))
+        ).then_some(c)
+    }
+
     pub fn new(identity: Identity) -> Self {
         SyncState {
+            linear:None,
+            delivery: Default::default(),
+            confirmed: None,
             exchange_view: None,
             relay_catalog: Default::default(),
             relay_offers: Default::default(),
@@ -896,6 +922,8 @@ pub(super) fn put_item(
 
 fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result<usize> {
     let mut n = super::remote::export(sync, space)?;
+    n += crate::reporting::publish(&state.reporting,sync,space)?;
+    n += crate::libraries::publish(&state.libraries,sync,space)?;
     n += super::remote::delegation::publish(sync, space, &state.preferences)?;
     for profile in state.bobbins.profiles.values() {
         let d = &profile.draft;
@@ -1110,6 +1138,12 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             .entry(id)
             .or_insert_with(|| format!("{}-{id}", &device[..12]))
             .clone();
+        // Never publish a sidebar-only row as a new empty conversation.
+        if history.is_empty() && sync.seen.contains_key(&format!("chat-loading:{gid}")) {
+            continue;
+        }
+        if append::unchanged(sync,state,&gid,id) && sync.linear.as_ref().is_some_and(|c|
+            c.present(space,&gid,&project)) {continue;}
         let turns = chat_turns(state, id);
         let resend = sync.resend_chats.contains(&id);
         let switched = sync.pending_versions.contains(&gid);
@@ -1332,8 +1366,20 @@ pub(super) fn publish_chat_updates(
     let project = metadata["project"].clone();
     let mut bytes = serde_json::to_vec(&metadata)?.len();
     let mut written = 0;
-    let mut batch = Vec::new();
+    // Separate a small, ordinary encrypted header only for large new histories.
+    // Older peers still see normal chat records. Small conversations stay one record.
+    let turns: Vec<_> = turns.collect();
     let mut fields = changed;
+    if new && turns.len() > 4 && turns.iter().map(|t| t.content.len()
+        + t.images.iter().map(String::len).sum::<usize>() + 160).sum::<usize>() > TARGET {
+        metadata["initial_tip"] = json!(turns.last().unwrap().h);
+        space.put_chat(id, metadata, fields, compress)?;
+        written += 1;
+        metadata = json!({"project": project});
+        fields = vec!["turns".into()];
+        bytes = 0;
+    }
+    let mut batch = Vec::new();
     for turn in turns {
         let size = serde_json::to_vec(&turn)?.len() + 1;
         if !batch.is_empty() && bytes + size > TARGET {
@@ -1428,6 +1474,8 @@ fn import_with(
         .into_iter()
         .map(|m| (m.id, m.name))
         .collect();
+    crate::reporting::receive(&mut state.reporting,sync,space,&names);
+    crate::libraries::receive(&mut state.libraries,sync,space,&names);
     // Settings.
     for profile in state.bobbins.profiles.values_mut() {
         let id = &profile.draft.checklist_id;
@@ -1855,6 +1903,11 @@ fn import_with(
             continue;
         }
         let records = space.item(Kind::Chat, &gid);
+        if local==Some(state.chat_id) && project==state.thread.project.as_ref()
+            && let Some(changes)=append::apply(sync,state,&gid,state.chat_id,&records) {
+            n+=changes;
+            continue;
+        }
         let origin = records
             .first()
             .map(|r| r.1.device.clone())
@@ -1872,16 +1925,46 @@ fn import_with(
         }
         let transcript = chat::collect(&records);
         let gap_key = format!("chat-gap:{gid}");
-        if transcript.has_gaps() {
-            // Missing records can arrive in another pass. This isn't a divergent edit.
-            if sync.seen.insert(gap_key, String::new()).is_none() {
-                sync.log("Conversation sync is waiting for missing history. You can resend the conversation from a device with the full history.".into());
-            }
-            continue;
+        let loading_key = format!("chat-loading:{gid}");
+        let partial_key = format!("chat-partial:{gid}");
+        let loading = v["initial_tip"].as_str().is_some_and(|tip|
+            !transcript.turns.contains_key(tip) && !dropped.contains(tip));
+        if loading {
+            sync.seen.insert(loading_key.clone(), String::new());
+        } else {
+            sync.seen.remove(&loading_key);
         }
-        sync.seen.remove(&gap_key);
         let selected = sync.selected_versions.get(&gid).map(String::as_str);
         let mut view = chat::view_transcript(&transcript, &origin, selected.or(main.as_deref()), &dropped);
+        let gaps = transcript.has_gaps();
+        if gaps || loading {
+            // The tree walk only returns root-connected lines. With outstanding parents,
+            // accept a clean extension but never replace a selected line by a fallback.
+            let anchored = selected.or(main.as_deref()).is_none_or(|tip|
+                view.main.iter().any(|p|p.turn.h==tip));
+            let previous = local.and_then(|id|state.thread_data(id)).map(|(_,h)|h);
+            let extension = previous.is_some_and(|h| !h.is_empty() && view.main.len() >= h.len()
+                && h.iter().zip(&view.main).all(|(m,p)| m.role==p.turn.role &&
+                    m.content==p.turn.content && m.images==p.turn.images));
+            let still_verified=view.main.last().is_some_and(|p|sync.seen.get(&partial_key)==Some(&p.turn.h));
+            if !loading && anchored && extension &&
+                (still_verified || selected.or(main.as_deref()).is_some() || previous.is_some_and(|h|view.main.len()>h.len())) {
+                sync.seen.insert(partial_key.clone(),view.main.last().unwrap().turn.h.clone());
+                sync.seen.remove(&gap_key);
+            } else {
+                sync.seen.insert(gap_key.clone(),String::new());
+                sync.seen.remove(&partial_key);
+                if !loading || previous.is_some_and(|h|!h.is_empty()) || selected.is_some() {
+                    continue;
+                }
+                // Only import the title, grouping, pin and other metadata during catch-up.
+                view.main.clear();
+                view.branches.clear();
+            }
+        } else {
+            sync.seen.remove(&gap_key);
+            sync.seen.remove(&partial_key);
+        }
         if let Some(selected) = selected
             && !view.main.iter().any(|turn| turn.turn.h == selected)
         {
@@ -1916,6 +1999,10 @@ fn import_with(
             "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"], &v["imported_usage"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
+            if let (Some(id),Some(t))=(local,view.main.last()) && id==state.chat_id &&
+                view.main.len()==state.history.len() && line_tip(&state.history)==t.turn.h {
+                append::capture(sync,state,&gid,id,&records,&t.turn.h);
+            }
             continue;
         }
         sync.seen.insert(format!("chatview:{gid}"), fp);
@@ -1954,12 +2041,12 @@ fn import_with(
             thread.helper_runs = merged;
             changed
         };
-        let messages = to_messages(&view.main);
-        let messages_changed = history.iter().ne(&messages);
-        if messages_changed {
+        let shared = history.iter().zip(&view.main).take_while(|(m,t)|
+            m.role==t.turn.role && m.content==t.turn.content && m.images==t.turn.images).count();
+        let messages_changed = shared!=history.len() || shared!=view.main.len();
+        if shared < history.len() {
             let mut turns = crate::state::Turns::default();
             let mut results = crate::state::ToolResults::default();
-            let shared = history.iter().zip(&messages).take_while(|(a, b)| a == b).count();
             if thread.summary.as_ref().is_some_and(|s| s.covered > shared) {
                 thread.summary = None;
             }
@@ -1976,15 +2063,33 @@ fn import_with(
                     restored.edits.clone_from(&turn.edits);
                 }
             }
-            *history = messages.into();
+            *history = to_messages(&view.main).into();
             thread.turns = turns;
             thread.tool_results = results;
         } else {
-            for (index, turn) in view.main.iter().enumerate() {
+            // Keep copy-on-write history pages, local undo and the reader's anchors.
+            // Refresh earlier metadata only where published notes have changed.
+            for (index, turn) in view.main[..shared].iter().enumerate() {
+                if messages_changed && !turn.turn.info.is_null() && turn.turn.info["tool_result"] != true
+                    && turn.turn.info != wire_info(turn_info(thread,index))
+                    && let Ok(mut updated) = serde_json::from_value::<crate::state::Turn>(turn.turn.info.clone()) {
+                    let old=thread.turns.entry(index).or_default();
+                    updated.applied.clone_from(&old.applied);
+                    updated.edits.clone_from(&old.edits);
+                    crate::state::PermissionEvent::merge(&mut updated.permissions,old.permissions.iter().cloned());
+                    thread.turns.insert(index,updated);
+                    continue;
+                }
                 if let Some(entries) = turn.turn.info.get("permissions")
                     && let Ok(events) = serde_json::from_value::<Vec<crate::state::PermissionEvent>>(entries.clone())
                 {
                     crate::state::PermissionEvent::merge(&mut thread.turns.entry(index).or_default().permissions, events);
+                }
+            }
+            if messages_changed {
+                history.extend(to_messages(&view.main[shared..]));
+                for (offset,t) in view.main[shared..].iter().enumerate() {
+                    restore_turn(shared+offset,&t.turn.info,&mut thread.turns,&mut thread.tool_results);
                 }
             }
         }
@@ -2091,6 +2196,7 @@ fn import_with(
         if local.is_none() || title_or_project_changed {
             crate::diagnostics::synced_title(state, id, local.is_none());
         }
+        if let Some(t)=view.main.last() {append::capture(sync,state,&gid,id,&records,&t.turn.h);}
         // What's shown now matches what's published: don't publish it back unchanged.
         if let Some(last) = view.main.iter().rev().find(|p|p.turn.role=="assistant" && p.turn.info["failed"]!=true && p.turn.info["subagent"]!=true) {
             let path = state.thread_data(id).and_then(|(t,_)|t.project.clone());
@@ -2361,6 +2467,7 @@ pub(super) async fn pass(
         .into_iter()
         .map(|m| (m.id, m.name))
         .collect();
+    if let Some(s)=state.space.as_mut() {s.status.checked.clear();}
     for (position, (i, t)) in transports.iter().enumerate() {
         // A navigation or send gets one network budget across both passes.
         // Reserve a share for later peers even if the first device is asleep.
@@ -2376,13 +2483,22 @@ pub(super) async fn pass(
             .and_then(|s| s.links.get(*i))
             .map(|l| l.progress.clone())
             .unwrap_or_default();
-        let result =
-            tokio::time::timeout(limit, super::transport::sync(space, t, &mut progress)).await;
+        let focus = state.space.as_ref().and_then(|s| s.chats.get(&state.chat_id)).map(String::as_str);
+        let result = tokio::time::timeout(limit, super::transport::sync_selected(space,t,&mut progress,focus)).await;
         if let Some(l) = state.space.as_mut().and_then(|s| s.links.get_mut(*i)) {
             l.progress = progress;
         }
         match result {
             Ok(Ok(o)) => {
+                if !o.more && let Some(s)=state.space.as_mut() {
+                    let name=match t {
+                        Transport::Peer(c) => c.device.as_ref().and_then(|id|names.get(id)).cloned()
+                            .unwrap_or_else(||"Paired device".into()),
+                        Transport::Folder(_)=>"Shared folder".into(),
+                        _=>"Sync store".into(),
+                    };
+                    s.status.checked.insert(*i,name);
+                }
                 got += o.received;
                 out += o.sent;
                 more |= o.more;
@@ -2435,6 +2551,34 @@ pub async fn round(
     Ok((received, sent))
 }
 
+#[derive(Clone)]
+pub(crate) struct Confirmation {
+    pub chat:u64, pub gid:String, pub at:i64, pub history:crate::state::History,
+    pub place:Place, pub name:String,
+}
+
+/// Compare only the open conversation against actual receipts after applying the
+/// worker's results, so an edit during transport cannot inherit an older check.
+pub(super) fn confirm_open(state:&mut State,space:&Space) {
+    let Some(s)=state.space.as_ref() else {return};
+    let chat=state.chat_id;
+    let Some(gid)=s.chats.get(&chat) else {return};
+    let records=space.item(Kind::Chat,gid);
+    if records.is_empty() || s.history_gap(chat) || s.paused || !s.project_conversations(state.thread.project.as_deref())
+        || s.seen.contains_key(&format!("chat:held:{gid}")) {return}
+    let host=state.chat_host(chat);
+    let Some((link,name))=s.status.checked.iter().find_map(|(i,name)|{
+        let l=s.links.get(*i)?;
+        if let Place::Peer {device:Some(id),..}=&l.place {
+            if host.is_some_and(|h|h!=id) || s.source_paused(id){return None;}
+        } else if host.is_some(){return None;}
+        records.iter().all(|(rid,_,_)|l.progress.pushed.contains(*rid)).then_some((l,name))
+    }) else {return};
+    let c=Confirmation{chat,gid:gid.clone(),at:crate::automation::now(),history:state.history.clone(),
+        place:link.place.clone(),name:name.clone()};
+    state.space.as_mut().unwrap().confirmed=Some(c);
+}
+
 pub(super) fn record_progress(
     state: &mut State,
     received: usize,
@@ -2467,6 +2611,9 @@ pub(super) fn record_progress(
         sync.log(format!("Couldn't sync: {e}"));
     }
 }
+
+#[cfg(test)]
+mod conversation_tests;
 
 #[cfg(test)]
 mod tests {

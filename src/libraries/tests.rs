@@ -1,0 +1,419 @@
+use super::*;
+
+use crate::sync::{
+    adapter::SyncState,
+    space::{Space, tests::joined},
+};
+
+fn line(role: &str, text: &str) -> Line {
+    Line {
+        role: role.into(),
+        content: text.into(),
+    }
+}
+fn example() -> Session {
+    Session {
+        kind: "codex".into(),
+        key: "b".repeat(32),
+        revision: "c".repeat(32),
+        title: "Test".into(),
+        folder: "private-folder".into(),
+        sid: "private-native-session-id".into(),
+        lines: Arc::new(vec![line("user", "one"), line("assistant", "two")]),
+        ..Default::default()
+    }
+}
+fn set(lib: &mut Library, s: Session) {
+    let mut index = Index::default();
+    lib.enabled.insert(s.kind.clone());
+    index.entries.insert(s.key.clone(), s);
+    lib.index = Arc::new(index);
+}
+
+#[test]
+fn branch_uses_selected_model_without_importing_native_permissions_or_paths() -> Result<()> {
+    let mut state = State::default();
+    state.chat_id = 7;
+    state.thread.title = "Previous".into();
+    let s = example();
+    set(&mut state.libraries, s.clone());
+    let mut service = Controller::default();
+    state.household_reserve = 15;
+    assert_eq!(state.chat_id, 7);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    issue(&tx, Action::Branch(s.key.clone(), "local".into()));
+    let cmd = rx.try_recv()?;
+    let ticket = cmd.strip_prefix("/library ").unwrap();
+    service.command(&mut state, ticket, &["local".into()])?;
+    assert!(
+        service
+            .command(&mut state, ticket, &["local".into()])
+            .is_err()
+    );
+    assert!(state.libraries.branching);
+    assert_eq!(state.chat_id, 7);
+    let mut recent = s.clone();
+    recent.revision = "d".repeat(32);
+    Arc::make_mut(&mut recent.lines).push(line("user", "new on source"));
+    service.finish(&mut state, Ok(index(recent.clone())));
+    assert_eq!(state.chat_id, 8);
+    assert_eq!(
+        state.libraries.branches[&s.key],
+        (8, recent.revision.clone())
+    );
+    assert_eq!(state.history[2].content, "new on source");
+    assert_eq!(state.history.len(), 3);
+    assert_eq!(state.model, "local");
+    assert!(state.thread.project.is_none());
+    assert_eq!(state.chats[&7].thread.title, "Previous");
+    assert!(state.queue.is_empty());
+    state
+        .history
+        .push(crate::ollama::Message::new("assistant", "Spindle only"));
+    assert_eq!(state.libraries.session(&s.key).unwrap().lines.len(), 3);
+    recent.revision = "e".repeat(32);
+    Arc::make_mut(&mut recent.lines).push(line("assistant", "source only"));
+    service.finish(&mut state, Ok(index(recent.clone())));
+    assert_eq!(state.history[3].content, "Spindle only");
+    service.apply(
+        &mut state,
+        Action::Branch(s.key.clone(), "other".into()),
+        &["other".into()],
+    )?;
+    service.finish(&mut state, Ok(index(recent)));
+    assert_eq!(state.history[3].content, "source only");
+    assert_eq!(state.chats[&8].history[3].content, "Spindle only");
+    assert_eq!(state.chat_id, 9);
+    let saved = serde_json::to_string(&state.libraries)?;
+    assert!(!saved.contains("private-") && !saved.contains("one"));
+    Ok(())
+}
+
+#[test]
+fn pool_mirror_replaces_pages_without_exposing_native_session_or_duplicating_turns() -> Result<()> {
+    let mut a = Space::create("desktop", None)?;
+    let mut b = joined(&mut a, "phone");
+    let (da, db) = (SyncState::new(a.id.clone()), SyncState::new(b.id.clone()));
+    let owner = da.identity.device.id.clone();
+    let names = BTreeMap::from([(owner.clone(), "desktop".to_owned())]);
+    let mut state = State::default();
+    let mut peer = State::default();
+    state.space = Some(da.clone());
+    let mut ctrl = Controller::default();
+    let mut s = example();
+    Arc::make_mut(&mut s.lines).push(line("assistant", &"🌱".repeat(68000)));
+    set(&mut state.libraries, s.clone());
+    assert_eq!(publish(&state.libraries, &da, &mut a)?, 0);
+    ctrl.apply(
+        &mut state,
+        Action::Share(s.key.clone(), s.revision.clone(), true),
+        &[],
+    )?;
+    assert_eq!(publish(&state.libraries, &da, &mut a)?, 3);
+    assert_eq!(publish(&state.libraries, &da, &mut a)?, 0);
+    let exchange = |a: &Space, b: &mut Space, peer: &mut State| -> Result<()> {
+        b.receive(
+            a.store
+                .records
+                .values()
+                .map(|e| e.bytes().unwrap())
+                .collect(),
+        )?;
+        receive(&mut peer.libraries, &db, b, &names);
+        Ok(())
+    };
+    exchange(&a, &mut b, &mut peer)?;
+    let key = format!("{owner}/{}", s.key);
+    let copy = peer.libraries.session(&key).unwrap();
+    assert!(copy.sid.is_empty() && copy.folder.is_empty() && copy.host == "desktop");
+    assert_eq!(copy.lines, s.lines);
+    ctrl.apply(
+        &mut peer,
+        Action::Branch(key.clone(), "my-model".into()),
+        &["my-model".into()],
+    )?;
+    let existing = peer.chat_id;
+    peer.history
+        .push(crate::ollama::Message::new("user", "peer only"));
+    s.revision = "d".repeat(32);
+    Arc::make_mut(&mut s.lines).push(line("user", "later"));
+    set(&mut state.libraries, s.clone());
+    assert_eq!(publish(&state.libraries, &da, &mut a)?, 2);
+    exchange(&a, &mut b, &mut peer)?;
+    exchange(&a, &mut b, &mut peer)?;
+    assert_eq!(peer.libraries.session(&key).unwrap().lines.len(), 4);
+    assert_eq!(peer.history[3].content, "peer only");
+    ctrl.apply(
+        &mut peer,
+        Action::Branch(key.clone(), "second".into()),
+        &["second".into()],
+    )?;
+    assert_eq!(peer.history[3].content, "later");
+    assert_eq!(peer.chats[&existing].history[3].content, "peer only");
+    ctrl.apply(&mut state, Action::Source("codex".into(), false), &[])?;
+    publish(&state.libraries, &da, &mut a)?;
+    exchange(&a, &mut b, &mut peer)?;
+    assert!(peer.libraries.peers.is_empty());
+    assert_eq!(peer.history.len(), 4);
+    Ok(())
+}
+
+fn index(s: Session) -> Index {
+    Index {
+        entries: BTreeMap::from([(s.key.clone(), s)]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn failed_partial_or_cancelled_refresh_never_branches_from_old_content() -> Result<()> {
+    let mut state = State::default();
+    let mut controller = Controller::default();
+    let s = example();
+    let old = state.chat_id;
+    for mode in 0..4 {
+        set(&mut state.libraries, s.clone());
+        controller.apply(
+            &mut state,
+            Action::Branch(s.key.clone(), "m".into()),
+            &["m".into()],
+        )?;
+        match mode {
+            0 => controller.finish(&mut state, Err(anyhow::anyhow!("unavailable"))),
+            1 => controller.finish(&mut state, Ok(Index::default())),
+            2 => controller.finish(
+                &mut state,
+                Ok(index(Session {
+                    unavailable: true,
+                    ..s.clone()
+                })),
+            ),
+            _ => {
+                controller.apply(&mut state, Action::Open("different".into()), &[])?;
+                controller.finish(&mut state, Ok(index(s.clone())));
+            }
+        }
+        assert!(!state.libraries.branching);
+        assert!(state.libraries.branches.is_empty());
+        assert_eq!(state.chat_id, old);
+        assert!(state.chats.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+#[ignore = "Run from tests/test_connected.py using SPINDLE_LIBRARY_TEST_BIN and disposable profiles"]
+async fn isolated_read_only_branches() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var("SPINDLE_LIBRARY_FIXTURE")?);
+    ensure!(path.is_absolute() && path.join("test-only").is_file());
+    for var in [
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "OPENCODE_DATA_DIR",
+        "HERMES_HOME",
+    ] {
+        ensure!(std::path::PathBuf::from(std::env::var(var)?) == path);
+    }
+    let mut state = State::default();
+    let mut c = Controller::default();
+    state.libraries.enabled = SOURCES.iter().map(|s| s.0.to_owned()).collect();
+    let catalog = reader::scan(&state.libraries, "", false).await?;
+    ensure!(catalog.entries.len() == 5, "Expected five sessions");
+    let keys = catalog.entries.keys().cloned().collect::<Vec<_>>();
+    c.finish(&mut state, Ok(catalog));
+    for key in keys {
+        // Simulate an outdated view that still has the current filesystem stamp.
+        let mut stale = state.libraries.index.entries[&key].clone();
+        stale.revision = "old".into();
+        stale.lines = Arc::new(vec![line("user", "stale")]);
+        let mut idx = Index::default();
+        idx.entries = state.libraries.index.entries.clone();
+        idx.entries.insert(key.clone(), stale);
+        state.libraries.index = Arc::new(idx);
+        c.apply(
+            &mut state,
+            Action::Branch(key.clone(), "model".into()),
+            &["model".into()],
+        )?;
+        c.tick(&mut state.libraries);
+        let result = c.wait().await;
+        c.finish(&mut state, result);
+        ensure!(
+            state.libraries.error.is_none(),
+            "{:?}",
+            state.libraries.error
+        );
+        assert_eq!(state.libraries.branches[&key].0, state.chat_id);
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(state.history[0].content, "first");
+        assert_eq!(state.history[1].content, "secret reply");
+        state
+            .history
+            .push(crate::ollama::Message::new("user", "Spindle-only work"));
+        assert_eq!(state.libraries.session(&key).unwrap().lines.len(), 2);
+    }
+    assert_eq!(state.libraries.branches.len(), 5);
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn native_send_requires_local_opt_in_and_current_source() -> Result<()> {
+    for (kind, _) in SOURCES {
+        let mut state = State::default();
+        let mut c = Controller::default();
+        let mut s = example();
+        s.kind = kind.into();
+        let toggle = |on| Action::ConnectedSend(kind.into(), on);
+        let send = || Action::Send(s.key.clone(), s.revision.clone(), "hello".into());
+        assert!(c.apply(&mut state, toggle(true), &[]).is_err());
+        set(&mut state.libraries, s.clone());
+        assert!(!state.libraries.permits_send(&s.key));
+        assert!(c.apply(&mut state, send(), &[]).is_err());
+        c.apply(&mut state, toggle(true), &[])?;
+        assert!(state.libraries.permits_send(&s.key));
+        let saved: Library = serde_json::from_slice(&serde_json::to_vec(&state.libraries)?)?;
+        assert_eq!(saved.connected_send, BTreeSet::from([kind.to_owned()]));
+        assert!(saved.sending.is_none());
+        assert!(
+            c.apply(
+                &mut state,
+                Action::Send(s.key.clone(), "stale".into(), "hello".into()),
+                &[]
+            )
+            .is_err()
+        );
+        if kind == "codex" {
+            state.household_reserve = 15;
+            assert!(c.apply(&mut state, send(), &[]).is_err());
+            state.household_reserve = 0;
+            state.development_only = true;
+            assert!(c.apply(&mut state, send(), &[]).is_err());
+            state.development_only = false;
+        }
+        let mut archived = s.clone();
+        archived.archived = true;
+        set(&mut state.libraries, archived);
+        assert!(c.apply(&mut state, send(), &[]).is_err());
+        state.libraries.index = Arc::default();
+        let mut peer = s.clone();
+        peer.host = "paired".into();
+        Arc::make_mut(&mut state.libraries.peers).insert(s.key.clone(), peer);
+        assert!(c.apply(&mut state, send(), &[]).is_err());
+        assert!(!c.busy());
+        set(&mut state.libraries, s.clone());
+        state.libraries.sending = Some(s.key.clone());
+        c.apply(&mut state, toggle(false), &[])?;
+        assert!(state.libraries.sending.is_none());
+        assert!(!state.libraries.permits_send(&s.key));
+        c.apply(&mut state, toggle(true), &[])?;
+        c.apply(&mut state, Action::Source(kind.into(), false), &[])?;
+        assert!(state.libraries.connected_send.is_empty());
+    }
+    let previous: Library = serde_json::from_str(r#"{"enabled":["codex"]}"#)?;
+    assert!(previous.connected_send.is_empty());
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn all_four_native_resume_commands_use_exact_ids_and_stdin() -> Result<()> {
+    let Some(python) = crate::migration::interpreter() else {
+        return Ok(());
+    };
+    let uuid = "395b4499-2fa4-4455-a9fb-41f620123456";
+    for (kind, id, flag) in [
+        ("codex", uuid, "resume"),
+        ("claude-code", uuid, "--resume"),
+        ("opencode", "ses_019721003059", "--session"),
+        ("hermes", "20260530_172322_883cdf", "--resume"),
+    ] {
+        for bad in ["", "../other", "--last", "latest", "xx;echo", "abc\n123"] {
+            assert!(native::args(kind, bad).is_err());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut cmd = tokio::process::Command::new(&python);
+        let text = "--different-session\nA \"quoted\" $prompt";
+        cmd.current_dir(dir.path())
+            .args([
+                "-I",
+                "-S",
+                "-c",
+                "import sys,json;json.dump([sys.argv[1:],sys.stdin.read()],open('out','w'))",
+            ])
+            .args(native::args(kind, id)?);
+        native::submit(cmd, text).await?;
+        let (args, sent): (Vec<String>, String) =
+            serde_json::from_slice(&std::fs::read(dir.path().join("out"))?)?;
+        assert_eq!(sent, text);
+        assert_eq!(args[args.iter().position(|x| x == flag).unwrap() + 1], id);
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("prompt") || a.contains("yolo") || a.contains("ephemeral"))
+        );
+    }
+    let first = example();
+    let mut next = first.clone();
+    Arc::make_mut(&mut next.lines).push(line("user", "my turn"));
+    assert!(!native::matches_reply(&first, &next, "my turn"));
+    Arc::make_mut(&mut next.lines).push(line("assistant", "done"));
+    assert!(native::matches_reply(&first, &next, "my turn"));
+    assert!(!native::matches_reply(&first, &next, "other turn"));
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+#[ignore = "Requires tests/connected_roundtrip.py with an isolated home and loopback model"]
+async fn isolated_real_cli() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var("SPINDLE_TEST_LIBRARY")?);
+    ensure!(path.is_absolute() && path.join("test-only").is_file());
+    let kind = std::env::var("SPINDLE_TEST_SOURCE")?;
+    let (env, base) = match kind.as_str() {
+        "codex" => ("CODEX_HOME", "OPENAI_BASE_URL"),
+        "claude-code" => ("CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL"),
+        _ => anyhow::bail!("Unknown fixture"),
+    };
+    ensure!(std::path::PathBuf::from(std::env::var(env)?) == path);
+    ensure!(std::env::var(base)?.starts_with("http://127.0.0.1:"));
+    let mut l = Library::default();
+    l.enabled.insert(kind);
+    let index = reader::scan(&l, "", true).await?;
+    ensure!(
+        index.entries.len() == 1,
+        "Expected exactly one fixture, got {}",
+        index.entries.len()
+    );
+    let key = index.entries.keys().next().unwrap().clone();
+    let before = reader::scan(&l, &key, true).await?;
+    let s = before.entries[&key].clone();
+    ensure!(
+        s.lines.iter().any(|l| l.content.contains("LANTERN_FIRST")),
+        "Fixture prompt missing"
+    );
+    l.index = Arc::new(before);
+    let mut state = State::default();
+    state.libraries = l;
+    let mut c = Controller::default();
+    let send = || Action::Send(key.clone(), s.revision.clone(), "LANTERN_SECOND".into());
+    ensure!(c.apply(&mut state, send(), &[]).is_err());
+    c.apply(&mut state, Action::ConnectedSend(s.kind.clone(), true), &[])?;
+    c.apply(&mut state, send(), &[])?;
+    ensure!(c.apply(&mut state, send(), &[]).is_err());
+    let result = c.wait().await;
+    c.finish(&mut state, result);
+    ensure!(
+        matches!(state.libraries.feedback.as_ref(), Some((_, true, _))),
+        "{:?}",
+        state.libraries.feedback
+    );
+    ensure!(
+        state.libraries.index.entries[&key]
+            .lines
+            .iter()
+            .any(|l| l.content.contains("LANTERN_REPLY_TWO"))
+    );
+    Ok(())
+}

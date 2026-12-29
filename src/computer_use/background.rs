@@ -259,6 +259,16 @@ fn plan(
     }
     Ok((screen, planned))
 }
+/// The draft grant can fill precisely one previously empty, uniquely named field.
+/// The driver rechecks the fingerprint immediately before delivery.
+pub(crate) fn empty_field(chat:u64,ticket:&Path,token:&str,steps:&[Step],name:&str)->bool {
+    let [step] = steps else { return false };
+    if step.op != Op::SetValue { return false; }
+    let Ok((screen, controls)) = plan(chat,ticket,token,steps,false) else { return false };
+    controls[0].label==name && controls[0].value==Value::text("")
+        && screen.elements.iter().filter(|e| e.label==name).count()==1
+}
+
 pub fn preview(chat: u64, ticket: &Path, token: &str, steps: &[Step]) -> Result<String> {
     let (_, targets) = plan(chat, ticket, token, steps, false)?;
     let mut out = String::from(
@@ -316,17 +326,19 @@ async fn execute(
     let mut sent = 0;
     let mut confirmed = 0;
     let mut receipts = String::new();
+    let mut checked: Vec<Value> = Vec::new();
     let result: Result<()> = async {
-        for (n, (expected, step)) in targets.iter().zip(steps).enumerate() {
+        for (expected, step) in targets.iter().zip(steps) {
             driver.check()?;
             let live = driver.read().await?;
             ensure!(live.origin == initial.origin, "Window moved.");
-            // Check the remaining plan before every action, including the first.
-            for future in &targets[n..] {
-                let index = live.index(future)?;
+            // A user edit or validation callback can invalidate an earlier step.
+            // Check both completed and pending controls before touching the next one.
+            for (i, control) in targets.iter().enumerate() {
+                let index = live.index(control)?;
                 ensure!(
-                    live.elements[index].value == future.value,
-                    "A field or checkbox changed since inspection."
+                    &live.elements[index].value == checked.get(i).unwrap_or(&control.value),
+                    "A field or checkbox changed since inspection or confirmation."
                 );
             }
             let idx = live.index(expected)?;
@@ -343,6 +355,7 @@ async fn execute(
             };
             if step.op == Op::SetValue && expected.value == wanted {
                 confirmed += 1;
+                checked.push(wanted);
                 receipts.push_str(&format!("\n#{} already matches, skipped.", step.element));
                 continue;
             }
@@ -350,16 +363,20 @@ async fn execute(
             sent += 1;
             driver.send(idx, step).await?;
             let mut verified = false;
-            for attempt in 0..5 {
+            let mut matched_once = false;
+            // Keep checking slow UI updates for about a second. Stay responsive to
+            // revocation between waits and never send the input a second time.
+            for attempt in 0..10 {
                 driver.check()?;
-                if attempt > 0 {
+                let waits = match attempt { 0=>0, 1..=3=>1, _=>2 };
+                for _ in 0..waits {
                     driver.wait();
                     driver.check()?;
                 }
                 let after = driver.read().await?;
                 driver.check()?;
                 ensure!(after.origin == initial.origin, "Window moved after input.");
-                verified = match step.op {
+                let matched = match step.op {
                     Op::Invoke => step
                         .expect
                         .as_ref()
@@ -368,6 +385,10 @@ async fn execute(
                         .index(expected)
                         .is_ok_and(|i| after.elements[i].value == wanted),
                 };
+                // A text box or checkbox can briefly accept a value and then revert.
+                // An invoked button's expected label can legitimately be transient.
+                verified = matched && (matched_once || step.op == Op::Invoke);
+                matched_once = matched;
                 if verified || (step.op == Op::Invoke && step.expect.is_none()) {
                     break;
                 }
@@ -377,6 +398,7 @@ async fn execute(
                 "Effect unverified. The app did not confirm the expected change."
             );
             confirmed += 1;
+            checked.push(wanted);
             receipts.push_str(&format!(
                 "\n#{} {} confirmed by readback.",
                 step.element,

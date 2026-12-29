@@ -1,0 +1,501 @@
+//! Sync and branches are read-only at the source. Only an explicit local
+//! experimental send can invoke a native harness to continue its own session.
+use crate::{automation::now, state::State};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::time::Instant;
+#[cfg(not(target_os = "android"))]
+mod native;
+#[cfg(not(target_os = "android"))]
+mod reader;
+mod sharing;
+pub use sharing::{publish, receive};
+#[cfg(test)]
+mod tests;
+
+pub const SOURCES: [(&str, &str); 4] = [
+    ("codex", "Codex"),
+    ("claude-code", "Claude Code"),
+    ("opencode", "OpenCode"),
+    ("hermes", "Hermes"),
+];
+pub fn label(kind: &str) -> &'static str {
+    SOURCES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or("Unknown", |(_, v)| *v)
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Line {
+    pub role: String,
+    pub content: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub key: String,
+    pub kind: String,
+    pub sid: String,
+    pub title: String,
+    pub project: String,
+    pub folder: String,
+    pub updated: i64,
+    pub model: String,
+    pub archived: bool,
+    pub fid: String,
+    pub stamp: String,
+    pub revision: String,
+    #[serde(skip_serializing)]
+    pub lines: Arc<Vec<Line>>,
+    pub unavailable: bool,
+    #[serde(skip)]
+    pub host: String,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Index {
+    pub entries: BTreeMap<String, Session>,
+    pub errors: BTreeMap<String, String>,
+    pub skipped: usize,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    pub enabled: BTreeSet<String>,
+    /// Local opt-ins only. Absent on upgrade, never published to the pool.
+    pub connected_send: BTreeSet<String>,
+    /// Each explicit share belongs only to the original device in that pool.
+    pub shares: BTreeMap<String, String>,
+    /// Local navigation only. Refreshing the source never edits a working branch.
+    pub branches: BTreeMap<String, (u64, String)>,
+    #[serde(skip)]
+    pub index: Arc<Index>,
+    #[serde(skip)]
+    pub peers: Arc<BTreeMap<String, Session>>,
+    #[serde(skip)]
+    pub checked: i64,
+    #[serde(skip)]
+    pub scanning: bool,
+    #[serde(skip)]
+    pub branching: bool,
+    #[serde(skip)]
+    pub sending: Option<String>,
+    #[serde(skip)]
+    pub feedback: Option<(String, bool, String)>,
+    #[serde(skip)]
+    pub completed: u64,
+    #[serde(skip)]
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub branched: Option<(String, u64)>,
+}
+impl Library {
+    pub fn permits_send(&self, key: &str) -> bool {
+        !cfg!(target_os = "android")
+            && self.index.entries.get(key).is_some_and(|s| {
+                s.key == key
+                    && s.host.is_empty()
+                    && !s.archived
+                    && !s.unavailable
+                    && !s.lines.is_empty()
+                    && !s.revision.is_empty()
+                    && self.enabled.contains(&s.kind)
+                    && self.connected_send.contains(&s.kind)
+            })
+    }
+    pub fn session(&self, key: &str) -> Option<&Session> {
+        self.index.entries.get(key).or_else(|| self.peers.get(key))
+    }
+    fn current(&self, key: &str, rev: &str) -> Result<&Session> {
+        let item = self.session(key).context("Session no longer available")?;
+        ensure!(
+            !item.unavailable && !item.lines.is_empty() && !rev.is_empty() && item.revision == rev,
+            "Conversation changed. Review the latest messages first."
+        );
+        Ok(item)
+    }
+}
+
+// Commands carry only an unguessable one-use ticket through the UI channel.
+// Local reads and sharing choices come from the desktop UI.
+pub enum Action {
+    Source(String, bool),
+    ConnectedSend(String, bool),
+    Send(String, String, String),
+    Stop,
+    Open(String),
+    Refresh,
+    Share(String, String, bool),
+    Branch(String, String),
+}
+static ACTIONS: std::sync::Mutex<Vec<(String, Action)>> = std::sync::Mutex::new(Vec::new());
+pub fn issue(tx: &tokio::sync::mpsc::UnboundedSender<String>, action: Action) {
+    if let Ok(ticket) = crate::providers::Provider::new_id() {
+        let mut q = ACTIONS.lock().unwrap();
+        if q.len() >= 32 {
+            q.remove(0);
+        }
+        let _ = tx.send(format!("/library {ticket}"));
+        q.push((ticket, action));
+    }
+}
+fn take(ticket: &str) -> Result<Action> {
+    let mut q = ACTIONS.lock().unwrap();
+    let at = q
+        .iter()
+        .position(|(k, _)| k == ticket)
+        .context("Use Connected chats in the sidebar")?;
+    Ok(q.remove(at).1)
+}
+fn branch(state: &mut State, key: &str, model: String) -> Result<()> {
+    let item = state
+        .libraries
+        .session(key)
+        .context("The source conversation is no longer available.")?;
+    ensure!(
+        !item.unavailable && !item.lines.is_empty() && !item.revision.is_empty(),
+        "Waiting for a complete conversation. No branch was created."
+    );
+    let rev = item.revision.clone();
+    ensure!(
+        !model.is_empty() && model.len() <= 1024 && !model.chars().any(char::is_control),
+        "Choose a Spindle model"
+    );
+    let messages = item
+        .lines
+        .iter()
+        .filter_map(|l| crate::conversation_import::message(&l.role, l.content.clone()))
+        .collect();
+    let mut chat = crate::conversation_import::conversation(Some(&item.title), messages)
+        .context("No visible user messages")?;
+    // Never inherit project paths, native permissions, tool events or file references.
+    chat.thread.title = format!("{} · branch", chat.thread.title);
+    chat.thread.model = model;
+    let id = state
+        .serial
+        .max(state.chat_id)
+        .max(state.chats.keys().copied().max().unwrap_or_default())
+        .checked_add(1)
+        .context("Chat IDs exhausted")?;
+    state.serial = id;
+    state.chats.insert(id, chat);
+    state.switch_chat(Some(id))?;
+    state.libraries.branches.insert(key.into(), (id, rev));
+    state.libraries.branched = Some((key.into(), id));
+    Ok(())
+}
+
+struct PendingBranch {
+    key: String,
+    model: String,
+    previous_chat: u64,
+}
+
+pub struct Controller {
+    selected: String,
+    pending: Option<PendingBranch>,
+    next: Instant,
+    job: Option<tokio::task::JoinHandle<Result<Index>>>,
+    fast_until: Instant,
+}
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            selected: String::new(),
+            pending: None,
+            next: Instant::now(),
+            job: None,
+            fast_until: Instant::now(),
+        }
+    }
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.abort();
+        }
+    }
+}
+impl Controller {
+    fn cancel(&mut self, lib: &mut Library) {
+        if let Some(job) = self.job.take() {
+            job.abort();
+        }
+        lib.scanning = false;
+        self.pending = None;
+        lib.branching = false;
+        if let Some(key) = lib.sending.take() {
+            lib.completed = lib.completed.wrapping_add(1);
+            lib.feedback = Some((
+                key,
+                false,
+                "Stopped waiting. Check the original session before resending.".into(),
+            ));
+        }
+    }
+    pub fn command(
+        &mut self,
+        state: &mut State,
+        ticket: &str,
+        models: &[String],
+    ) -> Result<String> {
+        let action = take(ticket)?;
+        state.libraries.error = None;
+        let result = self.apply(state, action, models);
+        if let Err(e) = &result {
+            state.libraries.error = Some(e.to_string());
+        }
+        result.map(|()| String::new())
+    }
+    fn apply(&mut self, state: &mut State, action: Action, models: &[String]) -> Result<()> {
+        let lib = &mut state.libraries;
+        match action {
+            Action::ConnectedSend(kind, on) => {
+                ensure!(
+                    !cfg!(target_os = "android")
+                        && SOURCES.iter().any(|(k, _)| *k == kind)
+                        && lib.enabled.contains(&kind),
+                    "Connect the local library first."
+                );
+                if on {
+                    lib.connected_send.insert(kind);
+                } else {
+                    lib.connected_send.remove(&kind);
+                    if lib
+                        .sending
+                        .as_ref()
+                        .and_then(|key| lib.index.entries.get(key))
+                        .is_some_and(|s| s.kind == kind)
+                    {
+                        self.cancel(lib);
+                    }
+                }
+            }
+            Action::Stop => {
+                if lib.sending.is_some() {
+                    self.cancel(lib);
+                }
+            }
+            Action::Send(key, rev, text) => {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = (key, rev, text);
+                    anyhow::bail!("Send from the source computer.");
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    ensure!(
+                        lib.sending.is_none() && !lib.branching,
+                        "Another connected chat action is in progress."
+                    );
+                    ensure!(
+                        lib.permits_send(&key),
+                        "Connected send is disabled or unavailable for this conversation."
+                    );
+                    let s = lib.current(&key, &rev)?.clone();
+                    ensure!(
+                        s.kind != "codex"
+                            || (!state.development_only && state.household_reserve == 0),
+                        "Connected send to Codex cannot enforce your account protections. Branch in Spindle instead."
+                    );
+                    ensure!(
+                        !text.trim().is_empty() && text.len() <= 256 * 1024,
+                        "Enter a message of up to 256 KiB."
+                    );
+                    self.cancel(lib);
+                    self.selected = key.clone();
+                    lib.sending = Some(key);
+                    lib.feedback = None;
+                    let config = lib.clone();
+                    self.job = Some(tokio::spawn(async move {
+                        native::resume(config, s, text).await
+                    }));
+                }
+            }
+            Action::Source(kind, on) => {
+                ensure!(
+                    SOURCES.iter().any(|(k, _)| *k == kind) && !cfg!(target_os = "android"),
+                    "Unknown desktop library"
+                );
+
+                ensure!(
+                    lib.sending.is_none(),
+                    "Stop the connected send before changing libraries."
+                );
+                self.cancel(lib);
+                if on {
+                    lib.enabled.insert(kind);
+                } else {
+                    lib.connected_send.remove(&kind);
+                    lib.enabled.remove(&kind);
+                    lib.shares
+                        .retain(|key, _| !key.starts_with(&format!("{kind}:")));
+                    let mut index = Index::default();
+                    index.entries.extend(
+                        lib.index
+                            .entries
+                            .iter()
+                            .filter(|(_, s)| s.kind != kind)
+                            .map(|(k, s)| (k.clone(), s.clone())),
+                    );
+                    lib.index = Arc::new(index);
+                }
+            }
+            Action::Share(key, rev, on) => {
+                let owner = &state
+                    .space
+                    .as_ref()
+                    .context("Pair a device first")?
+                    .identity
+                    .device
+                    .id;
+                if on {
+                    let item = lib.current(&key, &rev)?;
+                    ensure!(
+                        item.host.is_empty() && lib.enabled.contains(&item.kind),
+                        "Only the source device can share this thread"
+                    );
+                    ensure!(
+                        serde_json::to_vec(&*item.lines)?.len() <= sharing::MAX_BYTES,
+                        "This conversation is too large to share"
+                    );
+                    lib.shares
+                        .insert(format!("{}:{key}", item.kind), owner.clone());
+                } else {
+                    lib.shares.retain(|id, _| !id.ends_with(&format!(":{key}")));
+                }
+            }
+            Action::Branch(key, model) => {
+                ensure!(
+                    lib.sending.is_none(),
+                    "Wait for the connected send to finish."
+                );
+                ensure!(!lib.branching, "Already checking the latest conversation.");
+                ensure!(
+                    !model.is_empty() && (models.contains(&model) || model == state.model),
+                    "The selected model is unavailable"
+                );
+                if lib.peers.contains_key(&key) {
+                    // Peers have only signed, complete snapshots. They cannot reach
+                    // the source harness or request a remote action.
+                    return branch(state, &key, model);
+                }
+                let source = lib
+                    .index
+                    .entries
+                    .get(&key)
+                    .context("Session no longer available")?;
+                ensure!(
+                    lib.enabled.contains(&source.kind) && !cfg!(target_os = "android"),
+                    "Reconnect this library to refresh the conversation."
+                );
+                self.cancel(lib);
+                self.selected = key.clone();
+                self.pending = Some(PendingBranch {
+                    key,
+                    model,
+                    previous_chat: state.chat_id,
+                });
+                lib.branching = true;
+            }
+            Action::Open(key) => {
+                if key != self.selected && lib.sending.is_none() {
+                    self.cancel(lib);
+                }
+                self.selected = key;
+                self.fast_until = Instant::now() + Duration::from_secs(30);
+            }
+            Action::Refresh => {}
+        }
+        self.next = Instant::now();
+        Ok(())
+    }
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+    pub fn deadline(&self) -> Instant {
+        self.next
+    }
+    pub fn scheduled(&self, lib: &Library) -> bool {
+        !cfg!(target_os = "android") && !lib.enabled.is_empty() && !self.busy()
+    }
+    pub fn tick(&mut self, lib: &mut Library) {
+        #[cfg(target_os = "android")]
+        let _ = lib;
+        #[cfg(not(target_os = "android"))]
+        if self.scheduled(lib) && Instant::now() >= self.next {
+            let config = lib.clone();
+            let selected = self.selected.clone();
+            // A branch always rereads its source even when metadata is unchanged.
+            let force = self.pending.is_some();
+            lib.scanning = true;
+            self.job = Some(tokio::spawn(async move {
+                reader::scan(&config, &selected, force).await
+            }));
+            self.next = Instant::now() + Duration::from_secs(45);
+        }
+    }
+    pub async fn wait(&mut self) -> Result<Index> {
+        self.job
+            .as_mut()
+            .unwrap()
+            .await
+            .context("Library reader interrupted")?
+    }
+    pub fn finish(&mut self, state: &mut State, result: Result<Index>) {
+        self.job = None;
+        let pending = self.pending.take();
+        let lib = &mut state.libraries;
+        let sending = lib.sending.take();
+        if sending.is_some() {
+            lib.completed = lib.completed.wrapping_add(1);
+        }
+        lib.scanning = false;
+        lib.branching = false;
+        let rescan = Instant::now() >= self.next;
+        self.next = Instant::now()
+            + Duration::from_secs(
+                if Instant::now() < self.fast_until
+                    || now() - LAST_VIEW.load(std::sync::atomic::Ordering::Relaxed) < 12
+                {
+                    5
+                } else {
+                    45
+                },
+            );
+        match result {
+            Ok(book) => {
+                lib.index = Arc::new(book);
+                lib.checked = now();
+                lib.error = None;
+                if let Some(key) = sending {
+                    lib.feedback =
+                        Some((key, true, "Reply verified in the original session.".into()));
+                } else if let Some(pending) = pending
+                    && state.chat_id == pending.previous_chat
+                    && let Err(e) = branch(state, &pending.key, pending.model)
+                {
+                    state.libraries.error = Some(e.to_string());
+                }
+            }
+            Err(e) => {
+                if let Some(key) = sending {
+                    lib.feedback = Some((key, false, e.to_string()));
+                } else {
+                    lib.error = Some(e.to_string());
+                }
+            }
+        }
+        if rescan {
+            self.next = Instant::now();
+        }
+    }
+}
+pub static LAST_VIEW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);

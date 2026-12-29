@@ -33,15 +33,27 @@ Try asking “In the background, inspect the test editor, fill in the sample fie
 
 **One approval can cover up to six controls in one window.** The batch can replace field values, toggle checkboxes and press one final button. The preview lists the controls and replacement text. Listing, reading, editing and clicking permissions remain independent. A checkbox requires click permission, an edit requires typing permission and both need inspection. A batch cannot grant shell access or future desktop actions.
 
-**Readback** compares the field value, checkbox state or a newly appearing expected label. A changed label confirms a visible effect only. Verify consequential results such as delivery or file saving separately. If Spindle cannot confirm the change, it reports the confirmed steps and stops. A partially completed sequence is never rolled back automatically. Inspect before retrying. The optional foreground mode requires separate approval for individual clicks or typing and can interrupt your work.
+**Readback** checks a field or checkbox twice in succession to catch changes the app immediately undoes. Before the next step, Spindle checks earlier edits again. If you correct a value while the assistant is working, it stops before pressing the final button. A newly appearing expected label confirms a visible effect only. Verify consequential results such as delivery or file saving separately. If Spindle cannot confirm the change, it reports the confirmed steps and stops. A partially completed sequence is never rolled back automatically. Inspect before retrying. The optional foreground mode requires separate approval for individual clicks or typing and can interrupt your work.
 
 - **Windows** uses UI Automation and targeted child-window messages. Support depends on the control and accessibility provider. No add-on is required. Optional **Allow requests for a window screenshot** lets a vision model request an image of one named window. Each capture needs approval. The image can include private data and may be saved and synced with the conversation. Spindle refuses detected password fields and protected windows. Other sensitive information may be visible. If the window cannot render, use text inspection.
 - **Linux** uses a local X11 session with XTEST and SHAPE. **Manage › Check setup** checks the display and accessibility service. Labels and text insertion in focused, non-password fields require the app to expose AT-SPI controls. Check your desktop’s Accessibility settings if inspection or typing is unavailable. Wayland sessions cannot use this backend.
 - **Android** would require a user-enabled Android Accessibility service. This release leaves native app control unavailable on Android. [Android AccessibilityService](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService)
 
+#### Background draft
+
+Use the paperclip or **Message tools → Background draft** on the desktop to compare pages and leave one line in another application. For example, ask “Which light meets the 20-hour requirement? Include the price and both source links.”
+
+1. Choose **This device** and a model permitted to use Browser Link and desktop controls. Connect Browser Link. Allow the source sites in **Settings → Computer use**.
+2. Enter one to six full page addresses, one per line. Use direct pages without a query string or fragment. Select the exact window by typing its full title and the accessible label of an empty text field. Keep the window open and unminimized.
+3. Check the model and choose **Allow and start draft**. Keep this chat selected in Spindle. You can use other applications while it works.
+
+This shares browser text and window labels with the model. The permission lasts up to ten minutes and applies only to this run. It covers reading those pages, inspecting the named window and filling one uniquely labeled empty text field once, up to 500 UTF-8 bytes. A draft cannot submit forms, operate other controls or use the system keyboard. Choose the destination carefully. Some applications autosave or act on field changes. Manual approval preferences still apply.
+
+If the document changes, a dialog interrupts access or the target no longer matches, check the field before starting again. Spindle can refresh an expired inspection. It does not repeat a delivered draft on uncertain verification. Use **Revoke access** to end desktop control.
+
 #### Isolated checks
 
-Choose **Run isolated checks** in Manage. The in-memory test app runs the same sequence and verification code through ten scenarios, including a delayed response, unchanged fields, a swallowed action and a new dialog. The checks neither contact a provider nor send real input. They test the decision logic. Support in a particular program depends on that program's controls.
+Choose **Run isolated checks** in Manage. The in-memory test app runs the same sequence and verification code through thirteen scenarios, including delayed responses, a field that reverts, a user edit before submission, an ignored action and a new dialog. The checks neither contact a provider nor send real input. They test the decision logic. Support in a particular program depends on that program's controls. See the [desktop and browser test plan](computer-use-trials.md) for live app checks.
 
 For desktop integration testing use the disposable Windows Forms or GTK editor in [tools/fixtures](../tools/fixtures). The ignored Windows test `verified_covered_window_without_global_input` expects `SPINDLE_UIA_FIXTURE` to point at a compiled copy of `app-control-windows.cs`. The GTK test expects the compiled `app-control-gtk.c` path in `SPINDLE_X11_TEST_EDITOR`, an isolated X11 display with XTEST and SHAPE, and a private AT-SPI bus. Never run the foreground X11 tests on a working desktop.
 
@@ -84,6 +96,18 @@ Open **Settings › Computer use** and choose **Manage** on a browser card to ch
 For a named page, Spindle reuses a matching tab or opens the requested address after website approval. For a request about the current tab, it uses the active webpage. If there is no webpage and the request does not name one, enter its address directly in chat. The extension sends requests and results through Native Messaging. Its local host talks to Spindle over a private account-only connection. Both Chat and Cowork can request a read. Use Cowork for clicks and text entry.
 
 Browser Link defaults to an empty **Allowlist**. When a model requests a page, the chat shows its website and offers **Allow this site**, **Allow all**, and **Deny**. Either Allow choice also approves the displayed model’s pending read once. **Allow this site** adds the exact origin. **Allow all** makes every site eligible for future model requests. Subsequent actions use your saved model permissions.
+
+**Working in another tab.** Browser Link 0.5.10 opens a requested page in an inactive tab when there is no match. A matching open tab stays where it is in the foreground or background. Spindle fills text without focusing the field or using the system keyboard. A website can still open a dialog or switch focus itself. Select the controlled tab and press **Esc** to revoke access, or disconnect from Spindle.
+
+Each browser read gives one set of control references for up to 90 seconds. One attempted action consumes that set. Spindle rechecks the control, its type and its previous value or toggle state. A changed field requires a new read. Matching text skips the write and input events entirely.
+
+| Receipt | What it establishes |
+| --- | --- |
+| Already matched | The value was present before the request. No input was sent. |
+| Verified by readback | The page retained a field value, a toggle changed or new expected text appeared on the same page. |
+| Input sent · effect unverified | The action was delivered. Inspect the current page before proceeding. Never repeat a submission on this evidence alone. |
+
+The optional `expect` field on a `browser_tab` click is a short text label such as `Draft saved`. If the text is already visible, Spindle refuses that click. A page change or confirmation label cannot prove that a payment, email or other external operation completed.
 
 You can also add an exact origin or URL path in Computer use. The extension mirrors the URL rules and can change the mode, remove rules, or block the current domain. The available modes are **Allow all**, **Allowlist**, **Blocklist**, and **Block all**. An origin rule applies to that protocol, host, and port. Subdomains need separate entries. If Settings sync is enabled, the two URL lists sync across devices. Each device chooses its mode.
 

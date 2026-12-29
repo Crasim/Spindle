@@ -329,8 +329,14 @@ async fn write_raw(s: &mut TcpStream, data: &[u8]) -> Result<()> {
     s.write_all(&(data.len() as u32).to_be_bytes()).await?;
     s.write_all(data).await?;
     s.flush().await?;
+    #[cfg(test)]
+    chatter::count(s, data.len() + 4);
     Ok(())
 }
+
+#[cfg(test)]
+mod chatter;
+pub(super) mod inventory;
 
 async fn read_raw(s: &mut TcpStream) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
@@ -695,9 +701,7 @@ fn handle(dir: &Path, req: &Value) -> Result<Value> {
         Some("list") => {
             let mut ids = list_dir(&records_dir(dir));
             ids.extend(list_dir(&inbox(dir)));
-            ids.sort();
-            ids.dedup();
-            Ok(json!({"ids": ids, "byte_pages": true}))
+            Ok(inventory::list(ids,req))
         }
         Some("get") => {
             let ids: Vec<String> = serde_json::from_value(req["ids"].clone())?;

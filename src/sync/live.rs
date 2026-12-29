@@ -606,8 +606,12 @@ pub(crate) struct Exchange {
 
 fn routing_state(state: &State) -> State {
     let mut routing = State::default();
+    routing.chat_id = state.chat_id;
     routing.space = state.space.as_ref().map(|s| {
         let mut r = SyncState::new(s.identity.clone());
+        if s.project_conversations(state.thread.project.as_deref()) && let Some(id)=s.chats.get(&state.chat_id) {
+            r.chats.insert(state.chat_id,id.clone());
+        }
         r.exchange_view.clone_from(&s.exchange_view);
         r.links = s.links.clone();
         r.switches = s.switches.clone();
@@ -685,6 +689,7 @@ pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -
             }
             s.identity = updated.identity;
             s.status = updated.status;
+            if !unchanged {s.status.checked.clear();}
             s.status.all_checked &= unchanged && ready;
             if !ready { s.status.error = notice.clone(); s.status.syncing = false; }
             for entry in updated.activity { s.log(entry); }
@@ -696,6 +701,7 @@ pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -
             let merge = (|| -> Result<usize> {
                 let published = super::adapter::export(state, space)?;
                 super::adapter::import_before_sends(state, space, before_send)?;
+                super::adapter::confirm_open(state,space);
                 Ok(published)
             })();
             if let Some(s) = state.space.as_mut() {

@@ -25,11 +25,14 @@ mod claude_console;
 mod comfy;
 mod comfy_api;
 mod media_quality;
+mod finance;
 mod connectors;
 mod conversation_import;
 #[cfg(not(target_os = "android"))]
 mod migration;
 mod project_usage;
+mod reporting;
+mod libraries;
 mod keepass;
 mod conversation_export;
 mod compaction;

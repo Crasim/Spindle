@@ -1,5 +1,7 @@
 # Connector sign-in and permissions
 
+For one-time statement imports from YNAB or SimpleFIN Bridge, see [Finance in Spindle](finance.md).
+
 Users connect their own account in **Settings → Connectors**. **Sign in** opens the provider in the system browser. File and email connectors start with read access. **Permissions** lets a user choose access before connecting. After sign-in, **Manage** lets them turn an action off immediately or authorize additional permissions. Spindle stores the grant in the device vault and checks the saved choices again when executing an approved action.
 
 | Connector | User choices |

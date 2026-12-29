@@ -46,7 +46,7 @@ async function activeTab() {
 function matchesPage(tab, page) {
     try {
       const url = new URL(tab.url);
-      return url.origin === page.origin && url.pathname === page.pathname && (!page.search || url.search === page.search)
+      return url.origin === page.origin && url.pathname === page.pathname && url.search === page.search && url.hash === page.hash
         && !url.username && !url.password;
     } catch { return false; }
 }
@@ -63,7 +63,7 @@ async function requestedTab(address) {
     throw Error("This address cannot be opened by Browser Link.");
   }
   const existing = await findPage(page);
-  const tab = existing || await chrome.tabs.create({active: true});
+  const tab = existing || await chrome.tabs.create({active: false});
   if (!existing) {
     try {
       await groupTab(tab);
@@ -348,7 +348,7 @@ async function receivePacket(session, message) {
     const requested = message.operation?.action === "read" && message.operation.url ? new URL(message.operation.url) : null;
     if (await isRevoked(tab.id) || current !== session || !allowed(tab.url, session.rule) ||
         (requested && (new URL(tab.url).origin !== requested.origin || new URL(tab.url).pathname !== requested.pathname
-          || (requested.search && new URL(tab.url).search !== requested.search))) ||
+          || new URL(tab.url).search !== requested.search || new URL(tab.url).hash !== requested.hash)) ||
         (session.mode === "blocklist" && session.rules.some(rule => allowed(tab.url, rule)))) {
       throw Error("This URL is blocked in Spindle.");
     }
@@ -380,7 +380,7 @@ async function operate(operation, rule, blocked, sessionNonce, cursorStyle, appe
   if (operation.action === "read" && operation.url) {
     const requested = new URL(operation.url);
     if (location.origin !== requested.origin || location.pathname !== requested.pathname ||
-        (requested.search && location.search !== requested.search)) {
+        location.search !== requested.search || location.hash !== requested.hash) {
       return { error: "The tab left the requested page." };
     }
   }
@@ -422,6 +422,7 @@ async function operate(operation, rule, blocked, sessionNonce, cursorStyle, appe
       },
       clear() {
         clearTimeout(timer);
+        cache.clear();
         host.remove();
         window.removeEventListener("keydown", onKey, true);
         if (!this.revoked && globalThis.spindleTabActivity === this) delete globalThis.spindleTabActivity;
@@ -450,6 +451,17 @@ async function operate(operation, rule, blocked, sessionNonce, cursorStyle, appe
     getComputedStyle(element).visibility === "visible" && !element.closest("[hidden],[inert]");
   const field = element => element instanceof HTMLTextAreaElement ||
     (element instanceof HTMLInputElement && ["text", "search", "email", "url", "tel", "number"].includes(element.type));
+  const enabled = element => !element.matches(":disabled") && !element.closest('[aria-disabled="true"]');
+  const switchState = element => {
+    if (element instanceof HTMLInputElement && ["checkbox", "radio"].includes(element.type)) {
+      return {property: "checked", value: element.checked};
+    }
+    for (const property of ["aria-checked", "aria-pressed", "aria-expanded"]) {
+      const value = element.getAttribute(property);
+      if (value === "true" || value === "false") return {property, value: value === "true"};
+    }
+    return null;
+  };
   const privateField = element => Boolean(element.closest('input[type="password"], input[type="file"]')) ||
     /(?:\bcc-|password|one-time-code|secret|token|otp)/i.test(
       [element.name, element.autocomplete, element.id, element.getAttribute("aria-label"), element.placeholder].join(" ")
@@ -468,18 +480,22 @@ async function operate(operation, rule, blocked, sessionNonce, cursorStyle, appe
     cache.clear();
     const nonce = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16)).join("-");
     const controls = [];
-    const elements = document.querySelectorAll("a[href],button,input,textarea,[role='button']");
+    const elements = document.querySelectorAll("a[href],button,input,textarea,[role='button'],[role='checkbox'],[role='switch']");
     for (const element of elements) {
       if (controls.length >= 40) break;
-      if (!visible(element) || element.matches(":disabled") || privateField(element)) continue;
+      if (!visible(element) || !enabled(element) || privateField(element)) continue;
       const url = href(element);
       if (element instanceof HTMLAnchorElement && (!url || !allowedPath(url) || element.target === "_blank" || element.hasAttribute("download"))) continue;
       const name = label(element);
       const target = `${nonce}/${controls.length + 1} ${name}`;
       const action = field(element) ? "fill" : "click";
       if (action === "fill" && element.readOnly) continue;
-      cache.set(target, { element, name, href: url?.href, action, page: location.href });
-      controls.push({ target, action });
+      const state = switchState(element);
+      // Values stay in the isolated world. Never send the prior field contents with a read.
+      cache.set(target, { element, name, href: url?.href, action, page: location.href,
+        state, type: element.type, prior: action === "fill" ? element.value : undefined,
+        expires: performance.now() + 90000 });
+      controls.push({ target, action, ...(state && {state}) });
     }
     const page = new URL(location.href);
     const snapshot = { title: document.title.slice(0, 240), page: page.origin + page.pathname.slice(0, 512),
@@ -508,27 +524,41 @@ async function operate(operation, rule, blocked, sessionNonce, cursorStyle, appe
     return { result: snapshot };
   }
   const target = cache.get(operation.target);
-  const stillMatches = () => target && target.page === location.href && target.action === operation.action &&
-    target.element.isConnected && visible(target.element) && !target.element.matches(":disabled") &&
+  const sameControl = () => target && target.page === location.href && target.action === operation.action &&
+    target.element.isConnected && visible(target.element) && target.type === target.element.type &&
     !privateField(target.element) && target.name === label(target.element) && target.href === href(target.element)?.href;
+  const stillMatches = () => sameControl() && performance.now() <= target.expires && enabled(target.element) &&
+    (operation.action !== "fill" || (field(target.element) && !target.element.readOnly && target.element.value === target.prior)) &&
+    JSON.stringify(target.state) === JSON.stringify(switchState(target.element));
+  // An attempted edit consumes this read, including rejected stale edits.
+  cache.clear();
   if (!stillMatches()) {
     return { error: "The control changed. Read the tab again." };
   }
-  cache.clear();
   const element = target.element;
-  element.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
+  if (!document.hasFocus()) element.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
   activity.show(element, operation.action);
   await new Promise(resolve => setTimeout(resolve, 150));
   if (activity.revoked || globalThis.spindleTabActivity !== activity || !allowedPath(location)) {
     return { error: "Spindle no longer has access to this tab." };
   }
   if (!stillMatches()) return { error: "The control changed. Read the tab again." };
+  const receipt = (effect, evidence, delivered = true) => ({
+    result: {action: operation.action, control: target.name, delivered, effect, evidence}
+  });
+  const uncertain = () => receipt("unverified", "Read the tab and check the outcome before any further action. Do not repeat this action automatically.");
+  const expected = typeof operation.expect === "string" ? operation.expect.trim().replace(/\s+/g, " ") : "";
+  const hasExpected = () => document.body?.innerText.replace(/\s+/g, " ").includes(expected);
+  if (expected && (expected.length > 240 || hasExpected())) {
+    return { error: "Expected text is too long or already present. No click sent. Read the tab again." };
+  }
   if (operation.action === "fill") {
     if (!field(element) || element.readOnly || typeof operation.text !== "string" || operation.text.length > 4000) {
       return { error: "This field cannot be filled." };
     }
     const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    element.focus();
+    if (element.value === operation.text) return receipt("confirmed", "Field already matched. No input sent.", false);
+    // Never focus a field or inject keyboard input into the user's active editor.
     Object.getOwnPropertyDescriptor(prototype, "value").set.call(element, operation.text);
     element.dispatchEvent(new Event("input", { bubbles: true }));
     element.dispatchEvent(new Event("change", { bubbles: true }));
@@ -538,5 +568,26 @@ async function operate(operation, rule, blocked, sessionNonce, cursorStyle, appe
     }
     element.click();
   }
-  return { result: { action: operation.action, control: target.name } };
+  // A click can be ignored, or an app may revert a value during a later render.
+  // Poll only for a bounded, specific effect. Never redeliver on uncertainty.
+  if (operation.action === "click" && !target.state && !expected) return uncertain();
+  const until = performance.now() + 1250;
+  do {
+    await new Promise(resolve => setTimeout(resolve, 160));
+    if (activity.revoked || globalThis.spindleTabActivity !== activity ||
+        !allowedPath(location) || target.page !== location.href) return uncertain();
+    if (expected) {
+      if (hasExpected()) return receipt("confirmed", "Expected text appeared on this page. External completion was not checked.");
+    } else if (!sameControl()) {
+      return uncertain();
+    } else if (operation.action === "fill") {
+      if (element.value === operation.text) return receipt("confirmed", "Field value matched on readback.");
+    } else {
+      const state = switchState(element);
+      if (state?.property === target.state.property && state.value !== target.state.value) {
+        return receipt("confirmed", state.property + " changed to " + state.value + ".");
+      }
+    }
+  } while (performance.now() < until);
+  return uncertain();
 }

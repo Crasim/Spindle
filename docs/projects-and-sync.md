@@ -48,7 +48,27 @@ Spindle tries the device’s advertised DNS names and addresses directly. A LAN 
 
 ## Sync across devices
 
+**Paired devices can sync directly.** On a shared LAN or reachable VPN, you can leave the server settings empty. A phone and laptop can exchange saved conversations while the desktop is off. A live job still runs on the device selected under **Run on**. Separate [single-item invitations](#share-a-single-item) currently require a shared folder or sync server.
+
 When another device is working in a synced chat, the chat shows its name, current step and reply as it arrives. Steering, queued messages, attachments and answers go to the device doing the work. To answer permission requests remotely, enable **Allow this device to answer permission prompts for my running threads** on the host under **Devices → Manage**. If the connection drops, you can wait for it to reconnect or choose **Continue on this device**.
+
+### Reading a conversation during catch-up
+
+Spindle gives the open conversation priority within regular sync rounds. Large new chats can appear in their usual sidebar position before their messages arrive. **Waiting for earlier messages** means the selected history still needs records. **Another branch is catching up** means you can keep reading the verified conversation while Spindle repairs a separate branch.
+
+Hover over **Send** or press and hold it on a touch screen for details. A **green check** means this copy recently matched a sync destination. The details include its name and the time. An offline device might still have changes. A **hollow circle** means this version is unconfirmed. An **amber mark** indicates missing history, a separate branch to review or a conflict. Local-only conversations have no badge.
+
+### When a remote request loses contact
+
+Spindle keeps the last preview while reconnecting. The original job may still be running. **Continue on this device** is a separate choice and can repeat work.
+
+For a new remote request or a queued follow-up, Spindle saves the submission on this device. Interrupted attachment transfers can continue from the receiving device’s last retained chunk. If the receiver lost its partial copy, the upload starts again. Once the complete request could have arrived, recovery asks the original device for its decision. The receiver keeps receipts for seven days and extends them for active jobs. Acceptance means the job was saved. Restored jobs can still be paused.
+
+If the outcome is uncertain, **Check again** requests status, **Copy prompt** recovers the text and **Dismiss** clears the local pending entry. Dismissal cannot stop remote work. Verify the original device before resending. Old approvals, answers, steering and stop commands are excluded from automatic recovery. Live attachment delivery leaves your project file settings unchanged.
+
+See [conversation sync measurements](conversation-sync-verification.md) for traffic and test coverage.
+
+### Managing shared conversations
 
 Use **Branches** above the conversation to switch between its versions on desktop or Android. Switching the version you’re reading keeps the shared main branch in place.
 

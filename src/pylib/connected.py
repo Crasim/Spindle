@@ -1,0 +1,266 @@
+"""Read live local sessions. Loaded with the migration and usage readers under -I -S.
+Only the selected and explicitly shared threads return message text.
+"""
+
+def version_of(path):
+    st = path.stat()
+    return digest(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def json_rows(path, preview=False):
+    with path.open("rb") as f:
+        while line := f.readline(64 * 1024 * 1024 + 1):
+            if len(line) > 64 * 1024 * 1024:
+                raise ValueError("large line")
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except (ValueError, UnicodeError):
+                if not line.endswith(b"\n") and preview:
+                    return
+                raise
+            if isinstance(obj, dict):
+                yield obj
+            if preview and f.tell() > 2 * 1024 * 1024:
+                return
+
+
+def header(kind, path, names):
+    folder, sid, title, first, model = "", "", "", "", ""
+    for row in json_rows(path, True):
+        data = row.get("payload") or {}
+        tag = row.get("type")
+        if kind == "codex":
+            if tag == "session_meta":
+                source = data.get("source")
+                if data.get("thread_source") == "guardian_review" or (
+                        isinstance(source,dict) and source.get("subagent",{}).get("other") == "guardian_review"):
+                    return
+                sid = data.get("id")
+                folder = data.get("cwd") or ""
+                title = names.get(sid) or data.get("title") or ""
+            elif tag == "turn_context":
+                model = data.get("model") or model
+            elif data.get("type") == "user_message":
+                first = label(data.get("message"))
+            elif data.get("role") == "user":
+                first = label(body(data.get("content")))
+        else:
+            if row.get("isSidechain") or row.get("isMeta"):
+                continue
+            sid = row.get("sessionId") or sid
+            folder = row.get("cwd") or folder
+            if tag == "custom-title":
+                title = row.get("customTitle")
+            if tag == "user":
+                first = label(body((row.get("message") or {}).get("content")))
+        if first and first.startswith(CONTROL):
+            first = ""
+        if sid and (first or title):
+            break
+    if sid:
+        return dict(id=sid, title=title or first, cwd=folder, model=model)
+
+
+def metadata(kind, root, meta, stamp, time, archived=False):
+    sid = meta.get("id")
+    if not isinstance(sid,str) or not 1 <= len(sid) <= 150 or not sid.isprintable():
+        return
+    folder = meta.get("cwd") or meta.get("directory") or ""
+    if not isinstance(folder,str) or len(folder)>4096 or not folder.isprintable():
+        folder = ""
+    if os.name=="nt" and folder.startswith("\\\\?\\") and re.match(r"^[A-Za-z]:[\\/]",folder[4:]):
+        folder=folder[4:]
+    # Group by full path. Never turn a harness working directory into a trusted project.
+    project_name = folder.replace("\\","/").rstrip("/").rsplit("/",1)[-1]
+    return dict(key=digest(kind,str(root),sid),kind=kind,sid=sid,folder=folder,
+                project=label(project_name or meta.get("project_id")) or "Unassigned",
+                title=label(meta.get("title"))[:110] or "Untitled conversation",
+                model=label(meta.get("model")),stamp=stamp,updated=time,archived=bool(archived))
+
+
+def materialize(entry, messages):
+    lines = list(visible(messages))
+    if not any(line["role"]=="user" for line in lines):
+        raise ValueError("empty")
+    if sum(len(x["content"].encode()) for x in lines)>32*1024*1024:
+        raise ValueError("too large")
+    entry["revision"] = digest(entry["key"],entry["folder"],lines)
+    if request["loaded"].get(entry["key"]) != entry["revision"]:
+        entry["lines"] = lines
+
+
+def file_sessions(kind,root,book):
+    names = {}
+    if kind == "codex" and regular(root/"session_index.jsonl"):
+        with contextlib.suppress(OSError, ValueError):
+            for row in json_rows(root/"session_index.jsonl"):
+                if row.get("thread_name") and isinstance(row.get("id"),str):
+                    names[row["id"]] = label(row["thread_name"])
+    listing = book["entries"]
+    paths = {}
+    for pattern in PATTERNS[kind]:
+        for path in children(root,pattern):
+            try:
+                fid = digest(str(path))
+                stamp = version_of(path)
+                entry = request["index"].get(fid)
+                if not entry or entry["stamp"] != stamp:
+                    meta = header(kind,path,names)
+                    if not meta:
+                        continue
+                    entry = metadata(kind,root,meta,stamp,int(path.stat().st_mtime),
+                                     path.parent.name=="archived_sessions")
+                    if not entry:
+                        continue
+                    entry["fid"] = fid
+                if entry["sid"] in names:
+                    entry["title"] = names[entry["sid"]][:110]
+                key = entry["key"]
+                before = listing.get(key)
+                if before and (not before["archived"],before["updated"]) >= (
+                        not entry["archived"],entry["updated"]):
+                    continue
+                listing[key] = entry
+                paths[key] = path
+            except (ValueError, OSError, TypeError, AttributeError, RecursionError):
+                book["skipped"] += 1
+    for key in paths.keys() & wanted:
+        entry = listing[key]
+        path = paths[key]
+        if request["stamps"].get(key) == entry["stamp"] and request["loaded"].get(key):
+            entry["revision"] = request["loaded"][key]
+            continue
+        try:
+            chat = transcript(kind,path,names,records=json_rows(path))
+            if not chat or chat.get("id") != entry["sid"] or entry["stamp"] != version_of(path):
+                raise ValueError("session changed")
+            entry["model"] = label(chat.get("model")) or entry["model"]
+            if chat.get("title"):
+                entry["title"] = label(chat["title"])[:110]
+            materialize(entry,chat["messages"])
+        except (ValueError, OSError, TypeError, AttributeError, RecursionError):
+            entry["unavailable"] = True
+            book["skipped"] += 1
+
+
+def database_messages(db,kind,sid,v2):
+    if kind=="hermes":
+        for role,text in db.execute("SELECT role,content FROM messages WHERE session_id=? "
+                "AND role IN ('user','assistant') ORDER BY id",(sid,)):
+            if isinstance(text,str) and text.startswith("[{"):
+                with contextlib.suppress(ValueError):
+                    text = json.loads(text)
+            yield dict(role=role,content=text)
+        return
+    query = ("SELECT id,type,data FROM session_message WHERE session_id=? ORDER BY seq,id"
+             if v2 else "SELECT id,NULL,data FROM message WHERE session_id=? ORDER BY time_created,id")
+    for mid,kind2,data in db.execute(query,(sid,)):
+        m = json.loads(data)
+        role = kind2 or m.get("role")
+        if role not in ("user","assistant"):
+            continue
+        if v2 and role=="user":
+            yield dict(role=role,content=m.get("text") or m.get("content") or m.get("prompt"))
+            continue
+        pieces = []
+        sql = ("SELECT type,data FROM session_part WHERE message_id=? ORDER BY ordinal"
+               if v2 else "SELECT NULL,data FROM part WHERE message_id=? ORDER BY id")
+        for typ,raw in db.execute(sql,(mid,)):
+            part = json.loads(raw)
+            if typ:
+                part["type"] = typ
+            pieces.append(part)
+        if v2 and isinstance(m.get("content"),list):
+            pieces.extend(m["content"])
+        yield dict(role=role,parts=pieces)
+
+
+def database_version(path):
+    if not regular(path):
+        raise FileNotFoundError()
+    versions = [version_of(path)]
+    for suffix in ("-wal","-shm","-journal"):
+        aux = Path(str(path)+suffix)
+        if os.path.lexists(aux):
+            if not regular(aux):
+                raise ValueError("unsafe sidecar")
+            if suffix!="-shm":
+                versions.append(version_of(aux))
+    return digest(versions)
+
+
+def database_sessions(kind,root,book):
+    path = root/("state.db" if kind=="hermes" else "opencode.db")
+    stamp = database_version(path)
+    # Opening even a read-only WAL database can create empty sidecars on a
+    # closed source. Use an immutable read for a quiet file, and discard that
+    # snapshot if a writer arrived. Live WAL readers must see committed frames.
+    wal = Path(str(path)+"-wal")
+    journal = Path(str(path)+"-journal")
+    live = any(p.exists() and p.stat().st_size for p in (wal,journal))
+    if live and wal.exists() and not regular(Path(str(path)+"-shm")):
+        raise ValueError("Waiting for the source to open its WAL index")
+    uri = path.resolve().as_uri()+"?mode=ro"+("" if live else "&immutable=1")
+    with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=1)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH,64*1024*1024)
+        db.execute("BEGIN")
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%'")}
+        variants = []
+        if kind=="hermes" and {"sessions","messages"}<=tables:
+            variants.append("sessions")
+        if kind=="opencode":
+            if {"session_v2","session_message","session_part"}<=tables:
+                variants.append("session_v2")
+            if {"session","message","part"}<=tables:
+                variants.append("session")
+        if not variants:
+            raise ValueError("unsupported database")
+        for table in variants:
+            cols = {r[1] for r in db.execute("PRAGMA table_info("+table+")")}
+            fields = [n for n in ("id","title","cwd","directory","project_id","model","time_updated",
+                      "updated_at","started_at","ended_at","time_archived") if n in cols]
+            for row in db.execute("SELECT "+",".join(fields)+" FROM "+table):
+                meta = dict(zip(fields,row))
+                time = timestamp(meta.get("time_updated") or meta.get("updated_at") or
+                                 meta.get("ended_at") or meta.get("started_at"))
+                entry = metadata(kind,root,meta,stamp,time,meta.get("time_archived"))
+                if not entry or entry["key"] in book["entries"]:
+                    continue
+                key = entry["key"]
+                book["entries"][key] = entry
+                if key in wanted:
+                    if request["stamps"].get(key)==stamp and request["loaded"].get(key):
+                        entry["revision"]=request["loaded"][key]
+                        continue
+                    try:
+                        materialize(entry,database_messages(db,kind,entry["sid"],table=="session_v2"))
+                    except (ValueError,TypeError,AttributeError,RecursionError):
+                        entry["unavailable"] = True
+                        book["skipped"] += 1
+    if not live and stamp != database_version(path):
+        raise ValueError("Source changed during the read")
+
+
+def library():
+    book = dict(entries={},errors={},skipped=0)
+    for kind in request["sources"]:
+        try:
+            root = history_root(kind)
+            if kind in ("codex","claude-code"):
+                file_sessions(kind,root,book)
+            elif kind in ("opencode","hermes"):
+                database_sessions(kind,root,book)
+        except (OSError, ValueError, sqlite3.Error, RuntimeError):
+            book["entries"] = {k:v for k,v in book["entries"].items() if v["kind"]!=kind}
+            book["errors"][kind]="Unavailable. Check the history folder, permissions or database version."
+    return book
+
+
+if __name__=="connected_reader":
+    wanted = set(request["wanted"])
+    print(json.dumps(library(),separators=(",",":"),ensure_ascii=False))

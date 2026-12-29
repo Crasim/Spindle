@@ -548,6 +548,11 @@ pub struct BrowserRead {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub(crate) libraries: crate::libraries::Library,
+    /// Local reporting preferences and normalized counters. Only opted-in summaries cross devices.
+    #[serde(default)]
+    pub(crate) reporting: crate::reporting::Reports,
     /// Owner settings and restricted run markers are local. Live permissions never deserialize.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) model_access: BTreeMap<String, crate::engine::supervision::Profile>,
@@ -557,6 +562,8 @@ pub struct State {
     pub(crate) monitor: crate::engine::supervision::Monitor,
     #[serde(skip)]
     pub(crate) task_choices: Vec<crate::engine::grants::Choice>,
+    #[serde(skip)]
+    pub(crate) background_drafts: BTreeMap<u64,crate::engine::background_draft::Draft>,
     #[serde(skip)]
     pub(crate) storage_error: pages::ReadFailure,
     /// Local to this workspace. Never inherited from a provider or a sync peer.
@@ -1134,6 +1141,9 @@ pub struct PromptVersion {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
+    /// Transient validation of a single request. Never sync or persist source snapshots.
+    #[serde(skip)]
+    pub(crate) finance: crate::finance::Book,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) imported_usage: Option<crate::project_usage::Imported>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1330,6 +1340,10 @@ pub struct Turn {
     pub(crate) empty_retry: Option<crate::generation::EmptyAttempt>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub cached_input: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<ModelChange>,

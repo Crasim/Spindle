@@ -14,6 +14,9 @@ enum Fault {
     NoEffect,
     Duplicate,
     Delay,
+    Slow,
+    Reverted,
+    EditedBeforeSubmit,
     AlreadyMatches,
 }
 struct Fixture {
@@ -29,14 +32,21 @@ impl Driver for Fixture {
     }
     async fn read(&mut self) -> Result<Screen> {
         self.reads += 1;
-        if self.fault == Fault::Delay && self.reads == 4 {
+        if (self.fault == Fault::Delay && self.reads == 4)
+            || (self.fault == Fault::Slow && self.reads == 9) {
             self.screen.elements[0].value = Value::text("test");
+        }
+        if self.fault == Fault::Reverted && self.reads == 3 {
+            self.screen.elements[0].value = Value::text("");
+        }
+        if self.fault == Fault::EditedBeforeSubmit && self.sends == 2 {
+            self.screen.elements[0].value = Value::text("User revision");
         }
         Ok(self.screen.clone())
     }
     async fn send(&mut self, i: usize, step: &Step) -> Result<()> {
         self.sends += 1;
-        if self.fault == Fault::Ignored || (self.fault == Fault::Delay && i == 0) {
+        if self.fault == Fault::Ignored || (matches!(self.fault,Fault::Delay|Fault::Slow) && i == 0) {
             return Ok(());
         }
         match step.op {
@@ -100,10 +110,12 @@ fn scenario(fault: Fault) -> bool {
     };
     match fault {
         Fault::Changed | Fault::Duplicate | Fault::Moved => result.is_err() && test.sends == 0,
-        Fault::Ignored | Fault::Dialog | Fault::Revoked => {
+        Fault::Ignored | Fault::Dialog | Fault::Revoked | Fault::Reverted => {
             test.sends == 1 && result.is_ok_and(|r| r.contains("0/3 confirmed"))
         }
         Fault::NoEffect => test.sends == 3 && result.is_ok_and(|r| r.contains("2/3 confirmed")),
+        Fault::EditedBeforeSubmit => test.sends == 2 && !test.screen.labels.iter().any(|v| v == "Saved")
+            && result.is_ok_and(|r| r.contains("changed since inspection or confirmation")),
         _ => {
             test.sends == if fault == Fault::AlreadyMatches { 2 } else { 3 }
                 && result.is_ok_and(|r| r.contains("3/3 confirmed"))
@@ -122,6 +134,9 @@ pub(crate) fn run_checks() -> Vec<(&'static str, bool)> {
         ("Unconfirmed submission", NoEffect),
         ("Ambiguous control", Duplicate),
         ("Delayed response", Delay),
+        ("Slow redraw without duplicate input", Slow),
+        ("Field reverted after input", Reverted),
+        ("Previously confirmed field edited before submit", EditedBeforeSubmit),
         ("Skip an unchanged field", AlreadyMatches),
     ]
     .into_iter()

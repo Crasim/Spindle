@@ -26,6 +26,8 @@ Spindle is a local-first workspace for AI chats and projects. Run models through
 | Context windows, reply limits, and quantization | [How Spindle sizes a reply](docs/token-capacity.md) |
 | Watch mode, staged edits, and isolated build checks | [Supervised development](docs/supervised-development.md) |
 | Project folders, device pairing, and encrypted sync | [Projects and sync](docs/projects-and-sync.md) |
+| Follow Codex, Claude Code, OpenCode and Hermes histories, branch from the latest copy or opt into experimental connected send | [Connected chats](docs/connected-chats.md) |
+| Account limits, token charts, costs and optional usage sharing | [Usage reporting](docs/usage-reporting.md) |
 | Named workers, assignments, and run history | [Bobbins](docs/bobbins.md) |
 | Browser Link, permissions, and sandboxed builds | [Computer use](docs/computer-use.md) |
 | Building, updating, and installing on Android | [Build and install](docs/build-and-install.md) |

@@ -108,6 +108,7 @@ impl Bounds {
             return !matches!(
                 call,
                 Call::List { .. }
+                    | Call::Finance(_)
                     | Call::Read { .. }
                     | Call::Search { .. }
                     | Call::Create { .. }

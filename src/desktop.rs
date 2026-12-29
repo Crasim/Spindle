@@ -12,6 +12,7 @@ mod attachments;
 mod chat_selection;
 mod chat_layout;
 mod composer_tools;
+mod background_draft;
 mod conversation_ui;
 mod worklist_ui;
 mod audio_settings;
@@ -39,6 +40,7 @@ mod reader;
 mod visuals;
 mod remote_work;
 mod settings;
+mod finance_import;
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
 mod update_panel;
 mod side_tabs;
@@ -50,6 +52,8 @@ mod tasks;
 mod runs;
 mod health;
 mod thread_view;
+mod usage_page;
+mod connected;
 #[cfg(not(target_os = "android"))]
 mod migration;
 #[cfg(not(target_os = "android"))]
@@ -210,6 +214,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
+    Connected,
+    Usage,
     Bobbins,
     Projects,
     Project,
@@ -304,6 +310,8 @@ pub struct Desktop {
     opening_thread: Option<(u64, std::time::Instant)>,
     pending_helper: Option<(u64, String)>,
     analytics: crate::project_usage::Analytics,
+    usage_page: usage_page::Panel,
+    connected: connected::Panel,
     message_editors: message_edit::MessageEditors,
     paste_drafts: paste::PasteDrafts,
     attachment_picker: notebook::AttachmentPicker,
@@ -395,6 +403,7 @@ pub struct Desktop {
     open_steps: std::collections::HashSet<(u64, usize)>,
     overview: Option<u64>,
     worklist_ui: worklist_ui::Panel,
+    draft_ui: background_draft::Panel,
     focus_mode: Option<(u64, bool)>,
     transcript_scroll_to: Option<(u64, f32)>,
     run_result: Option<(u64, u64)>,
@@ -1425,6 +1434,8 @@ impl Desktop {
             opening_thread: None,
             pending_helper: None,
             analytics: Default::default(),
+            usage_page: Default::default(),
+            connected: Default::default(),
             ollama_address: None,
             ollama_key: String::new(),
             sync_tab: false,
@@ -1490,6 +1501,7 @@ impl Desktop {
             open_steps: Default::default(),
             overview: None,
             worklist_ui: Default::default(),
+            draft_ui: Default::default(),
             focus_mode: None,
             transcript_scroll_to: None,
             run_result: None,
@@ -1689,8 +1701,7 @@ impl Desktop {
             _ => {}
         }
         if text.trim() == "/usage" {
-            self.page = Page::Automations;
-            self.tasks.tab = 2;
+            self.page = Page::Usage;
         }
         if matches!(text.trim(), "/automation" | "/runs") {
             self.page = Page::Automations;
@@ -1931,8 +1942,16 @@ impl Desktop {
                 self.page = Page::Attention;
             }
         }
+        // Keep the desktop conversation list at the same vertical position
+        // with eight shortcuts. Touch layouts keep the larger row targets.
+        let shortcut_height = if mobile_navigation(ui.ctx()) {
+            37.
+        } else {
+            (7. * 37. - ui.spacing().item_spacing.y) / 8.
+        };
         for (page, icon, label) in [
             (Page::ChatSearch, Icon::Search, "Search chats".into()),
+            (Page::Connected, Icon::Chat, "Connected chats".into()),
             (
                 Page::Queue,
                 Icon::Queue,
@@ -1942,25 +1961,33 @@ impl Desktop {
             (Page::Notes, Icon::Memory, "Notes".into()),
             (Page::Bobbins, Icon::Swarm, "Bobbins".into()),
             (Page::Automations, Icon::Clock, "Automations".into()),
+            (Page::Usage, Icon::Cycle, "Usage".into()),
         ] {
             if control(
                 ui,
                 icon,
                 if compact { "" } else { &label },
-                egui::vec2(ui.available_width(), 37.),
+                egui::vec2(ui.available_width(), shortcut_height),
                 self.page == page,
             )
             .on_hover_text(label)
             .clicked()
             {
                 self.page = page;
+                if page==Page::Connected { self.connected.activate(&self.tx); }
+                if page==Page::Usage {crate::reporting::FOREGROUND.notify_one();}
                 if page == Page::ChatSearch {
                     self.chat_search.activate();
                 }
             }
         }
         if !compact {
-            self.thread_list(ui, scroll_threads_separately);
+            if self.page==Page::Connected && self.connected.has_selection() && !narrow(ui.ctx()){
+                if ui.button("← Spindle chats").clicked(){self.page=Page::Chat;}
+                self.connected.list(ui,&self.view.state.libraries,&self.tx,"side");
+            }else{
+                self.thread_list(ui, scroll_threads_separately);
+            }
         }
     }
 
@@ -1980,6 +2007,8 @@ impl Desktop {
                         Page::Chat => self.view.state.thread.label(&self.view.state.history),
                         Page::Queue => "Work queue",
                         Page::Automations => "Automations",
+                        Page::Usage => "Usage",
+                        Page::Connected => "Connected chats",
                         Page::Skills => "Skill library",
                         Page::Notes => "Notes",
                         Page::Bobbins => "Bobbins",
@@ -2316,16 +2345,19 @@ impl Desktop {
                                 "Queue" if active => "Queue · Enter",
                                 _ => label,
                             };
+                            let contact=self.view.state.space.as_ref().and_then(|s|
+                                s.confirmed_contact(&self.view.state,self.view.state.chat_id,crate::automation::now()))
+                                .map(|c|format!("{} · {}",c.name,crate::automation::local_time(c.at)));
                             let res = res.on_hover_ui(|ui| {
                                 ui.label(hint);
                                 if let Some(mark) = mark {
                                     ui.label(mark.description());
-                                    if let Some(last) = self.view.state.space.as_ref().and_then(|s| s.status.last_ok) {
-                                        ui.small(format!("Last successful sync · {}", crate::automation::local_time(last)));
-                                    }
+                                    if let Some(last) = &contact { ui.small(last); }
                                 }
                             });
-                            if ready && res.clicked() {
+                            if res.long_touched() && let Some(mark)=mark {
+                                self.notice=format!("{} {}",mark.description(),contact.unwrap_or_default());
+                            } else if ready && res.clicked() {
                                 intent = Some(if active && plain { Intent::Steer } else { Intent::Send });
                             }
                             if let Some(target) = self.view.stop {
@@ -2531,6 +2563,7 @@ impl Desktop {
         }
         self.conversation_overview(ui);
         self.worklist_panel(ui);
+        self.background_draft_panel(ui.ctx());
         let copy_selection = self.chat_selection.touch_copy_visible().then(|| ui.horizontal(|ui| {
             let copy = ui.small_button("Copy selection");
             let add = ui.small_button("Add to Note");
@@ -3059,6 +3092,26 @@ impl Desktop {
                 }
                 let pending_selection = self.view.state.thread.model_selection.as_ref();
                 let active_task = self.view.state.queue.iter().find(|t|t.origin.unwrap_or(self.view.state.chat_id)==self.view.state.chat_id);
+                if let Some(s)=&self.view.state.space
+                    && let Some((id,p))=s.delivery.status(&crate::sync::thread_live::gid(s,self.view.state.chat_id))
+                {
+                    ui.horizontal_wrapped(|ui|{
+                        if p.needs_attention() {
+                            ui.weak("Delivery unconfirmed · check the original device before resending.");
+                            if ui.small_button("Check again").clicked() {
+                                crate::sync::thread_live::RESUME.notify_one();
+                            }
+                            if !p.prompt().is_empty() && ui.small_button("Copy prompt").clicked(){
+                                ui.ctx().copy_text(p.prompt().to_owned());
+                            }
+                            if ui.small_button("Dismiss").on_hover_text("Clear this local receipt. Any remote work continues.").clicked(){
+                                let _=self.tx.send(format!("/dismiss-delivery {id}"));
+                            }
+                        } else {
+                            ui.weak(if p.exposed {"Checking delivery…"} else {"Sending attachment…"});
+                        }
+                    });
+                }
                 if let Some(remote)=self.view.remote_threads.get(&self.view.state.chat_id) {
                     let w=&remote.work;
                     if remote.same_branch && !w.prompt.is_empty() && self.view.state.history.last().is_none_or(|m|m.role!="user" || m.content!=w.prompt) {
@@ -3071,6 +3124,8 @@ impl Desktop {
                     message_row(ui,false,|ui| {
                         if remote.reconnecting {
                             ui.label(format!("Waiting to reconnect to {}",remote.name));
+                            ui.weak("Work may still be running there.");
+                            if !w.preview.is_empty(){ ui.weak(&w.preview); }
                             if ui.button("Continue on this device").clicked() {
                                 let _=self.tx.send(format!("/continue-here {}",serde_json::json!([self.view.state.chat_id,remote.host,w.run])));
                             }
@@ -3651,6 +3706,10 @@ impl Desktop {
             }
         } else if self.has_detail_panel() {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(PANEL_BACK), true));
+        } else if self.page == Page::Connected && self.connected.back(&self.tx) {
+            ctx.request_repaint();
+        } else if self.page == Page::Chat && self.draft_ui.open {
+            self.draft_ui.open=false;
         } else if self.page == Page::Chat && self.focus_mode.is_some() {
             self.exit_focus_mode();
         } else if self.page == Page::Chat && self.worklist_ui.open {
@@ -3744,6 +3803,11 @@ impl eframe::App for Desktop {
             self.send("/desktop-release");
         }
         if self.closing(ctx) { return; }
+        if ctx.input(|i| i.focused && (i.unstable_dt>5.0 || i.events.iter().any(|e|
+            matches!(e,egui::Event::WindowFocused(true))))) {
+            crate::sync::thread_live::RESUME.notify_one();
+            crate::reporting::FOREGROUND.notify_one();
+        }
         if self.page == Page::Chat
             && !self.has_detail_panel() && !self.drawer
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
@@ -3879,6 +3943,11 @@ impl eframe::App for Desktop {
                 self.sync_form.reading = None;
             }
             if v.state.chat_id != self.view.state.chat_id {
+                if self.page==Page::Connected && v.state.libraries.branched.as_ref().is_some_and(|(_,id)|*id==v.state.chat_id) {
+                    self.page=Page::Chat;
+                    self.drawer=false;
+                    self.focus=true;
+                }
                 self.reader.history = None;
                 self.requested_composer_menu = None;
                 self.chat_selection = Default::default();
@@ -4277,9 +4346,21 @@ impl eframe::App for Desktop {
                     Page::Notes => self.notes_page(ui),
                     Page::Bobbins => egui::ScrollArea::vertical().id_salt("bobbins").show(ui, |ui| self.bobbins_page(ui)).inner,
                     Page::ChatSearch => self.search_chats(ui),
+                    Page::Connected => {
+                        self.connected.show(ui,&self.view,&self.tx);
+                        if let Some(id)=self.connected.reopen.take() {
+                            self.send(format!("/open {id}"));
+                            self.page=Page::Chat;
+                            self.drawer=false;
+                            self.focus=true;
+                        }
+                    }
                     Page::Attention => self.attention_page(ui),
                     Page::Queue => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.queue(ui));
+                    }
+                    Page::Usage => {
+                        egui::ScrollArea::vertical().id_salt("usage-page").show(ui, |ui| self.usage_dashboard(ui));
                     }
                     Page::Automations => {
                         egui::ScrollArea::vertical()

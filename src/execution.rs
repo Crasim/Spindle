@@ -1211,9 +1211,13 @@ impl Engine {
                 } else if matches!(p.call.call, Call::BrowserTab(crate::browser_link::Action::Read { .. })) {
                     crate::diagnostics::browser_link(&mut self.state, p.chat, true);
                 }
+                crate::engine::background_draft::receipt(&mut self.state,&p,ok);
                 crate::engine::record_result(&mut self.state,p.id,&text,ok);
                 let summary = crate::engine::tool_summary(&self.state, p.chat, &p.call.call);
                 let status = if ok && matches!(p.call.call,Call::DesktopControl(crate::computer_use::Action::Background{..})) { "Verified by readback" }
+                    else if ok && matches!(p.call.call, Call::BrowserTab(crate::browser_link::Action::Fill { .. } | crate::browser_link::Action::Click { .. })) {
+                        crate::browser_link::action_status(&text)
+                    }
                     else if ok && matches!(p.call.call,Call::DesktopControl(crate::computer_use::Action::Type{..}|crate::computer_use::Action::Click{..})) { "Input sent · effect unverified" }
                     else if ok { "Finished" }
                     else if matches!(p.call.call,Call::DesktopControl(crate::computer_use::Action::Background{..})) && text.contains("Background stopped") { "Stopped · effect unverified" }

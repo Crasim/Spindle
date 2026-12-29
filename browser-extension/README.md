@@ -6,7 +6,9 @@ In the browser profile with your tabs, open **Extensions → Manage extensions**
 
 Use the chat’s **Allow this site**, **Allow all**, or **Deny** choices when it asks for website access. Browser Link is separate from the isolated browser inside Spindle.
 
-Browser Link opens new tabs in the **Spindle** group. While it has access, a pointer, outline, and badge mark the tab. The pointer moves to any control Spindle clicks or fills. Access ends when Spindle finishes the request or you choose **Disconnect** in the Spindle browser panel. Press **Esc** in the page to revoke access to that tab, then choose **Allow this tab again** in the extension popup to restore it.
+Browser Link opens new tabs in the background in the **Spindle** group. While it has access, a pointer, outline, and badge mark the tab. The pointer moves to any control Spindle clicks or fills. Access ends when Spindle finishes the request or you choose **Disconnect** in the Spindle browser panel. Press **Esc** in the page to revoke access to that tab, then choose **Allow this tab again** in the extension popup to restore it.
+
+Spindle checks the target again before acting and reads back field values and toggle states. If a click has no observable confirmation, check the page before trying again. A page confirmation alone cannot prove that a message arrived or an order was fulfilled.
 
 ## Publishing
 

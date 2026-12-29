@@ -15,8 +15,11 @@ use std::{
 
 const LEASE_MS: u64 = 20_000;
 const INPUT_MS: u64 = 60_000;
+pub(crate) mod delivery;
 const MAX_FRAME: usize = 512 * 1024;
 pub const INTERVAL: Duration = Duration::from_secs(2);
+/// Focus and resume events coalesce. An idle device never polls from this signal.
+pub(crate) static RESUME: tokio::sync::Notify=tokio::sync::Notify::const_new();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Work {
@@ -59,6 +62,8 @@ pub struct Input {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Packet {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    queries: Vec<String>,
     work: Vec<Work>,
     inputs: Vec<Input>,
     receipts: BTreeMap<String, (bool, String)>,
@@ -100,6 +105,7 @@ pub struct Watching {
 }
 #[derive(Default)]
 pub struct Channel {
+    queries:BTreeMap<String,(String,u64)>,
     space: String,
     clock: Hlc,
     seen: BTreeMap<String, Hlc>,
@@ -120,6 +126,11 @@ static INBOX: Mutex<Incoming> = Mutex::new(VecDeque::new());
 // A phone can reach a workstation even when it cannot accept inbound connections.
 // Its authenticated poll can carry input and retrieve the owner's latest frame at once.
 static OUTBOX: Mutex<BTreeMap<(String, String), Envelope>> = Mutex::new(BTreeMap::new());
+#[cfg(test)]
+pub(crate) fn transfer_test_frame(from:&super::space::Identity, to:&super::space::Identity) {
+    let e=for_peer(&from.keys.space,&from.device.id,&to.device.id).expect("live frame");
+    receive(&from.device.id,e);
+}
 pub(super) fn for_peer(space: &str, device: &str, recipient: &str) -> Option<Envelope> {
     let frames = OUTBOX.lock().unwrap();
     frames
@@ -236,6 +247,10 @@ pub(crate) fn permitted(state: &State, peer: &str, chat: u64) -> bool {
 }
 
 impl Channel {
+    pub(crate) fn wake(&mut self) {
+        self.last_sent=0;
+        self.queries.clear();
+    }
     pub fn enter(&mut self, space: &str) {
         if self.space != space {
             self.reset();
@@ -414,19 +429,50 @@ impl Channel {
             };
             self.seen.insert(from.clone(), e.clock);
             self.dismissed.retain(|(host, _)| host != &from);
+            let returning=self.peers.get(&from).is_none_or(|(at,_)| now.saturating_sub(*at)>LEASE_MS);
+            if returning {
+                for (_,at) in self.queries.values_mut().filter(|(peer,_)| peer==&from) {
+                    *at=now;
+                }
+            }
             self.peers.insert(from.clone(), (now, p.work));
+            for id in p.queries.into_iter().take(16) {
+                if id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit()){continue}
+                let key=format!("{from}/{id}");
+                let decision=sync.delivery.received.get(&key)
+                    .filter(|r|local(state,&r.chat).is_some_and(|c|permitted(state,&from,c)));
+                let (ok,message)=match decision {
+                    Some(r) if r.job.is_some_and(|job| state.queue.iter().any(|t| t.id==job &&
+                        (state.held || t.hold_reason.is_some() || t.retry_at.is_some())))=>
+                        (true,"Request accepted. Work is paused on the original device."),
+                    Some(r) if r.job.is_some()=>(true,"Request already accepted on the original device"),
+                    Some(_)=>(false,"The original device declined the request. Your draft was kept."),
+                    None=>(false,delivery::UNKNOWN),
+                };
+                self.acknowledge(from.clone(),id,ok,message.into());
+            }
             for (id, offset) in p.offsets {
                 if let Some((target, at, _)) = self.pending.get_mut(&id)
                     && target == &from
                     && let Some(t) = self.outgoing.get_mut(&id)
-                    && offset > t.offset
-                    && offset == t.offset.saturating_add(CHUNK).min(t.bytes.len())
+                    && offset != t.offset
+                    && offset < t.bytes.len() && offset.is_multiple_of(CHUNK)
+                    && (offset == t.offset.saturating_add(CHUNK) || t.offset==0 || offset==0)
                 {
                     t.offset = offset;
                     *at = now;
                 }
             }
             for (id, (ok, msg)) in p.receipts {
+                if self.queries.get(&id).is_some_and(|(host,at)|host==&from && (*at!=0 || msg!=delivery::UNKNOWN)) {
+                    if msg==delivery::UNKNOWN {
+                        self.queries.insert(id.clone(),(from.clone(),0));
+                    } else {
+                        self.queries.remove(&id);
+                    }
+                    notices.push((id,ok,msg));
+                    continue;
+                }
                 if self.pending.get(&id).is_some_and(|(to, _, _)| to == &from) {
                     self.pending.remove(&id);
                     notices.push((id, ok, msg));
@@ -468,7 +514,7 @@ impl Channel {
                 return false;
             }
             let fresh=now.saturating_sub(*at)<INPUT_MS;
-            if !fresh { notices.push((id.clone(),false,"The running device did not acknowledge your input. Check the thread before resending.".into())); }
+            if !fresh { notices.push((id.clone(),false,delivery::TIMEOUT.into())); }
             fresh
         });
         self.receipts
@@ -573,6 +619,7 @@ impl Channel {
         };
         let active = !work.is_empty()
             || !self.pending.is_empty()
+            || self.queries.values().any(|(_,at)|Hlc::now_ms().saturating_sub(*at)<INPUT_MS)
             || !self.receipts.is_empty()
             || !self.incoming.is_empty();
         let now = Hlc::now_ms();
@@ -605,6 +652,10 @@ impl Channel {
         for peer_id in &ids {
             let envelope = if send {
                 let mut packet = Packet {
+                    queries:self.queries.iter().filter(|(id, (to,at))|to==peer_id &&
+                        now.saturating_sub(*at)<INPUT_MS && sync.delivery.outgoing.get(*id)
+                            .is_some_and(|p|local(state,&p.input.chat).is_some_and(|chat|permitted(state,to,chat))))
+                        .take(16).map(|(id,_)|id.clone()).collect(),
                     work: work
                         .iter()
                         .filter(|(chat, _)| permitted(state, peer_id, *chat))
@@ -719,12 +770,21 @@ impl Channel {
                             .or_insert_with(|| peer::Client::new(me, addr, Some(id)))
                             .clone();
                         let e = envelope.clone();
+                        let watching=self.peers.get(peer_id).is_some_and(|(_,work)| !work.is_empty())
+                            || self.pending.values().any(|(to,_,_)| to==peer_id)
+                            || self.queries.values().any(|(to,at)| to==peer_id && now.saturating_sub(*at)<INPUT_MS);
                         tokio::spawn(async move {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(4),
+                            let probing=watching && client.connected_device().await.is_some();
+                            let result = tokio::time::timeout(
+                                if probing { Duration::from_millis(1400) } else { Duration::from_secs(4) },
                                 client.thread_frame(e.as_ref()),
                             )
                             .await;
+                            // ask() drops a broken or timed-out socket. Immediately
+                            // race the saved routes again with a read-only frame.
+                            if probing && !matches!(result,Ok(Ok(()))) {
+                                let _=tokio::time::timeout(Duration::from_secs(4),client.thread_frame(None)).await;
+                            }
                         })
                     }
                     Place::Folder { path } => {

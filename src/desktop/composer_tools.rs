@@ -141,6 +141,8 @@ impl Desktop {
             .iter()
             .any(|p| p.id == scope && p.metered());
         ui.separator();
+        // Leave room for both the draft and recovery actions on a narrow desktop.
+        let pair_meters = plan && budget && ui.available_width() >= 226.;
         for (menu, icon, title, available) in [
             (
                 ComposerMenu::ResponseSettings,
@@ -149,8 +151,8 @@ impl Desktop {
                 true,
             ),
             (ComposerMenu::RunOn, Icon::Screen, "Run on", true),
-            (ComposerMenu::PlanUsage, Icon::Cycle, "Plan usage", plan),
-            (ComposerMenu::Budget, Icon::Plan, "API budget", budget),
+            (ComposerMenu::PlanUsage, Icon::Cycle, "Plan usage", plan && !pair_meters),
+            (ComposerMenu::Budget, Icon::Plan, "API budget", budget && !pair_meters),
         ] {
             if available && tool_row(ui, icon, title) {
                 // Open on the next frame so the tap on this row doesn't dismiss the new popup.
@@ -158,6 +160,20 @@ impl Desktop {
                 self.requested_composer_menu = Some(menu);
                 ui.ctx().request_repaint();
             }
+        }
+        if pair_meters {
+            ui.columns(2, |cols| {
+                let menu = if tool_row(&mut cols[0], Icon::Cycle, "Plan usage") {
+                    ComposerMenu::PlanUsage
+                } else if tool_row(&mut cols[1], Icon::Plan, "API budget") {
+                    ComposerMenu::Budget
+                } else {
+                    return;
+                };
+                ComposerMenu::dismiss(cols[0].ctx());
+                self.requested_composer_menu = Some(menu);
+                cols[0].ctx().request_repaint();
+            });
         }
         ui.separator();
         if tool_row(ui, Icon::Plan, "Worklist") {
@@ -210,7 +226,9 @@ mod tests {
         };
         ctx.data_mut(|d| d.remove::<Rect>(egui::Id::new("composer-tools-hit-target")));
         ctx.run(input, |ctx| {
-            app.composer(ctx, egui::Rangef::new(140., 140. + width))
+            app.composer(ctx, egui::Rangef::new(140., 140. + width));
+            // The chat normally draws this window after the composer.
+            app.background_draft_panel(ctx);
         })
     }
 
@@ -364,6 +382,9 @@ mod tests {
         ] {
             let plus = tools(&ctx).unwrap();
             let choices = click(&mut app, plus.center());
+            if crate::computer_use::SUPPORTED {
+                assert!(visible_text(&choices, "Background draft").is_some());
+            }
             for item in [
                 "Files",
                 "Notes",
@@ -381,6 +402,17 @@ mod tests {
             assert!(visible_text(&panel, title).is_some());
             app.go_back(&ctx);
             assert!(ComposerMenu::current(&ctx).is_none());
+        }
+        if crate::computer_use::SUPPORTED {
+            let choices = click(&mut app, tools(&ctx).unwrap().center());
+            click(&mut app, visible_text(&choices, "Background draft").unwrap());
+            assert!(app.draft_ui.open);
+            for _ in 0..10 {frame(&mut app,vec![]);}
+            let opened=frame(&mut app,vec![]);
+            assert!(visible_text(&opened,"Browser Link pages").is_some());
+            assert!(visible_text(&opened,"Allow and start draft").is_some());
+            app.go_back(&ctx);
+            assert!(!app.draft_ui.open);
         }
         app.show_models();
         frame(&mut app, vec![]);

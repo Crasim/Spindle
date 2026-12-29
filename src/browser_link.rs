@@ -333,7 +333,11 @@ fn write_extension(folder: &std::path::Path, release: Option<&ExtensionFiles>) -
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Read { #[serde(default, skip_serializing_if = "Option::is_none")] url: Option<String> },
-    Click { target: String },
+    Click {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<String>,
+    },
     Fill { target: String, text: String },
 }
 
@@ -355,7 +359,13 @@ impl Action {
                 if let Some(url) = url { page_url(url)?; }
                 return Ok(());
             }
-            Self::Click { target } => target,
+            Self::Click { target, expect } => {
+                if let Some(text) = expect {
+                    ensure!(!text.trim().is_empty() && text.encode_utf16().count() <= 240 && !text.chars().any(char::is_control),
+                        "Use a short, new visible label to check the click");
+                }
+                target
+            }
             Self::Fill { target, text } => {
                 ensure!(
                     text.chars().count() <= 2000,
@@ -374,7 +384,7 @@ impl Action {
     pub fn summary(&self) -> String {
         match self {
             Self::Read { .. } => "Read the connected browser tab".into(),
-            Self::Click { target } => format!("Click {target} in the connected tab"),
+            Self::Click { target, .. } => format!("Click {target} in the connected tab"),
             Self::Fill { target, .. } => format!("Enter text in {target} in the connected tab"),
         }
     }
@@ -384,8 +394,9 @@ impl Action {
             Self::Read { .. } => {
                 "Visible text and controls from the connected tab go to the selected model.".into()
             }
-            Self::Click { target } => {
-                format!("Click this control once in the connected tab\n{target}")
+            Self::Click { target, expect } => {
+                let check = expect.as_ref().map(|text| format!("\nCheck for new text: {text}")).unwrap_or_default();
+                format!("Click this control once in the connected tab\n{target}{check}")
             }
             Self::Fill { target, text } => {
                 format!("Type this text into {target} in the connected tab\n\n{text}")
@@ -707,6 +718,19 @@ async fn serve(
     session.location.send_replace(None);
 }
 
+/// The wire reply is also sent to the model. Only structured extension evidence
+/// can mark a mutation verified. Never match a page's prose or a control label.
+pub(crate) fn action_status(text: &str) -> &'static str {
+    let receipt = text.split_once("\n\n")
+        .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok());
+    match receipt.as_ref().map(|r| (r["effect"].as_str(), r["delivered"].as_bool())) {
+        Some((Some("confirmed"), Some(false))) => "Already matched · no input sent",
+        Some((Some("confirmed"), Some(true))) => "Verified by readback",
+        Some((_, Some(true))) => "Input sent · effect unverified",
+        _ => "Effect unverified",
+    }
+}
+
 fn response_text(value: Value) -> Result<String> {
     if let Some(error) = value["error"].as_str() {
         bail!("{}", error.chars().take(500).collect::<String>());
@@ -807,6 +831,7 @@ mod tests {
         assert!(connect(&link.id).await.is_err());
         let action = Action::Click {
             target: "ref/1 Update".into(),
+            expect: None,
         };
         let (result, ()) = tokio::join!(link.perform(action), async {
             let request = read(&mut stream).await.unwrap();
@@ -863,7 +888,24 @@ mod tests {
     }
 
     #[test]
+    fn action_status_requires_extension_evidence() {
+        let message = |receipt| response_text(json!({"result":receipt})).unwrap();
+        assert_eq!(action_status(&message(json!({"control":"confirmed","text":"Verified by readback"}))), "Effect unverified");
+        assert_eq!(action_status(&message(json!({"effect":"unverified","delivered":true}))), "Input sent · effect unverified");
+        assert_eq!(action_status(&message(json!({"effect":"confirmed","delivered":false}))), "Already matched · no input sent");
+        assert_eq!(action_status(&message(json!({"effect":"confirmed","delivered":true}))), "Verified by readback");
+    }
+
+    #[test]
     fn model_tool_keeps_the_tab_action_and_target() {
+        let (_, call) = crate::tools::extract(
+            r#"{"name":"browser_tab","args":{"action":"click","target":"ref/1 Run","expect":"Done"}}"#,
+        );
+        let action = Action::Click { target: "ref/1 Run".into(), expect: Some("Done".into()) };
+        assert!(action.preview().contains("Done"));
+        assert_eq!(call.unwrap().unwrap().call, crate::tools::Call::BrowserTab(action));
+        assert!(Action::Click { target: "ref/1 Run".into(), expect: Some(" ".into()) }.validate().is_err());
+        assert!(Action::Click { target: "ref/1 Run".into(), expect: Some("a".repeat(241)) }.validate().is_err());
         let (_, call) = crate::tools::extract(
             r#"{"name":"browser_tab","args":{"action":"fill","target":"ref/2 Name","text":"Ada"}}"#,
         );
@@ -889,6 +931,7 @@ mod tests {
         };
         let click = Action::Click {
             target: "button".into(),
+            expect: None,
         };
         let base = paired.target("model-a", &click);
         let project = std::path::PathBuf::from("project");
@@ -1043,16 +1086,51 @@ mod tests {
                 .iter()
                 .all(|control| !control["target"].as_str().unwrap().contains("Password"))
         );
+        let fixture = std::path::PathBuf::from(std::env::var_os("SPINDLE_BROWSER_FIXTURE_ROOT").unwrap());
+        let target = button(&read, "Changed");
+        std::fs::write(fixture.join("ready-for-edit"), b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fixture.join("edited").is_file() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }).await.expect("The fixture edited a field after the read");
+        let changed = link.perform(Action::Fill { target, text: "Overwrite".into() }).await.unwrap_err();
+        assert!(changed.to_string().contains("control changed"), "{changed}");
+        let read = snapshot(link.perform(Action::READ).await.unwrap());
+        let reverted = snapshot(link.perform(Action::Fill {
+            target: button(&read, "Rejected"), text: "Will revert".into()
+        }).await.unwrap());
+        assert_eq!(reverted["effect"], "unverified");
+        let read = snapshot(link.perform(Action::READ).await.unwrap());
+        let toggle = Action::Click { target: button(&read, "Preview"), expect: None };
+        let receipt = snapshot(link.perform(toggle.clone()).await.unwrap());
+        assert_eq!(receipt["effect"], "confirmed");
+        assert!(link.perform(toggle).await.is_err(), "Target reused");
+        let read = snapshot(link.perform(Action::READ).await.unwrap());
+        let target = button(&read, "Ignore");
+        let result = snapshot(link.perform(Action::Click { target, expect: Some("New row".into()) }).await.unwrap());
+        assert_eq!(result["effect"], "unverified");
+        let read = snapshot(link.perform(Action::READ).await.unwrap());
+        let prior = Action::Click { target: button(&read, "Ignore"), expect: Some("Shopping cart".into()) };
+        assert!(link.perform(prior).await.unwrap_err().to_string().contains("already present"));
+        let read = snapshot(link.perform(Action::READ).await.unwrap());
         let target = button(&read, "Name");
-        link.perform(Action::Fill {
+        let filled = snapshot(link.perform(Action::Fill {
             target,
             text: "Spindle demo".into(),
         })
         .await
-        .unwrap();
+        .unwrap());
+        assert_eq!(filled["effect"], "confirmed");
+        let read = snapshot(link.perform(Action::READ).await.unwrap());
+        let same = snapshot(link.perform(Action::Fill {
+            target: button(&read, "Name"), text: "Spindle demo".into()
+        }).await.unwrap());
+        assert_eq!(same["delivered"], false);
         let read = snapshot(link.perform(Action::READ).await.unwrap());
         let target = button(&read, "Apply name");
-        link.perform(Action::Click { target }).await.unwrap();
+        let clicked = snapshot(link.perform(Action::Click { target, expect: Some("Hello Spindle demo".into()) }).await.unwrap());
+        assert_eq!(clicked["effect"], "confirmed");
         let read = snapshot(link.perform(Action::READ).await.unwrap());
         assert!(
             read["text"]
@@ -1060,7 +1138,6 @@ mod tests {
                 .unwrap()
                 .contains("Hello Spindle demo")
         );
-        let fixture = std::path::PathBuf::from(std::env::var_os("SPINDLE_BROWSER_FIXTURE_ROOT").unwrap());
         std::fs::write(fixture.join("ready-for-cursor"), b"").unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while !fixture.join("cursor-verified").is_file() {

@@ -989,6 +989,10 @@ impl Provider {
                 {
                     obs.rate = Some(rate);
                 }
+                let anthropic=matches!(self.protocol, Protocol::Messages|Protocol::ClaudeConsole);
+                for v in [event.pointer("/message/usage"),event.get("usage"),event.pointer("/response/usage")].into_iter().flatten(){
+                    crate::reporting::counts(obs,v,anthropic);
+                }
                 if let Some(cached) = reported_cache_read(&event) {
                     obs.cached_input=Some(cached);
                 }
@@ -997,8 +1001,8 @@ impl Provider {
                     .or_else(|| event.pointer("/usage/prompt_tokens"))
                     .and_then(Value::as_u64)
                 {
-                    obs.input = n;
-                    reported_input = Some(n);
+                    if !anthropic {obs.input=n;}
+                    reported_input = Some(obs.input);
                 }
                 if let Some(n) = event
                     .pointer("/usage/output_tokens")

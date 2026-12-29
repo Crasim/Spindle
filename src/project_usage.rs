@@ -10,6 +10,9 @@ use std::{
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Imported {
+    pub cached: Option<u64>,
+    pub write: Option<u64>,
+    pub reasoning: Option<u64>,
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub seconds: Option<u64>,
@@ -21,6 +24,8 @@ struct Tokens {
     input: u64,
     output: u64,
     cached: Option<u64>,
+    write: Option<u64>,
+    reasoning: Option<u64>,
 }
 
 #[derive(Default)]
@@ -51,6 +56,9 @@ impl Usage {
         if let Some(i) = &t.imported_usage {
             add(&mut self.imported.input, i.input);
             add(&mut self.imported.output, i.output);
+            add(&mut self.imported.cached, i.cached);
+            add(&mut self.imported.write, i.write);
+            add(&mut self.imported.reasoning, i.reasoning);
             add(&mut self.imported.seconds, i.seconds);
         }
         let first = t.forked_from.map_or(0, |(_, prefix)| prefix);
@@ -80,6 +88,8 @@ impl Usage {
                     .saturating_add(turn.output)
                     .saturating_add(turn.earlier_output);
                 add(&mut counts.cached, turn.cached_input);
+                add(&mut counts.write, turn.cache_write);
+                add(&mut counts.reasoning, turn.reasoning_tokens);
             }
             if turn.input > 0 || turn.output > 0 || turn.earlier_output > 0 {
                 add(&mut self.input, Some(turn.input));
@@ -144,6 +154,9 @@ impl Usage {
             counts.chart(ui, &label, peak, total);
         }
         if self.sources != 0 {
+            if self.imported.cached.is_some()||self.imported.write.is_some()||self.imported.reasoning.is_some(){
+                ui.weak(format!("Imported detail · {} cache reads · {} writes · {} reasoning",number(self.imported.cached),number(self.imported.write),number(self.imported.reasoning)));
+            }
             ui.weak(format!(
                 "Imported   ·   {} estimated activity   ·   {} in / {} out",
                 format_time(self.imported.seconds),
@@ -223,6 +236,9 @@ impl Tokens {
             grouped(self.input),
             grouped(self.output)
         ));
+        if self.write.is_some() || self.reasoning.is_some(){
+            ui.weak(format!("Cache writes {} included in input · Reasoning {} included in output",number(self.write),number(self.reasoning)));
+        }
         ui.horizontal_wrapped(|ui| {
             for (i, label) in ["Input", "Cached", "Output"].iter().enumerate() {
                 let value = if i == 1 && self.cached.is_none() {
@@ -343,6 +359,7 @@ mod tests {
             input: 1_250,
             output: 300,
             cached: Some(250),
+            ..Default::default()
         };
         assert_eq!(row.parts(), [1000, 250, 300]);
         assert_eq!(row.parts().iter().sum::<u64>(), row.total());

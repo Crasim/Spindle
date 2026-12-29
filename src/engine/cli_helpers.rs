@@ -313,7 +313,7 @@ impl Stream {
             }
             (Cli::Codex, "turn.completed") => {
                 self.done = true;
-                counters(&record["usage"], usage);
+                crate::reporting::counts(usage,&record["usage"],false);
             }
             (Cli::Codex, "turn.failed") => bail!(
                 "{}",
@@ -366,7 +366,8 @@ impl Stream {
                 self.done = true;
                 self.last_message =
                     helper_activity::public_text(record["result"].as_str().unwrap_or(""));
-                counters(&record["usage"], usage);
+                crate::reporting::counts(usage,&record["usage"],true);
+                usage.reported_usd=record["total_cost_usd"].as_f64();
                 usage.output_limited = record["stop_reason"] == "max_tokens";
             }
             _ => {}
@@ -385,11 +386,6 @@ impl Stream {
         );
         Ok(self.last_message)
     }
-}
-
-fn counters(value: &Value, usage: &mut Observation) {
-    usage.input = value["input_tokens"].as_u64().unwrap_or_default();
-    usage.output = value["output_tokens"].as_u64().unwrap_or_default();
 }
 
 pub(super) async fn run(

@@ -1,5 +1,6 @@
 use super::*;
 use crate::sync::thread_live::{self, Action, Channel, Input, Watching, Work};
+use crate::sync::thread_live::delivery;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -22,6 +23,22 @@ fn limited(text: &str, bytes: usize) -> String {
 const APPROVAL_BYTES: usize = 8192;
 
 impl Live {
+    pub fn wake(&mut self) {
+        self.channel.wake();
+    }
+    pub fn dismiss_delivery(&mut self,state:&mut State,id:&str)->Result<()> {
+        let chat=state.chat_id;
+        let s=state.space.as_mut().context("No shared conversation")?;
+        let p=s.delivery.outgoing.get(id).context("Already resolved")?;
+        ensure!(p.input.chat==thread_live::gid(s,chat) && p.needs_attention(),
+            "The message changed");
+        s.delivery.outgoing.remove(id);
+        self.channel.abandon(id);
+        if let Some(form)=self.forms.remove(id) {
+            self.delivered.push((form,false,delivery::UNKNOWN.into()));
+        }
+        Ok(())
+    }
     pub fn continue_here(&mut self, chat: u64, host: &str, run: &str) -> Result<String> {
         let w = self
             .watching
@@ -258,9 +275,22 @@ impl Live {
             self.clear();
             self.space = sync.identity.keys.space.clone();
         }
+        let now=crate::sync::core::Hlc::now_ms();
+        let ledger=&mut e.state.space.as_mut().unwrap().delivery;
+        if !ledger.received.is_empty() || !ledger.outgoing.is_empty() {
+            ledger.prune(now,&e.state.queue.iter().map(|t|t.id).collect());
+        }
         let work = self.snapshot(e, active);
         let (incoming, messages) = self.channel.drain(&e.state, members, &work);
         for (id, ok, message) in messages {
+            let ledger=&mut e.state.space.as_mut().unwrap().delivery;
+            if !ok && (message==delivery::TIMEOUT || message==delivery::UNKNOWN) {
+                if let Some(p)=ledger.outgoing.get_mut(&id) && p.exposed {
+                    p.uncertain=true;
+                }
+            } else {
+                ledger.outgoing.remove(&id);
+            }
             if let Some(form) = self.forms.remove(&id) {
                 self.delivered.push((form, ok, message.clone()));
             }
@@ -268,6 +298,21 @@ impl Live {
         }
         let mut started = false;
         for (from, input) in incoming {
+            let tracked=delivery::tracked(&input);
+            let receipt_key=format!("{from}/{}",input.id);
+            if tracked {
+                if input.id.len()!=32 || !input.id.bytes().all(|c|c.is_ascii_hexdigit()) {continue;}
+                if let Some(r)=e.state.space.as_ref().unwrap().delivery.received.get(&receipt_key) {
+                    let same=r.fingerprint==delivery::fingerprint(&input);
+                    let ok=same && r.job.is_some();
+                    let msg=if !same {"The delivery ID belongs to a different request"}
+                        else if ok {"Request already accepted on the original device"}
+                        else {"The original device declined this request"};
+                    self.channel.acknowledge(from,input.id,ok,msg.into());
+                    continue;
+                }
+            }
+            let rollback=(tracked && e.store.is_some()).then(||e.state.clone());
             let result = if input.run.starts_with("start/") {
                 let receipt = format!("{from}/{}", input.id);
                 if input.id.len() != 32 || !input.id.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -309,6 +354,20 @@ impl Live {
                     Ok(outcome)
                 }) };
             let ok = result.is_ok();
+            if tracked {
+                let job=if ok {e.state.queue.back().map(|t|t.id)} else {None};
+                let receipt=delivery::Decision{at:now,chat:input.chat.clone(),job,
+                    fingerprint:delivery::fingerprint(&input)};
+                e.state.space.as_mut().unwrap().delivery.received.insert(receipt_key,receipt);
+                // Barrier before acknowledgement. The job and its receipt belong
+                // to the same encrypted session snapshot, including on restart.
+                if let Some(store)=&e.store && let Err(err)=store.save(&e.state) {
+                    e.state=rollback.unwrap();
+                    self.channel.acknowledge(from,input.id,false,"Could not save remote request. Your draft was kept.".into());
+                    *notice=format!("Saving remote request failed: {err}");
+                    continue;
+                }
+            }
             let message = result.unwrap_or_else(|err| format!("Input was not applied: {err}"));
             self.channel.acknowledge(from, input.id, ok, message);
         }
@@ -325,6 +384,18 @@ impl Live {
         // A local run always owns this device's composer.
         for (chat, _) in &work {
             self.watching.remove(chat);
+        }
+        self.channel.recover(&e.state,members);
+        let staged=self.channel.stage(&mut e.state);
+        let saved=staged.and_then(|changed| {
+            if changed && let Some(store)=&e.store { store.save(&e.state)?; }
+            Ok(())
+        });
+        if let Err(err)=saved {
+            // Do not expose an uncommitted ID or the last chunk after a disk error.
+            self.clear();
+            *notice=format!("Could not save outgoing request: {err}");
+            return revised;
         }
         if let Err(err) = self.channel.publish(&e.state, members, &work) {
             *notice = format!("Live thread update: {err}");
@@ -513,6 +584,9 @@ fn apply_with_model(e: &mut Engine, chat: u64, task: u64, from: &str, input: &In
         }
     }
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {

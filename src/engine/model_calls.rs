@@ -118,7 +118,7 @@ pub(crate) struct Completion {
 
 impl Completion {
     pub(crate) fn finish(self, engine: &mut Engine) -> Result<String> {
-        record_inference_usage(&mut engine.state, &self.model, &self.usage);
+        super::record_chat_usage(&mut engine.state, &self.model, &self.usage,Some(self.chat));
         if let Ok(t) = engine.state.thread_mut(self.chat)
             && let Some(run) = t.helper_runs.iter_mut().find(|r| r.id == self.id) {
             if let Some(input) = self.shared_input { run.assignment = input; }

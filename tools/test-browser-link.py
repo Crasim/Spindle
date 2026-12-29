@@ -1,10 +1,12 @@
 """Run with: python tools/test-browser-link.py BROWSER TEST_BINARY HOST_BINARY [MODEL].
 
-Requires the websocket-client package and a release test build of Spindle.
-Uses local Ollama by default. For Maya, set SPINDLE_BROWSER_MODEL_ENDPOINT
+Requires the websocket-client package and matching Spindle app and test builds.
+Without MODEL, tests only the local driver. Model trials use local Ollama by
+default. For Maya, set SPINDLE_BROWSER_MODEL_ENDPOINT
 to its API base URL and pass @maya/inkling-2-mini for MODEL.
 Set SPINDLE_BROWSER_FIXTURE_COWORK to test Cowork instead of Chat.
 Set SPINDLE_BROWSER_FIXTURE_GUIDED=launch to test opening a grouped tab from scratch.
+Set SPINDLE_BROWSER_FIXTURE_GUIDED=background to test reusing an inactive tab.
 """
 import contextlib
 import base64
@@ -29,6 +31,16 @@ PROOF = f"CART-{secrets.token_hex(4).upper()}"
 
 
 class Fixture(BaseHTTPRequestHandler):
+    def handle_one_request(self):
+        # Chromium may close a speculative connection without sending a request.
+        self.raw_requestline = b""
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if self.raw_requestline:
+                raise
+            self.close_connection = True
+
     def do_GET(self):
         page = """<!doctype html><title>Spindle browser fixture</title>
             <main><h1>Shopping cart</h1><p>Cart reference: __PROOF__</p>
@@ -43,11 +55,26 @@ class Fixture(BaseHTTPRequestHandler):
             </section>
             <label>Name <input id="name"></label>
             <label>Password <input type="password"></label>
+            <label>Changed <input id="changed"></label>
+            <label>Rejected <input id="rejected"></label>
+            <label>Preview <input type="checkbox" id="preview"></label>
+            <button id="ignore">Ignore</button>
             <button id="apply">Apply name</button><p id="result"></p>
             <script>
+            const events = window.fixtureEvents = {focus:0, fill:0, rejected:0, ignore:0, clicked:0};
+            document.addEventListener("focusin", () => events.focus++);
+            document.querySelector('#name').oninput = () => events.fill++;
+            document.querySelector('#rejected').oninput = event => {
+              events.rejected++;
+              queueMicrotask(() => { event.target.value = ""; });
+            };
+            document.querySelector('#ignore').onclick = () => events.ignore++;
             document.querySelector('#apply').onclick = () => {
-              document.querySelector('#result').textContent =
-                'Hello ' + document.querySelector('#name').value;
+              events.clicked++;
+              setTimeout(() => {
+                document.querySelector('#result').textContent =
+                  'Hello ' + document.querySelector('#name').value;
+              }, 50);
             };
             </script></main>""".replace("__PROOF__", PROOF).encode()
         self.send_response(200)
@@ -195,6 +222,8 @@ def run_browser(exe, binary, folder, extension_folder, env, url, model):
             requested = False
             escaped = False
             checked_cursor = False
+            edited = False
+            page_target = target
             text = "Waiting for the native browser connection"
             while tester.poll() is None and time.monotonic() < deadline:
                 if popup:
@@ -203,19 +232,40 @@ def run_browser(exe, binary, folder, extension_folder, env, url, model):
                     if text.startswith(("Could not connect", "Open an HTTP", "Cannot access")):
                         raise RuntimeError(text)
                     if text.startswith("Blocked") and not requested:
-                        if guided == "launch":
-                            grouped = cdp.call("Runtime.evaluate", {
+                        if guided in ("launch", "background"):
+                            tab_state = cdp.call("Runtime.evaluate", {
                                 "expression": "Promise.all([chrome.tabs.query({url:" + json.dumps(url) +
                                               "}),chrome.tabGroups.query({title:'Spindle'})]).then(([tabs,groups]) => "
-                                              "tabs.length===1 && groups.some(group => group.id===tabs[0].groupId))",
-                                "awaitPromise": True,
-                            }, popup)
-                            assert grouped["result"]["value"], "The newly opened tab was not grouped before the first read"
+                                              "tabs.map(tab => ({active:tab.active, grouped:groups.some(g=>g.id===tab.groupId)})))",
+                                "awaitPromise": True, "returnByValue": True,
+                            }, popup)["result"]["value"]
+                            # Existing user tabs are grouped only after access is approved.
+                            assert tab_state == [dict(active=False, grouped=guided == "launch")], tab_state
                             page_target = next(p["targetId"] for p in cdp.call("Target.getTargets")["targetInfos"] if p["url"] == url)
+                            if existing:
+                                assert page_target == existing, "Replaced the existing background tab"
                             page = cdp.call("Target.attachToTarget", {"targetId": page_target, "flatten": True})["sessionId"]
                         cdp.call("Runtime.evaluate", {"expression": "document.querySelector('#request').click()"}, popup)
                         requested = True
+                    if not edited and (folder / "ready-for-edit").exists():
+                        changed = cdp.call("Runtime.evaluate", {
+                            "expression": "document.querySelector('#changed').value = 'Local draft'",
+                        }, page)
+                        assert changed["result"].get("value") == "Local draft", changed
+                        (folder / "edited").touch()
+                        edited = True
                     if not checked_cursor and (folder / "ready-for-cursor").exists():
+                        evidence = cdp.call("Runtime.evaluate", {
+                            "expression": """({...window.fixtureEvents,
+                                changed:document.querySelector('#changed').value,
+                                rejectedValue:document.querySelector('#rejected').value,
+                                preview:document.querySelector('#preview').checked,
+                                active:!document.hidden})""",
+                            "returnByValue": True,
+                        }, page)["result"]["value"]
+                        assert evidence == dict(focus=0,fill=1,rejected=1,ignore=1,clicked=1,changed="Local draft",
+                                                rejectedValue="",preview=True,active=not guided), evidence
+                        print("Verified independently", evidence, flush=True)
                         wait_for(lambda: cdp.call("Runtime.evaluate", {
                             "expression": "Boolean(document.querySelector('spindle-browser-activity:not([data-working])'))",
                         }, page)["result"].get("value"), seconds=4)
@@ -256,6 +306,9 @@ def run_browser(exe, binary, folder, extension_folder, env, url, model):
                             "awaitPromise": True,
                         }, popup)
                         assert groups["result"]["value"] == 1, groups
+                        # Simulate the user visiting the tab only now, to press Escape.
+                        if page_target != target:
+                            cdp.call("Target.activateTarget", {"targetId": page_target})
                         cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}, page)
                         cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}, page)
                         escaped = True

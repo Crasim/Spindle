@@ -1432,6 +1432,13 @@ impl Desktop {
     pub(super) fn branch_picker(&self, ui: &mut egui::Ui) {
         let state = &self.view.state;
         let chat = state.chat_id;
+        if let Some(sync)=&state.space && let Some(gid)=sync.chats.get(&chat) {
+            if sync.history_gap(chat) {
+                ui.weak("Waiting for earlier messages…");
+            } else if sync.seen.contains_key(&format!("chat-partial:{gid}")) {
+                ui.weak("Another branch is catching up…");
+            }
+        }
         let mut family = vec![chat];
         if state.thread.prompt_family.is_some() || !state.thread.prompt_versions.is_empty() {
             let families = state.prompt_families();

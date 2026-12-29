@@ -1,6 +1,6 @@
 use super::{
     Engine, Message, Mode, Observation, RunningReply, State, Task, automation, browser_prompt,
-    enhancement, latest_user_turn, model_reply, record_inference_usage, route, run_limits,
+    enhancement, latest_user_turn, model_reply, route, run_limits,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -376,7 +376,7 @@ impl Router {
         let mut e = self.entries.remove(&id)?;
         let (chat, stage) = (e.chat, e.stage);
         let result = done.ok().and_then(|(_, (obs, result))| {
-            record_inference_usage(&mut engine.state, &e.model, &obs);
+            super::record_chat_usage(&mut engine.state, &e.model, &obs,Some(chat));
             result
                 .ok()
                 .filter(|s| !obs.rejected && !obs.output_limited && !s.trim().is_empty())

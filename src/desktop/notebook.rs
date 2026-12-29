@@ -1039,6 +1039,10 @@ impl super::Desktop {
                         };
                         if notes { self.attachment_picker.tab = AttachmentTab::Notes; }
                         if tool_row(ui, Icon::Chat, "Another conversation") { self.attachment_picker.tab = AttachmentTab::Conversations; }
+                        if crate::computer_use::SUPPORTED && tool_row(ui, Icon::Screen, "Background draft") {
+                            ComposerMenu::dismiss(ui.ctx());
+                            self.draft_ui.open = true;
+                        }
                         if compact { self.more_message_tools(ui); }
                     });
                 }

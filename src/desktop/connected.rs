@@ -1,0 +1,522 @@
+use super::*;
+use crate::libraries::{self, Action, Library, Session, issue, label};
+use std::collections::BTreeMap;
+
+type Tx = UnboundedSender<String>;
+
+#[derive(Default)]
+pub(super) struct Panel {
+    selected: String,
+    filter: String,
+    provider: String,
+    archive: bool,
+    model: String,
+    pub(super) reopen: Option<u64>,
+    older: usize,
+    sharing: bool,
+    compose: bool,
+    drafts: BTreeMap<String, (String, String)>,
+    pending: Option<(String, u64)>,
+}
+fn when(time: i64) -> String {
+    if time <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp(time, 0)
+        .map(|v| {
+            v.with_timezone(&chrono::Local)
+                .format("%b %d · %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+fn source(row: &Session) -> String {
+    if row.host.is_empty() {
+        label(&row.kind).into()
+    } else {
+        format!("{} · {}", label(&row.kind), row.host)
+    }
+}
+
+impl Panel {
+    pub(super) fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+    pub(super) fn activate(&self, tx: &Tx) {
+        issue(tx, Action::Open(self.selected.clone()));
+    }
+    pub(super) fn back(&mut self, tx: &Tx) -> bool {
+        if self.selected.is_empty() {
+            return false;
+        }
+        self.select(String::new(), tx);
+        true
+    }
+    fn select(&mut self, key: String, tx: &Tx) {
+        self.selected = key;
+        self.older = 0;
+        self.sharing = false;
+        self.compose = false;
+        self.activate(tx);
+    }
+    pub(super) fn list(&mut self, ui: &mut egui::Ui, lib: &Library, tx: &Tx, id: &str) {
+        ui.push_id(id,|ui|{
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Find a project or chat").desired_width(f32::INFINITY));
+            ui.horizontal_wrapped(|ui|{
+                egui::ComboBox::from_id_salt("connected-kind").width(117.)
+                    .selected_text(if self.provider.is_empty(){"All sources"}else{label(&self.provider)})
+                    .show_ui(ui,|ui|{
+                        ui.selectable_value(&mut self.provider,String::new(),"All sources");
+                        for (kind,title) in libraries::SOURCES {ui.selectable_value(&mut self.provider,kind.into(),title);}
+                    });
+                ui.checkbox(&mut self.archive,"Archived");
+            });
+            let q=self.filter.to_lowercase();
+            let mut projects=BTreeMap::<_,Vec<&Session>>::new();
+            for s in lib.index.entries.values().chain(lib.peers.values()){
+                if (!self.archive && s.archived) || (!self.provider.is_empty() && self.provider!=s.kind){continue}
+                if !q.is_empty() && ![&s.title,&s.project,&s.folder,&s.host,&s.model].iter().any(|t|t.to_lowercase().contains(&q)) {continue}
+                projects.entry((&s.project,&s.folder,&s.host)).or_default().push(s);
+            }
+            let mut groups:Vec<_>=projects.into_iter().collect();
+            for (_,rows) in &mut groups {rows.sort_by_key(|s|std::cmp::Reverse(s.updated));}
+            groups.sort_by_key(|(_,rows)|std::cmp::Reverse(rows[0].updated));
+            let count=groups.iter().map(|(_,v)|v.len()).sum::<usize>();
+            ui.weak(format!("{} projects · {count} chats",groups.len()));
+            egui::ScrollArea::vertical().id_salt("groups").auto_shrink([false,false]).show(ui,|ui|{
+                for (i,((project,folder,host),rows)) in groups.into_iter().enumerate(){
+                    let header=if host.is_empty(){project.clone()}else{format!("{project} · {host}")};
+                    egui::CollapsingHeader::new(format!("{}   {}",header,rows.len()))
+                        .id_salt((project,folder,host,!q.is_empty())).default_open(i==0 || !q.is_empty() || rows.iter().any(|s|s.key==self.selected))
+                        .show(ui,|ui|{
+                            if id!="side" && !folder.is_empty(){ui.small(folder);}
+                            for row in rows{
+                                let text=format!("{}   {}",label(&row.kind),row.title);
+                                let btn=egui::Button::new(text).frame(false).selected(row.key==self.selected).truncate();
+                                if ui.add_sized([ui.available_width(),27.],btn)
+                                    .on_hover_text(format!("{}\n{}\n{}  {}",row.title,row.folder,source(row),when(row.updated))).clicked(){
+                                    self.select(row.key.clone(),tx);
+                                }
+                            }
+                        }).header_response.on_hover_text(folder);
+                }
+                if count==0 && !lib.scanning{
+                    ui.weak(if lib.enabled.is_empty(){"Connect a harness on your computer or share a thread from a paired device."}
+                        else{"No matching chats. Check the source, search and archive filters."});
+                }
+            });
+        });
+    }
+    fn actions(&mut self, ui: &mut egui::Ui, row: &Session, view: &View, tx: &Tx) {
+        let state = &view.state;
+        let lib = &state.libraries;
+        let key = &row.key;
+        let local = row.host.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if self.model.is_empty()
+                || (self.model != state.model && !view.models.contains(&self.model))
+            {
+                self.model = state.model.clone();
+            }
+            egui::ComboBox::from_id_salt("connected-model")
+                .width(170.)
+                .selected_text(if self.model.is_empty() {
+                    "Choose a model".into()
+                } else {
+                    state.model_label(&self.model)
+                })
+                .show_ui(ui, |ui| {
+                    for m in &view.models {
+                        if !state.hidden_models.contains(m) {
+                            ui.selectable_value(&mut self.model, m.clone(), state.model_label(m));
+                        }
+                    }
+                });
+            let caption = if lib.branching {
+                "Checking latest…"
+            } else if lib.branches.contains_key(key) {
+                "New branch"
+            } else {
+                "Branch in Spindle"
+            };
+            if ui
+                .add_enabled(
+                    !self.model.is_empty() && !lib.branching && lib.sending.is_none(),
+                    egui::Button::new(caption),
+                )
+                .on_hover_text(if local {
+                    "Refresh the source and start a separate Spindle chat."
+                } else {
+                    "Start a separate chat from the latest complete copy received on this device."
+                })
+                .clicked()
+            {
+                issue(tx, Action::Branch(key.clone(), self.model.clone()));
+            }
+            if local && let Some(pool) = &state.space {
+                let shared = lib.shares.get(&format!("{}:{key}", row.kind))
+                    == Some(&pool.identity.device.id);
+                if shared {
+                    if ui.button("Stop sharing").clicked() {
+                        issue(tx, Action::Share(key.clone(), row.revision.clone(), false));
+                    }
+                } else if ui.button("Share…").clicked() {
+                    self.sharing = !self.sharing;
+                }
+            }
+        });
+        if self.sharing && local {
+            ui.group(|ui|{
+                ui.label("Share this conversation and future visible messages with all devices in this sync pool? No project files are included. Earlier copies may remain after sharing stops.");
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("Share this chat").clicked(){
+                        issue(tx,Action::Share(key.clone(),row.revision.clone(),true));
+                        self.sharing=false;
+                    }
+                    if ui.button("Cancel").clicked(){self.sharing=false;}
+                });
+            });
+        }
+        ui.weak("Branch replies stay in Spindle. Source updates leave your branch unchanged.");
+        if lib.permits_send(key) {
+            if row.kind == "codex" && (state.development_only || state.household_reserve > 0) {
+                ui.weak("Connected send to Codex is blocked by your account protections.");
+                return;
+            }
+            ui.toggle_value(&mut self.compose, "Send to original · Experimental");
+            if self.compose {
+                let name = label(&row.kind);
+                ui.label(format!("Appends to this {name} session using its account and settings. Finish any active turn there first."));
+                if matches!(row.kind.as_str(), "opencode" | "hermes") {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "The native harness can run tools with its own permissions.",
+                    );
+                }
+                let (rev, text) = self.drafts.entry(key.clone()).or_default();
+                if text.is_empty() {
+                    rev.clone_from(&row.revision);
+                }
+                let busy = lib.sending.is_some() || lib.branching || self.pending.is_some();
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::multiline(text)
+                        .id_salt(("native-draft", key))
+                        .hint_text("Message for the original session")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                if *rev != row.revision {
+                    ui.label("This session changed. Review the new messages before sending.");
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("I've reviewed the changes"))
+                        .clicked()
+                    {
+                        rev.clone_from(&row.revision);
+                    }
+                } else if ui
+                    .add_enabled(
+                        !busy && !text.trim().is_empty(),
+                        egui::Button::new(format!("Send via {name}")),
+                    )
+                    .clicked()
+                {
+                    self.pending = Some((key.clone(), lib.completed));
+                    issue(tx, Action::Send(key.clone(), rev.clone(), text.clone()));
+                }
+            }
+        }
+    }
+    fn acknowledge(&mut self, lib: &Library) {
+        if let Some((key, previous)) = &self.pending
+            && lib.sending.is_none()
+        {
+            if *previous != lib.completed {
+                if let Some((done, true, _)) = &lib.feedback
+                    && done == key
+                {
+                    self.drafts.remove(key);
+                }
+                self.pending = None;
+            } else if lib.error.is_some() {
+                self.pending = None;
+            }
+        }
+    }
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View, tx: &Tx) {
+        let lib = &view.state.libraries;
+        self.acknowledge(lib);
+        libraries::LAST_VIEW.store(
+            crate::automation::now(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        ui.ctx().request_repaint_after(Duration::from_secs(3));
+
+        ui.horizontal_wrapped(|ui| {
+            if !self.selected.is_empty() && ui.button("← Projects").clicked() {
+                self.back(tx);
+            }
+            if lib.sending.is_some() {
+                ui.spinner();
+                ui.label("Waiting for the original session…");
+                if ui.button("Stop native reply").clicked() {
+                    issue(tx, Action::Stop);
+                }
+            } else if lib.scanning {
+                ui.spinner();
+            } else if !cfg!(target_os = "android") && ui.button("Refresh").clicked() {
+                issue(tx, Action::Refresh);
+            }
+            if lib.checked > 0 {
+                ui.weak(format!("Checked {}", when(lib.checked)));
+            }
+        });
+        if !cfg!(target_os = "android") {
+            egui::CollapsingHeader::new("Local libraries").default_open(lib.enabled.is_empty()).show(ui,|ui|{
+                ui.weak("Follow local histories. Sync and branching only read the original sessions.");
+                ui.horizontal_wrapped(|ui|{
+                    for (kind,name) in libraries::SOURCES {
+                        let mut on=lib.enabled.contains(kind);
+                        if ui.add_enabled(lib.sending.is_none(),egui::Checkbox::new(&mut on,name)).changed(){
+                            if !on && lib.session(&self.selected).is_some_and(|s|s.kind==kind && s.host.is_empty()){
+                                self.selected.clear();
+                            }
+                            issue(tx,Action::Source(kind.into(),on));
+                        }
+                    }
+                });
+                if !lib.enabled.is_empty() {
+                    ui.separator();
+                    ui.strong("Connected send · Experimental");
+                    ui.weak("Off by default. Allow explicit replies through each local app’s account and permissions. Shared copies stay read-only.");
+                    ui.push_id("connected-send",|ui|ui.horizontal_wrapped(|ui|{
+                        for (kind,name) in libraries::SOURCES {
+                            if lib.enabled.contains(kind) {
+                                let mut on=lib.connected_send.contains(kind);
+                                if ui.checkbox(&mut on,name).changed(){
+                                    self.compose=false;
+                                    issue(tx,Action::ConnectedSend(kind.into(),on));
+                                }
+                            }
+                        }
+                    }));
+                }
+            });
+        }
+        if let Some(e) = &lib.error {
+            ui.colored_label(ui.visuals().warn_fg_color, e);
+        }
+        for (kind, e) in &lib.index.errors {
+            ui.weak(format!("{} · {e}", label(kind)));
+        }
+        if lib.index.skipped != 0 {
+            ui.weak(format!(
+                "{} unreadable or incomplete sessions · retrying automatically",
+                lib.index.skipped
+            ));
+        }
+        ui.separator();
+        if self.selected.is_empty() {
+            ui.heading("Projects and conversations");
+            self.list(ui, lib, tx, "main");
+            return;
+        }
+        let Some(row) = lib.session(&self.selected) else {
+            ui.label(
+                "This session is unavailable. Check the source computer or choose another thread.",
+            );
+            return;
+        };
+        ui.strong(&row.title);
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                crate::widgets::accent(),
+                if lib.permits_send(&row.key) {
+                    "Connected send · Experimental"
+                } else if row.host.is_empty() {
+                    "Read-only source"
+                } else {
+                    "Read-only · latest synced copy"
+                },
+            );
+            ui.label(source(row));
+            ui.label(&row.project);
+            if !row.model.is_empty() {
+                ui.weak(&row.model);
+            }
+            if row.updated > 0 {
+                ui.weak(when(row.updated));
+            }
+        });
+        if !row.folder.is_empty() {
+            ui.weak(&row.folder);
+        }
+        if let Some((id, rev)) = lib.branches.get(&row.key)
+            && view.state.thread_data(*id).is_some()
+        {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!lib.branching, egui::Button::new("Open my branch"))
+                    .clicked()
+                {
+                    self.reopen = Some(*id);
+                }
+                if !row.revision.is_empty() && rev != &row.revision {
+                    ui.weak("Source updated since your last branch.");
+                }
+            });
+        }
+        if let Some((key, ok, message)) = &lib.feedback
+            && key == &row.key
+        {
+            ui.colored_label(
+                if *ok {
+                    crate::widgets::accent()
+                } else {
+                    ui.visuals().warn_fg_color
+                },
+                message,
+            );
+        }
+        if row.unavailable {
+            ui.label("Waiting for a complete transcript. Your existing branches are unchanged.");
+            return;
+        }
+        if row.lines.is_empty() {
+            ui.spinner();
+            ui.label("Loading history…");
+            return;
+        }
+        let room = (ui.available_height()
+            - if lib.permits_send(&row.key) {
+                if self.compose { 290. } else { 178. }
+            } else if ui.available_width() < 600. {
+                146.
+            } else {
+                98.
+            })
+        .max(80.);
+        let start = row.lines.len().saturating_sub(self.older + 40);
+        egui::ScrollArea::vertical()
+            .id_salt(("native-history", &row.key))
+            .stick_to_bottom(true)
+            .max_height(room)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if start > 0
+                    && ui
+                        .button(format!("Show earlier messages · {start} remaining"))
+                        .clicked()
+                {
+                    self.older += 40;
+                }
+                for l in &row.lines[start..] {
+                    if l.role == "user" {
+                        ui.strong("You");
+                    } else {
+                        ui.colored_label(crate::widgets::accent(), label(&row.kind));
+                    }
+                    ui.add(egui::Label::new(&l.content).wrap().selectable(true));
+                    ui.add_space(10.);
+                }
+            });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("connected-actions")
+            .show(ui, |ui| self.actions(ui, row, view, tx));
+    }
+}
+
+#[test]
+fn connected_views_fit_narrow_and_desktop_panels() {
+    use crate::libraries::{Index, Line};
+    let mut v = View::default();
+    v.models.push("example".to_owned());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut index = Index::default();
+    let row = Session {
+        key: "thread".into(),
+        project: "Example".into(),
+        title: "Two turns".into(),
+        revision: "version".into(),
+        kind: "claude-code".into(),
+        lines: std::sync::Arc::new(vec![
+            Line {
+                role: "user".into(),
+                content: "Hello".into(),
+            },
+            Line {
+                role: "assistant".into(),
+                content: "Welcome".into(),
+            },
+        ]),
+        ..Default::default()
+    };
+    index.entries.insert(row.key.clone(), row);
+    v.state.libraries.index = std::sync::Arc::new(index);
+    v.state.libraries.enabled.insert("claude-code".into());
+    for enabled in [false, true] {
+        if enabled {
+            v.state
+                .libraries
+                .connected_send
+                .insert("claude-code".into());
+        }
+        for width in [320., 1040.] {
+            for selected in ["", "thread"] {
+                let mut panel = Panel {
+                    selected: selected.into(),
+                    compose: enabled,
+                    ..Default::default()
+                };
+                let ctx = egui::Context::default();
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 670.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            panel.show(ui, &v, &tx);
+                            assert!(
+                                ui.min_rect().width() <= width,
+                                "overflow {width} {:?}",
+                                ui.min_rect()
+                            );
+                        });
+                    },
+                );
+                assert!(!out.shapes.is_empty());
+                assert_eq!(
+                    panel.drafts.contains_key("thread"),
+                    enabled && selected == "thread" && !cfg!(target_os = "android")
+                );
+            }
+        }
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn clear_draft_only_after_a_verified_send() {
+    let mut lib = Library::default();
+    let mut panel = Panel::default();
+    panel
+        .drafts
+        .insert("one".into(), ("rev".into(), "draft".into()));
+    for ok in [false, true] {
+        panel.pending = Some(("one".into(), lib.completed));
+        lib.sending = Some("one".into());
+        panel.acknowledge(&lib);
+        assert!(panel.drafts.contains_key("one"));
+        lib.sending = None;
+        lib.completed += 1;
+        lib.feedback = Some(("one".into(), ok, "result".into()));
+        panel.acknowledge(&lib);
+        assert_eq!(panel.drafts.is_empty(), ok);
+        assert!(panel.pending.is_none());
+    }
+}

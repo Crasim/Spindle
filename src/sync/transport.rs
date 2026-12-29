@@ -246,6 +246,12 @@ pub struct Progress {
     pub cursor: String,
     /// Records the transport is known to have.
     pub pushed: BTreeSet<String>,
+    // Remember the peer's ordering of outstanding IDs when subsequent conditional
+    // lists omit unchanged groups. Never use this cache to establish membership.
+    #[serde(skip)]
+    backlog: std::sync::Arc<Vec<String>>,
+    #[serde(skip)]
+    backlog_focus: Option<String>,
 }
 
 /// What one sync did.
@@ -258,14 +264,29 @@ pub struct Outcome {
 
 /// One round with a transport: fetch what's missing here, send what's missing there.
 pub async fn sync(space: &mut Space, t: &Transport, p: &mut Progress) -> Result<Outcome> {
+    sync_selected(space,t,p,None).await
+}
+
+pub(super) async fn sync_selected(space:&mut Space,t:&Transport,p:&mut Progress,chat:Option<&str>)->Result<Outcome> {
     let sid = space.id.keys.space.clone();
-    let listing = t.list(&sid, &p.cursor).await?;
+    let focus=chat.map(|id| space.id.keys.tag(super::core::Kind::Chat,id)).transpose()?;
+    let promote = focus.is_some() && focus != p.backlog_focus
+        && (!p.backlog.is_empty() || p.pushed.iter().any(|id| !space.store.records.contains_key(id)));
+    let listing = match t {
+        Transport::Peer(client) => client.inventory(&p.pushed,focus.as_deref(),promote).await?,
+        _ => t.list(&sid, &p.cursor).await?,
+    };
     let mut missing: Vec<String> = listing
         .ids
         .iter()
         .filter(|id| valid_id(id) && !space.store.records.contains_key(*id))
         .cloned()
         .collect();
+    if matches!(t,Transport::Peer(_)) && !promote && !p.backlog.is_empty() {
+        let order:std::collections::BTreeMap<_,_>=p.backlog.iter().enumerate().map(|(i,id)|(id,i)).collect();
+        // Keep the peer's order across rounds until the user changes selection.
+        missing.sort_by_key(|id|order.get(id).map_or(0,|i|i+1));
+    }
     // An incremental server cursor may already be past a missing predecessor.
     let wanted: BTreeSet<_> = missing.iter().cloned().collect();
     missing.extend(
@@ -306,6 +327,10 @@ pub async fn sync(space: &mut Space, t: &Transport, p: &mut Progress) -> Result<
             .collect();
         outcome.received += space.receive(good)?;
     }
+    if matches!(t,Transport::Peer(_)) {
+        p.backlog=std::sync::Arc::new(missing[fetched..].to_vec());
+        p.backlog_focus=focus.clone();
+    }
     if fetched == missing.len() {
         p.cursor = listing.cursor;
     } else {
@@ -317,8 +342,11 @@ pub async fn sync(space: &mut Space, t: &Transport, p: &mut Progress) -> Result<
         .iter()
         .filter(|(id, _)| !p.pushed.contains(*id))
         .collect();
-    // Parents and initial project/chat descriptions usually precede the turns.
-    to_send.sort_unstable_by(|a, b| (&a.1.clock, a.0).cmp(&(&b.1.clock, b.0)));
+    // Schedule within existing pages. No second per-thread transport call.
+    to_send.sort_by_cached_key(|(id,e)| {
+        let header=space.store.bodies.get(*id).is_some_and(|b|b.deleted || b.value.get("title").is_some());
+        (super::peer::inventory::rank(e.kind,&e.item,header,focus.as_deref()),&e.clock,*id)
+    });
     let mut batch = Vec::new();
     let mut bytes = 0;
     let mut sent_bytes = 0;

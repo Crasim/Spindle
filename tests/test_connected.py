@@ -1,0 +1,159 @@
+"""Synthetic source fixtures for the exact process used by Connected chats."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+LIB=Path(__file__).resolve().parents[1]/"src"/"pylib"
+CODE="\n".join((LIB/name).read_text(encoding="utf8") for name in (
+    "spindle_migrate.py","usage_history.py","connected.py"))
+SOURCES=["codex","claude-code","opencode","hermes"]
+RUN="import sys,json; code,payload=json.load(sys.stdin); exec(code,{'__name__':'connected_reader','request':payload})"
+SID="802159f8-241f-4964-9144-0733d741ab5f"
+
+def append(path,*rows):
+    with path.open("a",encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row)+"\n")
+
+
+def create(root):
+    co=root/"sessions"/"2026"/"01"/"01"/"example.jsonl"
+    co.parent.mkdir(parents=True)
+    cl=root/"projects"/"sample"/(SID+".jsonl")
+    cl.parent.mkdir(parents=True)
+    append(co,dict(type="session_meta",payload=dict(id=SID,cwd=str(root))),
+           dict(type="event_msg",payload=dict(type="user_message",message="first")),
+           dict(type="event_msg",payload=dict(type="agent_message",message="secret reply")))
+    append(root/"session_index.jsonl",dict(id=SID,thread_name="Alpha"))
+    append(cl,dict(type="user",sessionId=SID,cwd=str(root),message=dict(role="user",content="first")),
+           dict(type="assistant",sessionId=SID,message=dict(role="assistant",content=[
+               dict(type="thinking",text="private thinking"),dict(type="text",text="secret reply")])))
+    oc=sqlite3.connect(root/"opencode.db")
+    oc.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE session(id TEXT,title TEXT,directory TEXT,time_updated INT);
+        CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INT);
+        CREATE TABLE part(id TEXT,message_id TEXT,data TEXT);
+        CREATE TABLE session_v2(id TEXT,title TEXT,directory TEXT,time_updated INT);
+        CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,data TEXT,seq INT);
+        CREATE TABLE session_part(ordinal INT,message_id TEXT,type TEXT,data TEXT);
+        INSERT INTO session VALUES('ses_before','OpenCode 1','/test',100);
+        INSERT INTO message VALUES('a','ses_before','{"role":"user"}',1),('b','ses_before','{"role":"assistant"}',2);
+        INSERT INTO part VALUES('1','a','{"type":"text","text":"first"}'),('2','b','{"type":"text","text":"secret reply"}');
+        INSERT INTO session_v2 VALUES('ses_after','OpenCode 2','/test',101);
+        INSERT INTO session_message VALUES('x','ses_after','user','{"text":"first"}',1),('y','ses_after','assistant','{}',2);
+        INSERT INTO session_part VALUES(1,'y','text','{"text":"secret reply"}');
+    """)
+    h=sqlite3.connect(root/"state.db")
+    h.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE sessions(id TEXT,title TEXT,model TEXT,started_at INT);
+        CREATE TABLE messages(id INT,role TEXT,content TEXT,session_id TEXT);
+        INSERT INTO sessions VALUES('20260101_143000_abc123','Hermes','m',102);
+        INSERT INTO messages VALUES(1,'user','first','20260101_143000_abc123'),(2,'assistant','secret reply','20260101_143000_abc123');
+    """)
+    return co,cl,oc,h
+
+
+class Connected(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.env=dict(os.environ,CODEX_HOME=tmp.name,CLAUDE_CONFIG_DIR=tmp.name,
+                      OPENCODE_DATA_DIR=tmp.name,HERMES_HOME=tmp.name)
+        self.co,self.cl,self.oc,self.h=create(self.root)
+        self.addCleanup(self.h.close)
+        self.addCleanup(self.oc.close)
+
+    def scan(self,previous=None,sources=SOURCES):
+        prev=(previous or {}).get("entries",{})
+        req=dict(sources=sources,wanted=list(prev),
+            index={v["fid"]:{i:j for i,j in v.items() if i!="lines"} for v in prev.values() if "fid" in v},
+            loaded={k:v["revision"] for k,v in prev.items() if v.get("lines")},
+            stamps={k:v["stamp"] for k,v in prev.items() if v.get("lines")})
+        data=subprocess.check_output([sys.executable,"-I","-S","-X","utf8","-c",RUN],
+            input=json.dumps([CODE,req]).encode(),env=self.env)
+        self.assertNotIn(b"private thinking",data)
+        return json.loads(data)
+
+    def test_live_wal_and_all_four(self):
+        self.assertFalse(self.scan(sources=[])["entries"])
+        catalog=self.scan()
+        self.assertEqual(len(catalog["entries"]),5,catalog)
+        self.assertNotIn("secret reply",json.dumps(catalog))
+        opened=self.scan(catalog)
+        for row in opened["entries"].values():
+            self.assertEqual([m["content"] for m in row["lines"]],["first","secret reply"])
+        self.assertNotIn("secret reply",json.dumps(self.scan(opened)))
+        append(self.co,dict(type="event_msg",payload=dict(type="user_message",message="second")))
+        append(self.cl,dict(type="user",sessionId=SID,message=dict(role="user",content="second")))
+        self.oc.executescript("""
+          INSERT INTO message VALUES('c','ses_before','{"role":"user"}',3);
+          INSERT INTO part VALUES('3','c','{"type":"text","text":"second"}');
+          INSERT INTO session_message VALUES('z','ses_after','user','{"text":"second"}',3);
+        """)
+        self.h.execute("INSERT INTO messages VALUES(3,'user','second','20260101_143000_abc123')")
+        self.h.commit()
+        synced=self.scan(opened)
+        for key,row in synced["entries"].items():
+            self.assertEqual(row["lines"][-1]["content"],"second",row)
+            self.assertNotEqual(row["revision"],opened["entries"][key]["revision"])
+
+    def test_unfinished_append_and_recovery(self):
+        before=self.scan(self.scan())
+        key=next(k for k,v in before["entries"].items() if v["kind"]=="codex")
+        with self.co.open("a") as f:
+            f.write('{"type":"event_msg","payload":')
+        partial=self.scan(before)
+        self.assertTrue(partial["entries"][key]["unavailable"])
+        with self.co.open("a") as f:
+            f.write('{"type":"agent_message","message":"recovered"}}\n')
+        self.assertEqual(self.scan(partial)["entries"][key]["lines"][-1]["content"],"recovered")
+
+    def test_source_isolation_and_renames(self):
+        catalog=self.scan(sources=["codex"])
+        self.assertEqual(len(catalog["entries"]),1)
+        key=next(iter(catalog["entries"]))
+        append(self.root/"session_index.jsonl",dict(id=SID,thread_name="New name"))
+        self.assertEqual(self.scan(catalog,["codex"])["entries"][key]["title"],"New name")
+        self.co.unlink()
+        self.assertEqual(self.scan(catalog,["codex"])["entries"],{})
+
+    def files(self):
+        # The live SQLite SHM file is a transient reader lock table.
+        # Check all directory entries, timestamps and durable data byte-for-byte.
+        return {p.relative_to(self.root): None if p.name.endswith("-shm")
+                else (p.stat().st_mtime_ns,p.read_bytes())
+                for p in self.root.rglob("*") if p.is_file()}
+
+    def test_reading_live_and_closed_profiles_never_edits_history(self):
+        for active in (True,False):
+            if not active:
+                self.oc.close()
+                self.h.close()
+            before=self.files()
+            opened=self.scan(self.scan())
+            self.assertEqual(len(opened["entries"]),5)
+            self.assertTrue(all(len(v["lines"])==2 for v in opened["entries"].values()))
+            self.assertEqual(before,self.files())
+
+    @unittest.skipUnless(os.environ.get("SPINDLE_LIBRARY_TEST_BIN"),"Set SPINDLE_LIBRARY_TEST_BIN to the compiled Rust test executable")
+    def test_compiled_branches_leave_all_sources_unchanged(self):
+        (self.root/"test-only").touch()
+        before=self.files()
+        run=subprocess.run([os.environ["SPINDLE_LIBRARY_TEST_BIN"],"libraries::tests::isolated_read_only_branches",
+                            "--exact","--ignored","--nocapture"],
+                           env=dict(self.env,SPINDLE_LIBRARY_FIXTURE=str(self.root)),capture_output=True,text=True,timeout=45)
+        self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+        self.assertIn("1 passed",run.stdout)
+        self.assertEqual(before,self.files())
+
+
+if __name__=="__main__":
+    unittest.main()

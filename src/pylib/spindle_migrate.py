@@ -122,9 +122,29 @@ def branch(chat):
     return reversed(chain)
 
 
-def transcript(kind, path, names):
+def usage_counts(usage, kind):
+    """Return gross input and inclusive output. A missing metric stays unknown."""
+    def valid(*keys):
+        for key in keys:
+            n = usage.get(key)
+            if type(n) is int and 0 <= n < 10**15:
+                return n
+    fields = dict(input=valid("input_tokens", "input"), output=valid("output_tokens", "output"),
+                  cached=valid("cache_read_input_tokens", "cached_input_tokens"),
+                  write=valid("cache_creation_input_tokens", "cache_write_input_tokens"),
+                  reasoning=valid("reasoning_output_tokens", "reasoning"))
+    details = usage.get("output_tokens_details")
+    if isinstance(details, dict) and type(details.get("thinking_tokens")) is int:
+        fields["reasoning"] = max(0, details["thinking_tokens"])
+    if kind == "claude-code" and fields["input"] is not None:
+        fields["input"] += (fields["cached"] or 0) + (fields["write"] or 0)
+    return {k: v for k, v in fields.items() if v is not None}
+
+
+def transcript(kind, path, names, *, records=None):
     meta, messages, events = {}, [], []
-    for row in rows(path):
+    requests = {}
+    for row in (rows(path) if records is None else records):
         tag = row.get("type")
         payload = row.get("payload") or {}
         if kind == "codex":
@@ -141,6 +161,9 @@ def transcript(kind, path, names):
                 events.append({"role": role, "content": payload.get("message"), "timestamp": row.get("timestamp")})
             elif tag == "response_item" and payload.get("type") == "message":
                 messages.append(dict(payload, timestamp=row.get("timestamp")))
+            elif tag == "token_usage_record" and isinstance(payload.get("usage"), dict):
+                key = payload.get("response_id") or len(requests)
+                requests[key] = usage_counts(payload["usage"], kind)
             elif tag == "event_msg" and payload.get("type") == "token_count":
                 totals = (payload.get("info") or {}).get("total_token_usage")
                 if totals:
@@ -153,13 +176,20 @@ def transcript(kind, path, names):
             if tag in ("user", "assistant"):
                 meta["id"] = meta.get("id") or row.get("sessionId")
                 meta["cwd"] = meta.get("cwd") or row.get("cwd")
-                messages.append(dict(row.get("message") or {}, timestamp=row.get("timestamp")))
+                messages.append(dict(row.get("message") or {}, timestamp=row.get("timestamp"),
+                                     requestId=row.get("requestId")))
         elif tag == "session":
             meta = row
         elif tag == "message" and row.get("message"):
             messages.append(dict(row["message"], timestamp=row["message"].get("timestamp") or row.get("timestamp")))
         elif row.get("role"):
             messages.append(row)
+    if kind == "codex" and requests:
+        # Cumulative snapshots can describe the very same response IDs.
+        counts = usage_counts(meta.get("usage") or {}, kind)
+        for key in set().union(*(r.keys() for r in requests.values())):
+            counts[key] = max(counts.get(key, 0), sum(r.get(key, 0) for r in requests.values()))
+        meta["usage"] = counts
     if events and any(m["role"] == "user" for m in events) and (
             any(m["role"] == "assistant" for m in events) or not any(m.get("role") == "assistant" for m in messages)):
         messages = events
@@ -255,16 +285,18 @@ def history_stats(chat, messages):
     info = chat.get("usage") or {}
     stats = {}
     stamps = []
+    seen = {}
     for message in messages:
         meta = message.get("info") or message
         if (meta.get("role") or meta.get("sender") or (meta.get("author") or {}).get("role")) not in ("user", "human", "assistant"):
             continue
         usage = meta.get("usage") or meta.get("tokens") or {}
         if meta.get("role") == "assistant":
-            for name in ("input", "output"):
-                count = usage.get(name + "_tokens", usage.get(name))
-                if type(count) is int and 0 <= count < 10**15:
-                    stats[name] = stats.get(name, 0) + count
+            key = (meta.get("id"), meta.get("requestId"))
+            previous = seen.setdefault(key, {}) if any(key) and all(isinstance(k, (str,type(None))) for k in key) else {}
+            for name, count in usage_counts(usage, "claude-code" if "requestId" in meta else "").items():
+                stats[name] = stats.get(name, 0) + max(0, count - previous.get(name, 0))
+                previous[name] = max(count, previous.get(name, 0))
         t = (meta.get("timestamp") or meta.get("create_time") or meta.get("created_at")
              or (meta.get("time") or {}).get("created"))
         with contextlib.suppress(ValueError, TypeError, OverflowError, OSError):
@@ -272,8 +304,8 @@ def history_stats(chat, messages):
                 t = datetime.fromisoformat(t).timestamp()
             if isinstance(t, (float, int)):
                 stamps.append(int(t / 1000 if t > 10**11 else t))
-    for name in ("input", "output"):
-        count = info.get(name + "_tokens", chat.get(name + "_tokens"))
+    for name in ("input", "output", "cached", "write", "reasoning"):
+        count = info.get(name + "_tokens", info.get(name, chat.get(name + "_tokens")))
         if type(count) is int and 0 <= count < 10**15:
             stats[name] = count
     gaps = [b - a for a, b in zip(stamps, stamps[1:]) if 0 <= b - a <= 900]

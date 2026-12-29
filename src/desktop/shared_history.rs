@@ -41,20 +41,18 @@ impl Mark {
     pub(super) fn for_chat(state: &State, now: i64) -> Option<Self> {
         let sync = state.space.as_ref()?;
         let chat = state.chat_id;
-        let gid = sync.chats.get(&chat)?;
+        sync.chats.get(&chat)?;
         if !sync.project_conversations(state.thread.project.as_deref()) {
             return None;
         }
         if sync.history_gap(chat) {
             return Some(Self::Missing);
         }
-        let mut queued = false;
         for task in state
             .queue
             .iter()
             .filter(|t| t.origin.unwrap_or(chat) == chat)
         {
-            queued = true;
             if crate::engine::preflight::held(task) {
                 return Some(Self::Conflict);
             }
@@ -62,25 +60,7 @@ impl Mark {
         if branches(state).iter().any(|b| separate(state, b)) {
             return Some(Self::Separate);
         }
-        let status = &sync.status;
-        // Background rounds are two minutes apart. Allow a little scheduling slack.
-        let fresh = status
-            .last_ok
-            .is_some_and(|t| (0..=150).contains(&now.saturating_sub(t)));
-        let uncertain = !fresh
-            || !status.all_checked
-            || sync.paused
-            || sync.links.is_empty()
-            || sync.wanted.is_some()
-            || status.syncing
-            || status.error.is_some()
-            || !status.waiting.is_empty()
-            || sync.seen.contains_key(&format!("chat:held:{gid}"))
-            || queued
-            || !state.thread.questions.is_empty()
-            || state.browser_reads.contains_key(&chat)
-            || state.requests.iter().any(|r| r.chat == chat)
-            || sync.remote.waiting_in(chat);
+        let uncertain = sync.confirmed_contact(state, chat, now).is_none();
         Some(if uncertain {
             Self::Unverified
         } else {
@@ -90,7 +70,7 @@ impl Mark {
 
     pub(super) fn description(self) -> &'static str {
         match self {
-            Self::Current => "Shared history was up to date at the last check.",
+            Self::Current => "This conversation matched at the last exchange.",
             Self::Unverified => "Shared history is unconfirmed. Newer messages may be missing.",
             Self::Missing => "Some shared messages haven't arrived yet. This chat may have gaps.",
             Self::Separate => {
@@ -316,6 +296,9 @@ mod tests {
             .history
             .extend([Message::new("user", "Q"), Message::new("assistant", "A")]);
         state.thread.turns.entry(1).or_default().request_at = Some(200);
+        let s=state.space.as_mut().unwrap();
+        s.confirmed=Some(crate::sync::adapter::Confirmation{chat:state.chat_id,gid:"chat".into(),at:100,
+            history:state.history.clone(),place:s.links[0].place.clone(),name:"Folder".into()});
         state
     }
 
@@ -453,6 +436,9 @@ mod tests {
         let sync = state.space.as_mut().unwrap();
         sync.seen.clear();
         sync.status.all_checked = false;
+        sync.status.waiting.push("Sleeping laptop".into());
+        assert_eq!(Mark::for_chat(&state, 100), Some(Mark::Current));
+        state.history.push(Message::new("user","A new local message"));
         assert_eq!(Mark::for_chat(&state, 100), Some(Mark::Unverified));
         state.space.as_mut().unwrap().switches.conversations = false;
         assert_eq!(Mark::for_chat(&state, 100), None);

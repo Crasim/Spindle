@@ -28,7 +28,8 @@ pub(super) fn check_result(state: &mut State, eligible: &[u64]) {
     for &chat in eligible {
         if state.space.as_ref().is_some_and(|s| s.history_gap(chat)) {
             review(state, chat, "Some shared messages haven't arrived yet.", false);
-        } else if unverified {
+        } else if unverified && !state.space.as_ref().is_some_and(|s|
+            s.confirmed_contact(state,chat,crate::automation::now()).is_some()) {
             review(
                 state,
                 chat,

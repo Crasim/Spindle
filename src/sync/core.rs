@@ -657,6 +657,7 @@ impl Store {
 
     pub(super) fn save_record_to(&self, id: &str, dir: &std::path::Path) -> Result<()> {
         use std::io::Write;
+        super::peer::inventory::remember(id,&self.records[id],self.bodies.get(id));
         let shard = dir.join("records").join(&id[..2]);
         let filename = format!("{id}.json");
         let data = self.records[id].bytes()?;
@@ -679,8 +680,9 @@ impl Store {
             for f in std::fs::read_dir(shard.path())?.flatten() {
                 if let Ok(bytes) = std::fs::read(f.path())
                     && let Ok(e) = Envelope::parse(&bytes)
-                    && self.insert(keys, e).is_ok()
+                    && let Ok(id) = self.insert(keys, e)
                 {
+                    super::peer::inventory::remember(&id,&self.records[&id],self.bodies.get(&id));
                     n += 1;
                 }
             }

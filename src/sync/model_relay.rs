@@ -225,6 +225,9 @@ pub(super) fn read_reply(
         .context("Invalid reply from the model host")?;
     obs.input = value["input"].as_u64().unwrap_or_default();
     obs.output = value["output"].as_u64().unwrap_or_default();
+    obs.cached_input=value["cache_read"].as_u64();
+    obs.cache_write=value["cache_write"].as_u64();
+    obs.reasoning_tokens=value["reasoning"].as_u64();
     obs.window = value["window"].as_u64().or(obs.window);
     obs.output_budget = value["budget"].as_u64();
     obs.output_limited = value["limited"] == true;
@@ -728,6 +731,7 @@ impl Service {
             };
             let reply = match result {
                 Ok(answer) => json!({"answer":answer,"input":obs.input,"output":obs.output,
+                    "cache_read":obs.cached_input,"cache_write":obs.cache_write,"reasoning":obs.reasoning_tokens,
                     "window":obs.window,"limited":obs.output_limited,"budget":obs.output_budget}),
                 Err(error) if error.is::<crate::providers::PromptTooLong>() => json!({
                     "code":"context_length_exceeded","error":"The prompt exceeds the shared model's context window"
