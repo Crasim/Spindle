@@ -1,3 +1,5 @@
+mod activity;
+pub(super) use activity::Item as NoteItem;
 use super::{Page, android_ime::ComposerIme, audio::Voice, reader};
 use crate::{notebook::{self, Library, Link}, widgets::{Icon, small}};
 use eframe::egui::{
@@ -14,6 +16,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Notebook {
+    pub(super) activity: activity::Activity,
     library: Library,
     root: Option<PathBuf>,
     listing: Option<mpsc::Receiver<anyhow::Result<Vec<NoteCard>>>>,
@@ -42,6 +45,7 @@ struct Note {
     preview: bool,
     images: HashMap<String, Option<egui::TextureHandle>>,
     stamp: Option<(SystemTime, u64)>,
+    reported: bool,
 }
 
 struct NoteCard {
@@ -142,6 +146,7 @@ impl Note {
             preview: false,
             images: HashMap::new(),
             stamp,
+            reported: false,
         })
     }
 
@@ -154,6 +159,7 @@ impl Note {
             preview: false,
             images: HashMap::new(),
             stamp: None,
+            reported: false,
         }
     }
 
@@ -175,11 +181,43 @@ impl Note {
             self.saved.clone_from(&self.text);
         }
         self.stamp = note_stamp(root, &self.path);
+        self.reported = false;
         Ok(())
     }
 }
 
 impl Notebook {
+    pub(super) fn open_item(&mut self, ctx: &egui::Context, item: &NoteItem) {
+        self.chat_focus = false;
+        if self.has_unsaved_work() {
+            self.status = "Finish dictation and save the open note before switching notes.".into();
+            return;
+        }
+        let open = || -> anyhow::Result<Note> {
+            let root = item.library.root()?;
+            anyhow::ensure!(root == *item.root, "The notes folder has changed. Choose the note again.");
+            Note::open(&root, item.path.clone())
+        };
+        match open() {
+            Ok(note) => {
+                let switched = self.library != item.library || self.root.as_ref() != Some(&item.root);
+                self.library = item.library;
+                self.root = Some(item.root.as_ref().clone());
+                self.note = Some(note);
+                self.chat = false;
+                self.selection = None;
+                self.filter.clear();
+                self.status.clear();
+                self.focus_editor = false;
+                if switched { self.refresh(ctx); }
+            }
+            Err(e) => {
+                self.activity.invalidate();
+                self.status = format!("Couldn't open note. {e:#}");
+            }
+        }
+    }
+
     pub(super) fn has_unsaved_work(&self) -> bool {
         self.note.as_ref().is_some_and(Note::modified)
             || self.voice.recording().is_some() || self.voice.transcribing()
@@ -236,7 +274,12 @@ impl Notebook {
             } else {
                 let result = Note::open(root, path).and_then(|mut note| {
                     append(&mut note.text, excerpt);
-                    note.save(root)
+                    note.save(root)?;
+                    if let Some(stamp) = note.stamp {
+                        self.activity.set_unread(self.library, root, &note.path, stamp, false);
+                        self.activity.invalidate();
+                    }
+                    Ok(())
                 });
                 match result {
                     Ok(()) => { self.status = "Selection added to the saved note".into(); cancel = true; }
@@ -341,6 +384,8 @@ impl Notebook {
                         Ok(()) => {
                             self.vault_input.clear();
                             self.vault_status = message.into();
+                            self.activity.invalidate();
+                            self.activity.items.clear();
                             self.status.clear();
                             if self.library == Library::Obsidian {
                                 self.note = None;
@@ -364,6 +409,8 @@ impl Notebook {
         speech: &crate::speech::Settings,
         live: crate::speech::LiveDictation,
     ) -> Option<(String, String)> {
+        self.activity.update(ui.ctx());
+        if !self.activity.error.is_empty() { ui.weak(&self.activity.error); }
         if self.root.is_none() && self.library == Library::Spindle && self.status.is_empty() {
             self.refresh(ui.ctx());
         }
@@ -413,6 +460,7 @@ impl Notebook {
                 }
             }
             if small(ui, Icon::Cycle, "Refresh notes") {
+                self.activity.invalidate();
                 self.status.clear();
                 if !dirty
                     && let (Some(note), Some(root)) = (&self.note, &self.root)
@@ -469,6 +517,10 @@ impl Notebook {
         }
         if let Some(note) = &mut self.note {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
+            if !note.reported && ui.input(|i| i.focused) && let Some(stamp) = note.stamp {
+                self.activity.set_unread(self.library, &root, &note.path, stamp, false);
+                note.reported = true;
+            }
             let close = egui::ScrollArea::vertical()
                 .id_salt("note-editor-scroll")
                 .show(ui, |ui| {
@@ -477,6 +529,10 @@ impl Notebook {
                     ui.horizontal_wrapped(|ui| {
                         close = ui.add_enabled_ui(!dirty, |ui| small(ui, Icon::Back, "All notes")).inner;
                         if note.draft_title.is_none() {
+                            let pinned = self.activity.pinned(self.library, &root, &note.path);
+                            if crate::widgets::small_control(ui, Icon::Pin, if pinned { "Unpin note" } else { "Pin note" }, pinned).clicked() {
+                                self.activity.pin(self.library, &root, &note.path, !pinned);
+                            }
                             ui.label(
                                 RichText::new(
                                     note.path.file_stem().unwrap_or_default().to_string_lossy(),
@@ -740,9 +796,24 @@ impl Notebook {
                                         ui.spacing_mut().item_spacing.x = 10.;
                                         for &card in cards.iter().skip(row * columns).take(columns)
                                         {
-                                            if sticky_card(ui, card, egui::vec2(width, height)) {
+                                            let item = self.activity.card(self.library, &root, &card.path);
+                                            let pinned = item.is_some_and(|i| i.pinned);
+                                            let unread = item.is_some_and(|i| i.unread);
+                                            let stamp = item.map(|i| i.stamp);
+                                            let response = sticky_card(ui, card, egui::vec2(width, height), pinned, unread);
+                                            if response.clicked() {
                                                 open = Some(card.path.clone());
                                             }
+                                            response.context_menu(|ui| {
+                                                if ui.button(if pinned { "Unpin note" } else { "Pin note" }).clicked() {
+                                                    self.activity.pin(self.library, &root, &card.path, !pinned);
+                                                    ui.close_menu();
+                                                }
+                                                if let Some(stamp) = stamp && ui.button(if unread { "Mark as read" } else { "Mark as unread" }).clicked() {
+                                                    self.activity.set_unread(self.library, &root, &card.path, stamp, !unread);
+                                                    ui.close_menu();
+                                                }
+                                            });
                                         }
                                     });
                                     ui.add_space(6.);
@@ -763,6 +834,11 @@ impl Notebook {
             }
         }
         if refresh {
+            self.activity.invalidate();
+            if let Some(note) = &mut self.note && !note.reported && let Some(stamp) = note.stamp {
+                self.activity.set_unread(self.library, &root, &note.path, stamp, false);
+                note.reported = true;
+            }
             self.refresh(ui.ctx());
         }
         attachment
@@ -834,7 +910,7 @@ fn card_excerpt(root: &Path, path: &Path) -> String {
         .collect()
 }
 
-fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2) -> bool {
+fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2, pinned: bool, unread: bool) -> egui::Response {
     let size = egui::vec2(size.x.max(1.), size.y);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let dark = ui.visuals().dark_mode;
@@ -877,6 +953,12 @@ fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2) -> bool {
     );
     content.set_clip_rect(content.clip_rect().intersect(rect.shrink(10.)));
     let title = card.path.file_stem().unwrap_or_default().to_string_lossy();
+    if pinned || unread {
+        content.horizontal(|ui| {
+            if pinned { crate::widgets::symbol(ui, Icon::Pin, color); }
+            if unread { ui.label(RichText::new("● Unread").strong().color(color)); }
+        });
+    }
     content.add(
         egui::Label::new(RichText::new(title.as_ref()).strong().color(color))
             .truncate()
@@ -893,7 +975,6 @@ fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2) -> bool {
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(card.path.display().to_string())
-        .clicked()
 }
 
 impl super::Desktop {

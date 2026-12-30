@@ -417,6 +417,7 @@ pub struct Desktop {
     /// The sidebar width last sent to be saved, so a drag is saved once.
     sidebar_sent: Option<u16>,
     sidebar_tab: sidebar::Tab,
+    collections: sidebar::Collections,
     plan: notes::PlanPane,
     notebook: notebook::Notebook,
     chat_search: chat_search::ChatSearch,
@@ -1513,6 +1514,7 @@ impl Desktop {
             discarding: false,
             sidebar_sent: None,
             sidebar_tab: sidebar::Tab::default(),
+            collections: Default::default(),
             plan: Default::default(),
             notebook: Default::default(),
             chat_search: Default::default(),
@@ -3894,6 +3896,7 @@ impl eframe::App for Desktop {
             #[cfg(any(windows, target_os = "linux", target_os = "android"))]
             self.updates.initialize();
             self.view = v;
+            self.collections = Default::default();
             self.analytics = Default::default();
             if let Some((chat, _)) = &self.pending_helper
                 && *chat == self.view.state.chat_id

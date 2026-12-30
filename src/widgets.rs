@@ -304,6 +304,7 @@ pub enum Icon {
     Undo,
     Diff,
     Star,
+    Pin,
     Plug,
     Check,
     Search,
@@ -631,6 +632,11 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
         Icon::Arrow => {
             path(&[(12., 20.), (12., 4.)]);
             path(&[(5., 11.), (12., 4.), (19., 11.)]);
+        }
+        Icon::Pin => {
+            path(&[(13., 3.), (21., 11.), (18., 11.), (14., 15.), (14., 20.),
+                (4., 10.), (9., 10.), (13., 6.), (13., 3.)]);
+            path(&[(9., 15.), (3., 21.)]);
         }
         Icon::Star => path(&[
             (12., 2.),

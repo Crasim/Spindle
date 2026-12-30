@@ -242,7 +242,7 @@ struct Editor {
     confirm_delete: bool,
     feedback: String,
 }
-fn action(tx: &UnboundedSender<String>, id: u64, a: Action) {
+pub(super) fn action(tx: &UnboundedSender<String>, id: u64, a: Action) {
     let _ = tx.send(format!(
         "/thread {id} {}",
         serde_json::to_string(&a).expect("Serializable thread action")
@@ -825,7 +825,7 @@ impl Desktop {
                         if menu_item(ui, Icon::Settings, "Conversation settings") {
                             edit = Some(id);
                         }
-                        if menu_item(ui, Icon::Star, if pinned { "Unpin" } else { "Pin" }) {
+                        if menu_item(ui, Icon::Pin, if pinned { "Unpin" } else { "Pin" }) {
                             action(&self.tx, id, Action::Pin(!pinned));
                         }
                         if menu_item(

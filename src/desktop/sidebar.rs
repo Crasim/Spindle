@@ -1,28 +1,84 @@
 //! Compact navigation above the project and chat lists.
 use super::*;
+mod collections;
+pub(super) use collections::Collections;
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub(super) enum Tab {
-    Bobbins,
     #[default]
     Chats,
     Projects,
+    Bobbins,
+    Pinned,
+    Recent,
+    Unread,
+    Connected,
+    Queue,
+    Notes,
+    Automations,
+    Usage,
     Misc,
 }
-const TABS: [(Tab, Icon, &str); 4] = [
-    (Tab::Bobbins, Icon::Swarm, "Bobbins"),
-    (Tab::Chats, Icon::Chat, "Chats"),
-    (Tab::Projects, Icon::Folder, "Projects"),
-    (Tab::Misc, Icon::More, "Misc"),
+const DEFAULT_TABS: [Tab; 3] = [Tab::Chats, Tab::Projects, Tab::Bobbins];
+const SHORTCUTS: [Tab; 11] = [
+    Tab::Pinned,
+    Tab::Recent,
+    Tab::Unread,
+    Tab::Connected,
+    Tab::Queue,
+    Tab::Notes,
+    Tab::Automations,
+    Tab::Usage,
+    Tab::Chats,
+    Tab::Projects,
+    Tab::Bobbins,
 ];
 
-const MISC: [(Page, Icon, &str); 5] = [
-    (Page::Connected, Icon::Chat, "Connected chats"),
-    (Page::Queue, Icon::Queue, "Work queue"),
-    (Page::Notes, Icon::Memory, "Notes"),
-    (Page::Automations, Icon::Clock, "Automations"),
-    (Page::Usage, Icon::Cycle, "Usage"),
-];
+impl Tab {
+    fn info(self) -> (&'static str, Icon, &'static str, Option<Page>) {
+        match self {
+            Self::Chats => ("chats", Icon::Chat, "Chats", None),
+            Self::Projects => ("projects", Icon::Folder, "Projects", None),
+            Self::Bobbins => ("bobbins", Icon::Swarm, "Bobbins", None),
+            Self::Pinned => ("pinned", Icon::Pin, "Pinned", None),
+            Self::Recent => ("recent", Icon::Clock, "Recent", None),
+            Self::Unread => ("unread", Icon::Eye, "Unread", None),
+            Self::Connected => (
+                "connected",
+                Icon::Hub,
+                "Connected chats",
+                Some(Page::Connected),
+            ),
+            Self::Queue => ("queue", Icon::Queue, "Work queue", Some(Page::Queue)),
+            Self::Notes => ("notes", Icon::Memory, "Notes", Some(Page::Notes)),
+            Self::Automations => (
+                "automations",
+                Icon::Plan,
+                "Automations",
+                Some(Page::Automations),
+            ),
+            Self::Usage => ("usage", Icon::Cycle, "Usage", Some(Page::Usage)),
+            Self::Misc => ("misc", Icon::More, "Misc", None),
+        }
+    }
+
+    fn bar(saved: Option<&[String]>) -> Vec<Self> {
+        let mut tabs = Vec::new();
+        if let Some(saved) = saved {
+            for key in saved {
+                if let Some(&tab) = SHORTCUTS.iter().find(|t| t.info().0 == key)
+                    && !tabs.contains(&tab)
+                {
+                    tabs.push(tab);
+                }
+            }
+        } else {
+            tabs.extend(DEFAULT_TABS);
+        }
+        tabs.push(Self::Misc);
+        tabs
+    }
+}
 
 fn button(
     ui: &mut egui::Ui,
@@ -156,31 +212,57 @@ impl Desktop {
     }
 
     pub(super) fn sidebar_navigation(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let tabs = Tab::bar(self.view.state.preferences.sidebar_tabs.as_deref());
+        if tabs.contains(&Tab::Unread)
+            || !matches!(self.sidebar_tab, Tab::Chats | Tab::Projects | Tab::Bobbins)
+        {
+            self.refresh_collections(ui.ctx());
+        }
         if compact {
             egui::ScrollArea::vertical()
                 .id_salt("sidebar-rail")
                 .show(ui, |ui| {
                     self.sidebar_search(ui, egui::vec2(ui.available_width(), 34.));
-                    self.sidebar_tabs(ui, true);
+                    self.sidebar_tabs(ui, true, &tabs);
                     self.sidebar_attention(ui, true);
                 });
             return;
         }
-        self.sidebar_tabs(ui, false);
+        self.sidebar_tabs(ui, false, &tabs);
         self.sidebar_attention(ui, false);
-        if self.sidebar_tab == Tab::Misc
+        if self.sidebar_tab == Tab::Connected
             && self.page == Page::Connected
             && self.connected.has_selection()
             && !narrow(ui.ctx())
         {
             if ui.link("← Back to tools").clicked() {
-                self.page = Page::Chat;
+                self.sidebar_tab = Tab::Misc;
             }
             self.connected
                 .list(ui, &self.view.state.libraries, &self.tx, "side");
             return;
         }
         let tab = self.sidebar_tab;
+        if !tabs.contains(&tab) && tab.info().3.is_none() {
+            if control(
+                ui,
+                Icon::Back,
+                tab.info().2,
+                egui::vec2(ui.available_width(), 32.),
+                false,
+            )
+            .on_hover_text("Back to Misc")
+            .clicked()
+            {
+                self.sidebar_tab = Tab::Misc;
+            }
+        }
+        if matches!(tab, Tab::Pinned | Tab::Recent | Tab::Unread) {
+            // A shortcut may have been opened in this frame from Chats or Projects.
+            self.refresh_collections(ui.ctx());
+            self.collection_sidebar(ui, tab);
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt(("sidebar-list", tab, self.threads.archived))
             .auto_shrink([false, false])
@@ -191,7 +273,7 @@ impl Desktop {
                 ui.push_id(tab, |ui| match tab {
                     Tab::Chats | Tab::Projects => self.thread_list(ui, tab == Tab::Projects),
                     Tab::Bobbins => self.bobbin_sidebar(ui),
-                    Tab::Misc => self.misc_sidebar(ui),
+                    _ => self.misc_sidebar(ui, &tabs),
                 });
             });
     }
@@ -232,144 +314,192 @@ impl Desktop {
         }
     }
 
-    fn sidebar_tabs(&mut self, ui: &mut egui::Ui, compact: bool) {
+    fn sidebar_tabs(&mut self, ui: &mut egui::Ui, compact: bool, tabs: &[Tab]) {
         let width = ui.available_width();
-        let cell = if compact {
-            width
+        let mobile = mobile_navigation(ui.ctx());
+        let capacity = if compact {
+            1
         } else {
-            width / TABS.len() as f32
+            ((width / if mobile { 40. } else { 32. }) as usize).max(1)
         };
+        let rows = tabs.len().div_ceil(capacity);
+        let columns = tabs.len().div_ceil(rows);
+        let cell = width / columns as f32;
         let captions = !compact && cell >= 46.;
-        let height = if captions { 46. } else { 34. };
-        let layout = if compact {
-            egui::Layout::top_down(egui::Align::Center)
+        let height = if captions {
+            46.
+        } else if mobile {
+            40.
         } else {
-            egui::Layout::left_to_right(egui::Align::Center)
+            34.
         };
-        ui.allocate_ui_with_layout(
-            egui::vec2(
-                width,
-                if compact {
-                    height * TABS.len() as f32
-                } else {
-                    height
+        for row in tabs.chunks(columns) {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    for &tab in row {
+                        let (_, icon, name, _) = tab.info();
+                        let selected = self.sidebar_tab == tab
+                            || (tab == Tab::Misc && !tabs.contains(&self.sidebar_tab));
+                        let count = self.shortcut_count(tab, tabs);
+                        let title = match (tab, count) {
+                            (_, 0) => name.to_owned(),
+                            (Tab::Unread, _) => format!("{name} · {count}"),
+                            _ => format!("{name} · {count} queued"),
+                        };
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(cell, height), egui::Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                selected,
+                                &title,
+                            )
+                        });
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new(("sidebar-button", name)), rect)
+                        });
+                        if selected || response.hovered() || response.has_focus() {
+                            ui.painter().rect_filled(
+                                rect,
+                                7,
+                                if selected { highlight() } else { hover() },
+                            );
+                        }
+                        let tint = if selected { accent() } else { muted() };
+                        let center = rect.center() - egui::vec2(0., if captions { 7. } else { 0. });
+                        draw(
+                            ui,
+                            icon,
+                            egui::Rect::from_center_size(center, egui::Vec2::splat(18.)),
+                            tint,
+                        );
+                        if captions {
+                            ui.painter().text(
+                                rect.center_bottom() - egui::vec2(0., 6.),
+                                egui::Align2::CENTER_BOTTOM,
+                                match tab {
+                                    Tab::Connected => "Linked",
+                                    Tab::Queue => "Queue",
+                                    Tab::Automations if cell < 74. => "Auto",
+                                    _ => name,
+                                },
+                                egui::FontId::proportional(11.),
+                                if selected { ink() } else { muted() },
+                            );
+                        }
+                        if selected && !compact {
+                            ui.painter().hline(
+                                rect.x_range().shrink(7.),
+                                rect.bottom() - 1.,
+                                egui::Stroke::new(2_f32, accent()),
+                            );
+                        }
+                        badge(ui, &response, count);
+                        if response
+                            .on_hover_text(title)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.select_shortcut(tab);
+                            if compact && tab.info().3.is_none() {
+                                self.toggle_sidebar();
+                            }
+                        }
+                    }
                 },
-            ),
-            layout,
-            |ui| {
-                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                for (tab, icon, name) in TABS {
-                    let selected = self.sidebar_tab == tab;
-                    let count = if tab == Tab::Misc {
-                        self.view.state.queue.len()
-                    } else {
-                        0
-                    };
-                    let title = if count > 0 {
-                        format!("Misc · {count} queued")
-                    } else {
-                        name.to_owned()
-                    };
-                    let (rect, response) =
-                        ui.allocate_exact_size(egui::vec2(cell, height), egui::Sense::click());
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            true,
-                            selected,
-                            &title,
-                        )
-                    });
-                    #[cfg(test)]
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new(("sidebar-button", name)), rect));
-                    if selected || response.hovered() || response.has_focus() {
-                        ui.painter().rect_filled(
-                            rect,
-                            7,
-                            if selected { highlight() } else { hover() },
-                        );
-                    }
-                    let tint = if selected { accent() } else { muted() };
-                    let center = rect.center() - egui::vec2(0., if captions { 7. } else { 0. });
-                    draw(
-                        ui,
-                        icon,
-                        egui::Rect::from_center_size(center, egui::Vec2::splat(18.)),
-                        tint,
-                    );
-                    if captions {
-                        ui.painter().text(
-                            rect.center_bottom() - egui::vec2(0., 6.),
-                            egui::Align2::CENTER_BOTTOM,
-                            name,
-                            egui::FontId::proportional(11.),
-                            if selected { ink() } else { muted() },
-                        );
-                    }
-                    if selected && !compact {
-                        ui.painter().hline(
-                            rect.x_range().shrink(7.),
-                            rect.bottom() - 1.,
-                            egui::Stroke::new(2_f32, accent()),
-                        );
-                    }
-                    badge(ui, &response, count);
-                    if response
-                        .on_hover_text(title)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        if self.sidebar_tab != tab {
-                            self.sidebar_tab = tab;
-                            self.threads.archived = false;
-                        }
-                        if compact {
-                            self.toggle_sidebar();
-                        }
-                    }
-                }
-            },
-        );
+            );
+        }
     }
 
-    fn misc_sidebar(&mut self, ui: &mut egui::Ui) {
-        let size = egui::vec2(
-            ui.available_width(),
-            if mobile_navigation(ui.ctx()) {
-                44.
-            } else {
-                36.
-            },
-        );
-        for (page, icon, label) in MISC {
-            let count = if page == Page::Queue {
-                self.view.state.queue.len()
-            } else {
-                0
-            };
-            let text = if page == Page::Connected && size.x < 150. {
-                "Connected"
-            } else {
-                label
-            };
-            let response = control(ui, icon, text, size, self.page == page);
-            badge(ui, &response, count);
-            let hint = if count > 0 {
-                format!("{label} · {count}")
-            } else {
-                label.into()
-            };
-            if response.on_hover_text(hint).clicked() {
-                self.page = page;
-                self.drawer = false;
-                if page == Page::Connected {
-                    self.connected.activate(&self.tx);
-                }
-                if page == Page::Usage {
-                    crate::reporting::FOREGROUND.notify_one();
-                }
+    fn shortcut_count(&mut self, tab: Tab, tabs: &[Tab]) -> usize {
+        match tab {
+            Tab::Queue => self.view.state.queue.len(),
+            Tab::Misc if !tabs.contains(&Tab::Queue) => self.view.state.queue.len(),
+            Tab::Unread => self.unread_count(),
+            _ => 0,
+        }
+    }
+
+    fn select_shortcut(&mut self, tab: Tab) {
+        if self.sidebar_tab != tab {
+            self.sidebar_tab = tab;
+            self.threads.archived = false;
+        }
+        if let Some(page) = tab.info().3 {
+            self.page = page;
+            self.drawer = false;
+            if page == Page::Connected {
+                self.connected.activate(&self.tx);
             }
+            if page == Page::Usage {
+                crate::reporting::FOREGROUND.notify_one();
+            }
+        }
+    }
+
+    fn toggle_shortcut(&mut self, tab: Tab, tabs: &[Tab]) {
+        if tab == Tab::Misc {
+            return;
+        }
+        let mut keys: Vec<_> = tabs
+            .iter()
+            .filter(|&&t| t != Tab::Misc && t != tab)
+            .map(|t| t.info().0.to_owned())
+            .collect();
+        if !tabs.contains(&tab) {
+            keys.push(tab.info().0.to_owned());
+        }
+        let prefs = &mut self.view.state.preferences;
+        prefs.sidebar_tabs = Some(keys);
+        let json = serde_json::to_string(prefs).expect("Serializable preferences");
+        self.send(format!("/preferences {json}"));
+    }
+
+    fn misc_sidebar(&mut self, ui: &mut egui::Ui, tabs: &[Tab]) {
+        let mobile = mobile_navigation(ui.ctx());
+        let height = if mobile { 40. } else { 32. };
+        ui.weak("Pin to tab bar");
+        for tab in SHORTCUTS {
+            if matches!(tab, Tab::Connected | Tab::Chats) {
+                ui.separator();
+            }
+            let (_, icon, label, page) = tab.info();
+            let count = self.shortcut_count(tab, tabs);
+            let pinned = tabs.contains(&tab);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.;
+                let width = (ui.available_width() - height - 2.).max(1.);
+                let name = match tab {
+                    Tab::Connected if width < 152. => "Linked",
+                    Tab::Automations if width < 134. => "Auto",
+                    Tab::Queue if width < 133. => "Queue",
+                    _ => label,
+                };
+                let response = control(
+                    ui,
+                    icon,
+                    name,
+                    egui::vec2(width, height),
+                    page == Some(self.page),
+                );
+                badge(ui, &response, count);
+                if response.on_hover_text(label).clicked() {
+                    self.select_shortcut(tab);
+                }
+                let hint = if pinned {
+                    format!("Unpin {label} from tab bar")
+                } else {
+                    format!("Pin {label} to tab bar")
+                };
+                if button(ui, Icon::Pin, &hint, pinned, egui::Vec2::splat(height), 0) {
+                    self.toggle_shortcut(tab, tabs);
+                }
+            });
         }
     }
 }
@@ -390,6 +520,143 @@ mod tests {
                 modifiers: Default::default(),
             },
         ]
+    }
+
+    #[test]
+    fn tab_pins_round_trip_with_misc_always_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut app) = fixture(dir.path(), 0);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        let mut tabs = Tab::bar(None);
+        assert_eq!(tabs, [Tab::Chats, Tab::Projects, Tab::Bobbins, Tab::Misc]);
+        for tab in [
+            Tab::Chats,
+            Tab::Projects,
+            Tab::Bobbins,
+            Tab::Recent,
+            Tab::Notes,
+            Tab::Unread,
+        ] {
+            app.toggle_shortcut(tab, &tabs);
+            let command = commands.try_recv().unwrap();
+            let prefs: crate::state::Preferences =
+                serde_json::from_str(command.strip_prefix("/preferences ").unwrap()).unwrap();
+            tabs = Tab::bar(prefs.sidebar_tabs.as_deref());
+            if tab == Tab::Bobbins {
+                assert_eq!(tabs, [Tab::Misc]);
+            }
+        }
+        assert_eq!(tabs, [Tab::Recent, Tab::Notes, Tab::Unread, Tab::Misc]);
+        assert_eq!(
+            Tab::bar(Some(&[
+                "misc".into(),
+                "missing".into(),
+                "usage".into(),
+                "usage".into()
+            ])),
+            [Tab::Usage, Tab::Misc]
+        );
+        app.toggle_shortcut(Tab::Misc, &tabs);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn collection_row_controls_target_the_right_chat_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        app.page = Page::Notes;
+        app.sidebar_tab = Tab::Unread;
+        app.drawer = true;
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        let mut chat = crate::state::Conversation::default();
+        chat.thread.title = "Plans".into();
+        chat.thread.project = Some("A project".into());
+        app.view.state.chats.insert(74, chat);
+        app.view.state.unread.insert(74);
+        let draw = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.sidebar(ctx),
+            )
+        };
+        draw(&mut app, vec![]);
+        let output = draw(&mut app, vec![]);
+        let title = visible_text(&output, "Plans").unwrap();
+        let mut click = |app: &mut Desktop, pos| {
+            for pressed in [true, false] {
+                draw(app, pointer(pos, pressed));
+            }
+            commands.try_recv().unwrap()
+        };
+        assert_eq!(
+            click(&mut app, egui::pos2(325., title.y)),
+            r#"/thread 74 {"pin":true}"#
+        );
+        assert_eq!(
+            click(&mut app, egui::pos2(34., title.y)),
+            r#"/thread 74 {"unread":false}"#
+        );
+        assert!(app.drawer && app.page == Page::Notes);
+        assert_eq!(click(&mut app, title), "/open 74");
+        assert!(!app.drawer && app.page == Page::Chat);
+    }
+
+    #[test]
+    fn misc_pin_and_unpin_change_the_bar_without_losing_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        for screen in [1280., 360.] {
+            let (ctx, mut app) = fixture(dir.path(), 0);
+            app.page = Page::Chat;
+            app.sidebar_tab = Tab::Misc;
+            app.drawer = screen < NARROW;
+            app.draft = "unsent".into();
+            let draw = |app: &mut Desktop, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(screen, 780.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.sidebar(ctx),
+                )
+            };
+            draw(&mut app, vec![]);
+            for (hint, expected) in [
+                ("Pin Recent to tab bar", true),
+                ("Unpin Recent from tab bar", false),
+            ] {
+                draw(&mut app, vec![]);
+                let pos = target(&ctx, hint).center();
+                for pressed in [true, false] {
+                    draw(&mut app, pointer(pos, pressed));
+                }
+                draw(&mut app, vec![]);
+                assert_eq!(
+                    Tab::bar(app.view.state.preferences.sidebar_tabs.as_deref())
+                        .contains(&Tab::Recent),
+                    expected
+                );
+                if expected {
+                    assert!(target(&ctx, "Recent").right() <= target(&ctx, "Misc").left() + 1.);
+                }
+                assert_eq!(app.sidebar_tab, Tab::Misc);
+                assert_eq!(app.draft, "unsent");
+            }
+            app.view.state.preferences.sidebar_tabs =
+                Some(SHORTCUTS.iter().map(|t| t.info().0.to_owned()).collect());
+            draw(&mut app, vec![]);
+            let misc = target(&ctx, "Misc");
+            let limit = if screen < NARROW { screen } else { 220. };
+            assert!(misc.right() <= limit + 1.);
+            assert!(misc.bottom() < 340.);
+            assert!(misc.top() > target(&ctx, "Recent").top());
+        }
     }
 
     #[test]
@@ -459,7 +726,8 @@ mod tests {
             );
             assert!(visible_text(&out, "Chat 30").is_none());
             let top = target(&ctx, "Chats").top();
-            for (tab, _, name) in TABS {
+            for tab in Tab::bar(None) {
+                let name = tab.info().2;
                 let r = target(&ctx, name);
                 assert!(
                     r.left() >= 0. && r.right() <= width as f32 + 1. && (r.top() - top).abs() < 1.

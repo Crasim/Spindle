@@ -872,6 +872,9 @@ pub struct Preferences {
     pub compaction: crate::compaction::Policy,
     #[serde(default)]
     pub compact_sidebar: bool,
+    /// Ordered device-local shortcuts. An empty list deliberately leaves just Misc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_tabs: Option<Vec<String>>,
     /// Width the user dragged the sidebar to; `None` uses the default for the window size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u16>,
@@ -1056,6 +1059,7 @@ impl Default for Preferences {
         Self {
             compaction: Default::default(),
             compact_sidebar: false,
+            sidebar_tabs: None,
             sidebar_width: None,
             enter_sends: true,
             enter_steers: true,
