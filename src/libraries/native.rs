@@ -57,14 +57,7 @@ fn executable(kind: &str) -> Result<PathBuf> {
 }
 
 pub(super) fn args<'a>(kind: &str, id: &'a str) -> Result<Vec<&'a str>> {
-    let uuid = id.len() == 36
-        && id.bytes().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        });
+    let uuid = crate::companion::launch::uuid(id);
     let valid = (6..=150).contains(&id.len())
         && id.as_bytes()[0].is_ascii_alphanumeric()
         && id
@@ -78,8 +71,12 @@ pub(super) fn args<'a>(kind: &str, id: &'a str) -> Result<Vec<&'a str>> {
             "--skip-git-repo-check",
             "--sandbox",
             "read-only",
-            "--disable",
-            "hooks",
+            // CLI 0.118 calls this codex_hooks. Explicit config keys work
+            // across the rename, whereas --disable rejects unknown flags.
+            "-c",
+            "features.hooks=false",
+            "-c",
+            "features.codex_hooks=false",
             "--disable",
             "plugins",
             "--disable",
@@ -125,7 +122,7 @@ pub(super) fn args<'a>(kind: &str, id: &'a str) -> Result<Vec<&'a str>> {
     })
 }
 
-fn directory(session: &Session) -> Result<PathBuf> {
+pub(crate) fn directory(session: &Session) -> Result<PathBuf> {
     let folder = &session.folder;
     if folder.is_empty() && session.kind == "hermes" {
         return std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })

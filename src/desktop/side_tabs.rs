@@ -68,6 +68,7 @@ pub(super) struct ChatFile {
 /// What the user picked in a tab.
 pub(super) enum Pick {
     Helper(String),
+    ReplyToHelper { owner: u64, run: String },
     HelperGlyph { id: String, badge: crate::state::HelperBadge },
     PlanSteps(Vec<crate::plan::Step>),
     RevisePlan { change: String, replace_goal: bool },

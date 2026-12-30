@@ -496,6 +496,9 @@ impl Engine {
         }
         let r: Request = serde_json::from_str(json).context("Invalid request")?;
         match r.op.as_str() {
+            #[cfg(not(target_os = "android"))]
+            "companion-reserve" | "companion-usage" | "companion-policy" =>
+                crate::companion::account(&mut self.state, &self.models, &r.op, r.model.as_deref(), &r.text),
             // A command from the CLI (only sync's, so other programs can't change settings).
             "command" => {
                 ensure!(

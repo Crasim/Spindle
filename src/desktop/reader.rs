@@ -1275,6 +1275,7 @@ impl Block {
 
 enum MarkdownBlock {
     Inline(Vec<Piece>),
+    Heading(Vec<Piece>),
     Visual(Box<visuals::Visual>),
     Table(Vec<(bool, Vec<String>)>),
     Code { info: String, body: String, lines: usize },
@@ -1385,6 +1386,38 @@ pub(super) struct Markdown {
 }
 
 impl Markdown {
+    /// Return measured block positions so the helper outline and the rendered
+    /// transcript agree, even for a table or a code fence with Markdown in it.
+    pub(super) fn helper(
+        ui: &mut egui::Ui, text: &str, mut section: impl FnMut(f32, &str),
+    ) {
+        let mut parsed = Self::parse(ui, text, &[]);
+        let mut y = ui.cursor().top();
+        parsed.show(ui, false, &mut ChatText::default(), &mut |_, _| {}, false);
+        for (block, height) in parsed.blocks.iter().zip(&parsed.heights) {
+            match block {
+                MarkdownBlock::Heading(pieces) => {
+                    let mut label = String::new();
+                    for piece in pieces {
+                        label.push_str(match piece {
+                            Piece::Job(job) => &job.text,
+                            Piece::File { path, label } => label.as_deref().unwrap_or(path),
+                            Piece::Url(label, _) => label,
+                        });
+                    }
+                    section(y, label.trim());
+                }
+                MarkdownBlock::Code { info, .. } => {
+                    if let Some(name) = code_filename(info) {
+                        section(y, name);
+                    }
+                }
+                _ => {}
+            }
+            y += height;
+        }
+    }
+
     pub(super) fn parse(ui: &egui::Ui, text: &str, files: &[String]) -> Self {
         Self::parse_content(ui, text, files, false)
     }
@@ -1488,10 +1521,17 @@ impl Markdown {
     }
 }
 
+// Display-only label. Nested filenames in a helper's proposed code need not be
+// valid attachment names and must never confer access to a file.
+pub(super) fn code_filename(info: &str) -> Option<&str> {
+    info.split_whitespace().find_map(|s| s.strip_prefix("filename="))
+        .map(|s| s.trim_matches(['"', '\''])).filter(|s| !s.is_empty())
+}
+
 impl MarkdownBlock {
     fn estimated_height(&self, columns: usize, font: f32) -> f32 {
         match self {
-            Self::Inline(pieces) => {
+            Self::Inline(pieces) | Self::Heading(pieces) => {
                 let mut size = font;
                 let mut columns_used = 0;
                 let mut hard_breaks = 0;
@@ -1527,7 +1567,7 @@ impl MarkdownBlock {
         action: &mut Option<CodeAction>,
     ) {
         match self {
-            Self::Inline(pieces) => {
+            Self::Inline(pieces) | Self::Heading(pieces) => {
                 if let [Piece::Job(job)] = pieces.as_slice() {
                     selection.label(ui, job.clone(), false);
                     return;
@@ -1590,6 +1630,10 @@ impl MarkdownBlock {
                     .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         let id = ui.make_persistent_id("code");
+                        if !actions && let Some(filename) = code_filename(info) {
+                            ui.add(egui::Label::new(Text::new(filename).monospace().color(accent())).truncate())
+                                .on_hover_text(filename);
+                        }
                         let collapse =
                             egui::collapsing_header::CollapsingState::load_with_default_open(
                                 ui.ctx(),
@@ -1824,9 +1868,14 @@ fn markdown_blocks(ui: &egui::Ui, text: &str, files: &[String], images: bool) ->
                         output.push(MarkdownBlock::File(name.to_owned()));
                     }
                 }
-                if matches!(
+                if matches!(tag, TagEnd::Heading(_)) {
+                    block.split();
+                    if !block.pieces.is_empty() {
+                        output.push(MarkdownBlock::Heading(std::mem::take(&mut block.pieces)));
+                    }
+                } else if matches!(
                     tag,
-                    TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::Item
+                    TagEnd::Paragraph | TagEnd::CodeBlock | TagEnd::Item
                 ) {
                     block.flush(&mut output);
                 }

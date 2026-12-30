@@ -20,6 +20,8 @@ mod updates;
 mod local_servers;
 mod public_web;
 mod cli;
+#[cfg(not(target_os = "android"))]
+mod companion;
 #[cfg(any(windows, target_os = "linux"))]
 mod claude_console;
 mod comfy;
@@ -803,6 +805,8 @@ fn main() -> Result<()> {
             | "models" | "sync",
         ) => return cli::main(&args),
         Some("mcp") => return mcp::main(&args[1..]),
+        #[cfg(not(target_os = "android"))]
+        Some("companion") => return companion::cli(&args[1..]),
         // Running in the background (service.rs): manage it, or be it.
         Some("service")
             if matches!(

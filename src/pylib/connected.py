@@ -91,6 +91,53 @@ def materialize(entry, messages):
         entry["lines"] = lines
 
 
+def delegated_rows(rows, kind, entry):
+    """Only expose the selected local session's own Spindle worker results."""
+    calls = {}
+    tool = "mcp__spindle_session__spindle_delegate"
+    for row in rows:
+        yield row
+        if row.get("isMeta") or row.get("isSidechain"):
+            continue
+        tag = row.get("type")
+        if kind == "claude-code" and tag in ("user", "assistant"):
+            parts = (row.get("message") or {}).get("content")
+        elif kind == "codex" and tag == "response_item":
+            parts = [row.get("payload")]
+        else:
+            continue  # Includes Claude's duplicate API request records
+        for item in parts if isinstance(parts, list) else ():
+            if not isinstance(item, dict):
+                continue
+            code = item.get("type")
+            if code in ("tool_use", "function_call") and item.get("name") == tool:
+                key = item.get("call_id") or item.get("id")
+                args = item.get("input") or item.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except (ValueError, RecursionError):
+                        continue
+                if (isinstance(key,str) and 0 < len(key) <= 256 and isinstance(args,dict)
+                        and isinstance(args.get("task"),str) and isinstance(args.get("model"),str)):
+                    if len(calls) >= 64:
+                        calls.pop(next(iter(calls)))
+                    calls[key] = dict(model=args["model"][:160], task=args["task"][:6000],
+                                      answer="", failed=False)
+            elif code in ("tool_result", "function_call_output"):
+                key = item.get("tool_use_id") or item.get("call_id")
+                if isinstance(key,str) and key in calls:
+                    result = item.get("content",item.get("output"))
+                    if isinstance(result,dict):
+                        result = result.get("content")
+                    try:
+                        answer = body(result)
+                    except (TypeError, AttributeError):
+                        continue
+                    calls[key].update(answer=answer[:32000], failed=bool(item.get("is_error")))
+    entry["delegates"] = list(calls.values())
+
+
 def file_sessions(kind,root,book):
     names = {}
     if kind == "codex" and regular(root/"session_index.jsonl"):
@@ -142,7 +189,10 @@ def file_sessions(kind,root,book):
             entry.pop("revision", None)
             continue
         try:
-            chat = transcript(kind,path,names,records=json_rows(path))
+            records = json_rows(path)
+            if key == request.get("selected"):
+                records = delegated_rows(records, kind, entry)
+            chat = transcript(kind,path,names,records=records)
             if not chat or chat.get("id") != entry["sid"] or entry["stamp"] != version_of(path):
                 raise ValueError("session changed")
             entry["model"] = label(chat.get("model")) or entry["model"]
@@ -157,6 +207,7 @@ def file_sessions(kind,root,book):
                 book["_bytes"] += size
                 book["_count"] += 1
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
+            entry.pop("delegates", None)
             entry["unavailable"] = True
             book["skipped"] += 1
 

@@ -2,31 +2,71 @@ use super::*;
 use crate::state::{HelperRun, HelperStatus, State};
 use std::collections::HashMap;
 
+mod replies;
+mod sections;
+#[cfg(test)]
+mod tests;
+pub(super) use replies::Quote;
+
 // Reserve the same disclosure column for every sibling, including leaf chats.
 pub(super) fn toggle(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(20., 30.),
-        if runs.is_empty() { egui::Sense::hover() } else { egui::Sense::click() });
-    if runs.is_empty() { return false; }
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(20., 30.),
+        if runs.is_empty() {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click()
+        },
+    );
+    if runs.is_empty() {
+        return false;
+    }
     let id = egui::Id::new(("nested-subagents", chat));
     let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
-    let hint = if expanded { "Collapse subagents" } else { "Show subagents" };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button,true,hint));
-    ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,
-        if expanded { "▾" } else { "▸" },egui::FontId::proportional(15.),
-        if response.hovered() || response.has_focus() { accent() } else { muted() });
-    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+    let hint = if expanded {
+        "Collapse subagents"
+    } else {
+        "Show subagents"
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if expanded { "▾" } else { "▸" },
+        egui::FontId::proportional(15.),
+        if response.hovered() || response.has_focus() {
+            accent()
+        } else {
+            muted()
+        },
+    );
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
+    {
         expanded = !expanded;
         ui.data_mut(|data| data.insert_temp(id, expanded));
     }
     expanded
 }
 
-pub(super) fn children(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun], selection: Option<&(u64, String)>) -> Option<String> {
-    let active = selection.filter(|(owner, _)| *owner == chat).map(|(_, key)| key.as_str());
+pub(super) fn children(
+    ui: &mut egui::Ui,
+    chat: u64,
+    runs: &[HelperRun],
+    selection: Option<&(u64, String)>,
+) -> Option<String> {
+    let active = selection
+        .filter(|(owner, _)| *owner == chat)
+        .map(|(_, key)| key.as_str());
     let mut picked = None;
     ui.indent(("subagents", chat), |ui| {
         for group in conversations(runs) {
-            if group.conversation_row(ui, active == Some(group.first.conversation_id())).clicked() {
+            if group
+                .conversation_row(ui, active == Some(group.first.conversation_id()))
+                .clicked()
+            {
                 picked = Some(group.first.conversation_id().to_owned());
             }
         }
@@ -38,7 +78,10 @@ impl Desktop {
     pub(super) fn open_subagent(&mut self, chat: u64, key: String) {
         self.navigate_to(Page::Subagent);
         self.overview = None;
-        if matches!(self.reader.tab, side_tabs::Tab::Helpers | side_tabs::Tab::Plan) {
+        if matches!(
+            self.reader.tab,
+            side_tabs::Tab::Helpers | side_tabs::Tab::Plan
+        ) {
             self.close_reader();
         }
         self.main_helper = Some((chat, key));
@@ -63,10 +106,17 @@ impl Desktop {
             return;
         };
         ui.add(egui::Label::new(Text::new(thread.label(history)).weak()).truncate());
-        if let Some(side_tabs::Pick::HelperGlyph { id, badge }) =
-            viewer(ui, state, &mut self.main_helper, true)
-        {
-            self.send(format!("/helper-glyph {owner} {id} {} {}", badge.shape, badge.color));
+        match viewer(ui, state, &mut self.main_helper, true) {
+            Some(side_tabs::Pick::HelperGlyph { id, badge }) => {
+                self.send(format!(
+                    "/helper-glyph {owner} {id} {} {}",
+                    badge.shape, badge.color
+                ));
+            }
+            Some(side_tabs::Pick::ReplyToHelper { owner, run }) => {
+                self.reply_to_helper(ui.ctx(), owner, &run)
+            }
+            _ => {}
         }
     }
 }
@@ -87,11 +137,13 @@ pub(super) fn conversations(runs: &[HelperRun]) -> Vec<Conversation<'_>> {
     let mut by_id = HashMap::new();
     let mut names = HelperRun::names(runs);
     for run in runs {
-        let group = by_id.entry(run.conversation_id()).or_insert_with(|| Conversation {
-            name: names.remove(run.conversation_id()).unwrap(),
-            first: run,
-            latest: run,
-        });
+        let group = by_id
+            .entry(run.conversation_id())
+            .or_insert_with(|| Conversation {
+                name: names.remove(run.conversation_id()).unwrap(),
+                first: run,
+                latest: run,
+            });
         if order(run) < order(group.first) {
             group.first = run;
         }
@@ -128,32 +180,69 @@ impl Conversation<'_> {
         let status = self.latest.status_label();
         let title = self.title();
         let label = format!("{} · {status} · {title}", self.name);
-        let preview = self.latest.result.lines().map(str::trim).find(|line| !line.is_empty())
-            .map(|line| format!("Reply · {}", line.trim_start_matches('#').trim_start().chars().take(160).collect::<String>()));
+        let preview = self
+            .latest
+            .result
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| {
+                if let Some(info) = line
+                    .strip_prefix("```")
+                    .or_else(|| line.strip_prefix("~~~"))
+                {
+                    if let Some(file) = reader::code_filename(info) {
+                        return format!("File · {}", file.chars().take(160).collect::<String>());
+                    }
+                    return if info.trim() == "spindle-tool" {
+                        "Tool request"
+                    } else {
+                        "Code reply"
+                    }
+                    .to_owned();
+                }
+                let title = line.trim_start_matches(['#', '*', ' ']);
+                format!("Reply · {}", title.chars().take(160).collect::<String>())
+            });
         let response = ui
             .push_id(self.first.conversation_id(), |ui| {
                 let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), if preview.is_some() { 45. } else { 30. }), egui::Sense::click(),
+                    egui::vec2(
+                        ui.available_width(),
+                        if preview.is_some() { 45. } else { 30. },
+                    ),
+                    egui::Sense::click(),
                 );
                 if selected || response.hovered() || response.has_focus() {
-                    ui.painter().rect_filled(rect, 6, if selected { highlight() } else { hover() });
+                    ui.painter()
+                        .rect_filled(rect, 6, if selected { highlight() } else { hover() });
                 }
-                let mut row = ui.new_child(egui::UiBuilder::new()
-                    .max_rect(rect.shrink2(egui::vec2(5., 0.)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)));
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect.shrink2(egui::vec2(5., 0.)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
                 helper_badges::symbol(&mut row, self.first.glyph());
                 row.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.;
                     ui.add(egui::Label::new(&label).truncate().selectable(false));
                     if let Some(text) = preview {
-                        ui.add(egui::Label::new(egui::RichText::new(text).weak().small()).truncate().selectable(false));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).weak().small())
+                                .truncate()
+                                .selectable(false),
+                        );
                     }
                 });
                 response
             })
             .inner
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("Open {}’s conversation\n{} · {title}", self.name, crate::providers::route(&self.first.model).1));
+            .on_hover_text(format!(
+                "Open {}’s conversation\n{} · {title}",
+                self.name,
+                crate::providers::route(&self.first.model).1
+            ));
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
         response
     }
@@ -175,14 +264,17 @@ fn roster(ui: &mut egui::Ui, groups: &[Conversation<'_>]) -> Option<String> {
     for group in groups.iter().rev() {
         if let Some(member) = &group.first.swarm {
             if let Some(workers) = swarms.remove(member.id.as_str()) {
-                egui::CollapsingHeader::new(format!("Swarm · {}", crate::providers::route(&member.coordinator).1))
-                    .id_salt(&member.id)
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for worker in workers {
-                            entry(ui, worker);
-                        }
-                    });
+                egui::CollapsingHeader::new(format!(
+                    "Swarm · {}",
+                    crate::providers::route(&member.coordinator).1
+                ))
+                .id_salt(&member.id)
+                .default_open(true)
+                .show(ui, |ui| {
+                    for worker in workers {
+                        entry(ui, worker);
+                    }
+                });
             }
         } else {
             entry(ui, group);
@@ -216,14 +308,15 @@ pub(super) fn show(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Option<S
     selected
 }
 
-fn reply(ui: &mut egui::Ui, run: &HelperRun) {
+fn reply(ui: &mut egui::Ui, run: &HelperRun, outline: &mut sections::Outline, turn: usize) -> bool {
     if run.result.trim().is_empty() {
         ui.weak("No reply was recorded for this run.");
-    } else if run.conversation.is_some()
-        && let (text, Some(Ok(envelope))) = crate::tools::extract(&run.result)
-    {
-        if !text.is_empty() {
-            reader::markdown(ui, &text, false);
+        return false;
+    }
+    let (text, call) = crate::tools::extract(&run.result);
+    if let Some(Ok(envelope)) = call {
+        if !text.trim().is_empty() {
+            outline.body(ui, turn, &text);
         }
         egui::CollapsingHeader::new(envelope.call.summary())
             .id_salt("tool-request")
@@ -232,8 +325,10 @@ fn reply(ui: &mut egui::Ui, run: &HelperRun) {
                     tool_activity::request_payload(ui, &raw);
                 }
             });
+        !text.trim().is_empty()
     } else {
-        reader::markdown(ui, &run.result, false);
+        outline.body(ui, turn, &run.result);
+        call.is_none()
     }
 }
 
@@ -253,7 +348,11 @@ fn viewer(
 ) -> Option<side_tabs::Pick> {
     // Render the chosen parent's transcript even while its /open reply is in flight.
     // A Summary panel always follows the active chat.
-    let chat = if main { selected.as_ref()?.0 } else { state.chat_id };
+    let chat = if main {
+        selected.as_ref()?.0
+    } else {
+        state.chat_id
+    };
     let (thread, _) = state.thread_data(chat)?;
     let key = selected
         .as_ref()
@@ -287,10 +386,11 @@ fn viewer(
     let mut badge = first.glyph();
     let mut pick = None;
     ui.horizontal_wrapped(|ui| {
-        back = !main && ui
-            .small_button("‹")
-            .on_hover_text("Back to subagents")
-            .clicked();
+        back = !main
+            && ui
+                .small_button("‹")
+                .on_hover_text("Back to subagents")
+                .clicked();
         if helper_badges::picker(ui, &mut badge) {
             pick = Some(side_tabs::Pick::HelperGlyph {
                 id: first.id.clone(),
@@ -308,77 +408,161 @@ fn viewer(
         *selected = None;
         return None;
     }
-    ui.weak(state.model_label(&first.model));
-    if let Some(s) = &first.swarm {
-        ui.weak(format!("{} · Coordinator {}", s.role, state.model_label(&s.coordinator)));
-    }
-    if let Some(trust) = &first.trust {
-        ui.weak(format!(
-            "{} trust · Called by {}",
-            trust.level, state.model_label(&trust.caller)
-        ));
-    }
+    let single = runs.len() == 1;
+    let latest = *runs.last().unwrap();
+    let live = latest.status == HelperStatus::Running;
+    let scope = ui.make_persistent_id(("helper-transcript", main, chat, first.conversation_id()));
+    let mut menu = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(state.model_label(&latest.model));
+        if !single {
+            ui.small(format!("{} turns", runs.len()));
+        }
+        menu = Some(
+            ui.small_button("Sections")
+                .on_hover_text("Jump to a turn, heading or file"),
+        );
+        if first.trust.is_some() || first.swarm.is_some() {
+            ui.menu_button("Details", |ui| {
+                if let Some(s) = &first.swarm {
+                    ui.label(format!(
+                        "{} · Coordinator {}",
+                        s.role,
+                        state.model_label(&s.coordinator)
+                    ));
+                }
+                if let Some(trust) = &first.trust {
+                    ui.label(format!(
+                        "{} trust · Called by {}",
+                        trust.level,
+                        state.model_label(&trust.caller)
+                    ));
+                }
+            });
+        }
+    });
     ui.separator();
-    let single_finished = runs.len() == 1 && first.status != HelperStatus::Running;
-    egui::ScrollArea::vertical()
-        .id_salt(("helper-transcript", chat, first.conversation_id()))
-        .auto_shrink([false, false])
-        .stick_to_bottom(!single_finished)
-        .show(ui, |ui| {
-            for run in runs {
-                ui.push_id(&run.id, |ui| {
-                    let input_label = if run.tool_input { "Tool result" } else { "Assignment" };
-                    let input = |ui: &mut egui::Ui| {
-                        if run.tool_input {
+    sections::transcript(ui, scope, live, menu, |ui, outline| {
+        for (index, run) in runs.iter().enumerate() {
+            let turn = index + 1;
+            ui.push_id(&run.id, |ui| {
+                if index > 0 {
+                    ui.separator();
+                }
+                let input_label = if run.tool_input {
+                    "Tool result"
+                } else {
+                    "Assignment"
+                };
+                let preview = if run.tool_input {
+                    input_label.to_string()
+                } else {
+                    format!(
+                        "Assignment · {}",
+                        run.assignment.lines().next().unwrap_or_default()
+                    )
+                };
+                outline.mark(turn, ui.cursor().top(), &preview);
+                if !single {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!("Turn {turn}"));
+                        if run.needs_lead() || run.status == HelperStatus::Failed {
+                            ui.colored_label(ui.visuals().warn_fg_color, run.status_label());
+                        } else {
+                            ui.weak(run.status_label());
+                        }
+                        ui.small(crate::automation::local_time(run.started));
+                        if run.model != latest.model {
+                            ui.weak(state.model_label(&run.model));
+                        }
+                    });
+                }
+                if run.tool_input {
+                    egui::CollapsingHeader::new("Tool result")
+                        .id_salt("input")
+                        .show(ui, |ui| {
                             tool_activity::standalone_result(ui, &run.assignment);
-                        } else {
+                        });
+                } else if single && !live && !main {
+                    egui::CollapsingHeader::new(input_label)
+                        .id_salt("input")
+                        .show(ui, |ui| {
                             reader::markdown(ui, &run.assignment, false);
-                        }
+                        });
+                } else {
+                    ui.weak(input_label)
+                        .on_hover_text(crate::automation::local_time(run.started));
+                    reader::markdown(ui, &run.assignment, false);
+                }
+                ui.add_space(6.);
+                if let Some(choice) = &run.cli_model {
+                    let choice = if choice == "default" {
+                        "CLI default"
+                    } else {
+                        choice.as_str()
                     };
-                    if single_finished && !main {
-                        egui::CollapsingHeader::new(input_label).id_salt("input").show(ui, input);
+                    ui.weak(format!("Requested model · {choice}"));
+                }
+                if let Some(model) = &run.reported_model {
+                    ui.weak(format!("Reported model · {model}"));
+                }
+                if !run.work_log.is_empty() {
+                    egui::CollapsingHeader::new(format!("Work log · {}", run.work_log.len()))
+                        .id_salt("work-log")
+                        .show(ui, |ui| {
+                            for entry in &run.work_log {
+                                ui.label(entry);
+                            }
+                        });
+                }
+                let reply_label = if run.status == HelperStatus::Completed && !run.needs_lead() {
+                    "Reply"
+                } else {
+                    run.status_label()
+                };
+                outline.mark(turn, ui.cursor().top(), reply_label);
+                ui.strong(if single && !live { "Reply" } else { name });
+                if run.status == HelperStatus::Running {
+                    let preview = state
+                        .helper_previews
+                        .get(&run.id)
+                        .map(|receiver| {
+                            crate::engine::helper_activity::public_text(&receiver.borrow().text)
+                        })
+                        .unwrap_or_default();
+                    if preview.is_empty() {
+                        ui.spinner();
                     } else {
-                        ui.weak(input_label).on_hover_text(crate::automation::local_time(run.started));
-                        input(ui);
+                        outline.body(ui, turn, &preview);
                     }
-                    ui.add_space(8.);
-                    if let Some(choice) = &run.cli_model {
-                        let choice = if choice == "default" { "CLI default" } else { choice.as_str() };
-                        ui.weak(format!("Requested model · {choice}"));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(120));
+                } else {
+                    let can_quote = reply(ui, run, outline, turn);
+                    if let Some(reason) = &run.verification {
+                        ui.weak("Accepted by lead");
+                        reader::markdown(ui, reason, false);
                     }
-                    if let Some(model) = &run.reported_model { ui.weak(format!("Reported model · {model}")); }
-                    if !run.work_log.is_empty() {
-                        egui::CollapsingHeader::new(format!("Work log · {}", run.work_log.len()))
-                            .id_salt("work-log").show(ui, |ui| {
-                                for entry in &run.work_log { ui.label(entry); }
-                            });
+                    if can_quote
+                        && ui
+                            .add_enabled(
+                                chat == state.chat_id,
+                                egui::Button::new("Reply in parent").small(),
+                            )
+                            .on_hover_text(
+                                "Quote this reply in the parent chat. Review it before sending.",
+                            )
+                            .clicked()
+                    {
+                        pick = Some(side_tabs::Pick::ReplyToHelper {
+                            owner: chat,
+                            run: run.id.clone(),
+                        });
                     }
-                    ui.strong(if single_finished { "Reply" } else { name });
-                    if run.status == HelperStatus::Running {
-                        let preview = state
-                            .helper_previews
-                            .get(&run.id)
-                            .map(|receiver| {
-                                crate::engine::helper_activity::public_text(&receiver.borrow().text)
-                            })
-                            .unwrap_or_default();
-                        if preview.is_empty() {
-                            ui.spinner();
-                        } else {
-                            reader::markdown(ui, &preview, false);
-                        }
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(120));
-                    } else {
-                        reply(ui, run);
-                        if let Some(reason) = &run.verification {
-                            ui.weak("Accepted by lead");
-                            reader::markdown(ui, reason, false);
-                        }
-                    }
-                    ui.add_space(12.);
-                });
-            }
-        });
+                }
+                ui.add_space(10.);
+            });
+        }
+    });
     pick
 }

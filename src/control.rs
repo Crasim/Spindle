@@ -217,6 +217,10 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
     let wait = req["wait"].as_u64().unwrap_or(0);
     match op {
         "ping" => Ok(json!({"ok": true, "version": crate::version(), "root": s.root})),
+        #[cfg(not(target_os = "android"))]
+        "companion-reserve" | "companion-usage" | "companion-policy" => s.engine(json!({
+            "op": op, "model": req.get("model"), "text": req["detail"].to_string()
+        })),
         "sync" => {
             let line = req["line"].as_str().context("Give the sync command")?;
             if line.trim() == "/sync image-routes" {

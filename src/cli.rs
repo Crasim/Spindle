@@ -27,6 +27,7 @@ Use the Spindle that owns this folder's workspace (a windowless one starts if ne
   spindle sync-server --data DIR [--listen ADDR] [--mode store|relay|both]
                       [--mailbox-hours N] [--admin-token T]   (hosted sync server)
   spindle mcp                                        (MCP server on stdio)
+  spindle companion claude-code|codex [--resume UUID] [--worker MODEL ...] [--dir WORKSPACE]
   spindle serve                                      (windowless owner; stops when idle)
 Options: --dir DIR (workspace; default the current folder), --json (raw output), --wait N";
 

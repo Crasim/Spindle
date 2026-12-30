@@ -85,6 +85,9 @@ impl Desktop {
     /// Free-text replies belong on the question card, on either device.
     pub(super) fn composer_choice(&self) -> Result<Option<(u64, usize)>, &'static str> {
         let state = &self.view.state;
+        if self.helper_quotes.contains_key(&state.chat_id) {
+            return Ok(None);
+        }
         let questions = match self.view.remote_threads.get(&state.chat_id) {
             Some(remote) if remote.same_branch && !remote.ambiguous && !remote.reconnecting => &remote.work.questions,
             Some(_) => return Ok(None),
@@ -118,7 +121,7 @@ impl Desktop {
         let thread = self.view.state.chat_id;
         let watching = self.view.remote_threads.get(&thread);
         let host = watching.map(|remote| remote.host.as_str()).or(self.view.state.chat_host(thread));
-        let is_command = self.draft.trim_start().starts_with('/');
+        let is_command = !self.helper_quotes.contains_key(&thread) && self.draft.trim_start().starts_with('/');
         let steer = intent == Intent::Steer && !is_command && !self.followup_needs_attachments();
         let has_files = self.paste_drafts.files.contains_key(&thread);
         let note_files = if !steer && !is_command {
@@ -134,7 +137,7 @@ impl Desktop {
                 return;
             }
         }
-        if has_files && !self.image_drafts.is_empty()
+        if is_command && has_files && !self.image_drafts.is_empty()
             && self.draft.split_whitespace().next().is_some_and(|cmd| cmd.eq_ignore_ascii_case("/image"))
         {
             self.notice = "Image editing takes one image. Remove the other files or send a normal message to review everything together.".into();
@@ -157,7 +160,12 @@ impl Desktop {
                 }
             };
         }
-        let text = std::mem::take(&mut self.draft);
+        // From here the quote travels as normal message text, including host
+        // routing, queueing, sync and failure recovery.
+        let mut text = std::mem::take(&mut self.draft);
+        if let Some(quote) = self.helper_quotes.remove(&thread) {
+            text = quote.with_reply(&text);
+        }
         let images = std::mem::take(&mut self.image_drafts);
         let files = self.paste_drafts.files.remove(&thread).unwrap_or_default();
         let encoded: Vec<_> = images.iter()

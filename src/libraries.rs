@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::time::Instant;
 #[cfg(not(target_os = "android"))]
-mod native;
+pub(crate) mod native;
 #[cfg(not(target_os = "android"))]
 mod reader;
 mod sharing;
@@ -42,6 +42,15 @@ pub struct Line {
     pub role: String,
     pub content: String,
 }
+/// Display-only results of Spindle's narrowly scoped native MCP worker.
+/// Excluded from branches, prompts, revision hashes and shared histories.
+#[derive(Clone, Deserialize)]
+pub struct Delegate {
+    pub model: String,
+    pub task: String,
+    pub answer: String,
+    pub failed: bool,
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -59,6 +68,8 @@ pub struct Session {
     pub revision: String,
     #[serde(skip_serializing)]
     pub lines: Arc<Vec<Line>>,
+    #[serde(skip_serializing)]
+    pub delegates: Option<Arc<Vec<Delegate>>>,
     pub unavailable: bool,
     #[serde(skip)]
     pub host: String,

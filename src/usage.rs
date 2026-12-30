@@ -56,7 +56,7 @@ impl CloudUsage {
         rows.extend(self.warnings.iter().cloned());
         rows.join("\n")
     }
-    fn balance(&mut self, v: &Value) -> Result<()> {
+    pub(crate) fn balance(&mut self, v: &Value) -> Result<()> {
         ensure!(
             v.get("included").is_some() || v.get("purchased").is_some(),
             "No account balance reported"

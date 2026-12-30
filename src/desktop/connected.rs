@@ -4,8 +4,13 @@ use std::collections::BTreeMap;
 
 type Tx = UnboundedSender<String>;
 
+#[cfg(not(target_os = "android"))]
+mod companion_ui;
+
 #[derive(Default)]
 pub(super) struct Panel {
+    #[cfg(not(target_os = "android"))]
+    pub(super) companion: companion_ui::Panel,
     selected: String,
     filter: String,
     provider: String,
@@ -54,6 +59,8 @@ impl Panel {
         true
     }
     fn select(&mut self, key: String, tx: &Tx) {
+        #[cfg(not(target_os = "android"))]
+        self.companion.show_history();
         self.selected = key;
         self.confirm_all = None;
         self.older = 0;
@@ -399,6 +406,10 @@ impl Panel {
             ));
         }
         ui.separator();
+        #[cfg(not(target_os = "android"))]
+        if self.companion.draw(ui, view, lib.session(&self.selected), tx) {
+            return;
+        }
         if self.selected.is_empty() {
             ui.heading("Projects and conversations");
             self.list(ui, lib, tx, "main");
@@ -486,6 +497,24 @@ impl Panel {
             .max_height(room)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if let Some(jobs)=row.delegates.as_ref().filter(|jobs|!jobs.is_empty()) {
+                    egui::CollapsingHeader::new(format!("Delegated work · {}",jobs.len()))
+                        .id_salt(("local-jobs",&row.key))
+                        .show(ui,|ui| {
+                            for (i,job) in jobs.iter().enumerate() {
+                                let status = if job.failed {"Failed"} else if job.answer.is_empty() {"No saved reply"} else {"Replied"};
+                                egui::CollapsingHeader::new(format!("{} · {status}",job.model.trim_start_matches("@ollama-cloud/")))
+                                    .id_salt(i).show(ui,|ui| {
+                                        ui.weak(&job.task);
+                                        ui.label(&job.answer);
+                                        if !job.answer.is_empty() && ui.small_button("Copy quote for parent").clicked() {
+                                            let body=job.answer.chars().take(700).collect::<String>().replace('\n',"\n> ");
+                                            ui.ctx().copy_text(format!("> {}\n> {body}\n\n",job.model));
+                                        }
+                                    });
+                            }
+                        });
+                }
                 if start > 0
                     && ui
                         .button(format!("Show earlier messages · {start} remaining"))

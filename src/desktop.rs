@@ -314,6 +314,7 @@ pub struct Desktop {
     reported_view: Option<u64>,
     opening_thread: Option<(u64, std::time::Instant)>,
     main_helper: Option<(u64, String)>,
+    helper_quotes: std::collections::BTreeMap<u64, helper_activity::Quote>,
     analytics: crate::project_usage::Analytics,
     usage_page: usage_page::Panel,
     connected: connected::Panel,
@@ -1438,6 +1439,7 @@ impl Desktop {
             reported_view: None,
             opening_thread: None,
             main_helper: None,
+            helper_quotes: Default::default(),
             analytics: Default::default(),
             usage_page: Default::default(),
             connected: Default::default(),
@@ -2100,11 +2102,13 @@ impl Desktop {
                 }
                 self.paste_chips(ui,id);
                 self.image_chips(ui);
+                self.helper_quote_chip(ui);
+                let quoting = self.helper_quotes.contains_key(&chat);
                 if !menu_open {
                     self.note_mentions(ui);
                 }
                 let has_pastes=self.paste_drafts.files.contains_key(&self.view.state.chat_id);
-                let commands = if !menu_open && ui.memory(|m| m.has_focus(id)) && self.draft != self.commands_dismissed {
+                let commands = if !quoting && !menu_open && ui.memory(|m| m.has_focus(id)) && self.draft != self.commands_dismissed {
                     command_matches(&self.draft, &self.view.state.skills)
                 } else {
                     vec![]
@@ -2141,7 +2145,7 @@ impl Desktop {
                 }
                 let active = self.view.can_steer;
                 let prefs = &self.view.state.preferences;
-                let plain = !has_pastes && self.image_drafts.is_empty() && !self.draft.trim_start().starts_with('/')
+                let plain = !has_pastes && self.image_drafts.is_empty() && (quoting || !self.draft.trim_start().starts_with('/'))
                     && !self.followup_needs_attachments();
                 let key_submission = (!menu_open && ui.memory(|memory| memory.has_focus(id)))
                     .then(|| ui.input_mut(|input| composer_enter(input, active, plain, prefs))).flatten();
@@ -2155,7 +2159,7 @@ impl Desktop {
                 let steer_hint = if prefs.enter_steers { "Steer · Enter" } else { "Steer · Ctrl+Enter" };
                 let follow_hint = if prefs.enter_steers { "Send follow-up · Enter" } else { "Send follow-up · Ctrl+Enter" };
                 let compact = self.compact_composer(ui.available_width());
-                let hint = if ui.available_width() < 380. { "Message Spindle…" } else { "Message Spindle…   / for commands" };
+                let hint = if quoting { "Reply to the parent chat…" } else if ui.available_width() < 380. { "Message Spindle…" } else { "Message Spindle…   / for commands" };
                 let rows = if compact { 1 } else { 2 };
                 let composer = egui::Frame::new()
                     .fill(raised())
@@ -2198,7 +2202,7 @@ impl Desktop {
                                 "Send follow-up"
                             } else if active && plain {
                                 "Steer"
-                            } else if !has_pastes && self.image_drafts.is_empty() && self.draft.trim_start().starts_with('/') {
+                            } else if !quoting && !has_pastes && self.image_drafts.is_empty() && self.draft.trim_start().starts_with('/') {
                                 "Send command"
                             } else if active || self.view.state.held {
                                 "Queue"
@@ -3750,6 +3754,8 @@ impl eframe::App for Desktop {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(not(target_os = "android"))]
+        self.connected.companion.poll(ctx);
         let _time = crate::diagnostics::Timing::start("UI frame");
         if ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && (crate::computer_use::current().is_some()
@@ -3939,6 +3945,8 @@ impl eframe::App for Desktop {
             self.paste_drafts
                 .files
                 .retain(|id, _| v.state.thread_data(*id).is_some());
+            self.helper_quotes.retain(|id, q| v.state.thread_data(*id)
+                .is_some_and(|(thread, _)| thread.helper_runs.iter().any(|r| r.id == q.run)));
             self.images_by_thread
                 .retain(|id, _| v.state.thread_data(*id).is_some());
             self.message_editors.observe(&v);
@@ -4196,6 +4204,7 @@ impl eframe::App for Desktop {
                 let _ = self.tx.send(format!("/browser-preview-read [{id},{snapshot}]"));
             }
             side_tabs::Pick::Helper(id) => self.reader.open_helper(self.view.state.chat_id, id),
+            side_tabs::Pick::ReplyToHelper { owner, run } => self.reply_to_helper(ctx, owner, &run),
             side_tabs::Pick::HelperGlyph { id, badge } => self.send(format!("/helper-glyph {} {id} {} {}", self.view.state.chat_id, badge.shape, badge.color)),
             side_tabs::Pick::PlanSteps(steps) => self.set_steps(steps),
             side_tabs::Pick::RevisePlan { change, replace_goal } => {
@@ -4296,6 +4305,8 @@ impl eframe::App for Desktop {
                     Page::Bobbins => egui::ScrollArea::vertical().id_salt("bobbins").show(ui, |ui| self.bobbins_page(ui)).inner,
                     Page::ChatSearch => self.search_chats(ui),
                     Page::Connected => {
+                        #[cfg(not(target_os = "android"))]
+                        self.connected.companion.set_root(&self.root);
                         self.connected.show(ui,&self.view,&self.tx);
                         if let Some(id)=self.connected.reopen.take() {
                             self.open_conversation(id);
@@ -4685,13 +4696,24 @@ fn reveal_folder(path: &std::path::Path) -> std::io::Result<()> {
         return Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, "Choose a folder"));
     }
     #[cfg(windows)]
+    return shell_open_target(&crate::projects::display_path(&path));
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn shell_open_target(target: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
     {
         use windows_sys::Win32::{
             Foundation::RPC_E_CHANGED_MODE,
             System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
             UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
         };
-        let wide: Vec<u16> = crate::projects::display_path(&path)
+        let wide: Vec<u16> = target
             .encode_utf16()
             .chain([0])
             .collect();
@@ -4708,11 +4730,9 @@ fn reveal_folder(path: &std::path::Path) -> std::io::Result<()> {
             result as isize
         };
         if result <= 32 {
-            return Err(std::io::Error::other(format!("Explorer could not open the folder (error {result})")));
+            return Err(std::io::Error::other(format!("Windows could not open this location (error {result})")));
         }
     }
-    #[cfg(not(windows))]
-    std::process::Command::new("xdg-open").arg(path).spawn()?;
     Ok(())
 }
 

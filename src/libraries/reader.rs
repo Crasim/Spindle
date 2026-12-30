@@ -51,13 +51,15 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
             && !s.unavailable
         {
             loaded.insert(key, &s.revision);
-            stamps.insert(key, &s.stamp);
+            if key != selected || s.delegates.is_some() || !matches!(s.kind.as_str(), "claude-code"|"codex") {
+                stamps.insert(key, &s.stamp);
+            }
         }
     }
     let input = serde_json::to_vec(
         &json!([concat!(include_str!("../pylib/spindle_migrate.py"),"\n",
         include_str!("../pylib/usage_history.py"),"\n",include_str!("../pylib/connected.py")),
-        {"sources":lib.enabled,"index":index,"wanted":wanted,"bulk":bulk,"loaded":loaded,"stamps":stamps}]),
+        {"sources":lib.enabled,"index":index,"wanted":wanted,"selected":selected,"bulk":bulk,"loaded":loaded,"stamps":stamps}]),
     )?;
     let mut proc = cmd
         .kill_on_drop(true)
@@ -110,6 +112,9 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
                 .filter(|old| old.revision == s.revision)
         {
             s.lines = old.lines.clone();
+            if key == selected && old.stamp == s.stamp && s.delegates.is_none() {
+                s.delegates = old.delegates.clone();
+            }
         }
         ensure!(
             s.lines

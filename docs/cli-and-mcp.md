@@ -43,6 +43,23 @@ For scripts, `spindle status 12 --json` includes `state`, `run_id`, `waiting_for
 `waiting_for_approval`, `hold_reason` and `retry_at` (Unix seconds). The run ID, reason
 and retry time can be null.
 
+### Native sessions and scoped delegation
+
+From the project folder, run one of these commands. Use the same Spindle workspace directory as the running desktop app for budget accounting. If omitted, it defaults to the current folder.
+
+```text
+spindle companion claude-code --dir WORKSPACE --worker @ollama-cloud/ergo:cloud --worker @ollama-cloud/glm-5.4:cloud --worker @ollama-cloud/deepseek-v4.1-flash:1214-cloud
+spindle companion codex --dir WORKSPACE --resume SESSION_UUID --worker LOCAL_MODEL
+```
+
+Use exact IDs from `spindle models --json`. Omit the optional worker flags to disable delegation. The interactive parent uses its native terminal for questions and approvals. The standalone launcher reports counts on exit. Launch from **Connected chats** in the desktop app for an in-app activity view. A native installation and login are required. Spindle's restrictions on Codex sessions still apply.
+
+The optional session-scoped MCP server offers only `spindle_delegate(model, task)`. It accepts up to eight named models and one text task per model per launch. The input cap is 6,000 UTF-8 bytes and the output cap is 2,048 generated tokens. A repeat with the same task can retrieve the completed result. Other repeated requests are refused. Closing the session revokes its endpoints. A running inference may still count toward usage if the connection ends.
+
+Workers use the machine's loopback Ollama service on port 11434. Spindle checks the selected model, the workspace request budget, and the included allowance for cloud models. It rejects unavailable balances, purchased balances, known automatic billing, or 95% usage of an included window. No other model is substituted. These checks cannot cap charges outside Spindle or guarantee billing against a balance that changes concurrently. Keep paid overage off on the native accounts.
+
+This is separate from the general-purpose MCP server below. You do not need to install the general server, edit global MCP settings or enable experimental connected send to launch a session.
+
 ### MCP (Claude Code, Codex, VS Code, other agents)
 
 `spindle mcp --dir WORKSPACE` is an MCP server on stdio with eight tools: `spindle_ask`,
