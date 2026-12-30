@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Threads {
+    // Only the selected editor is visible. Keep unfinished edits keyed to their chat.
+    editing: Option<u64>,
     editors: BTreeMap<u64, Editor>,
     reader: Option<u64>,
     pub(super) archived: bool,
@@ -383,6 +385,13 @@ fn export_message(result: anyhow::Result<Option<PathBuf>>) -> String {
     }
 }
 impl Editor {
+    fn changed(&self) -> bool {
+        self.title != self.saved_title
+            || self.section != self.saved_section
+            || self.model != self.saved_model
+            || self.project != self.saved_project
+    }
+
     fn refresh_project(&mut self, current: Option<&std::path::Path>) {
         if self.project == self.saved_project {
             self.project = current.map(Into::into);
@@ -444,9 +453,20 @@ impl Threads {
     }
 
     pub(super) fn has_editor(&self) -> bool {
-        self.reader.is_some() || !self.editors.is_empty()
+        self.reader.is_some() || self.editing.is_some()
     }
 
+    pub(super) fn leave_panel(&mut self) {
+        self.reader = None;
+        if let Some(id) = self.editing.take()
+            && let Some(editor) = self.editors.get_mut(&id)
+        {
+            editor.confirm_delete = false;
+            if !editor.changed() {
+                self.editors.remove(&id);
+            }
+        }
+    }
 
     pub fn observe(&mut self, v: &View) {
         self.asked_to_import &= v.import_request_pending;
@@ -468,17 +488,20 @@ impl Threads {
             true
         });
         self.reader = self.reader.filter(|id| v.state.thread_data(*id).is_some());
+        self.editing = self.editing.filter(|id| self.editors.contains_key(id));
     }
 }
 impl Desktop {
     pub(super) fn edit_thread(&mut self, id: u64) {
+        self.dismiss_details();
+        let Some((thread, history)) = self.view.state.thread_data(id) else {
+            return;
+        };
+        self.threads.editing = Some(id);
         if let Some(editor) = self.threads.editors.get_mut(&id) {
             editor.focus_name = !cfg!(target_os = "android");
             return;
         }
-        let Some((thread, history)) = self.view.state.thread_data(id) else {
-            return;
-        };
         let title = thread.label(history).to_owned();
         let model = if id == self.view.state.chat_id {
             &self.view.state.model
@@ -516,6 +539,9 @@ impl Desktop {
     }
 
     pub(super) fn thread_list(&mut self, ui: &mut egui::Ui, projects: bool) {
+        let mut open_chat = None;
+        let mut branch = None;
+        let mut read = None;
         let mut edit = None;
         let mut delete_dialog = None;
         let state = &self.view.state;
@@ -784,10 +810,7 @@ impl Desktop {
                             )
                             .on_hover_text(&title);
                             if r.clicked() {
-                                self.opening_thread = Some((id, std::time::Instant::now()));
-                                let _ = self.tx.send(format!("/open {id}"));
-                                self.page = Page::Chat;
-                                self.drawer = false;
+                                open_chat = Some(id);
                             }
                             let dots = ui
                                 .add(
@@ -864,12 +887,10 @@ impl Desktop {
                         });
                         ui.separator();
                         if menu_item(ui, Icon::Swarm, "Branch conversation") {
-                            action(&self.tx, id, Action::Branch);
-                            self.page = Page::Chat;
+                            branch = Some(id);
                         }
                         if menu_item(ui, Icon::Reader, "Read conversation") {
-                            self.threads.reader = Some(id);
-                            action(&self.tx, id, Action::Unread(false));
+                            read = Some(id);
                         }
                         if menu_item(ui, Icon::Queue, "Copy conversation") {
                             if let Some((_, h)) = state.thread_data(id) {
@@ -898,7 +919,7 @@ impl Desktop {
                             delete_dialog = Some(id);
                         }
                     });
-                    if edit == Some(id) || self.threads.reader == Some(id) {
+                    if edit == Some(id) || read == Some(id) {
                         close_row_options(ui);
                     }
                     if expanded && let Some(key) = super::helper_activity::children(ui, id, runs) {
@@ -907,17 +928,28 @@ impl Desktop {
                 });
             }
         });
+        if let Some(id) = open_chat {
+            self.open_conversation(id);
+        }
+        if let Some(id) = branch {
+            self.navigate_to(Page::Chat);
+            action(&self.tx, id, Action::Branch);
+        }
+        if let Some(id) = read {
+            self.dismiss_details();
+            self.threads.reader = Some(id);
+            action(&self.tx, id, Action::Unread(false));
+        }
         if let Some((id, key)) = helper { self.open_subagent(id, key); }
         if toggle_projects {
             self.threads.projects_hidden = !self.threads.projects_hidden;
         }
         if manage {
+            self.dismiss_details();
             self.projects.start_create();
         }
         if new_chat {
-            self.send("/new");
-            self.page = Page::Chat;
-            self.drawer = false;
+            self.new_conversation();
         }
         if let Some((path, choice)) = project_menu {
             self.project_menu(&path, choice);
@@ -933,7 +965,6 @@ impl Desktop {
         }
         if let Some(path) = start_in {
             self.new_chat_in(&path);
-            self.drawer = false;
         }
         if let Some(id) = edit {
             self.edit_thread(id);
@@ -948,7 +979,7 @@ impl Desktop {
     pub(super) fn thread_windows(&mut self, ui: &mut egui::Ui) {
         let state = &self.view.state;
         let ime = &mut self.android_ime;
-        let active = self.threads.editors.keys().next_back().copied();
+        let active = self.threads.editing;
         self.threads.editors.retain(|&id, editor| {
             if Some(id) != active {
                 return true;
@@ -1167,11 +1198,7 @@ impl Desktop {
                             editor.feedback = export_message(export_transcript(&self.view, id, &self.preview));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let changed = editor.title != editor.saved_title
-                                || editor.section != editor.saved_section
-                                || editor.model != editor.saved_model
-                                || editor.project != editor.saved_project;
-                            let ready = changed && !editor.title.trim().is_empty();
+                            let ready = editor.changed() && !editor.title.trim().is_empty();
                             save = ui
                                 .add_enabled(
                                     ready,
@@ -1216,6 +1243,7 @@ impl Desktop {
             }
             open && !save && !cancel
         });
+        self.threads.editing = active.filter(|id| self.threads.editors.contains_key(id));
         if active.is_none()
             && let Some(id) = self.threads.reader
         {
@@ -1618,6 +1646,37 @@ mod tests {
     }
 
     #[test]
+    fn navigating_away_preserves_only_unfinished_edits_for_their_original_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut app) = crate::desktop::transcript_tests::fixture(dir.path(), 2);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        let id = app.view.state.chat_id;
+        app.view.state.chats.insert(74, Default::default());
+        app.edit_thread(id);
+        let editor = app.threads.editors.get_mut(&id).unwrap();
+        editor.title = "Unfinished title".into();
+        editor.confirm_delete = true;
+        app.open_conversation(74);
+        assert_eq!(commands.try_recv().unwrap(), "/open 74");
+        assert!(!app.has_detail_panel());
+        app.view.state.switch_chat(Some(74)).unwrap();
+        app.threads.observe(&app.view);
+        app.edit_thread(74);
+        assert_eq!(app.threads.editing, Some(74));
+        assert_ne!(app.threads.editors[&74].title, "Unfinished title");
+        // Picking the current chat must work even without a change of chat ID.
+        app.open_conversation(74);
+        assert_eq!(commands.try_recv().unwrap(), "/open 74");
+        assert!(!app.has_detail_panel());
+        assert!(!app.threads.editors.contains_key(&74));
+        app.edit_thread(id);
+        assert_eq!(app.threads.editors[&id].title, "Unfinished title");
+        assert!(!app.threads.editors[&id].confirm_delete);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn new_chat_is_the_plus_beside_chats() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
@@ -1629,6 +1688,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let labels = frame(&mut app, &ctx, vec![]);
         let chats = labels.get("Chats").copied().expect("a Chats heading");
+        app.edit_thread(app.view.state.chat_id);
         assert!(
             !labels.contains_key("New chat"),
             "no separate New chat item"
@@ -1650,6 +1710,7 @@ mod tests {
         }
         let sent: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
         assert_eq!(sent, vec!["/new".to_owned()]);
+        assert!(!app.has_detail_panel());
     }
 
     fn app_sidebar_right(ctx: &egui::Context) -> f32 {

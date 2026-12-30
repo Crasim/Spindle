@@ -1942,7 +1942,7 @@ impl Desktop {
                     if phone {
                         let waiting = crate::attention::waiting(&self.view).len();
                         if waiting > 0 && small(ui, Icon::Shield, &format!("Needs attention · {waiting}")) {
-                            self.page = Page::Attention;
+                            self.navigate_to(Page::Attention);
                         }
                     }
                     // Give the title exactly the space left over after the actions.
@@ -3562,12 +3562,60 @@ impl Desktop {
             || self.needs_projects_folder()
     }
 
+    // Details occupy the whole content area, independently of the selected page.
+    // Dismiss them on an explicit destination pick, never on an incoming snapshot.
+    fn dismiss_details(&mut self) {
+        #[cfg(target_os = "android")]
+        if crate::scan::state() != crate::scan::State::Off {
+            crate::scan::end();
+        }
+        self.threads.leave_panel();
+        self.projects.dismiss_dialogs();
+        self.recovery = None;
+        self.sync_form.browse = None;
+        self.image_task = None;
+        self.project_execution = None;
+        self.tuning_editor = None;
+        self.builder = false;
+        self.swarm = false;
+        self.details = false;
+        self.help = false;
+        self.drawer = false;
+        self.drawer_at = None;
+    }
+
+    fn navigate_to(&mut self, page: Page) {
+        if self.page == Page::Settings {
+            self.leave_settings();
+        } else if self.drawer && self.reader.open {
+            // On a phone the reader would still cover the destination.
+            self.close_reader();
+        }
+        self.dismiss_details();
+        self.pending_helper = None;
+        self.page = page;
+        self.defer_projects_folder();
+    }
+
+    fn open_conversation(&mut self, id: u64) {
+        self.navigate_to(Page::Chat);
+        self.send(format!("/open {id}"));
+    }
+
+    fn new_conversation(&mut self) {
+        self.navigate_to(Page::Chat);
+        self.send("/new");
+    }
+
     fn open_settings(&mut self) {
+        self.dismiss_details();
+        self.dismiss_settings_forms();
+        self.settings_nav.leave();
         if self.page != Page::Settings {
             self.settings_return = self.page;
         }
         self.page = Page::Settings;
-        self.drawer = false;
+        self.defer_projects_folder();
     }
 
     fn close_reader(&mut self) {
@@ -3594,9 +3642,6 @@ impl Desktop {
         if self.drawer {
             self.drawer = false;
             self.drawer_at = None;
-            if self.page == Page::Settings {
-                self.leave_settings();
-            }
         } else if self.has_detail_panel() {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(PANEL_BACK), true));
         } else if self.page == Page::Connected && self.connected.back(&self.tx) {
@@ -3721,8 +3766,7 @@ impl eframe::App for Desktop {
             self.show_models();
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F)) {
-            self.page = Page::ChatSearch;
-            self.drawer = false;
+            self.navigate_to(Page::ChatSearch);
             self.chat_search.activate();
         }
         // Return to the native message loop between bursts of snapshots. Keep
@@ -3964,8 +4008,7 @@ impl eframe::App for Desktop {
         }
         drop(preview);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
-            self.send("/new");
-            self.page = Page::Chat;
+            self.new_conversation();
             self.focus = true;
         }
         if std::mem::take(&mut self.share_pending) {
@@ -4045,10 +4088,8 @@ impl eframe::App for Desktop {
                 self.go_back(ctx);
             }
             if let Some(chat) = crate::android_background::take_reply_chat() {
-                self.page = Page::Chat;
-                self.drawer = false;
+                self.open_conversation(chat);
                 self.close_reader();
-                self.send(format!("/open {chat}"));
                 self.focus = false;
             }
         }
@@ -4060,14 +4101,15 @@ impl eframe::App for Desktop {
             if self.drawer {
                 settings::ComposerMenu::dismiss(ctx);
                 self.requested_composer_menu = None;
-                // The drawer covers the screen; choosing anything in it closes it.
+                // Only a new destination closes the drawer. A panel underneath it
+                // must not prevent the user from browsing the lists.
                 let now = (std::mem::discriminant(&self.page), self.view.state.chat_id);
                 let at = *self.drawer_at.get_or_insert(now);
                 self.show_notice(ctx);
                 self.sidebar(ctx);
                 egui::CentralPanel::default().show(ctx, |_| {});
                 let after = (std::mem::discriminant(&self.page), self.view.state.chat_id);
-                if after != at || self.projects.has_dialog() || self.threads.has_editor() {
+                if after != at {
                     self.drawer = false;
                 }
                 if !self.drawer {
@@ -4254,9 +4296,7 @@ impl eframe::App for Desktop {
                     Page::Connected => {
                         self.connected.show(ui,&self.view,&self.tx);
                         if let Some(id)=self.connected.reopen.take() {
-                            self.send(format!("/open {id}"));
-                            self.page=Page::Chat;
-                            self.drawer=false;
+                            self.open_conversation(id);
                             self.focus=true;
                         }
                     }

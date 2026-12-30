@@ -326,11 +326,11 @@ impl Desktop {
         let screen = &mut self.bobbins;
         if screen.editor.is_some() || screen.handoff.is_some() {
             if ui.button("Resume Bobbin setup").clicked() {
-                self.page = Page::Bobbins;
-                self.drawer = false;
+                self.navigate_to(Page::Bobbins);
             }
             return;
         }
+        let mut open = false;
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 32. - ui.spacing().item_spacing.x).max(30.);
             if thread_view::thread_button(ui, Text::new("All Bobbins").size(14.).strong(),
@@ -339,13 +339,11 @@ impl Desktop {
                 screen.project_filter = None;
                 screen.filter.clear();
                 screen.search.clear();
-                self.page = Page::Bobbins;
-                self.drawer = false;
+                open = true;
             }
             if small(ui, Icon::New, "New Bobbin") {
                 screen.start_new(self.view.state.model.clone(), None);
-                self.page = Page::Bobbins;
-                self.drawer = false;
+                open = true;
             }
         });
         let mut profiles: Vec<_> = self.view.state.bobbins.profiles.iter()
@@ -353,7 +351,6 @@ impl Desktop {
         profiles.sort_by_cached_key(|(_, p)| (!p.pinned, p.draft.name.to_lowercase()));
         if profiles.is_empty() {
             ui.weak("Use + to create a Bobbin.");
-            return;
         }
         let activities = desk::attention(&self.view);
         for (id, profile) in profiles {
@@ -367,10 +364,12 @@ impl Desktop {
                 if thread_view::thread_button(ui, Text::new(name).size(14.), size, selected)
                     .on_hover_text(format!("{name} · {}", activity.label())).clicked() {
                     screen.select(id, Tab::Overview);
-                    self.page = Page::Bobbins;
-                    self.drawer = false;
+                    open = true;
                 }
             }));
+        }
+        if open {
+            self.navigate_to(Page::Bobbins);
         }
     }
 

@@ -160,8 +160,7 @@ impl Desktop {
                     egui::vec2(38., 34.),
                     0,
                 ) {
-                    self.send("/new");
-                    self.page = Page::Chat;
+                    self.new_conversation();
                 }
             });
             return;
@@ -212,9 +211,8 @@ impl Desktop {
             size,
             0,
         ) {
-            self.page = Page::ChatSearch;
+            self.navigate_to(Page::ChatSearch);
             self.chat_search.activate();
-            self.drawer = false;
         }
     }
 
@@ -315,8 +313,7 @@ impl Desktop {
                 .clicked()
             };
             if clicked {
-                self.page = Page::Attention;
-                self.drawer = false;
+                self.navigate_to(Page::Attention);
             }
         }
     }
@@ -457,8 +454,7 @@ impl Desktop {
             self.threads.archived = false;
         }
         if let Some(page) = tab.info().3 {
-            self.page = page;
-            self.drawer = false;
+            self.navigate_to(page);
             if page == Page::Connected {
                 self.connected.activate(&self.tx);
             }
@@ -823,6 +819,114 @@ mod tests {
         );
         app.toggle_shortcut(Tab::Misc, &tabs);
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn choosing_a_chat_replaces_settings_on_desktop_and_phone() {
+        for (width, tab) in [
+            (1150., Tab::Chats),
+            (390., Tab::Chats),
+            (390., Tab::Unread),
+            (1150., Tab::Projects),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, mut app) = fixture(dir.path(), 2);
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            app.tx = tx;
+            let (views, rx) = std::sync::mpsc::channel();
+            app.rx = rx;
+            let mut chat = crate::state::Conversation::default();
+            chat.thread.title = "Plans".into();
+            chat.thread.started = true;
+            chat.history.push(crate::ollama::Message::new(
+                "assistant",
+                "Destination reached",
+            ));
+            if tab == Tab::Projects {
+                chat.thread.project = Some(dir.path().join("Drawings"));
+            }
+            app.view.state.chats.insert(74, chat);
+            app.view.state.unread.insert(74);
+            app.view.state.thread.started = true;
+            let original = app.view.state.chat_id;
+            app.draft = "Still writing".into();
+            app.sidebar_tab = tab;
+            if tab == Tab::Unread {
+                app.page = Page::Notes;
+                app.open_settings();
+                app.tuning_editor = Some(settings::ModelEditor::new(&app.view.state, "example"));
+            } else if tab == Tab::Projects {
+                app.project_execution = Some(dir.path().join("Drawings"));
+            } else {
+                app.edit_thread(original);
+            }
+            let draw = |app: &mut Desktop, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()),
+                )
+            };
+            draw(&mut app, vec![]);
+            assert!(app.has_detail_panel());
+            if width < 640. {
+                for pressed in [true, false] {
+                    draw(&mut app, pointer(Pos2::new(28., 25.), pressed));
+                }
+                assert!(app.drawer);
+            }
+            draw(&mut app, vec![]);
+            let output = draw(&mut app, vec![]);
+            let row = visible_text(&output, "Plans").expect("chat list stays available");
+            for pressed in [true, false] {
+                draw(&mut app, pointer(row, pressed));
+            }
+            draw(&mut app, vec![]);
+            let opened: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+                .filter(|cmd| cmd.starts_with("/open "))
+                .collect();
+            assert_eq!(opened, ["/open 74"]);
+            assert_eq!(app.page, Page::Chat);
+            assert!(
+                !app.drawer && !app.has_detail_panel(),
+                "chat obscured at {width}"
+            );
+            assert_eq!(app.settings_return, Page::Chat);
+            let mut next = app.view.clone();
+            next.state.switch_chat(Some(74)).unwrap();
+            views.send(next).unwrap();
+            draw(&mut app, vec![]);
+            let output = draw(&mut app, vec![]);
+            assert!(visible_text(&output, "Destination reached").is_some());
+            assert_eq!(app.reported_view, Some(74));
+            assert!(app.draft.is_empty());
+            assert_eq!(app.drafts_by_thread[&original], "Still writing");
+        }
+    }
+
+    #[test]
+    fn browsing_sidebar_lists_keeps_settings_until_a_destination_is_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 2);
+        app.page = Page::Project;
+        app.open_section(settings::Section::Sync);
+        app.sync_form.browse = Some(dir.path().to_owned());
+        app.drawer = true;
+        app.select_shortcut(Tab::Pinned);
+        assert!(app.drawer && app.has_detail_panel());
+        app.go_back(&ctx);
+        assert!(!app.drawer && app.has_detail_panel());
+        assert_eq!(app.page, Page::Settings);
+        app.drawer = true;
+        app.select_shortcut(Tab::Notes);
+        assert_eq!(app.page, Page::Notes);
+        assert!(!app.drawer && !app.has_detail_panel());
+        app.open_settings();
+        app.go_back(&ctx);
+        assert_eq!(app.page, Page::Notes);
     }
 
     #[test]

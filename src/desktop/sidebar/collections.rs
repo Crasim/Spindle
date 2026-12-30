@@ -325,11 +325,7 @@ impl Desktop {
         if let Some((row, action)) = clicked {
             match (row.source, action) {
                 (Source::Chat(id), Some(action)) => thread_view::action(&self.tx, id, action),
-                (Source::Chat(id), None) => {
-                    self.send(format!("/open {id}"));
-                    self.page = Page::Chat;
-                    self.drawer = false;
-                }
+                (Source::Chat(id), None) => self.open_conversation(id),
                 (Source::Note(i), action) => {
                     let item = activity.items[i].clone();
                     match action {
@@ -347,8 +343,7 @@ impl Desktop {
                         ),
                         None => {
                             self.notebook.open_item(ui.ctx(), &item);
-                            self.page = Page::Notes;
-                            self.drawer = false;
+                            self.navigate_to(Page::Notes);
                         }
                         _ => unreachable!(),
                     }

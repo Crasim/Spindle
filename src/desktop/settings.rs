@@ -1659,8 +1659,7 @@ impl Desktop {
             });
         }
         if let Some(chat) = open {
-            self.send(format!("/open {chat}"));
-            self.page = Page::Chat;
+            self.open_conversation(chat);
         }
     }
 
@@ -2508,8 +2507,7 @@ impl Desktop {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(format!("Finish or stop work in chat #{chat} to remove this connection."));
                             if ui.small_button("Open chat").clicked() {
-                                self.send(format!("/open {chat}"));
-                                self.page = Page::Chat;
+                                self.open_conversation(chat);
                             }
                         });
                     }

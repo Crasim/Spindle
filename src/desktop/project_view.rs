@@ -17,6 +17,7 @@ pub(super) struct ProjectScreen {
     details: Option<(String, String)>,
     instructions: Option<String>,
     creating: Option<NewProject>,
+    create_draft: Option<NewProject>,
     deleting: Option<DeleteProject>,
     shares: Vec<String>,
     pending: Option<mpsc::Receiver<Result<Event>>>,
@@ -44,6 +45,7 @@ struct ImportProject {
     folder: PathBuf,
 }
 
+#[derive(Default)]
 struct NewProject {
     name: String,
     goal: String,
@@ -91,16 +93,41 @@ impl ProjectScreen {
         self.creating.is_some() || self.deleting.is_some() || self.exporting.is_some() || self.importing.is_some()
     }
 
+    pub(super) fn dismiss_dialogs(&mut self) {
+        if self.creating.is_some() {
+            self.create_draft = self.creating.take();
+        }
+        self.deleting = None;
+        self.exporting = None;
+        self.importing = None;
+    }
+
     pub(super) fn home_title(&self) -> &str {
         self.home.as_ref().map_or("Project", |p| p.name.as_str())
     }
     pub(super) fn start_create(&mut self) {
-        self.creating = Some(NewProject {
-            name: String::new(),
-            goal: String::new(),
-            instructions: None,
-            folder: None,
-        });
+        self.creating = Some(self.create_draft.take().unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_pages_keeps_the_new_project_draft_until_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut app) = crate::desktop::transcript_tests::fixture(dir.path(), 0);
+        app.projects.start_create();
+        app.projects.creating.as_mut().unwrap().name = "Sketchbook".into();
+        app.open_settings();
+        app.navigate_to(Page::Notes);
+        assert!(!app.has_detail_panel());
+        app.projects.start_create();
+        assert_eq!(app.projects.creating.as_ref().unwrap().name, "Sketchbook");
+        app.projects.creating = None;
+        app.projects.start_create();
+        assert!(app.projects.creating.as_ref().unwrap().name.is_empty());
     }
 }
 
@@ -218,11 +245,11 @@ impl Desktop {
     }
 
     pub(super) fn new_chat_in(&mut self, path: &Path) {
+        self.navigate_to(Page::Chat);
         self.send(format!(
             "/new-in {}",
             serde_json::to_string(path).expect("Serializable project path")
         ));
-        self.page = Page::Chat;
     }
 
     pub(super) fn projects_page(&mut self, ui: &mut egui::Ui) {
@@ -450,7 +477,7 @@ impl Desktop {
                 self.projects.home = Some(p);
                 self.projects.details = None;
                 self.projects.instructions = None;
-                self.page = Page::Project;
+                self.navigate_to(Page::Project);
             }
             Ok(None) => self.notice = "This folder is no longer a Spindle project".into(),
             Err(e) => self.notice = format!("{e:#}"),
@@ -865,8 +892,7 @@ impl Desktop {
             None => {}
         }
         if let Some(id) = open {
-            let _ = self.tx.send(format!("/open {id}"));
-            self.page = Page::Chat;
+            self.open_conversation(id);
         }
         if let Some(selection)=destination {self.save_execution_selection(selection);}
         if let Some((id, key)) = helper { self.open_subagent(id, key); }
@@ -1278,12 +1304,18 @@ impl Desktop {
                 }
             }
             ProjectMenu::Export => match projects::existing(path) {
-                Ok(Some(project)) => self.projects.exporting = Some(ExportProject { project, files: false }),
+                Ok(Some(project)) => {
+                    self.dismiss_details();
+                    self.projects.exporting = Some(ExportProject { project, files: false });
+                }
                 Ok(None) => self.notice = "This folder is no longer a Spindle project".into(),
                 Err(e) => self.notice = format!("{e:#}"),
             },
             ProjectMenu::Delete => match projects::existing(path) {
-                Ok(Some(p)) => self.projects.deleting = Some(DeleteProject::new(p)),
+                Ok(Some(p)) => {
+                    self.dismiss_details();
+                    self.projects.deleting = Some(DeleteProject::new(p));
+                }
                 Ok(None) => self.notice = "This folder is no longer a Spindle project".into(),
                 Err(e) => self.notice = format!("{e:#}"),
             },

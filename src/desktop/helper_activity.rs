@@ -31,10 +31,8 @@ pub(super) fn children(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Opti
 
 impl Desktop {
     pub(super) fn open_subagent(&mut self, chat: u64, key: String) {
-        self.drawer = false;
-        self.page = Page::Chat;
+        self.navigate_to(Page::Chat);
         self.overview = None;
-        self.pending_helper = None;
         if chat == self.view.state.chat_id {
             self.reader.open_helper(chat, key);
         } else {

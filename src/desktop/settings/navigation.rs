@@ -236,8 +236,6 @@ impl Navigation {
 impl Desktop {
     pub(in crate::desktop) fn open_section(&mut self, section: Section) {
         self.open_settings();
-        self.dismiss_settings_forms();
-        self.settings_nav.leave();
         self.settings_nav.section = section;
     }
 

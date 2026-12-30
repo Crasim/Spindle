@@ -1315,6 +1315,12 @@ impl Desktop {
             && !Self::waiting_projects(&self.view.state).is_empty()
     }
 
+    pub(super) fn defer_projects_folder(&mut self) {
+        if self.needs_projects_folder() {
+            self.sync_form.projects_later = true;
+        }
+    }
+
     pub(super) fn projects_folder_panel(&mut self, ui: &mut egui::Ui) {
         let mut open = true;
         let mut chosen = None;
