@@ -7,12 +7,13 @@
 - Start a conversation, select a model, and type a message. Enter sends it and Shift+Enter inserts a line break. Responses appear as Ollama generates them. Recent chats reopen from the sidebar.
 - The default tabs are **Chats**, **Projects**, **Bobbins** and **Misc**. Chats lists standalone conversations, Projects groups conversations by folder and Bobbins shows your roster. Switching lists keeps your draft and scroll position. Search stays above the tabs and Settings stays at the bottom.
 - Open **Misc** and tap the pin beside a view to add it to the tab bar. Tap again to remove the shortcut. You can also pin Connected chats, Work queue, Notes, Automations and Usage. Misc always stays available. Each device remembers its own layout.
+- Drag a tab onto another tab to take its place. You can move **Misc** anywhere in the bar. On desktop you can also drag the rows inside Misc. For a touch-friendly editor, open **Misc → Reorder** or **Settings → Sidebar**. Use the handles or up and down arrows. The two lists have independent orders. **Reset layout** restores both defaults and keeps your pinned conversations and notes.
 - **Pinned**, **Recent** and **Unread** bring standalone chats, project conversations and notes together. Recent sorts by the last recorded conversation activity or file modification. Archived chats stay in Archive. In these lists, select the title to open an item, the icon on the left to change its read status or the pin on the right to keep it in Pinned.
 - Use **Pin** in a chat's menu or the pin beside a saved note's title. You can also right-click a note card to pin it or mark it unread. Spindle checks local notes and a connected Obsidian vault for changes while these views are in use. Existing notes start as read. Opening an updated note marks that version read. Note pins and read status stay on this device, separate from the Markdown files.
 - Open the shield in chat to choose [normal access, supervise a task or pop out the activity monitor](supervised-mode.md). Tool availability depends on the model and workspace permissions.
 - Choose **Draft a plan** or enter `/plan <task>`. Use `/plan revise <change>` and `/plan accept <revision>` to work from a specific draft. `/goal <objective>` sets a continuing objective for the chat.
-- While a chat is working, **Enter** sends a follow-up and **Ctrl+Enter** queues it for later. Swap these shortcuts in **Settings → Preferences → Conversation**. With enhancement workflows off, sending a follow-up by keyboard steers the next model step. You can always type `/steer <correction>` or `/queue add <task>` to choose when Spindle should act. **Stop** cancels inference and holds remaining work. The Work queue lets you remove or promote a waiting message.
-- Open **Response settings** beside the model picker or under **+** in narrow chats. Turn on **Enhancements** by clicking anywhere on the row. You can also use **Settings → Preferences → Conversation**, or **Settings → Models → Advanced** followed by **Save**. The switch applies to all models in this workspace on this device. You can change a model’s **Thinking** level independently, including setting it to **Off**.
+- While a chat is working, **Enter** sends a follow-up and **Ctrl+Enter** queues it for later. Swap these shortcuts in **Settings → Conversations**. With enhancement workflows off, sending a follow-up by keyboard steers the next model step. You can always type `/steer <correction>` or `/queue add <task>` to choose when Spindle should act. **Stop** cancels inference and holds remaining work. The Work queue lets you remove or promote a waiting message.
+- Open **Response settings** beside the model picker or under **+** in narrow chats. Turn on **Enhancements** by clicking anywhere on the row. You can also use **Settings → Conversations**, or **Settings → Models → Advanced** followed by **Save**. The switch applies to all models in this workspace on this device. You can change a model’s **Thinking** level independently, including setting it to **Off**.
 - On eligible requests, Spindle prepares a brief using recent messages, the current plan and attached text. The planner can assign two or three read-only helpers to the selected model for independent parts of a task. The lead checks their findings and runs workspace actions with the chat’s usual permissions. Extra calls use more tokens.
 - Smaller models and models with up to 8,192 tokens of context get shorter planning instructions. For parallel help, describe the independent tasks and include the facts each helper needs. Helpers cannot open files or inspect images. Spindle keeps the request, files and recent evidence ahead of optional notes when space is tight. It can use a brief with just the findings that fit.
 - For a machine-readable reply, specify the fields, how to handle missing values and the required format. With Enhancements on, Spindle can remove a Markdown fence around a complete JSON object or array when you ask for JSON only. Verify the values before using them.
@@ -28,8 +29,8 @@
 - Expand **Working** or **Worked** to see the tool calls, searches, results and progress updates in order. The latest update stays visible while the model finishes. A search result inside a folded group opens the group automatically.
 - A model switch appears on one line as **previous model → new model**. Tap it to see both full names. **Fallback** marks an automatic switch.
 - For a quieter view, select the four corners beside **Overview** or press **Ctrl+Shift+Space**. Focus mode keeps the conversation and composer visible. Use the corners beside **+**, the shortcut, **Esc** or Android Back to leave.
-- Adjust the per-request tool budget in **Settings → Preferences → Tool step limits**. Conversations default to 30 steps and Bobbins to 12.
-- In **Settings → Preferences → Run limits**, cap model calls, total input and output tokens, or elapsed minutes per request or Bobbin run. Zero leaves that limit off. Calls include retries and helpers. Time starts at the first model call and includes waits. Spindle estimates missing token counts, so the last call can exceed the budget.
+- Adjust the per-request tool budget in **Settings → Run limits → Tool step limits**. Conversations default to 30 steps and Bobbins to 12.
+- In **Settings → Run limits**, cap model calls, total input and output tokens, or elapsed minutes per request or Bobbin run. Zero leaves that limit off. Calls include retries and helpers. Time starts at the first model call and includes waits. Spindle estimates missing token counts, so the last call can exceed the budget.
 - Spindle automatically renews the token allowance for the same run by default. Account budgets, household reserves, provider limits, model call counts and time limits still apply. To require approval each time, turn off **Settings → Run limits → Automatically continue at the token limit**. With approval enabled, choose **Continue** or **Cancel** beside the message box. An older failed reply can start a fresh run with **Continue interrupted request**.
 - Choose a **Model** alongside the first prompt on a project's page. Expand the arrow beside a chat in the sidebar or project to open its subagent conversations. Each subagent's tool steps stay together.
 - **Projects** and **Conversation settings** show token usage by model. Bar length compares each model with the busiest model in that chart. The percentage is its share of total tokens. The legend gives exact counts. **Other input** excludes reported cache hits. A dash means no count was reported. Imported usage stays separate. **Runs** also shows recent calls that didn't produce saved replies.
@@ -37,7 +38,7 @@
 - Workers run one at a time and receive the shared brief independently. The chat model synthesizes the reports, explains which evidence supports a conclusion, and calls out unresolved disagreements or missing findings. A model can also start a swarm from a normal chat and receive the findings there. Use `/swarm Check boundary conditions --workers 3` for three workers on the chat model, or repeat `--worker role=model` to choose each model. Use `/steer --worker reviewer <correction>` for one role.
 - Choose **Run on** just above the messages to switch between this device and paired devices. In a narrow chat, look for the screen icon and device name across from **Overview**. You can also use `/run-on`. Wait for a running task to finish before switching devices.
 - As the chat narrows, Spindle groups message tools under **+**. The model picker, microphone and Send stay on the toolbar. Tap **+** to choose **Run on**, change response settings, check available usage meters, choose swarm workers or recover earlier work. Scroll the menu if the keyboard is open.
-- To keep this layout on a wider screen, enable **Settings → Preferences → Conversation → Always use compact toolbar**. Each device remembers its own choice.
+- To keep this layout on a wider screen, enable **Settings → Conversations → Always use compact toolbar**. Each device remembers its own choice.
 - Use **+** or the paperclip to attach **Files**, **Notes** or **Another conversation**. A screenshot and a log can go in one message. Check the action and destination under the composer before sending. If Spindle rejects the submission, it restores the draft and attachments to the original chat.
 - **Settings → Skills** includes guides for image generation and editing, ComfyUI workflows, workspace files, HTML previews, web research, notes, project recall, Browser Link, and Android builds. Spindle includes one relevant built-in guide automatically for matching requests. You can also invoke any guide with `/<name> <task>`.
 - To add your own, create and test a draft in **Settings → Skills**, or review and install a local UTF-8 `SKILL.md` with `name`, `description`, and instructions. Spindle copies the definition into the local registry. Reinstall to update it.
@@ -161,7 +162,7 @@ Spindle checks the selected model's published output and context limits when ava
 
 Your prompts appear on the right and model replies on the left. For file deliverables, ask for a file such as “Create a Snake game in snake.html”, or name a format (“as a .csv”). Spindle saves the output in the project's **artifacts** folder or the thread's scratch folder in Windows Temp. Each file appears as a card where the reply placed it, with its name, type and size, a primary **Open** (or **Preview** for HTML), and **More** for View source, Edit, Download, Show in folder, Copy path and Save a copy. A file name mentioned in the reply is a link that opens it. Markdown, spreadsheets, Word, RTF and PDF open in the Viewer. HTML opens in the built-in **Browser** tab and uses the isolated preview renderer. Code blocks that stay in the message have Copy and Save file. **/preview <file>** opens a workspace file in the same panel.
 
-On Windows, Spindle sends a system notification when a reply finishes and its window is out of focus, or when another conversation needs a permission decision. **Needs attention** in the sidebar lists waiting conversations. Select **Review in conversation** to open the chat at its approval prompts. **Settings → Preferences → Windows notifications** has separate switches for replies and approvals. Turn off **Show reply text and chat names in notifications** for private alerts on the lock screen and in Notification Center.
+On Windows, Spindle sends a system notification when a reply finishes and its window is out of focus, or when another conversation needs a permission decision. **Needs attention** in the sidebar lists waiting conversations. Select **Review in conversation** to open the chat at its approval prompts. **Settings → Appearance → Windows notifications** has separate switches for replies and approvals. Turn off **Show reply text and chat names in notifications** for private alerts on the lock screen and in Notification Center.
 
 ### Revising work in progress
 
@@ -177,7 +178,7 @@ In **Conversation settings → Source file size**, use the project default, choo
 
 Open **Panel → Context** while a task runs to inspect the latest request for that chat. Select **File excerpts only** to see included file ranges and revisions. Expand a row to read the text Spindle passed to the provider. Image entries show attachment counts. Spindle displays a warning when a low compaction threshold and the task’s file context leave little room for chat history. The inspector keeps recent requests in memory for the current session.
 
-When a model replaces an existing text file in its working copy, Spindle can generate a diff, save the previous version in file history and apply the edit automatically. If the file changes before the write, the edit stops. Clearing a file or replacing binary content still requires confirmation. To ask for each replacement, choose **Settings → Sandbox → Custom** and leave project writes set to manual.
+When a model replaces an existing text file in its working copy, Spindle can generate a diff, save the previous version in file history and apply the edit automatically. If the file changes before the write, the edit stops. Clearing a file or replacing binary content still requires confirmation. To ask for each replacement, choose **Settings → Trust and approvals → Custom** and leave project writes set to manual.
 
 Switch between **Chat** and **Cowork** in the sidebar. The sync indicator sits beside Settings. Open **Panel → Plan** to edit the current conversation's checklist. Choose **Revise plan…** to describe a change while the model is working. Check **Replace the current objective** when the deliverable itself has changed. For example, `/goal replace Build and test a Windows Rust executable` replaces an HTML goal. Use `/plan revise Include an empty-input test` to keep the objective and amend the plan. Steering an active plan also carries your correction into subsequent tool turns.
 
@@ -195,7 +196,14 @@ Add multiple connections of the same type. Each connection has its own address, 
 
 Click the model control beside the message box or press **Ctrl+K**. Search by model or provider, star favorites, and select a result. Icons beside each model show what it accepts beyond text: an eye for images and sound waves for audio. A brain marks models that can reason. Spindle reads these from Ollama's reported capabilities and provider catalogs, and otherwise from known model families. They describe the model; Spindle does not yet send images or audio.
 
-**Settings → Preferences** controls the accent color (Red, Orange, Yellow, Green, Blue, Indigo, Violet or Magenta), conversation text size, the send shortcut, context compaction and the council roster. The native Windows caption follows the charcoal application theme.
+### Find a setting
+
+On wide screens, the directory stays beside the selected section. On a phone, choose a section and use the back arrow to return to the list. Search by name or topic. For example, try `dictation`, `reserve`, `approval` or `reorder`. Press Enter to open the first result.
+
+- **Preferences** includes Conversations, Appearance, Sidebar, Web region and Updates. Change message size and send shortcuts in Conversations. Theme, accent color, startup and notification controls are in Appearance.
+- **AI and models** includes Model providers, Models, Household usage, Memory, Run limits and Review council. Context compaction is in Run limits.
+- **Tools and access** includes Trust and approvals, Sandbox, Computer use, Skills, Plugins and Connectors.
+- **Data and devices** includes Sync, Imports and Troubleshooting.
 
 Spindle checks GitHub for compatible updates shortly after startup and every six hours. When an update is available, select **Update** just above **Settings** in the sidebar. The compact sidebar shows a download arrow. Spindle downloads and verifies the release only after you click.
 
@@ -315,7 +323,7 @@ The wait is saved on the device running the conversation. If Spindle is closed o
 
 ### Saving ChatGPT usage for the household
 
-Open **Settings → Model providers → Household usage** in the workspace where you do development. Choose the protection you need.
+Open **Settings → Household usage** in the workspace where you do development. Choose the protection you need.
 
 * **Block ChatGPT sign-in and the Codex CLI in this workspace** keeps development work on other routes. Launching with `--development` enables this block. It takes priority over the reserve.
 * **Keep a ChatGPT plan reserve** starts at 20% when enabled. Adjust the percentage as needed. Spindle checks the lowest remaining percentage across reported plan windows before starting a request. It stops at or below the reserve and also stops if it cannot get a fresh usage report. Choose a local model or a separately billed API if that happens. The Codex CLI stays blocked while the reserve is enabled.
@@ -360,7 +368,7 @@ Ask the model to compare file versions or explain what changed. It can call the 
 
 ## Review council
 
-Use `/council` to get independent feedback on the latest response, or `/council <question or material>` to focus the review. An approved attachment can supply the material. The council calls its saved reviewers sequentially, with no execution tools, and returns each model's feedback under its own heading. Use `/council roster` to inspect the panel and **Settings → Preferences** to change it. The initial roster prefers local `qwen3.5:9b` and `Maternion/spark-x2.6:4b` when installed.
+Use `/council` to get independent feedback on the latest response, or `/council <question or material>` to focus the review. An approved attachment can supply the material. The council calls its saved reviewers sequentially, with no execution tools, and returns each model's feedback under its own heading. Use `/council roster` to inspect the panel and **Settings → Review council** to change it. The initial roster prefers local `qwen3.5:9b` and `Maternion/spark-x2.6:4b` when installed.
 
 ## Images (ComfyUI)
 
@@ -397,7 +405,7 @@ Approving the server for a run also covers `http_request` calls to the same serv
 
 ## Model trust
 
-Each model has a trust level that decides what it may do on this device without asking. Choose a model's level from the **Trust** menu on its row in **Settings › Models**; the row also shows how many of its attempts were blocked. Edit what each level allows in **Settings › Sandbox › Model trust**.
+Each model has a trust level that decides what it may do on this device without asking. Choose a model's level from the **Trust** menu on its row in **Settings › Models**; the row also shows how many of its attempts were blocked. Edit what each level allows in **Settings › Trust and approvals**.
 
 - **Untrusted** (every new model): chat only. Anything else it tries is blocked and listed under **What blocked models tried**, with the full command or file it attempted, so you can check a new model before relying on it.
 - **Low**: reads the project and works in the sandbox; asks before changing files, reaching servers or installing. No shell or app control.

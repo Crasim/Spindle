@@ -10,7 +10,7 @@ Open a dedicated workspace from PowerShell. From the repository root, the develo
 .\target\debug\spindle.exe --development "D:\Spindle\Development"
 ```
 
-Spindle creates the workspace if necessary. The flag enables **Block ChatGPT sign-in and the Codex CLI in this workspace** under **Settings → Model providers → Household usage** before starting work. The setting persists locally. A normal launch in the same directory retains it. Using the flag again re-enables protection. A separate workspace has its own chat state and provider settings. Spindle's project library is shared on the device.
+Spindle creates the workspace if necessary. The flag enables **Block ChatGPT sign-in and the Codex CLI in this workspace** under **Settings → Household usage** before starting work. The setting persists locally. A normal launch in the same directory retains it. Using the flag again re-enables protection. A separate workspace has its own chat state and provider settings. Spindle's project library is shared on the device.
 
 Choose a local model or an API connection billed separately from family chat. To share the plan, turn off the full block and enable [Keep a ChatGPT plan reserve](user-guide.md#saving-chatgpt-usage-for-the-household). Spindle checks reported plan usage before each protected request. External programs, independently configured proxies, already running work and other machines can still use the allowance. Set the guard on each execution host and review remote routes before enabling them.
 

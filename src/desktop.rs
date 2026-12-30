@@ -327,7 +327,6 @@ pub struct Desktop {
     stories: story::Studio,
     voice: audio::Voice,
     sync_form: sync_view::SyncForm,
-    sync_tab: bool,
     tray: Option<crate::tray::Tray>,
     tray_retry: Option<std::time::Instant>,
     shutdown: Arc<DesktopShutdown>,
@@ -368,13 +367,9 @@ pub struct Desktop {
     images_by_thread: std::collections::BTreeMap<u64, Vec<submission::ImageDraft>>,
     /// Copy the open conversation on the next frame (from /share).
     share_pending: bool,
-    preferences_tab: bool,
-    models_tab: bool,
     /// Settings › Model providers: which kind of provider is shown (chat, image or voice).
     provider_kind: settings::ProviderKind,
-    memory_tab: bool,
-    sandbox_tab: bool,
-    integration_tab: Option<settings::IntegrationTab>,
+    settings_nav: settings::Navigation,
     browser_setup: settings::BrowserSetup,
     app_control_manage: bool,
     app_control_results: Vec<(&'static str,bool)>,
@@ -1440,7 +1435,6 @@ impl Desktop {
             connected: Default::default(),
             ollama_address: None,
             ollama_key: String::new(),
-            sync_tab: false,
             tray: None,
             tray_retry: None,
             shutdown: Default::default(),
@@ -1477,12 +1471,8 @@ impl Desktop {
             image_drafts: vec![],
             images_by_thread: Default::default(),
             share_pending: false,
-            preferences_tab: false,
-            models_tab: false,
             provider_kind: Default::default(),
-            memory_tab: false,
-            sandbox_tab: false,
-            integration_tab: None,
+            settings_nav: Default::default(),
             browser_setup: Default::default(),
             app_control_manage: false,
             app_control_results: Vec::new(),
@@ -1838,6 +1828,7 @@ impl Desktop {
                         .clicked()
                         {
                             self.open_settings();
+                            self.settings_nav.index = true;
                         }
                         if !compact {
                             // With nerd stats on, the build in use, so it's clear which one is running.
@@ -3381,13 +3372,7 @@ impl Desktop {
                     self.compose("/council ");
                 }
                 if ui.button("Configure roster").clicked() {
-                    self.preferences_tab = true;
-                    self.models_tab = false;
-                    self.memory_tab = false;
-                    self.sandbox_tab = false;
-                    self.integration_tab = None;
-                    self.sync_tab = false;
-                    self.open_settings();
+                    self.open_section(settings::Section::Council);
                 }
             });
         });
@@ -3585,6 +3570,7 @@ impl Desktop {
     }
 
     fn leave_settings(&mut self) {
+        self.settings_nav.leave();
         self.page = self.settings_return;
         self.settings_return = Page::Chat;
         self.dismiss_settings_forms();
@@ -3616,7 +3602,7 @@ impl Desktop {
         } else if self.page == Page::Chat && self.overview.take().is_some() {
             ctx.request_repaint();
         } else if self.page == Page::Settings {
-            self.leave_settings();
+            if !self.settings_nav.back() { self.leave_settings(); }
         } else if self.reader.open {
             self.close_reader();
         } else {
@@ -4024,9 +4010,7 @@ impl eframe::App for Desktop {
             }
             // Opened by scanning the pairing QR code: join straight away.
             if let Some(link) = crate::android::take_link() {
-                self.open_settings();
-                self.sync_tab = true;
-                self.integration_tab = None;
+                self.open_section(settings::Section::Sync);
                 if self.view.state.space.is_some() {
                     self.notice = "This phone already syncs. To pair it again, leave sync first (Settings › Sync).".into();
                 } else {
@@ -4268,8 +4252,7 @@ impl eframe::App for Desktop {
                             .show(ui, |ui| self.automations_page(ui));
                     }
                     Page::Settings => {
-                        self.settings_tabs(ui);
-                        egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+                        self.settings_page(ui);
                     }
                     Page::Projects => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.projects_page(ui));
@@ -4291,7 +4274,7 @@ impl eframe::App for Desktop {
         if panel_dismissed && self.page == Page::Settings {
             self.leave_settings();
         }
-        if self.page != Page::Settings || self.integration_tab != Some(settings::IntegrationTab::Imports) {
+        if self.page != Page::Settings || self.settings_nav.section != settings::Section::Imports {
             self.close_import_request();
         }
         let viewing = self.page == Page::Chat
@@ -6168,9 +6151,7 @@ impl Desktop {
         if let State::Found(text) = &state {
             crate::scan::end();
             if text.starts_with("spindle://pair") {
-                self.open_settings();
-                self.sync_tab = true;
-                self.integration_tab = None;
+                self.open_section(settings::Section::Sync);
                 self.send(format!(
                     "/sync join {text} {}",
                     crate::sync::live::hostname()

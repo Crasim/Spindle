@@ -144,7 +144,7 @@ fn switch_at(ui: &Ui, enabled: &mut bool, label: &str, rect: Rect, mut response:
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The accent palette offered in Settings → Preferences.
+/// The accent palette offered in Settings → Appearance.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Accent {
     Red,
@@ -196,7 +196,7 @@ impl Accent {
 
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x64A0F5);
 
-/// The current accent color, chosen in Settings → Preferences.
+/// The current accent color, chosen in Settings → Appearance.
 pub fn accent() -> Color32 {
     let v = ACCENT_RGB.load(std::sync::atomic::Ordering::Relaxed);
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -210,7 +210,7 @@ pub fn set_accent(a: Accent) {
     );
 }
 
-/// Appearance chosen in Settings → Preferences.
+/// Appearance chosen in Settings → Appearance.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Theme {
     /// Follow the operating system's light or dark setting.
@@ -310,6 +310,7 @@ pub enum Icon {
     Search,
     Clock,
     Chevron,
+    ChevronUp,
     Eye,
     Wave,
     Brain,
@@ -726,6 +727,7 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
             path(&[(15., 15.), (17., 15.)]);
         }
         Icon::Chevron => path(&[(7., 10.), (12., 15.), (17., 10.)]),
+        Icon::ChevronUp => path(&[(7., 14.), (12., 9.), (17., 14.)]),
         Icon::Memory => path(&[
             (6., 3.),
             (18., 3.),
@@ -763,17 +765,6 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
             path(&[(18., 9.5), (18., 11.), (13., 14.), (6., 15.)]);
         }
     }
-}
-
-/// A tab: icon and label, or only the icon when `compact` (the label then shows on hover and
-/// stays the button's accessible name).
-pub fn tab(ui: &mut Ui, icon: Icon, label: &str, width: f32, selected: bool, compact: bool) -> Response {
-    if !compact {
-        return control(ui, icon, label, vec2(width, 35.), selected);
-    }
-    let response = control(ui, icon, "", vec2(42., 35.), selected);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    response.on_hover_text(label)
 }
 
 pub fn control(ui: &mut Ui, icon: Icon, label: &str, size: Vec2, selected: bool) -> Response {

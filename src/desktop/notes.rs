@@ -397,7 +397,7 @@ pub(super) fn permission_history<'a>(ui: &mut egui::Ui, events: impl Iterator<It
                     ui.weak(format!("Permission #{grant} · {}", scope.label()));
                 }
                 if event.trust.is_some() {
-                    ui.weak("This model's trust level doesn't allow it; the attempt is listed in Settings › Sandbox. Choose a model's level in Settings › Models.");
+                    ui.weak("This model’s trust level blocks the action. Review it in Settings › Trust and approvals.");
                 }
                 if let Some(prerequisite) = &event.sandbox_prerequisite {
                     ui.weak(format!("{} · {}", prerequisite.requested_tool, prerequisite.requirement.label()));
@@ -680,7 +680,7 @@ pub(super) fn approval_card(ui: &mut egui::Ui, req: &crate::state::Pending, pref
             } else if !offered.contains(&Level::Project) && req.risk != crate::policy::Risk::Install {
                 ui.label(
                     Text::new(format!(
-                        "The {} trust level asks for this. Change a model's trust level in Settings › Sandbox.",
+                        "The {} trust level asks for this. Change a model's trust level in Settings › Trust and approvals.",
                         if req.level.is_empty() { req.trust.label() } else { &req.level }
                     ))
                     .size(12.)
@@ -1088,13 +1088,7 @@ impl Desktop {
                 }
             }
             NoteAction::ShowSandbox => {
-                self.preferences_tab = false;
-                self.models_tab = false;
-                self.memory_tab = false;
-                self.sandbox_tab = true;
-                self.integration_tab = None;
-                self.sync_tab = false;
-                self.open_settings();
+                self.open_section(settings::Section::Sandbox);
             }
             NoteAction::ShowPlan(changed) => {
                 self.plan.highlight = changed;
@@ -1114,9 +1108,10 @@ impl Desktop {
 
     /// Settings › Sandbox: Spindle's Python, the sandbox check and whether running code is on.
     pub(super) fn sandbox_settings(&mut self, ui: &mut egui::Ui) {
+        if ui.link("Trust and approvals").clicked() {
+            self.settings_nav.section = settings::Section::Trust;
+        }
         self.sandbox_components(ui);
-        ui.add_space(12.);
-        self.trust_settings(ui);
     }
 
     fn sandbox_components(&mut self, ui: &mut egui::Ui) {
@@ -1539,13 +1534,7 @@ impl Desktop {
     pub(super) fn show_memories(&mut self, project: Option<PathBuf>) {
         self.memory.filter = project;
         self.memory.highlight.clear();
-        self.preferences_tab = false;
-        self.models_tab = false;
-        self.memory_tab = true;
-        self.sandbox_tab = false;
-        self.integration_tab = None;
-        self.sync_tab = false;
-            self.open_settings();
+        self.open_section(settings::Section::Memory);
     }
 
     /// Settings › Memory: the switches, and everything Spindle remembers to read, edit or forget.
@@ -2123,7 +2112,7 @@ mod tests {
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
-        app.models_tab = true;
+        app.settings_nav.section = settings::Section::Models;
         app.view.models = vec!["example-model".into()];
         for width in [360., 1280.] {
             let size = egui::vec2(width, 1200.);
@@ -2151,7 +2140,7 @@ mod tests {
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
-        app.integration_tab = Some(settings::IntegrationTab::ComputerUse);
+        app.settings_nav.section = settings::Section::ComputerUse;
         app.view.state.preferences.app_control.enabled = true;
         app.view.browser_clients.push(crate::browser_native::BrowserClient {
             id: "sample".into(),
@@ -2232,7 +2221,7 @@ mod tests {
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
-        app.integration_tab = Some(settings::IntegrationTab::ComputerUse);
+        app.settings_nav.section = settings::Section::ComputerUse;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
         assert!(labels.contains_key("Built-in browser") && labels.contains_key("Public only"));
@@ -2268,7 +2257,7 @@ mod tests {
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
-        app.integration_tab = Some(settings::IntegrationTab::ComputerUse);
+        app.settings_nav.section = settings::Section::ComputerUse;
         app.view.state.preferences.app_control.enabled = true;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
@@ -2294,7 +2283,7 @@ mod tests {
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
-        app.integration_tab = Some(settings::IntegrationTab::Connectors);
+        app.settings_nav.section = settings::Section::Connectors;
         app.connector_setup.github_error = Some(anyhow::anyhow!("GitHub is offline"));
         let mut obsidian_action = Pos2::ZERO;
         for width in [350., 1280.] {
@@ -2350,7 +2339,7 @@ mod tests {
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.page = Page::Settings;
-        app.integration_tab = Some(settings::IntegrationTab::Connectors);
+        app.settings_nav.section = settings::Section::Connectors;
         app.connector_setup.github_error = Some(crate::connectors::GitHubSetup::Missing.into());
         let size = egui::vec2(1280., 1600.);
         run_at(&mut app, &ctx, vec![], size);
@@ -2901,7 +2890,7 @@ mod tests {
         app.reject_all_submissions();
         assert_eq!(app.draft, "Build a release");
         app.open_settings();
-        app.sync_tab = true;
+        app.settings_nav.section = settings::Section::Sync;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
         click(&mut app, &ctx, labels["Remote execution"]);
@@ -2957,7 +2946,7 @@ mod tests {
             problem: "Some checks failed, so running code stays off.".into(),
             ..Default::default()
         });
-        app.sandbox_tab = true;
+        app.settings_nav.section = settings::Section::Sandbox;
         app.page = Page::Settings;
         app.view.state.preferences.browser_path = dir.path().join("missing.exe").display().to_string();
         let size = egui::vec2(1280., 1600.);
@@ -3049,26 +3038,26 @@ mod tests {
         app.provider_setup = super::super::settings::ProviderSetup::Configure("Ollama");
         check("provider setup form", &mut app);
         app.provider_setup = Default::default();
-        app.models_tab = true;
+        app.settings_nav.section = settings::Section::Models;
         check("models", &mut app);
-        app.models_tab = false;
+        app.settings_nav.section = settings::Section::Providers;
         for kind in [settings::ProviderKind::Image, settings::ProviderKind::Voice] {
             app.provider_kind = kind;
             check(kind.label(), &mut app);
         }
         app.provider_kind = settings::ProviderKind::Chat;
-        app.memory_tab = true;
+        app.settings_nav.section = settings::Section::Memory;
         check("memory", &mut app);
-        app.memory_tab = false;
-        app.sandbox_tab = true;
+        app.settings_nav.section = settings::Section::Sandbox;
         check("sandbox", &mut app);
-        app.sandbox_tab = false;
-        app.preferences_tab = true;
-        check("preferences", &mut app);
-        app.preferences_tab = false;
-        app.sync_tab = true;
+        for section in [settings::Section::Conversation,settings::Section::Appearance,settings::Section::Sidebar, settings::Section::Region,
+            settings::Section::Household, settings::Section::Limits,settings::Section::Council,settings::Section::Trust] {
+            app.settings_nav.section=section;
+            check("settings", &mut app);
+        }
+        app.settings_nav.section = settings::Section::Sync;
         check("sync", &mut app);
-        app.sync_tab = false;
+        app.settings_nav.section = settings::Section::Providers;
         app.page = Page::Chat;
         app.edit_thread(app.view.state.chat_id);
         check("conversation settings", &mut app);
@@ -3125,18 +3114,19 @@ mod tests {
         let labels = tap(&mut app, labels["Settings"]);
         assert!(!app.drawer);
         assert!(app.page == Page::Settings, "{:?}", labels.keys());
-        // Every settings tab draws at phone width, Sync included.
-        app.sync_tab = true;
+        // The phone directory opens one labeled section at a time.
+        assert!(labels.contains_key("Appearance"));
+        app.settings_nav.index = false;
+        app.settings_nav.section = settings::Section::Sync;
         run_at(&mut app, &ctx, vec![], phone);
         let labels = run_at(&mut app, &ctx, vec![], phone);
         assert!(labels.contains_key("Start syncing"), "{:?}", labels.keys());
         // Back from Preferences returns to the chat and keeps its draft.
         let chat = app.view.state.chat_id;
         app.draft = "draft before settings".into();
-        // Phone-width settings tabs are icons only.
+        // The directory does not consume vertical space over the controls.
         assert!(!labels.contains_key("Preferences") && !labels.contains_key("Model providers"), "{:?}", labels.keys());
-        app.sync_tab = false;
-        app.preferences_tab = true;
+        app.settings_nav.section = settings::Section::Conversation;
         run_at(&mut app, &ctx, vec![], phone);
         tap(&mut app, Pos2::new(23., 25.));
         assert_eq!(app.page, Page::Chat);
@@ -3197,7 +3187,7 @@ mod tests {
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
         app.view.state.preferences.text_size = 22;
         app.open_settings();
-        app.preferences_tab = true;
+        app.settings_nav.section = settings::Section::Council;
         let members = [
             "qwen3.5:9b",
             "Maternion/spark-x2.6:4b-Q8_0-some-very-long-unbroken-model-tag",
@@ -3205,12 +3195,7 @@ mod tests {
         for (kept, removed) in [(members[0], members[1]), (members[1], members[0])] {
             app.view.state.council = vec![kept.into(), removed.into()];
             run_at(&mut app, &ctx, vec![], phone);
-            // The preferences above the council can grow. Scroll the section into view
-            // before checking that both actions fit horizontally at the largest text size.
-            run_at(&mut app, &ctx, vec![
-                Event::PointerMoved(egui::pos2(160., 300.)),
-                Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., -600.), modifiers: Default::default() },
-            ], phone);
+            // The roster now has its own destination, including at the largest text size.
             let mut labels = run_at(&mut app, &ctx, vec![], phone);
             for _ in 0..30 {
                 let next = run_at(&mut app, &ctx, vec![], phone);
@@ -3262,7 +3247,7 @@ mod tests {
         let labels = run(&mut app, &ctx, vec![]);
         assert!(labels.contains_key("Speak with") && labels.contains_key("Transcribe with"), "{:?}", labels.keys());
         // Models links to the image providers.
-        app.models_tab = true;
+        app.settings_nav.section = settings::Section::Models;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
         assert!(!labels.contains_key("Image generation"));
@@ -3280,7 +3265,7 @@ mod tests {
         let link = out.shapes.iter().find_map(|c| find(&c.shape, "Model providers › Image")).unwrap();
         click(&mut app, &ctx, Pos2::new(link.max.x - 20., link.center().y));
         run(&mut app, &ctx, vec![]);
-        assert!(!app.models_tab);
+        assert_eq!(app.settings_nav.section, settings::Section::Providers);
         assert_eq!(app.provider_kind, settings::ProviderKind::Image);
     }
 
@@ -3329,7 +3314,7 @@ mod tests {
         // Make a folder there and use it. Typed once, it arrives once (it was doubled when
         // the browser was drawn from two places), with the Sync page showing too.
         app.page = Page::Settings;
-        app.sync_tab = true;
+        app.settings_nav.section = settings::Section::Sync;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
         click(&mut app, &ctx, labels["New folder name"]);
@@ -3360,7 +3345,7 @@ mod tests {
         let (_views, rx) = std::sync::mpsc::channel();
         let (_stream, preview) = tokio::sync::watch::channel(Default::default());
         let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
-        app.sync_tab = true;
+        app.settings_nav.section = settings::Section::Sync;
         app.page = Page::Settings;
         run(&mut app, &ctx, vec![]);
         let labels = run(&mut app, &ctx, vec![]);
@@ -3737,7 +3722,7 @@ mod tests {
             &ctx,
             labels["Memory updated · Prefers short answers"],
         );
-        assert!(app.page == Page::Settings && app.memory_tab);
+        assert!(app.page == Page::Settings && app.settings_nav.section == settings::Section::Memory);
         assert_eq!(app.memory.highlight, vec![1]);
         let labels = run(&mut app, &ctx, vec![]);
         assert!(labels.contains_key("Prefers short answers") && labels.contains_key("Personal"));

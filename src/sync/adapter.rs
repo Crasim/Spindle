@@ -666,6 +666,7 @@ const LOCAL_PREFS: &[&str] = &[
     "zoom",
     "compact_sidebar",
     "sidebar_tabs",
+    "sidebar_misc_order",
     "text_size",
     "nerd_stats",
     "auto_check_updates",

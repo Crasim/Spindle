@@ -1,7 +1,9 @@
 //! Compact navigation above the project and chat lists.
 use super::*;
 mod collections;
+mod order;
 pub(super) use collections::Collections;
+use order::List;
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -66,7 +68,10 @@ impl Tab {
         let mut tabs = Vec::new();
         if let Some(saved) = saved {
             for key in saved {
-                if let Some(&tab) = SHORTCUTS.iter().find(|t| t.info().0 == key)
+                if let Some(tab) = SHORTCUTS
+                    .into_iter()
+                    .chain([Self::Misc])
+                    .find(|t| t.info().0 == key)
                     && !tabs.contains(&tab)
                 {
                     tabs.push(tab);
@@ -75,7 +80,9 @@ impl Tab {
         } else {
             tabs.extend(DEFAULT_TABS);
         }
-        tabs.push(Self::Misc);
+        if !tabs.contains(&Self::Misc) {
+            tabs.push(Self::Misc);
+        }
         tabs
     }
 }
@@ -349,8 +356,10 @@ impl Desktop {
                             (Tab::Unread, _) => format!("{name} · {count}"),
                             _ => format!("{name} · {count} queued"),
                         };
-                        let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(cell, height), egui::Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(cell, height),
+                            egui::Sense::click_and_drag(),
+                        );
                         response.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::WidgetType::SelectableLabel,
@@ -400,6 +409,11 @@ impl Desktop {
                             );
                         }
                         badge(ui, &response, count);
+                        let list = if compact { List::Rail } else { List::Bar };
+                        if let Some(moved) = order::drag(ui, &response, &response, list, tabs, tab)
+                        {
+                            self.save_order(list, &moved);
+                        }
                         if response
                             .on_hover_text(title)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -446,28 +460,33 @@ impl Desktop {
         if tab == Tab::Misc {
             return;
         }
-        let mut keys: Vec<_> = tabs
-            .iter()
-            .filter(|&&t| t != Tab::Misc && t != tab)
-            .map(|t| t.info().0.to_owned())
-            .collect();
+        let mut next = tabs.to_vec();
         if !tabs.contains(&tab) {
-            keys.push(tab.info().0.to_owned());
+            let end = next.len() - usize::from(next.last() == Some(&Tab::Misc));
+            next.insert(end, tab);
+        } else {
+            next.retain(|&t| t != tab);
         }
-        let prefs = &mut self.view.state.preferences;
-        prefs.sidebar_tabs = Some(keys);
-        let json = serde_json::to_string(prefs).expect("Serializable preferences");
-        self.send(format!("/preferences {json}"));
+        self.save_order(List::Bar, &next);
     }
 
     fn misc_sidebar(&mut self, ui: &mut egui::Ui, tabs: &[Tab]) {
         let mobile = mobile_navigation(ui.ctx());
         let height = if mobile { 40. } else { 32. };
-        ui.weak("Pin to tab bar");
-        for tab in SHORTCUTS {
-            if matches!(tab, Tab::Connected | Tab::Chats) {
-                ui.separator();
+        ui.horizontal(|ui| {
+            if ui.available_width() >= 184. {
+                ui.weak("Pin to tab bar");
             }
+            if ui
+                .button("Reorder")
+                .on_hover_text("Arrange tabs and the Misc list")
+                .clicked()
+            {
+                self.open_section(settings::Section::Sidebar);
+            }
+        });
+        let items = Tab::misc(&self.view.state.preferences.sidebar_misc_order);
+        for &tab in &items {
             let (_, icon, label, page) = tab.info();
             let count = self.shortcut_count(tab, tabs);
             let pinned = tabs.contains(&tab);
@@ -488,6 +507,15 @@ impl Desktop {
                     page == Some(self.page),
                 );
                 badge(ui, &response, count);
+                let response = if mobile {
+                    response
+                } else {
+                    response.interact(egui::Sense::drag())
+                };
+                if let Some(moved) = order::drag(ui, &response, &response, List::Menu, &items, tab)
+                {
+                    self.save_order(List::Menu, &moved);
+                }
                 if response.on_hover_text(label).clicked() {
                     self.select_shortcut(tab);
                 }
@@ -523,6 +551,106 @@ mod tests {
     }
 
     #[test]
+    fn dragging_tabs_and_misc_rows_is_independent_and_commits_only_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        app.page = Page::Chat;
+        app.draft = "a draft".into();
+        let draw = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 900.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.sidebar(ctx),
+            )
+        };
+        let drag = |app: &mut Desktop, from, to| {
+            draw(app, pointer(from, true));
+            draw(app, vec![Event::PointerMoved(from + egui::vec2(7., 5.))]);
+            draw(app, vec![Event::PointerMoved(to)]);
+            draw(app, pointer(to, false));
+            draw(app, vec![])
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let from = target(&ctx, "Bobbins").center();
+        drag(&mut app, from, egui::pos2(750., 600.));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.sidebar_tab, Tab::Chats);
+        drag(&mut app, from, target(&ctx, "Chats").center());
+        let saved = commands.try_recv().unwrap();
+        let prefs: crate::state::Preferences =
+            serde_json::from_str(saved.strip_prefix("/preferences ").unwrap()).unwrap();
+        assert_eq!(
+            Tab::bar(prefs.sidebar_tabs.as_deref()),
+            [Tab::Bobbins, Tab::Chats, Tab::Projects, Tab::Misc]
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.sidebar_tab, Tab::Chats);
+        app.sidebar_tab = Tab::Misc;
+        draw(&mut app, vec![]);
+        let output = draw(&mut app, vec![]);
+        drag(
+            &mut app,
+            visible_text(&output, "Unread").unwrap(),
+            visible_text(&output, "Pinned").unwrap(),
+        );
+        let saved = commands.try_recv().unwrap();
+        let after: crate::state::Preferences =
+            serde_json::from_str(saved.strip_prefix("/preferences ").unwrap()).unwrap();
+        assert_eq!(
+            &Tab::misc(&after.sidebar_misc_order)[..3],
+            &[Tab::Unread, Tab::Pinned, Tab::Recent]
+        );
+        assert_eq!(after.sidebar_tabs, prefs.sidebar_tabs);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.sidebar_tab, Tab::Misc);
+        assert_eq!(app.draft, "a draft");
+        // Fill the bar, then drag the permanent Misc shortcut from the last row to the first.
+        app.view.state.preferences.sidebar_tabs =
+            Some(SHORTCUTS.iter().map(|t| t.info().0.to_owned()).collect());
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let from = target(&ctx, "Misc").center();
+        let to = target(&ctx, "Pinned").center();
+        assert!(from.y > to.y);
+        drag(&mut app, from, to);
+        let prefs = &app.view.state.preferences;
+        assert_eq!(Tab::bar(prefs.sidebar_tabs.as_deref())[0], Tab::Misc);
+        assert_eq!(prefs.sidebar_misc_order, after.sidebar_misc_order);
+        assert!(commands.try_recv().unwrap().starts_with("/preferences "));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn order_handles_missing_views_and_preserves_misc_when_all_tabs_are_removed() {
+        let old = vec![
+            "notes".into(),
+            "unknown".into(),
+            "notes".into(),
+            "misc".into(),
+            "projects".into(),
+        ];
+        let menu = Tab::misc(&old);
+        assert_eq!(&menu[..2], &[Tab::Notes, Tab::Projects]);
+        assert_eq!(menu.len(), SHORTCUTS.len());
+        assert!(SHORTCUTS.iter().all(|t| menu.contains(t)));
+        let mut order = Tab::bar(Some(&old));
+        assert_eq!(order, [Tab::Notes, Tab::Misc, Tab::Projects]);
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut app) = fixture(dir.path(), 0);
+        for item in [Tab::Notes, Tab::Projects, Tab::Misc] {
+            app.toggle_shortcut(item, &order);
+            order = Tab::bar(app.view.state.preferences.sidebar_tabs.as_deref());
+        }
+        assert_eq!(order, [Tab::Misc]);
+    }
+
+    #[test]
     fn tab_pins_round_trip_with_misc_always_available() {
         let dir = tempfile::tempdir().unwrap();
         let (_, mut app) = fixture(dir.path(), 0);
@@ -555,7 +683,7 @@ mod tests {
                 "usage".into(),
                 "usage".into()
             ])),
-            [Tab::Usage, Tab::Misc]
+            [Tab::Misc, Tab::Usage]
         );
         app.toggle_shortcut(Tab::Misc, &tabs);
         assert!(commands.try_recv().is_err());
@@ -807,10 +935,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        app.settings_tabs(ui);
-                        if app.integration_tab == Some(settings::IntegrationTab::Skills) {
-                            app.settings(ui);
-                        }
+                        app.settings_page(ui);
                         assert!(ui.min_rect().width() <= width);
                     });
                 },
@@ -821,7 +946,7 @@ mod tests {
         for pressed in [true, false] {
             draw(&mut app, 1000., pointer(pos, pressed));
         }
-        assert!(app.integration_tab == Some(settings::IntegrationTab::Skills));
+        assert!(app.settings_nav.section == settings::Section::Skills);
         for width in [1000., 320.] {
             let out = draw(&mut app, width, vec![]);
             for text in [

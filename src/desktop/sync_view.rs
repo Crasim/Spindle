@@ -1308,7 +1308,7 @@ impl Desktop {
     /// Asked once projects from another device arrive and no folder is chosen yet.
     pub(super) fn needs_projects_folder(&self) -> bool {
         // The Sync page already shows this field.
-        !(self.page == super::Page::Settings && self.sync_tab)
+        !(self.page == super::Page::Settings && self.settings_nav.section == super::settings::Section::Sync)
             && self.sync_form.browse.is_none()
             && !self.sync_form.projects_later
             && self.view.state.preferences.projects_dir.trim().is_empty()

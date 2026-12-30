@@ -1,4 +1,6 @@
 use super::*;
+mod navigation;
+pub(super) use navigation::{Navigation, Section};
 
 fn warn_unencrypted_http(ui: &mut egui::Ui) {
     let color = if ui.visuals().dark_mode {
@@ -239,16 +241,6 @@ impl ComposerMenu {
             Self::dismiss(ctx);
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum IntegrationTab {
-    Skills,
-    Plugins,
-    ComputerUse,
-    Connectors,
-    Troubleshooting,
-    Imports,
 }
 
 #[derive(Default)]
@@ -665,13 +657,7 @@ impl Desktop {
         )
         .clicked()
         {
-            self.open_settings();
-            self.preferences_tab = false;
-            self.models_tab = false;
-            self.memory_tab = false;
-            self.sandbox_tab = false;
-            self.sync_tab = false;
-            self.integration_tab = None;
+            self.open_section(Section::Providers);
             ComposerMenu::dismiss(ui.ctx());
         }
     }
@@ -683,111 +669,47 @@ impl Desktop {
         { self.keepass = Default::default(); }
         self.settings_feedback.clear();
         self.browser_setup.manage = None;
+        self.browser_setup.builtin_manage = false;
         self.app_control_manage = false;
         self.connector_setup.select(None);
         self.plugin_detail = None;
     }
 
     pub(super) fn open_import_settings(&mut self) {
-        self.open_settings();
-        self.dismiss_settings_forms();
-        self.integration_tab = Some(IntegrationTab::Imports);
+        self.open_section(Section::Imports);
     }
 
-    /// The settings title and tabs, kept above the scrolling settings page.
-    pub(super) fn settings_tabs(&mut self, ui: &mut egui::Ui) {
-        if self.provider_setup != ProviderSetup::Connections {
-            return;
+    fn household_settings(&mut self, ui: &mut egui::Ui) {
+        let mut guard = self.view.state.development_only;
+        if ui.checkbox(&mut guard, "Block ChatGPT sign-in and the Codex CLI in this workspace").changed() {
+            self.send(format!("/development-only {guard}"));
         }
-        let visible_width = (ui.clip_rect().right() - ui.cursor().left()).max(0.);
-        ui.set_max_width(ui.available_width().min(visible_width).min(780.));
-        ui.add_space(8.);
-        // Narrow windows show the tabs as icons only.
-        let compact = ui.available_width() < 640.;
-        ui.label(Text::new("Settings").size(if compact { 24. } else { 31. }).color(ink()));
+        let mut reserve = self.view.state.household_reserve;
+        let mut enabled = reserve > 0;
         ui.horizontal_wrapped(|ui| {
-            let providers = !self.preferences_tab
-                && !self.models_tab
-                && !self.memory_tab
-                && !self.sandbox_tab
-                && !self.sync_tab
-                && self.integration_tab.is_none();
-            if crate::widgets::tab(ui, Icon::Server, "Model providers", 162., providers, compact).clicked()
-            {
-                self.preferences_tab = false;
-                self.models_tab = false;
-                self.memory_tab = false;
-                self.sandbox_tab = false;
-                self.sync_tab = false;
-                self.integration_tab = None;
+            if ui.checkbox(&mut enabled,"Keep a ChatGPT plan reserve").changed() {
+                reserve=if enabled {20} else {0};
+                self.send(format!("/household-reserve {reserve}"));
             }
-            if crate::widgets::tab(ui, Icon::Chat, "Models", 110., self.models_tab, compact).clicked()
-            {
-                self.preferences_tab = false;
-                self.models_tab = true;
-                self.memory_tab = false;
-                self.sandbox_tab = false;
-                self.sync_tab = false;
-                self.integration_tab = None;
-            }
-            if crate::widgets::tab(ui, Icon::Memory, "Memory", 112., self.memory_tab, compact).clicked()
-            {
-                self.preferences_tab = false;
-                self.models_tab = false;
-                self.memory_tab = true;
-                self.sandbox_tab = false;
-                self.sync_tab = false;
-                self.integration_tab = None;
-            }
-            if crate::widgets::tab(ui, Icon::Shield, "Sandbox", 118., self.sandbox_tab, compact).clicked()
-            {
-                self.preferences_tab = false;
-                self.models_tab = false;
-                self.memory_tab = false;
-                self.sandbox_tab = true;
-                self.sync_tab = false;
-                self.integration_tab = None;
-            }
-            if crate::widgets::tab(ui, Icon::Cycle, "Sync", 96., self.sync_tab, compact).clicked() {
-                self.preferences_tab = false;
-                self.models_tab = false;
-                self.memory_tab = false;
-                self.sandbox_tab = false;
-                self.sync_tab = true;
-                self.integration_tab = None;
-            }
-            if crate::widgets::tab(ui, Icon::Settings, "Preferences", 136., self.preferences_tab, compact).clicked()
-            {
-                self.preferences_tab = true;
-                self.models_tab = false;
-                self.memory_tab = false;
-                self.sandbox_tab = false;
-                self.sync_tab = false;
-                self.integration_tab = None;
-            }
-            for (tab, icon, label, width) in [
-                (IntegrationTab::Skills, Icon::Skill, "Skills", 92.),
-                (IntegrationTab::Plugins, Icon::Plug, "Plugins", 108.),
-                (IntegrationTab::ComputerUse, Icon::Screen, "Computer use", 155.),
-                (IntegrationTab::Connectors, Icon::Hub, "Connectors", 128.),
-                (IntegrationTab::Troubleshooting, Icon::Tool, "Troubleshooting", 165.),
-                (IntegrationTab::Imports, Icon::Import, "Imports", 108.),
-            ] {
-                if crate::widgets::tab(ui, icon, label, width, self.integration_tab == Some(tab), compact).clicked() {
-                    self.preferences_tab = false;
-                    self.models_tab = false;
-                    self.memory_tab = false;
-                    self.sandbox_tab = false;
-                    self.sync_tab = false;
-                    self.integration_tab = Some(tab);
-                    self.browser_setup.manage = None;
-                    self.app_control_manage = false;
-                    self.connector_setup.select(None);
-                    self.plugin_detail = None;
-                }
+            if enabled && ui.add(egui::DragValue::new(&mut reserve).range(1..=100).suffix("%")).changed() {
+                self.send(format!("/household-reserve {reserve}"));
             }
         });
-        ui.add_space(8.);
+        if guard {ui.weak("The full block takes priority over a reserve.");}
+        if enabled {
+            ui.weak("Stops new ChatGPT requests at the reserve or without a fresh plan report. The Codex CLI stays blocked. A request already sent can cross the threshold.");
+            if !guard {
+                for p in self.view.state.providers.iter().filter(|p|p.protocol==Protocol::ChatGpt) {
+                    ui.label(format!("{} · {}",p.name,p.plan_status(reserve)));
+                }
+            }
+        }
+        ui.weak("Local models and separate API accounts remain available. Other devices and external tools have their own settings.");
+        ui.add_space(12.);
+        if ui.button("Open usage dashboard").clicked() {
+            self.page = Page::Usage;
+            crate::reporting::FOREGROUND.notify_one();
+        }
     }
 
     pub(super) fn settings(&mut self, ui: &mut egui::Ui) {
@@ -803,24 +725,28 @@ impl Desktop {
             self.add_provider_panel(ui);
             return;
         }
-        ui.add_space(4.);
-        ui.add_space(12.);
-        if let Some(tab) = self.integration_tab {
-            self.integration_settings(ui, tab);
+        ui.add_space(6.);
+        let section = self.settings_nav.section;
+        if section == Section::Sidebar {
+            self.sidebar_settings(ui);
             return;
         }
-        if self.sync_tab {
+        if section.is_integration() {
+            self.integration_settings(ui, section);
+            return;
+        }
+        if section == Section::Sync {
             egui::CollapsingHeader::new("Remote execution")
                 .show(ui, |ui| self.execution_routes(ui, crate::sync::placement::Scope::Chat(self.view.state.chat_id)));
             self.sync_settings(ui);
             return;
         }
-        if self.models_tab {
+        if section == Section::Models {
             ui.horizontal_wrapped(|ui| {
                 ui.weak("Image and voice providers are set up in");
                 for (label, kind) in [("Model providers › Image", ProviderKind::Image), ("Model providers › Voice", ProviderKind::Voice)] {
                     if ui.link(label).clicked() {
-                        self.models_tab = false;
+                        self.settings_nav.section = Section::Providers;
                         self.provider_kind = kind;
                     }
                 }
@@ -829,317 +755,328 @@ impl Desktop {
             self.models_settings(ui);
             return;
         }
-        if self.sandbox_tab {
+        if section == Section::Household {
+            self.household_settings(ui);
+            return;
+        }
+        if section == Section::Trust {
+            self.trust_settings(ui);
+            return;
+        }
+        if section == Section::Sandbox {
             self.sandbox_settings(ui);
             return;
         }
-        if self.memory_tab {
+        if section == Section::Memory {
             self.memory_settings(ui);
             return;
         }
-        if self.preferences_tab {
+        if section != Section::Providers {
             let mut prefs = self.view.state.preferences.clone();
             let mut changed = false;
-            egui::Frame::new()
-                .fill(panel())
-                .inner_margin(16)
-                .corner_radius(10)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(Text::new("Conversation").size(19.).strong());
-                    changed |= ui.checkbox(&mut prefs.compact_composer, "Always use compact toolbar")
-                        .on_hover_text("Keep message tools under + on this device, even in wide chats.")
-                        .changed();
-                    ui.horizontal(|ui| {
-                        ui.label("Message text size");
-                        changed |= ui
-                            .add(egui::Slider::new(&mut prefs.text_size, 14..=22).suffix(" px"))
-                            .changed();
-                    });
-                    changed |= ui
-                        .checkbox(&mut prefs.enter_sends, "Send with Enter when idle")
-                        .changed();
-                    ui.label(
-                        Text::new(if prefs.enter_sends {
-                            "Shift+Enter adds a new line."
-                        } else {
-                            "Ctrl+Enter sends a message. Enter adds a new line."
-                        })
-                        .size(13.)
-                        .color(muted()),
-                    );
-                    ui.label("While the current conversation is working");
-                    let send = if prefs.enhancement_workflows { "sends a follow-up" } else { "steers" };
-                    changed |= ui.radio_value(&mut prefs.enter_steers, true, format!("Enter {send} · Ctrl+Enter queues")).changed();
-                    changed |= ui.radio_value(&mut prefs.enter_steers, false, format!("Enter queues · Ctrl+Enter {send}")).changed();
-                    ui.add_space(8.);
-                    changed |= ui.checkbox(&mut prefs.enhancement_workflows, "Enhancements")
-                        .on_hover_text("Prepare a task brief and coordinate follow-ups. Extra calls use more tokens.").changed();
-                });
-            ui.add_space(14.);
-            ui.heading("Tool step limits");
-            ui.weak("Check progress after this many steps. Bobbins always stop at their limit.");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Conversations");
-                changed |= ui.add(egui::DragValue::new(&mut prefs.tool_steps.conversation)
-                    .range(1..=u32::MAX)).changed();
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Bobbins");
-                changed |= ui.add(egui::DragValue::new(&mut prefs.tool_steps.bobbins)
-                    .range(1..=u32::MAX)).changed();
-            });
-            ui.add_space(14.);
-            let mut resume_steps = !prefs.tool_steps.pause_at_limit;
-            if ui.checkbox(&mut resume_steps, "Continue conversations while tools are making progress").changed() {
-                prefs.tool_steps.pause_at_limit = !resume_steps;
-                changed = true;
-            }
-            ui.heading("Run limits");
-            ui.weak("Set a limit for each conversation request or Bobbin run. Zero means unlimited.");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Model calls");
-                changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.calls)
-                    .range(0..=u32::MAX)).changed();
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(if prefs.run_limits.pause_at_tokens { "Total tokens per run" } else { "Token allowance" });
-                changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.tokens)
-                    .speed(100.).range(0..=1_000_000_000_u64)).changed();
-                if prefs.run_limits.tokens > 0 && ui.small_button("Remove token cap").clicked() {
-                    prefs.run_limits.tokens = 0;
-                    changed = true;
-                }
-            });
-            if prefs.run_limits.tokens > 0 {
-                let mut renew = !prefs.run_limits.pause_at_tokens;
-                if ui.checkbox(&mut renew, "Automatically continue at the token limit").changed() {
-                    prefs.run_limits.pause_at_tokens = !renew;
-                    changed = true;
-                }
-                ui.weak(if renew {
-                    "Renews as needed within account budgets and household reserves. Call and time limits still apply."
-                } else {
-                    "Pause for approval when the next step cannot fit. Includes input, replayed history and output."
-                });
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Elapsed minutes");
-                changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.minutes)
-                    .range(0..=525_600)).changed();
-            });
-            ui.weak("Calls include retries and helpers. Time starts with the first model call and includes waits. Token use is estimated when unavailable. A provider may exceed the estimate on the last call.");
-            #[cfg(windows)]
-            {
-                ui.add_space(14.);
-                ui.heading("Windows notifications");
-                let notifications = &mut prefs.reply_notifications;
-                changed |= ui.checkbox(&mut notifications.enabled, "Notify when a reply finishes and Spindle is out of focus").changed();
-                changed |= ui.checkbox(&mut notifications.approvals, "Notify when a chat needs your approval").changed();
-                changed |= ui.add_enabled(notifications.enabled || notifications.approvals, egui::Checkbox::new(
-                    &mut notifications.show_text, "Show reply text and chat names in notifications",
-                )).changed();
-                ui.weak("Windows can display notification details on the lock screen and in Notification Center.");
-            }
-            ui.add_space(14.);
-            ui.heading("Appearance");
-            ui.add_space(5.);
-            changed |= ui.checkbox(&mut prefs.nerd_stats, "Show nerd stats").changed();
-            ui.weak("Show context usage, generation speed, and output token counts in chats.");
-            ui.add_space(8.);
-            ui.horizontal(|ui| {
-                for (theme, label, tip) in [
-                    (
-                        crate::widgets::Theme::System,
-                        "System",
-                        "Follow Windows' light or dark setting",
-                    ),
-                    (crate::widgets::Theme::Light, "Light", "Light backgrounds"),
-                    (crate::widgets::Theme::Dark, "Dark", "Charcoal backgrounds"),
-                ] {
-                    if ui
-                        .selectable_label(prefs.theme == theme, label)
-                        .on_hover_text(tip)
-                        .clicked()
-                        && prefs.theme != theme
-                    {
-                        prefs.theme = theme;
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(10.);
-            ui.heading("Accent color");
-            ui.horizontal_wrapped(|ui| {
-                for a in crate::widgets::Accent::ALL {
-                    let selected = prefs.accent == a;
-                    let (rect, r) =
-                        ui.allocate_exact_size(egui::vec2(30., 30.), egui::Sense::click());
-                    let painter = ui.painter();
-                    painter.circle_filled(rect.center(), 11., a.color());
-                    if selected {
-                        painter.circle_stroke(rect.center(), 14., egui::Stroke::new(2_f32, ink()));
-                    } else if r.hovered() {
-                        painter.circle_stroke(
-                            rect.center(),
-                            14.,
-                            egui::Stroke::new(1_f32, muted()),
-                        );
-                    }
-                    if r.on_hover_text(a.name()).clicked() && !selected {
-                        prefs.accent = a;
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(14.);
-            if cfg!(any(windows, target_os = "linux")) {
-                ui.heading("Startup and background");
-                let mut login = prefs.start_on_sign_in.unwrap_or(prefs.background);
-                if ui.checkbox(&mut prefs.background, "Keep Spindle running in the tray").changed() {
-                    prefs.start_on_sign_in = Some(login);
-                    changed = true;
-                }
-                ui.weak("Closing the window keeps sync and schedules running.");
-                if ui.checkbox(&mut login, "Start Spindle when I sign in").changed() {
-                    self.send(if login { "/service install" } else { "/service uninstall" });
-                }
-                ui.add_space(14.);
-            }
-            #[cfg(target_os = "android")]
-            {
-                crate::android_background::settings(ui);
-                ui.add_space(14.);
-            }
-            ui.heading("Model guidance");
-            changed |= ui.checkbox(&mut prefs.over_18, "I’m over 18").changed();
-            ui.weak("When unchecked, Spindle asks models to respond in a way suitable for minors. Models may ignore this guidance. Parental supervision is still needed.");
-            ui.add_space(14.);
-            ui.heading("Web region");
-            ui.weak("Set a different country for shopping and regional searches, for example when using a VPN. This override stays on this device.");
-            if !prefs.web_country.is_empty() {
-                ui.label(format!("Using {} as your manual country override", prefs.web_country));
-            }
-            let mut country = self.web_country_draft.take().unwrap_or_else(|| prefs.web_country.clone());
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut country).hint_text("US, CA, MX…")
-                    .desired_width(90.).char_limit(2));
-                let code = crate::browser::country_code(&country);
-                if ui.add_enabled(code.as_ref().is_some_and(|code| code != &prefs.web_country),
-                    egui::Button::new("Save country override")).clicked() && let Some(code) = code {
-                    country = code.clone();
-                    prefs.web_country = code;
-                    changed = true;
-                }
-                if !prefs.web_country.is_empty() && ui.button("Clear override").clicked() {
-                    country.clear();
-                    prefs.web_country.clear();
-                    changed = true;
-                }
-            });
-            self.web_country_draft = (country != prefs.web_country).then_some(country);
-            if crate::location::SUPPORTED {
-                match prefs.use_os_location {
-                    Some(true) => {
-                        if ui.button("Turn off device location access").clicked() {
-                            prefs.use_os_location = Some(false);
-                            changed = true;
-                        }
-                    }
-                    Some(false) => {
-                        if ui.button("Ask again next time").clicked() {
-                            prefs.use_os_location = None;
-                            changed = true;
-                        }
-                    }
-                    None => { ui.weak("Spindle asks in chat when a web request needs a country."); }
-                }
-            }
-            ui.add_space(14.);
-            ui.heading("Context compaction");
-            ui.weak("Summarize older exchanges before the next request when the estimated prompt reaches this threshold.");
-            changed |= compaction_controls(ui, &mut prefs.compaction);
-            ui.separator();
-            ui.label(Text::new("Review council").size(20.).strong());
-            ui.label(Text::new("Choose up to four models for /council. Each receives the review material independently and returns feedback.").color(muted()));
-            let mut roster = self.view.state.council.clone();
-            for member in self.view.state.council.clone() {
-                let (p, tag) = route(&member);
-                let name = format!("{} / {tag}", self.provider_name(p));
-                let available = self.view.models.contains(&member);
-                let row = egui::Layout::right_to_left(egui::Align::Center);
-                ui.allocate_ui_with_layout(egui::vec2(width, 32.), row, |ui| {
-                    let remove = ui.add_enabled(
-                        roster.len() > 1,
-                        egui::Button::new("Remove").min_size(egui::vec2(0., 32.)),
-                    ).on_hover_text(format!("Remove {name} from the council"));
-                    if remove.clicked() {
-                        roster.retain(|m| m != &member);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        symbol(ui, Icon::Chip, accent());
-                        ui.vertical(|ui| {
+            match section {
+                Section::Conversation => {
+                    egui::Frame::new()
+                        .fill(panel())
+                        .inner_margin(16)
+                        .corner_radius(10)
+                        .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(name).wrap());
-                            if !available {
-                                ui.weak("Unavailable");
-                            }
+                            ui.label(Text::new("Message box").size(19.).strong());
+                            changed |= ui.checkbox(&mut prefs.compact_composer, "Always use compact toolbar")
+                                .on_hover_text("Keep message tools under + on this device, even in wide chats.")
+                                .changed();
+                            ui.horizontal(|ui| {
+                                ui.label("Message text size");
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut prefs.text_size, 14..=22).suffix(" px"))
+                                    .changed();
+                            });
+                            changed |= ui
+                                .checkbox(&mut prefs.enter_sends, "Send with Enter when idle")
+                                .changed();
+                            ui.label(
+                                Text::new(if prefs.enter_sends {
+                                    "Shift+Enter adds a new line."
+                                } else {
+                                    "Ctrl+Enter sends a message. Enter adds a new line."
+                                })
+                                .size(13.)
+                                .color(muted()),
+                            );
+                            ui.label("While the current conversation is working");
+                            let send = if prefs.enhancement_workflows { "sends a follow-up" } else { "steers" };
+                            changed |= ui.radio_value(&mut prefs.enter_steers, true, format!("Enter {send} · Ctrl+Enter queues")).changed();
+                            changed |= ui.radio_value(&mut prefs.enter_steers, false, format!("Enter queues · Ctrl+Enter {send}")).changed();
+                            ui.add_space(8.);
+                            changed |= ui.checkbox(&mut prefs.enhancement_workflows, "Enhancements")
+                                .on_hover_text("Prepare a task brief and coordinate follow-ups. Extra calls use more tokens.").changed();
                         });
-                    });
-                });
-            }
-            if roster.len() < 4 {
-                crate::widgets::InlineChoice::from_id_salt("council-add")
-                    .selected_text("Add a model…")
-                    .width(width.min(340.))
-                    .show_ui(ui, |ui| {
-                        for m in &self.view.models {
-                            let (p, tag) = route(m);
-                            if !roster.contains(m)
-                                && ui
-                                    .add(egui::Button::new(format!("{} / {tag}", self.provider_name(p))).wrap())
-                                    .clicked()
+                    ui.add_space(14.);
+                    ui.add_space(14.);
+                    ui.heading("Model guidance");
+                    changed |= ui.checkbox(&mut prefs.over_18, "I’m over 18").changed();
+                    ui.weak("When unchecked, Spindle asks models to respond in a way suitable for minors. Models may ignore this guidance. Parental supervision is still needed.");
+                }
+                Section::Appearance => {
+                    changed |= ui.checkbox(&mut prefs.nerd_stats, "Show nerd stats").changed();
+                    ui.weak("Show context usage, generation speed, and output token counts in chats.");
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        for (theme, label, tip) in [
+                            (
+                                crate::widgets::Theme::System,
+                                "System",
+                                "Follow the device’s light or dark setting",
+                            ),
+                            (crate::widgets::Theme::Light, "Light", "Light backgrounds"),
+                            (crate::widgets::Theme::Dark, "Dark", "Charcoal backgrounds"),
+                        ] {
+                            if ui
+                                .selectable_label(prefs.theme == theme, label)
+                                .on_hover_text(tip)
+                                .clicked()
+                                && prefs.theme != theme
                             {
-                                roster.push(m.clone());
+                                prefs.theme = theme;
+                                changed = true;
                             }
                         }
                     });
+                    ui.add_space(10.);
+                    ui.heading("Accent color");
+                    ui.horizontal_wrapped(|ui| {
+                        for a in crate::widgets::Accent::ALL {
+                            let selected = prefs.accent == a;
+                            let (rect, r) =
+                                ui.allocate_exact_size(egui::vec2(30., 30.), egui::Sense::click());
+                            let painter = ui.painter();
+                            painter.circle_filled(rect.center(), 11., a.color());
+                            if selected {
+                                painter.circle_stroke(rect.center(), 14., egui::Stroke::new(2_f32, ink()));
+                            } else if r.hovered() {
+                                painter.circle_stroke(
+                                    rect.center(),
+                                    14.,
+                                    egui::Stroke::new(1_f32, muted()),
+                                );
+                            }
+                            if r.on_hover_text(a.name()).clicked() && !selected {
+                                prefs.accent = a;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(14.);
+                    if cfg!(any(windows, target_os = "linux")) {
+                        ui.heading("Startup and background");
+                        let mut login = prefs.start_on_sign_in.unwrap_or(prefs.background);
+                        if ui.checkbox(&mut prefs.background, "Keep Spindle running in the tray").changed() {
+                            prefs.start_on_sign_in = Some(login);
+                            changed = true;
+                        }
+                        ui.weak("Closing the window keeps sync and schedules running.");
+                        if ui.checkbox(&mut login, "Start Spindle when I sign in").changed() {
+                            self.send(if login { "/service install" } else { "/service uninstall" });
+                        }
+                        ui.add_space(14.);
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        crate::android_background::settings(ui);
+                        ui.add_space(14.);
+                    }
+                    #[cfg(windows)]
+                    {
+                        ui.add_space(14.);
+                        ui.heading("Windows notifications");
+                        let notifications = &mut prefs.reply_notifications;
+                        changed |= ui.checkbox(&mut notifications.enabled, "Notify when a reply finishes and Spindle is out of focus").changed();
+                        changed |= ui.checkbox(&mut notifications.approvals, "Notify when a chat needs your approval").changed();
+                        changed |= ui.add_enabled(notifications.enabled || notifications.approvals, egui::Checkbox::new(
+                            &mut notifications.show_text, "Show reply text and chat names in notifications",
+                        )).changed();
+                        ui.weak("Windows can display notification details on the lock screen and in Notification Center.");
+                    }
+                }
+                Section::Limits => {
+                    ui.heading("Tool step limits");
+                    ui.weak("Check progress after this many steps. Bobbins always stop at their limit.");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Conversations");
+                        changed |= ui.add(egui::DragValue::new(&mut prefs.tool_steps.conversation)
+                            .range(1..=u32::MAX)).changed();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Bobbins");
+                        changed |= ui.add(egui::DragValue::new(&mut prefs.tool_steps.bobbins)
+                            .range(1..=u32::MAX)).changed();
+                    });
+                    ui.add_space(14.);
+                    let mut resume_steps = !prefs.tool_steps.pause_at_limit;
+                    if ui.checkbox(&mut resume_steps, "Continue conversations while tools are making progress").changed() {
+                        prefs.tool_steps.pause_at_limit = !resume_steps;
+                        changed = true;
+                    }
+                    ui.heading("Calls, tokens and time");
+                    ui.weak("Set a limit for each conversation request or Bobbin run. Zero means unlimited.");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Model calls");
+                        changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.calls)
+                            .range(0..=u32::MAX)).changed();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(if prefs.run_limits.pause_at_tokens { "Total tokens per run" } else { "Token allowance" });
+                        changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.tokens)
+                            .speed(100.).range(0..=1_000_000_000_u64)).changed();
+                        if prefs.run_limits.tokens > 0 && ui.small_button("Remove token cap").clicked() {
+                            prefs.run_limits.tokens = 0;
+                            changed = true;
+                        }
+                    });
+                    if prefs.run_limits.tokens > 0 {
+                        let mut renew = !prefs.run_limits.pause_at_tokens;
+                        if ui.checkbox(&mut renew, "Automatically continue at the token limit").changed() {
+                            prefs.run_limits.pause_at_tokens = !renew;
+                            changed = true;
+                        }
+                        ui.weak(if renew {
+                            "Renews as needed within account budgets and household reserves. Call and time limits still apply."
+                        } else {
+                            "Pause for approval when the next step cannot fit. Includes input, replayed history and output."
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Elapsed minutes");
+                        changed |= ui.add(egui::DragValue::new(&mut prefs.run_limits.minutes)
+                            .range(0..=525_600)).changed();
+                    });
+                    ui.weak("Calls include retries and helpers. Time starts with the first model call and includes waits. Token use is estimated when unavailable. A provider may exceed the estimate on the last call.");
+                    ui.heading("Context compaction");
+                    ui.weak("Summarize older exchanges before the next request when the estimated prompt reaches this threshold.");
+                    changed |= compaction_controls(ui, &mut prefs.compaction);
+                    ui.separator();
+                    ui.heading("Tool approvals");
+                    ui.label("What each model may do without asking is set by its trust level.");
+                    if ui.button("Open model trust").clicked() {
+                        self.settings_nav.section = Section::Trust;
+                    }
+                }
+                Section::Region => {
+                    ui.weak("Set a different country for shopping and regional searches, for example when using a VPN. This override stays on this device.");
+                    if !prefs.web_country.is_empty() {
+                        ui.label(format!("Using {} as your manual country override", prefs.web_country));
+                    }
+                    let mut country = self.web_country_draft.take().unwrap_or_else(|| prefs.web_country.clone());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut country).hint_text("US, CA, MX…")
+                            .desired_width(90.).char_limit(2));
+                        let code = crate::browser::country_code(&country);
+                        if ui.add_enabled(code.as_ref().is_some_and(|code| code != &prefs.web_country),
+                            egui::Button::new("Save country override")).clicked() && let Some(code) = code {
+                            country = code.clone();
+                            prefs.web_country = code;
+                            changed = true;
+                        }
+                        if !prefs.web_country.is_empty() && ui.button("Clear override").clicked() {
+                            country.clear();
+                            prefs.web_country.clear();
+                            changed = true;
+                        }
+                    });
+                    self.web_country_draft = (country != prefs.web_country).then_some(country);
+                    if crate::location::SUPPORTED {
+                        match prefs.use_os_location {
+                            Some(true) => {
+                                if ui.button("Turn off device location access").clicked() {
+                                    prefs.use_os_location = Some(false);
+                                    changed = true;
+                                }
+                            }
+                            Some(false) => {
+                                if ui.button("Ask again next time").clicked() {
+                                    prefs.use_os_location = None;
+                                    changed = true;
+                                }
+                            }
+                            None => { ui.weak("Spindle asks in chat when a web request needs a country."); }
+                        }
+                    }
+                }
+                Section::Council => {
+                    ui.label(Text::new("Choose up to four models for /council. Each receives the review material independently and returns feedback.").color(muted()));
+                    let mut roster = self.view.state.council.clone();
+                    for member in self.view.state.council.clone() {
+                        let (p, tag) = route(&member);
+                        let name = format!("{} / {tag}", self.provider_name(p));
+                        let available = self.view.models.contains(&member);
+                        let row = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.allocate_ui_with_layout(egui::vec2(width, 32.), row, |ui| {
+                            let remove = ui.add_enabled(
+                                roster.len() > 1,
+                                egui::Button::new("Remove").min_size(egui::vec2(0., 32.)),
+                            ).on_hover_text(format!("Remove {name} from the council"));
+                            if remove.clicked() {
+                                roster.retain(|m| m != &member);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                symbol(ui, Icon::Chip, accent());
+                                ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(egui::Label::new(name).wrap());
+                                    if !available {
+                                        ui.weak("Unavailable");
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    if roster.len() < 4 {
+                        crate::widgets::InlineChoice::from_id_salt("council-add")
+                            .selected_text("Add a model…")
+                            .width(width.min(340.))
+                            .show_ui(ui, |ui| {
+                                for m in &self.view.models {
+                                    let (p, tag) = route(m);
+                                    if !roster.contains(m)
+                                        && ui
+                                            .add(egui::Button::new(format!("{} / {tag}", self.provider_name(p))).wrap())
+                                            .clicked()
+                                    {
+                                        roster.push(m.clone());
+                                    }
+                                }
+                            });
+                    }
+                    if roster != self.view.state.council {
+                        self.send(format!("/council set {}", roster.join(" ")));
+                    }
+                    ui.add_space(14.);
+                }
+                Section::Updates => {
+                    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+                    {
+                        changed |= self.show_updates(ui, &mut prefs.auto_check_updates);
+                    }
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+                    ui.weak(format!("Spindle · {}", crate::version()));
+                    ui.add_space(14.);
+                    egui::CollapsingHeader::new("Credits and licenses").show(ui, |ui| {
+                        reader::markdown(ui, include_str!("../../docs/credits.md"), false);
+                        ui.hyperlink_to(
+                            "Third-party notices and dependency licenses",
+                            "https://github.com/Crasim/Spindle/blob/main/THIRD-PARTY-NOTICES.md",
+                        );
+                    });
+                }
+                _ => unreachable!("settings section already handled"),
             }
-            if roster != self.view.state.council {
-                self.send(format!("/council set {}", roster.join(" ")));
-            }
-            ui.add_space(14.);
-            ui.heading("Tool approvals");
-            ui.label("What each model may do without asking is set by its trust level.");
-            if ui.button("Open model trust").clicked() {
-                self.preferences_tab = false;
-                self.models_tab = false;
-                self.memory_tab = false;
-                self.sandbox_tab = true;
-                self.sync_tab = false;
-                self.integration_tab = None;
-            }
-            ui.add_space(14.);
-            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-            {
-                changed |= self.show_updates(ui, &mut prefs.auto_check_updates);
-            }
-            #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-            ui.weak(format!("Spindle · {}", crate::version()));
             if changed {
                 self.send(format!(
                     "/preferences {}",
                     serde_json::to_string(&prefs).unwrap()
                 ));
             }
-            ui.add_space(14.);
-            egui::CollapsingHeader::new("Credits and licenses").show(ui, |ui| {
-                reader::markdown(ui, include_str!("../../docs/credits.md"), false);
-                ui.hyperlink_to(
-                    "Third-party notices and dependency licenses",
-                    "https://github.com/Crasim/Spindle/blob/main/THIRD-PARTY-NOTICES.md",
-                );
-            });
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -1190,32 +1127,9 @@ impl Desktop {
                 .color(muted()),
         );
         ui.add_space(8.);
-        let mut guard = self.view.state.development_only;
-        ui.strong("Household usage");
-        if ui.checkbox(&mut guard, "Block ChatGPT sign-in and the Codex CLI in this workspace").changed() {
-            self.send(format!("/development-only {guard}"));
+        if ui.link("Household usage").clicked() {
+            self.settings_nav.section = Section::Household;
         }
-        let mut reserve = self.view.state.household_reserve;
-        let mut enabled = reserve > 0;
-        ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut enabled,"Keep a ChatGPT plan reserve").changed() {
-                reserve=if enabled {20} else {0};
-                self.send(format!("/household-reserve {reserve}"));
-            }
-            if enabled && ui.add(egui::DragValue::new(&mut reserve).range(1..=100).suffix("%")).changed() {
-                self.send(format!("/household-reserve {reserve}"));
-            }
-        });
-        if guard {ui.weak("The full block takes priority over a reserve.");}
-        if enabled {
-            ui.weak("Stops new ChatGPT requests at the reserve or without a fresh plan report. The Codex CLI stays blocked. A request already sent can cross the threshold.");
-            if !guard {
-                for p in self.view.state.providers.iter().filter(|p|p.protocol==Protocol::ChatGpt) {
-                    ui.label(format!("{} · {}",p.name,p.plan_status(reserve)));
-                }
-            }
-        }
-        ui.weak("Local models and separate API accounts remain available. Other devices and external tools have their own settings.");
         #[cfg(not(target_os = "android"))]
         if let Some(command) = self.optional_tools.show(ui, self.view.job.is_some()) {
             self.send(command);
@@ -1346,38 +1260,30 @@ impl Desktop {
         }
     }
 
-    fn integration_settings(&mut self, ui: &mut egui::Ui, tab: IntegrationTab) {
-        ui.heading(match tab {
-            IntegrationTab::Skills => "Skills",
-            IntegrationTab::Plugins => "Plugins",
-            IntegrationTab::ComputerUse => "Computer use",
-            IntegrationTab::Connectors => "Connectors",
-            IntegrationTab::Troubleshooting => "Troubleshooting",
-            IntegrationTab::Imports => "Imports",
-        });
-        ui.add_space(10.);
+    fn integration_settings(&mut self, ui: &mut egui::Ui, tab: Section) {
         match tab {
-            IntegrationTab::Skills => {
+            Section::Skills => {
                 self.skills(ui);
                 return;
             }
-            IntegrationTab::Plugins => {
+            Section::Plugins => {
                 self.plugin_settings(ui);
                 return;
             }
-            IntegrationTab::Connectors => {
+            Section::Connectors => {
                 self.connector_settings(ui);
                 return;
             }
-            IntegrationTab::Troubleshooting => {
+            Section::Troubleshooting => {
                 self.troubleshooting(ui);
                 return;
             }
-            IntegrationTab::Imports => {
+            Section::Imports => {
                 self.conversation_import_panel(ui);
                 return;
             }
-            IntegrationTab::ComputerUse => {}
+            Section::ComputerUse => {}
+            _ => unreachable!("not an integration"),
         }
         if self.app_control_manage {
             self.app_control_management(ui);
@@ -1437,12 +1343,10 @@ impl Desktop {
         ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Sandbox").on_hover_text("Sandbox and native builds").clicked() {
-                self.integration_tab = None;
-                self.sandbox_tab = true;
+                self.settings_nav.section = Section::Sandbox;
             }
             if ui.button("Devices").on_hover_text("Connected devices").clicked() {
-                self.integration_tab = None;
-                self.sync_tab = true;
+                self.settings_nav.section = Section::Sync;
             }
         });
     }
@@ -2913,7 +2817,7 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(Text::new("Models").strong().size(18.));
+                    ui.label(Text::new("Available models").strong().size(18.));
                     ui.weak(format!("{} shown · {hidden} hidden", total - hidden));
                 });
                 ui.weak("Hidden models leave the model picker. They stay connected, and work already using them continues.");

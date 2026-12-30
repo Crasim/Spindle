@@ -1383,7 +1383,7 @@ mod tests {
             views.send(view).unwrap();
             let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
             assert!(app.page == Page::Settings);
-            assert!(app.integration_tab == Some(settings::IntegrationTab::Imports));
+            assert!(app.settings_nav.section == settings::Section::Imports);
             assert_eq!(app.threads.import_feedback, "Imported 1 conversation");
             app.leave_settings();
         }
@@ -1772,7 +1772,7 @@ mod tests {
             );
         }
         click(&mut app, &ctx, menu["Memories…"], PointerButton::Primary);
-        assert!(app.page == Page::Settings && app.memory_tab);
+        assert!(app.page == Page::Settings && app.settings_nav.section == settings::Section::Memory);
         assert_eq!(app.memory.filter, Some(dir.path().join("plans")));
     }
 }

@@ -875,6 +875,9 @@ pub struct Preferences {
     /// Ordered device-local shortcuts. An empty list deliberately leaves just Misc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_tabs: Option<Vec<String>>,
+    /// Independent order of the views listed inside Misc on this device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_misc_order: Vec<String>,
     /// Width the user dragged the sidebar to; `None` uses the default for the window size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u16>,
@@ -1060,6 +1063,7 @@ impl Default for Preferences {
             compaction: Default::default(),
             compact_sidebar: false,
             sidebar_tabs: None,
+            sidebar_misc_order: Vec::new(),
             sidebar_width: None,
             enter_sends: true,
             enter_steers: true,

@@ -1,4 +1,4 @@
-//! Settings › Sandbox › Model trust: the trust levels and
+//! Settings › Trust and approvals: the trust levels and
 //! what blocked models tried. Also the chat bar that asks whether a chat's extra trust carries
 //! over to a newly chosen model.
 

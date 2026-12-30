@@ -271,9 +271,7 @@ impl UpdatePanel {
     ) -> bool {
         #[cfg(target_os = "android")]
         let _ = (has_drafts, submitting);
-        ui.separator();
-        ui.heading("Updates");
-        ui.weak(format!("Spindle · {}", crate::version()));
+        ui.strong(format!("Spindle · {}", crate::version()));
         let changed = updates::releases_configured()
             && ui.checkbox(automatic, "Automatically check for updates")
                 .on_hover_text("Check GitHub on startup and every six hours on this device. Downloads require a click.")

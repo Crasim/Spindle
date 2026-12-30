@@ -956,7 +956,7 @@ impl Engine {
             "/council" => {
                 ensure!(
                     !self.state.council.is_empty(),
-                    "Configure the council in Settings → Preferences"
+                    "Configure the council in Settings → Review council"
                 );
                 let mut workers = vec![];
                 for (i, m) in self.state.council.iter().enumerate() {
