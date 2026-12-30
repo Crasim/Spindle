@@ -626,7 +626,7 @@ impl Desktop {
                     }
                 });
                 self.analytics.chat(ui, &self.view.state, *id);
-                if expanded && let Some(key) = super::helper_activity::children(ui, *id, runs) {
+                if expanded && let Some(key) = super::helper_activity::children(ui, *id, runs, None) {
                     helper = Some((*id, key));
                 }
             }

@@ -2,26 +2,31 @@ use super::*;
 use crate::state::{HelperRun, HelperStatus, State};
 use std::collections::HashMap;
 
-// Both lists open the same helper conversation. Receipts stay owned by the
-// parent chat, including while new tool steps arrive or the chat syncs.
+// Reserve the same disclosure column for every sibling, including leaf chats.
 pub(super) fn toggle(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(20., 30.),
+        if runs.is_empty() { egui::Sense::hover() } else { egui::Sense::click() });
     if runs.is_empty() { return false; }
     let id = egui::Id::new(("nested-subagents", chat));
     let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
-    let button = egui::Button::new(if expanded { "▾" } else { "▸" })
-        .frame(false).min_size(egui::vec2(24., 30.));
-    if ui.add(button).on_hover_text(if expanded { "Collapse subagents" } else { "Show subagents" }).clicked() {
+    let hint = if expanded { "Collapse subagents" } else { "Show subagents" };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button,true,hint));
+    ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,
+        if expanded { "▾" } else { "▸" },egui::FontId::proportional(15.),
+        if response.hovered() || response.has_focus() { accent() } else { muted() });
+    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
         expanded = !expanded;
         ui.data_mut(|data| data.insert_temp(id, expanded));
     }
     expanded
 }
 
-pub(super) fn children(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Option<String> {
+pub(super) fn children(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun], selection: Option<&(u64, String)>) -> Option<String> {
+    let active = selection.filter(|(owner, _)| *owner == chat).map(|(_, key)| key.as_str());
     let mut picked = None;
     ui.indent(("subagents", chat), |ui| {
         for group in conversations(runs) {
-            if group.row(ui).clicked() {
+            if group.conversation_row(ui, active == Some(group.first.conversation_id())).clicked() {
                 picked = Some(group.first.conversation_id().to_owned());
             }
         }
@@ -31,13 +36,37 @@ pub(super) fn children(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> Opti
 
 impl Desktop {
     pub(super) fn open_subagent(&mut self, chat: u64, key: String) {
-        self.navigate_to(Page::Chat);
+        self.navigate_to(Page::Subagent);
         self.overview = None;
-        if chat == self.view.state.chat_id {
-            self.reader.open_helper(chat, key);
-        } else {
+        if matches!(self.reader.tab, side_tabs::Tab::Helpers | side_tabs::Tab::Plan) {
+            self.close_reader();
+        }
+        self.main_helper = Some((chat, key));
+        if chat != self.view.state.chat_id {
             self.send(format!("/open {chat}"));
-            self.pending_helper = Some((chat, key));
+        }
+    }
+
+    pub(super) fn subagent_page(&mut self, ui: &mut egui::Ui) {
+        let Some((owner, _)) = self.main_helper.as_ref() else {
+            self.page = Page::Chat;
+            return;
+        };
+        let owner = *owner;
+        if ui.button("← Parent chat").clicked() {
+            self.navigate_to(Page::Chat);
+            return;
+        }
+        let state = &self.view.state;
+        let Some((thread, history)) = state.thread_data(owner) else {
+            ui.weak("The parent conversation is unavailable.");
+            return;
+        };
+        ui.add(egui::Label::new(Text::new(thread.label(history)).weak()).truncate());
+        if let Some(side_tabs::Pick::HelperGlyph { id, badge }) =
+            viewer(ui, state, &mut self.main_helper, true)
+        {
+            self.send(format!("/helper-glyph {owner} {id} {} {}", badge.shape, badge.color));
         }
     }
 }
@@ -92,6 +121,10 @@ impl Conversation<'_> {
     }
 
     pub fn row(&self, ui: &mut egui::Ui) -> egui::Response {
+        self.conversation_row(ui, false)
+    }
+
+    fn conversation_row(&self, ui: &mut egui::Ui, selected: bool) -> egui::Response {
         let status = self.latest.status_label();
         let title = self.title();
         let label = format!("{} · {status} · {title}", self.name);
@@ -102,8 +135,8 @@ impl Conversation<'_> {
                 let (rect, response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), if preview.is_some() { 45. } else { 30. }), egui::Sense::click(),
                 );
-                if response.hovered() || response.has_focus() {
-                    ui.painter().rect_filled(rect, 6, hover());
+                if selected || response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(rect, 6, if selected { highlight() } else { hover() });
                 }
                 let mut row = ui.new_child(egui::UiBuilder::new()
                     .max_rect(rect.shrink2(egui::vec2(5., 0.)))
@@ -209,37 +242,52 @@ pub(super) fn panel(
     state: &State,
     selected: &mut Option<(u64, String)>,
 ) -> Option<side_tabs::Pick> {
-    let chat = state.chat_id;
+    viewer(ui, state, selected, false)
+}
+
+fn viewer(
+    ui: &mut egui::Ui,
+    state: &State,
+    selected: &mut Option<(u64, String)>,
+    main: bool,
+) -> Option<side_tabs::Pick> {
+    // Render the chosen parent's transcript even while its /open reply is in flight.
+    // A Summary panel always follows the active chat.
+    let chat = if main { selected.as_ref()?.0 } else { state.chat_id };
+    let (thread, _) = state.thread_data(chat)?;
     let key = selected
         .as_ref()
         .filter(|(owner, _)| *owner == chat)
         .map(|(_, key)| key.as_str());
-    let mut runs: Vec<_> = state
-        .thread
+    let mut runs: Vec<_> = thread
         .helper_runs
         .iter()
         .filter(|r| Some(r.conversation_id()) == key)
         .collect();
     runs.sort_by(|a, b| order(a).cmp(&order(b)));
     let Some(&first) = runs.first() else {
+        if main {
+            ui.weak("This subagent conversation is unavailable.");
+            return None;
+        }
         *selected = None;
         ui.strong("Subagents");
         egui::ScrollArea::vertical()
             .id_salt(("helper-index", chat))
             .show(ui, |ui| {
-                if let Some(key) = roster(ui, &conversations(&state.thread.helper_runs)) {
+                if let Some(key) = roster(ui, &conversations(&thread.helper_runs)) {
                     *selected = Some((chat, key));
                 }
             });
         return None;
     };
     let mut back = false;
-    let names = HelperRun::names(&state.thread.helper_runs);
+    let names = HelperRun::names(&thread.helper_runs);
     let name = &names[first.conversation_id()];
     let mut badge = first.glyph();
     let mut pick = None;
     ui.horizontal_wrapped(|ui| {
-        back = ui
+        back = !main && ui
             .small_button("‹")
             .on_hover_text("Back to subagents")
             .clicked();
@@ -287,7 +335,7 @@ pub(super) fn panel(
                             reader::markdown(ui, &run.assignment, false);
                         }
                     };
-                    if single_finished {
+                    if single_finished && !main {
                         egui::CollapsingHeader::new(input_label).id_salt("input").show(ui, input);
                     } else {
                         ui.weak(input_label).on_hover_text(crate::automation::local_time(run.started));

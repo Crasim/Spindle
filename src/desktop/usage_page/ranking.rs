@@ -3,7 +3,8 @@ use super::{BTreeMap, Panel, Totals, colors, egui, grouped, period};
 use crate::{projects::Project, state::State};
 use std::path::Path;
 
-const PREVIEW: usize = 6;
+const PREVIEW: usize = 4;
+const PAGE: usize = 20;
 const WEEK: usize = 1;
 
 pub(super) fn provider_name(state: &State, source: &str) -> String {
@@ -84,7 +85,7 @@ impl Breakdown {
         }
         let mut rows: Vec<_> = groups
             .into_iter()
-            .filter(|(_, t)| value(t, cost) > 0.)
+            .filter(|(_, t)| value(t, cost) > 0. || t.calls > 0)
             .collect();
         rows.sort_by(|(_, a), (_, b)| value(b, cost).total_cmp(&value(a, cost)));
         rows
@@ -98,41 +99,63 @@ impl Breakdown {
         recent: &[Project],
         cost: bool,
     ) {
-        if value(&self.total, cost) <= 0. {
-            return;
-        }
         ui.separator();
         if panel.project.is_empty() {
+            let before = panel.threads;
             switch(ui, &mut panel.threads);
+            if before != panel.threads {
+                panel.reset_list();
+            }
         } else if ui.link("← All projects").clicked() {
             panel.project.clear();
             panel.threads = false;
-            panel.expanded = false;
+            panel.reset_list();
             panel.scroll_top = true;
             return;
         }
         let threads = panel.threads || !panel.project.is_empty();
-        let rows = self.ranked(state, threads, cost);
-        if rows.iter().all(|(target, _)| *target == Target::Unknown) {
-            ui.weak("No local thread details for this selection.");
+        let mut rows = self.ranked(state, threads, cost);
+        if rows.is_empty() {
+            ui.weak("No tracked calls match these filters.");
             return;
         }
-        if let Some(target) = self.list(ui, state, recent, &rows, cost, panel.expanded) {
-            panel.drill_down(target);
+        if rows.iter().all(|(target, _)| *target == Target::Unknown) {
+            ui.weak("These totals don’t include local conversation IDs.");
+            return;
         }
-        if rows.len() > PREVIEW {
-            let label = if panel.expanded {
-                "Show fewer".into()
-            } else {
-                format!(
-                    "Show all {} {}",
-                    rows.len(),
-                    if threads { "threads" } else { "projects" }
-                )
-            };
-            if ui.link(label).clicked() {
-                panel.expanded = !panel.expanded;
-            }
+        let hint = if threads {
+            "Find a chat, project or #ID"
+        } else {
+            "Find a project"
+        };
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut panel.query)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width()),
+            )
+            .changed()
+        {
+            panel.offset = 0;
+        }
+        let query = panel.query.trim().to_lowercase();
+        if !query.is_empty() {
+            rows.retain(|(target, _)| match *target {
+                Target::Thread(id) => matches_chat(state, recent, id, &query),
+                Target::Project(path) => {
+                    project_label(path, recent).to_lowercase().contains(&query)
+                }
+                Target::Unknown => "unattributed".contains(&query),
+            });
+        }
+        if rows.is_empty() {
+            ui.weak("No matches. Try a different name.");
+            return;
+        }
+        let n = rows.len();
+        let visible = &rows[page_range(ui, &mut panel.offset, n)];
+        if let Some(target) = self.list(ui, state, recent, visible, cost, true) {
+            panel.drill_down(target);
         }
     }
 
@@ -143,7 +166,7 @@ impl Breakdown {
         recent: &[Project],
         rows: &[(Target<'a>, Totals)],
         cost: bool,
-        expanded: bool,
+        detailed: bool,
     ) -> Option<Target<'a>> {
         let total = value(&self.total, cost);
         let units = if cost {
@@ -151,15 +174,20 @@ impl Breakdown {
         } else {
             "tracked tokens"
         };
-        ui.weak(format!("Share of {} {units}", amount(&self.total, cost)));
+        if detailed && total > 0. {
+            ui.weak(format!("Share of {} {units}", amount(&self.total, cost)));
+        }
         let mut selected = None;
         let style = egui::TextStyle::Body;
-        let height = (ui.text_style_height(&style) + 14.).max(ui.spacing().interact_size.y);
+        let second = if detailed {
+            ui.text_style_height(&egui::TextStyle::Small) + 4.
+        } else {
+            0.
+        };
+        let height =
+            (ui.text_style_height(&style) + 14. + second).max(ui.spacing().interact_size.y);
         let font = style.resolve(ui.style());
-        for (target, t) in rows
-            .iter()
-            .take(if expanded { rows.len() } else { PREVIEW })
-        {
+        for (target, t) in rows {
             let clickable = *target != Target::Unknown;
             let sense = if clickable {
                 egui::Sense::click()
@@ -194,8 +222,27 @@ impl Breakdown {
                         .into(),
                 ),
             };
-            let share = value(t, cost) / total;
-            let right = format!("{}  ·  {}", amount(t, cost), percent(share));
+            let share = if total > 0. {
+                value(t, cost) / total
+            } else {
+                0.
+            };
+            let right = if cost
+                && t.reported_calls == 0
+                && t.estimated_calls == 0
+                && value(t, cost) == 0.
+            {
+                "Unpriced".to_owned()
+            } else if !cost && t.metered == 0 && t.tokens() == 0 {
+                "Unmetered".to_owned()
+            } else {
+                let count = if !cost && detailed && rect.width() >= 340. {
+                    grouped(t.tokens())
+                } else {
+                    amount(t, cost)
+                };
+                format!("{count}  ·  {}", percent(share))
+            };
             if clickable {
                 row.widget_info(|| {
                     egui::WidgetInfo::labeled(
@@ -222,7 +269,44 @@ impl Breakdown {
             };
             let paint = ui.painter().with_clip_rect(rect);
             let ink = ui.visuals().text_color();
-            let y = rect.center().y - 2.;
+            let y = rect.center().y - 2. - second / 2.;
+            if detailed {
+                let mut meta = if t.calls == 1 {
+                    "1 call".into()
+                } else {
+                    format!("{} calls", grouped(t.calls))
+                };
+                if let Target::Thread(id) = target
+                    && let Some((thread, _)) = state.thread_data(*id)
+                {
+                    meta = format!(
+                        "#{id} · {meta} · {}",
+                        project_label(thread.project.as_deref(), recent)
+                    );
+                }
+                if rect.width() >= 470. {
+                    if t.metered > 0 {
+                        meta.push_str(&format!(
+                            "   ·   {} in   {} out",
+                            grouped(t.input),
+                            grouped(t.output)
+                        ));
+                    }
+                    if t.reported_calls > 0 {
+                        meta.push_str(&format!("   ·   ${:.4} reported", t.reported));
+                    }
+                    if t.estimated_calls > 0 {
+                        meta.push_str(&format!("   ·   ${:.4} est.", t.estimated));
+                    }
+                }
+                paint.text(
+                    egui::pos2(rect.left(), rect.bottom() - 7.),
+                    egui::Align2::LEFT_BOTTOM,
+                    meta,
+                    egui::TextStyle::Small.resolve(ui.style()),
+                    ui.visuals().weak_text_color(),
+                );
+            }
             let amount_rect = paint.text(
                 egui::pos2(rect.right(), y),
                 egui::Align2::RIGHT_CENTER,
@@ -252,10 +336,54 @@ impl Breakdown {
     }
 }
 
+pub(super) fn matches_chat(state: &State, recent: &[Project], id: u64, query: &str) -> bool {
+    query.is_empty()
+        || state.thread_data(id).is_some_and(|(t, h)| {
+            format!(
+                "#{id} {} {}",
+                t.label(h),
+                project_label(t.project.as_deref(), recent)
+            )
+            .to_lowercase()
+            .contains(query)
+        })
+}
+
+pub(super) fn page_range(
+    ui: &mut egui::Ui,
+    offset: &mut usize,
+    n: usize,
+) -> std::ops::Range<usize> {
+    *offset = (*offset).min(n.saturating_sub(1) / PAGE * PAGE);
+    if n > PAGE {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(*offset > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                *offset -= PAGE;
+            }
+            if ui
+                .add_enabled(*offset + PAGE < n, egui::Button::new("Next"))
+                .clicked()
+            {
+                *offset += PAGE;
+            }
+            ui.weak(format!(
+                "{}–{} of {n}",
+                *offset + 1,
+                (*offset + PAGE).min(n)
+            ));
+        });
+    }
+
+    *offset..(*offset + PAGE).min(n)
+}
+
 fn switch(ui: &mut egui::Ui, threads: &mut bool) {
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(threads, false, "Projects");
-        ui.selectable_value(threads, true, "Threads");
+        ui.selectable_value(threads, true, "Chats");
     });
 }
 
@@ -270,7 +398,9 @@ fn value(t: &Totals, cost: bool) -> f64 {
 fn amount(t: &Totals, cost: bool) -> String {
     if cost {
         let usd = value(t, true);
-        return if usd < 0.01 {
+        return if usd == 0. {
+            "$0.00".into()
+        } else if usd < 0.01 {
             "<$0.01".into()
         } else {
             format!("${usd:.2}")
@@ -291,7 +421,9 @@ fn amount(t: &Totals, cost: bool) -> String {
 }
 
 fn percent(share: f64) -> String {
-    if share < 0.01 {
+    if share == 0. {
+        "0%".into()
+    } else if share < 0.01 {
         "<1%".into()
     } else if share > 0.995 && share < 1. {
         ">99%".into()
@@ -300,23 +432,52 @@ fn percent(share: f64) -> String {
     }
 }
 
+// The sidebar can stay open while a model streams. Reuse the hourly records
+// until the ledger or time bucket changes, without keeping an old ledger alive.
+pub(super) struct Preview {
+    rows: std::sync::Weak<Vec<crate::reporting::Row>>,
+    provider: String,
+    hour: i64,
+    usage: Breakdown,
+}
+
 impl Panel {
+    pub(super) fn reset_list(&mut self) {
+        self.query.clear();
+        self.offset = 0;
+    }
+
+    /// Reset any prior drill-down or external history to match the inline summary.
+    pub(in crate::desktop) fn start_details(&mut self, provider: &str) {
+        self.tab = 1;
+        self.range = WEEK;
+        self.device = "local".into();
+        self.provider = provider.into();
+        self.model.clear();
+        self.filters = false;
+        self.source.clear();
+        self.chat.clear();
+        self.project.clear();
+        self.threads = true;
+        self.price = None;
+        self.reset_list();
+        self.scroll_top = true;
+    }
+
     fn drill_down(&mut self, target: Target<'_>) {
         match target {
             Target::Project(path) => {
                 self.project = project_key(path);
                 self.chat.clear();
+                self.reset_list();
             }
             Target::Thread(id) => self.chat = id.to_string(),
             Target::Unknown => return,
         }
         self.threads = true;
-        self.expanded = false;
         self.scroll_top = true;
     }
 
-    /// The compact view is always local. Opening it in Tokens must reproduce
-    /// the same selection, even after browsing a peer or an external history.
     pub(in crate::desktop) fn top_usage(
         &mut self,
         ui: &mut egui::Ui,
@@ -325,62 +486,70 @@ impl Panel {
         provider: &str,
     ) -> bool {
         let now = crate::automation::now();
-        let (start, _, _) = period(WEEK, false, now);
-        let mut sources = BTreeMap::new();
-        for row in state.reporting.local.iter().filter(|r| {
-            (start..=now).contains(&r.hour)
-                && r.totals.tokens() > 0
-                && (provider.is_empty() || provider == r.source)
-        }) {
-            if !sources.contains_key(&row.source) {
-                sources.insert(row.source.clone(), provider_name(state, &row.source));
-            }
+        let hour = now / 3600;
+        let rows = std::sync::Arc::downgrade(&state.reporting.local);
+        if self
+            .preview
+            .as_ref()
+            .is_none_or(|p| !p.rows.ptr_eq(&rows) || p.hour != hour || p.provider != provider)
+        {
+            self.preview = Some(Preview {
+                rows,
+                provider: provider.into(),
+                hour,
+                usage: Breakdown::recent(state, provider, now),
+            });
         }
-        if sources.is_empty() {
-            return false;
-        }
+        let usage = &self.preview.as_ref().unwrap().usage;
+        let total = usage.total.tokens();
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Top usage");
-            ui.weak("This device · 7 days");
-            if sources.len() > 1 {
-                super::select(ui, "All providers", &mut self.top_provider, &sources);
-            } else if let Some(name) = sources.values().next() {
-                ui.weak(name);
+            if total > 0 {
+                ui.strong(format!("{} tokens", amount(&usage.total, false)))
+                    .on_hover_text(format!("{} measured tokens", grouped(total)));
             }
+            ui.weak("This device · 7 days");
         });
-        let provider = if sources.len() > 1 {
-            self.top_provider.as_str()
-        } else {
-            provider
-        };
-        let usage = Breakdown::recent(state, provider, now);
-        switch(ui, &mut self.threads);
-        let rows = usage.ranked(state, self.threads, false);
-        let selected = usage.list(ui, state, recent, &rows, false, false);
-        let link = if self.threads {
-            "See full thread usage →"
-        } else {
-            "See full project usage →"
-        };
-        let open = ui.link(link).clicked() || selected.is_some();
-        ui.separator();
-        if open {
-            self.tab = 1;
-            self.range = WEEK;
-            self.device = "local".into();
-            self.provider = provider.into();
-            self.model.clear();
-            self.source.clear();
-            self.chat.clear();
-            self.project.clear();
-            self.expanded = true;
-            self.scroll_top = true;
-            if let Some(target) = selected {
-                self.drill_down(target);
+        if !provider.is_empty() {
+            ui.small(provider_name(state, provider));
+        }
+        if total == 0 {
+            ui.weak(if usage.total.calls == 0 {
+                "No calls recorded in this period."
+            } else {
+                "Token counts unavailable."
+            });
+            return false;
+        }
+        let mut selected = None;
+        if let Some(t) = usage.chats.get(&Some(state.chat_id))
+            && t.tokens() > 0
+        {
+            let share = percent(t.tokens() as f64 / total as f64);
+            if ui
+                .link(format!("This chat · {} · {share}", amount(t, false)))
+                .clicked()
+            {
+                selected = Some(Target::Thread(state.chat_id));
             }
         }
-        open
+        switch(ui, &mut self.preview_threads);
+        let rows = usage.ranked(state, self.preview_threads, false);
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|(_, t)| t.tokens() > 0)
+            .take(PREVIEW)
+            .collect();
+        selected = usage
+            .list(ui, state, recent, &rows, false, false)
+            .or(selected);
+        ui.separator();
+        if let Some(target) = selected {
+            self.start_details(provider);
+            self.drill_down(target);
+            return true;
+        }
+        false
     }
 }
 
@@ -571,7 +740,7 @@ mod tests {
             assert!(panel.chat.is_empty());
             click(&mut panel, "← All projects");
             assert!(panel.project.is_empty() && !panel.threads);
-            click(&mut panel, "Threads");
+            click(&mut panel, "Chats");
             assert!(panel.threads);
         }
         assert!(rx.try_recv().is_err());

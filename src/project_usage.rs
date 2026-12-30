@@ -154,8 +154,16 @@ impl Usage {
             counts.chart(ui, &label, peak, total);
         }
         if self.sources != 0 {
-            if self.imported.cached.is_some()||self.imported.write.is_some()||self.imported.reasoning.is_some(){
-                ui.weak(format!("Imported detail · {} cache reads · {} writes · {} reasoning",number(self.imported.cached),number(self.imported.write),number(self.imported.reasoning)));
+            if self.imported.cached.is_some()
+                || self.imported.write.is_some()
+                || self.imported.reasoning.is_some()
+            {
+                ui.weak(format!(
+                    "Imported detail · {} cache reads · {} writes · {} reasoning",
+                    number(self.imported.cached),
+                    number(self.imported.write),
+                    number(self.imported.reasoning)
+                ));
             }
             ui.weak(format!(
                 "Imported   ·   {} estimated activity   ·   {} in / {} out",
@@ -236,8 +244,12 @@ impl Tokens {
             grouped(self.input),
             grouped(self.output)
         ));
-        if self.write.is_some() || self.reasoning.is_some(){
-            ui.weak(format!("Cache writes {} included in input · Reasoning {} included in output",number(self.write),number(self.reasoning)));
+        if self.write.is_some() || self.reasoning.is_some() {
+            ui.weak(format!(
+                "Cache writes {} included in input · Reasoning {} included in output",
+                number(self.write),
+                number(self.reasoning)
+            ));
         }
         ui.horizontal_wrapped(|ui| {
             for (i, label) in ["Input", "Cached", "Output"].iter().enumerate() {
@@ -296,10 +308,57 @@ fn messages(t: &ThreadInfo, h: &crate::state::History) -> usize {
 pub(crate) struct Analytics {
     projects: BTreeMap<PathBuf, Usage>,
     chats: BTreeMap<u64, Usage>,
+    saved: Option<Vec<SavedChat>>,
     indexed: bool,
 }
 
+pub(crate) struct SavedChat {
+    pub id: u64,
+    pub tokens: Option<u64>,
+    pub imported: Option<u64>,
+}
+
 impl Analytics {
+    /// Index saved turn metadata only on demand. This is independent of the
+    /// rolling call log, which can overlap these turns and include retries.
+    pub(crate) fn saved_chats(&mut self, state: &State) -> &[SavedChat] {
+        self.saved.get_or_insert_with(|| {
+            let mut rows = Vec::new();
+            for id in std::iter::once(state.chat_id).chain(
+                state
+                    .chats
+                    .keys()
+                    .copied()
+                    .filter(|id| *id != state.chat_id),
+            ) {
+                let Some((thread, history)) = state.thread_data(id) else {
+                    continue;
+                };
+                if !thread.started
+                    && history.is_empty()
+                    && thread.turns.is_empty()
+                    && thread.title.is_empty()
+                    && thread.imported_usage.is_none()
+                {
+                    continue;
+                }
+                let mut usage = Usage::default();
+                usage.record(thread, 0);
+                let mut tokens = usage.input;
+                add(&mut tokens, usage.output);
+                let mut imported = usage.imported.input;
+                add(&mut imported, usage.imported.output);
+                rows.push(SavedChat {
+                    id,
+                    tokens,
+                    imported,
+                });
+            }
+            rows.sort_by_key(|row| std::cmp::Reverse((row.tokens, row.imported, row.id)));
+            rows
+        })
+    }
+
     pub(crate) fn project(&mut self, ui: &mut egui::Ui, state: &State, path: &Path) {
         if !self.indexed {
             for id in std::iter::once(state.chat_id).chain(
@@ -353,6 +412,41 @@ impl Analytics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_chat_index_separates_imports_and_excludes_inherited_turns() {
+        let mut state = State::default();
+        state.thread.forked_from = Some((99, 1));
+        state.thread.turns.insert(
+            0,
+            crate::state::Turn {
+                input: 5000,
+                ..Default::default()
+            },
+        );
+        state.thread.turns.insert(
+            1,
+            crate::state::Turn {
+                input: 700,
+                output: 180,
+                earlier_output: 20,
+                ..Default::default()
+            },
+        );
+        state.thread.imported_usage = Some(Imported {
+            input: Some(22),
+            output: Some(7),
+            ..Default::default()
+        });
+        let mut old = crate::state::Conversation::default();
+        old.thread.title = "Unmetered".into();
+        old.thread.archived = true;
+        state.chats.insert(89, old);
+        let mut analytics = Analytics::default();
+        let index = analytics.saved_chats(&state);
+        assert_eq!(index.len(), 2);
+        assert_eq!((index[0].tokens, index[0].imported), (Some(900), Some(29)));
+        assert_eq!((index[1].id, index[1].tokens), (89, None));
+    }
     #[test]
     fn chart_legend_matches_stacked_segments() {
         let row = Tokens {

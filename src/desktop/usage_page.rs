@@ -3,7 +3,8 @@ use super::*;
 use crate::reporting::{self, DAY, Totals};
 use std::collections::BTreeMap;
 mod ranking;
-use ranking::{Breakdown, project_label, project_key};
+mod saved;
+use ranking::{Breakdown, project_key, project_label};
 type Tx = tokio::sync::mpsc::UnboundedSender<String>;
 
 #[derive(Default)]
@@ -17,9 +18,14 @@ pub(super) struct Panel {
     provider: String,
     project: String,
     chat: String,
-    top_provider: String,
+    preview_threads: bool,
+    filters: bool,
+    offset: usize,
+    query: String,
+    open_chat: Option<u64>,
+    saved: saved::Browser,
+    preview: Option<ranking::Preview>,
     threads: bool,
-    expanded: bool,
     scroll_top: bool,
     price: Option<(String, [f64; 4])>,
 }
@@ -396,15 +402,46 @@ fn graph(
         .map(|k| (k.clone(), format!("{k} history")))
         .collect();
     ui.horizontal_wrapped(|ui| {
-        if !histories.is_empty() {
-            select(ui, "Spindle", &mut panel.source, &histories);
-        } else {
-            panel.source.clear();
+        if ui.selectable_label(panel.filters, "Filters").clicked() {
+            panel.filters = !panel.filters;
         }
-        if panel.source.is_empty() {
-            select(ui, "All devices", &mut panel.device, &feeds);
+        if !panel.source.is_empty()
+            || !panel.device.is_empty()
+            || !panel.model.is_empty()
+            || !panel.provider.is_empty()
+            || !panel.project.is_empty()
+            || !panel.chat.is_empty()
+        {
+            if ui.link("Clear filters").clicked() {
+                panel.source.clear();
+                panel.device.clear();
+                panel.model.clear();
+                panel.provider.clear();
+                panel.project.clear();
+                panel.chat.clear();
+                panel.reset_list();
+            }
         }
     });
+    if panel.filters {
+        let previous = (panel.source.clone(), panel.device.clone());
+        ui.horizontal_wrapped(|ui| {
+            if !histories.is_empty() {
+                select(ui, "Spindle", &mut panel.source, &histories);
+            } else {
+                panel.source.clear();
+            }
+            if panel.source.is_empty() {
+                select(ui, "All devices", &mut panel.device, &feeds);
+            }
+        });
+        if previous.0 != panel.source || previous.1 != panel.device {
+            // Imported histories and peer summaries don't carry local conversation IDs.
+            panel.chat.clear();
+            panel.project.clear();
+            panel.reset_list();
+        }
+    }
     let external = r.history.get(&panel.source);
     let devices = external.is_none() && panel.device != "local" && !r.peers.is_empty();
     ui.horizontal_wrapped(|ui| {
@@ -435,41 +472,84 @@ fn graph(
             )
             .collect()
     };
-    let mut projects = BTreeMap::new();
     let mut chat_projects = BTreeMap::new();
+    let mut projects = BTreeMap::new();
     let mut models = BTreeMap::new();
     let mut providers = BTreeMap::new();
     for row in &rows {
-        models.insert(row.model.clone(), row.model.clone());
-        providers.entry(row.source.clone()).or_insert_with(|| ranking::provider_name(state, &row.source));
-        if let Some(id) = row.chat
+        if panel.filters && !models.contains_key(&row.model) {
+            models.insert(row.model.clone(), row.model.clone());
+        }
+        if panel.filters && !providers.contains_key(&row.source) {
+            providers.insert(
+                row.source.clone(),
+                ranking::provider_name(state, &row.source),
+            );
+        }
+        if (panel.filters || !panel.project.is_empty())
+            && let Some(id) = row.chat
             && !chat_projects.contains_key(&id)
-            && let Some((t, h)) = state.thread_data(id)
+            && let Some((t, _)) = state.thread_data(id)
         {
             let path = t.project.as_deref();
             let key = project_key(path);
-            projects.entry(key.clone()).or_insert_with(|| project_label(path, recent));
-            chat_projects.insert(id, (key, t.label(h)));
+            projects
+                .entry(key.clone())
+                .or_insert_with(|| project_label(path, recent));
+            chat_projects.insert(id, key);
         }
     }
-    ui.horizontal_wrapped(|ui| {
-        select(ui, "All providers", &mut panel.provider, &providers);
-        select(ui, "All models", &mut panel.model, &models);
-        if !projects.is_empty() {
-            select(ui, "Local projects", &mut panel.project, &projects);
-        } else {
-            panel.project.clear();
+    if panel.filters {
+        ui.horizontal_wrapped(|ui| {
+            select(ui, "All providers", &mut panel.provider, &providers);
+            select(ui, "All models", &mut panel.model, &models);
+            if !projects.is_empty() {
+                select(ui, "All projects", &mut panel.project, &projects);
+            } else {
+                panel.project.clear();
+            }
+        });
+    }
+    let mut scope = vec![if external.is_some() {
+        format!("{} history", panel.source)
+    } else if panel.device.is_empty() {
+        "All devices".into()
+    } else {
+        feeds
+            .get(&panel.device)
+            .cloned()
+            .unwrap_or_else(|| "Unavailable device".into())
+    }];
+    if !panel.provider.is_empty() {
+        scope.push(ranking::provider_name(state, &panel.provider));
+    }
+    if !panel.model.is_empty() {
+        scope.push(panel.model.clone());
+    }
+    if let Some(name) = projects.get(&panel.project) {
+        scope.push(name.clone());
+    }
+    ui.weak(scope.join(" · "));
+    let chat = panel.chat.parse::<u64>().ok();
+    if let Some(id) = chat {
+        if let Some((thread, history)) = state.thread_data(id) {
+            ui.strong(thread.label(history));
+            ui.weak(format!(
+                "{} · #{id}",
+                project_label(thread.project.as_deref(), recent)
+            ));
         }
-        let chats: BTreeMap<_, _> = chat_projects.iter()
-            .filter(|(_, (key, _))| panel.project.is_empty() || *key == panel.project)
-            .map(|(id, (_, label))| (id.to_string(), label.to_string()))
-            .collect();
-        if !chats.is_empty() {
-            select(ui, "Local chats", &mut panel.chat, &chats);
-        } else {
-            panel.chat.clear();
-        }
-    });
+        ui.horizontal_wrapped(|ui| {
+            if ui.link("← All threads").clicked() {
+                panel.chat.clear();
+                panel.threads = true;
+                panel.scroll_top = true;
+            }
+            if state.thread_data(id).is_some() && ui.button("Open chat").clicked() {
+                panel.open_chat = Some(id);
+            }
+        });
+    }
     let mut bins = vec![Totals::default(); count as usize];
     let mut by_model: BTreeMap<&str, Totals> = BTreeMap::new();
     let mut breakdown = Breakdown::default();
@@ -481,14 +561,14 @@ fn graph(
         {
             continue;
         }
-        if !panel.chat.is_empty() && row.chat != panel.chat.parse::<u64>().ok() {
+        if chat.is_some() && row.chat != chat {
             continue;
         }
         if !panel.project.is_empty()
             && !row
                 .chat
                 .and_then(|id| chat_projects.get(&id))
-                .is_some_and(|(key, _)| *key == panel.project)
+                .is_some_and(|key| *key == panel.project)
         {
             continue;
         }
@@ -509,22 +589,44 @@ fn graph(
     }
     totals(ui, &breakdown.total, cost);
     bars(ui, &bins, start, step, cost);
-    if panel.chat.is_empty() {
+    if chat.is_none() {
         breakdown.detail(ui, panel, state, recent, cost);
-    } else if ui.link("← All threads").clicked() {
-        panel.chat.clear();
-        panel.threads = true;
-        panel.scroll_top = true;
+    } else if !cost && !by_model.is_empty() {
+        totals(ui, &breakdown.total, true);
     }
     if by_model.is_empty() {
-        ui.label("New Spindle activity appears here. Earlier saved turns remain in project and conversation analytics.");
+        ui.label("For older conversations and imports, choose Saved chats.");
     }
     let mut models: Vec<_> = by_model.into_iter().collect();
-    models.sort_by_key(|(_, t)| std::cmp::Reverse(t.tokens()));
+    let value = |t: &Totals| {
+        if cost {
+            t.reported + t.estimated
+        } else {
+            t.tokens() as f64
+        }
+    };
+    models.sort_by(|(_, a), (_, b)| value(b).total_cmp(&value(a)));
+    if !models.is_empty() {
+        ui.add_space(8.);
+        ui.strong("By model");
+    }
     for (model, t) in models {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.strong(model);
+            ui.strong(state.model_label(model));
+            let sum = value(&breakdown.total);
+            if cost && t.reported_calls == 0 && t.estimated_calls == 0 {
+                ui.weak("Unpriced");
+            } else if !cost && t.metered == 0 && t.tokens() == 0 {
+                ui.weak("Unmetered");
+            } else if sum > 0. {
+                let amount = if cost {
+                    format!("${:.4}", value(&t))
+                } else {
+                    format!("{} tokens", grouped(t.tokens()))
+                };
+                ui.label(format!("{amount} · {:.1}%", 100. * value(&t) / sum));
+            }
             if cost && ui.small_button("Reporting prices…").clicked() {
                 panel.price = Some((
                     model.to_owned(),
@@ -534,7 +636,19 @@ fn graph(
                 ));
             }
         });
-        totals(ui, &t, cost);
+        if value(&breakdown.total) > 0. {
+            ui.add(
+                egui::ProgressBar::new((value(&t) / value(&breakdown.total)) as f32)
+                    .fill(colors()[1])
+                    .desired_height(5.),
+            );
+        }
+        ui.push_id(model, |ui| {
+            ui.collapsing("Breakdown", |ui| {
+                totals(ui, &t, false);
+                totals(ui, &t, true);
+            });
+        });
         if cost
             && let Some((name, price)) = &mut panel.price
             && name == model
@@ -558,6 +672,20 @@ fn graph(
 }
 
 impl Desktop {
+    pub(super) fn open_usage_limits(&mut self) {
+        self.usage_page.start_details("");
+        self.usage_page.tab = 0;
+        self.open_usage_details();
+    }
+
+    pub(super) fn open_usage_details(&mut self) {
+        if self.sidebar_tab == sidebar::Tab::Usage {
+            self.sidebar_tab = sidebar::Tab::Chats;
+        }
+        self.navigate_to(Page::Usage);
+        reporting::FOREGROUND.notify_one();
+    }
+
     pub(super) fn usage_dashboard(&mut self, ui: &mut egui::Ui) {
         if !cfg!(target_os = "android")
             && !self.view.state.reporting.accounts_initialized
@@ -572,8 +700,16 @@ impl Desktop {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["Limits", "Tokens", "Cost"].iter().enumerate() {
-                ui.selectable_value(&mut self.usage_page.tab, i, *label);
+            if ui.link("← Chat").clicked() {
+                self.page = Page::Chat;
+            }
+            for (i, label) in [
+                (1, "Tokens"),
+                (2, "Cost"),
+                (3, "Saved chats"),
+                (0, "Limits"),
+            ] {
+                ui.selectable_value(&mut self.usage_page.tab, i, label);
             }
             if ui
                 .add_enabled(
@@ -586,8 +722,14 @@ impl Desktop {
             }
         });
         ui.add_space(6.);
-        if self.usage_page.tab == 0 {
-            self.usage_page.top_usage(ui, state, &self.projects.recent, "");
+        if self.usage_page.tab == 3 {
+            let previous = self.usage_page.saved.selected;
+            self.usage_page.open_chat =
+                self.usage_page
+                    .saved
+                    .show(ui, state, &self.projects.recent, &mut self.analytics);
+            self.usage_page.scroll_top = previous != self.usage_page.saved.selected;
+        } else if self.usage_page.tab == 0 {
             ui.strong("Subscription accounts");
             ui.weak("Read account-wide limits from installed CLIs every five minutes and on return. No prompt is sent.");
             if !cfg!(target_os = "android") {
@@ -599,7 +741,13 @@ impl Desktop {
             }
             limits(ui, state);
         } else {
-            graph(&mut self.usage_page, state, &self.projects.recent, ui, &self.tx);
+            graph(
+                &mut self.usage_page,
+                state,
+                &self.projects.recent,
+                ui,
+                &self.tx,
+            );
         }
         ui.separator();
         ui.collapsing("History sources and device sharing", |ui| {
@@ -624,6 +772,9 @@ impl Desktop {
             ui.weak("Share daily Spindle totals by model, costs and account windows with your paired pool. Previously shared records can remain on peers. External history stays local.");
             toggle(ui, &self.tx, "share", "Share usage with paired devices", r.share);
         });
+        if let Some(id) = self.usage_page.open_chat.take() {
+            self.open_conversation(id);
+        }
         if ui.button("Budgets and automatic resume").clicked() {
             self.tasks.tab = 2;
             self.page = Page::Automations;
@@ -634,6 +785,96 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::transcript_tests::{fixture, visible_text};
+
+    #[test]
+    fn details_lists_chats_beyond_the_first_page_and_opens_the_exact_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        app.view.state.reporting.accounts_initialized = true;
+        app.draft = "Keep this".into();
+        for id in 10..=36 {
+            let mut chat = crate::state::Conversation::default();
+            chat.thread.title = format!("Topic {id}");
+            chat.thread.project = Some("Notes".into());
+            app.view.state.chats.insert(id, chat);
+            reporting::record(
+                &mut app.view.state,
+                "@a/fixture",
+                &crate::automation::Observation {
+                    input: 100 * id,
+                    output: 10,
+                    reported_usd: Some(0.01),
+                    ..Default::default()
+                },
+                Some(id),
+            );
+        }
+        app.view.state.model = "@a/fixture".into();
+        let draw = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 1600.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if app.page == Page::Chat {
+                            app.inline_usage(ui, false);
+                        } else {
+                            app.usage_dashboard(ui);
+                        }
+                        assert!(ui.min_rect().width() <= 360.);
+                    });
+                },
+            )
+        };
+        let click = |app: &mut Desktop, title: &str| {
+            let out = draw(app, vec![]);
+            let pos = visible_text(&out, title).unwrap_or_else(|| panic!("missing {title}"));
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app, "Details");
+        assert_eq!(app.page, Page::Usage);
+        assert!(app.usage_page.threads);
+        assert_eq!(app.usage_page.provider, "a");
+        click(&mut app, "Next");
+        assert!(visible_text(&draw(&mut app, vec![]), "Topic 10").is_some());
+        app.usage_page.query = "#25".into();
+        click(&mut app, "Topic 25");
+        assert_eq!(app.usage_page.chat, "25");
+        assert!(rx.try_recv().is_err());
+        click(&mut app, "Open chat");
+        assert_eq!(rx.try_recv().unwrap(), "/open 25");
+        assert_eq!(app.draft, "Keep this");
+        app.open_usage_limits();
+        click(&mut app, "Saved chats");
+        app.usage_page.saved.query = "#27".into();
+        click(&mut app, "Topic 27");
+        assert_eq!(app.usage_page.saved.selected, Some(27));
+        click(&mut app, "Open chat");
+        assert_eq!(rx.try_recv().unwrap(), "/open 27");
+        assert_eq!(app.draft, "Keep this");
+    }
 
     #[test]
     fn account_and_ledger_views_fit_phone_and_desktop() {

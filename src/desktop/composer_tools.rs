@@ -1,4 +1,4 @@
-use super::{Desktop, Text, egui, route, settings::ComposerMenu};
+use super::{Desktop, Text, egui, settings::ComposerMenu};
 use crate::widgets::{Icon, control, small, small_control_sized};
 
 impl Desktop {
@@ -30,11 +30,11 @@ impl Desktop {
         let model = &self.view.state.model;
         let capabilities = usize::from(self.view.vision.contains(model))
             + usize::from(self.view.audio.contains(model));
-        // Budget the widest response label, two meters, separator, voice and icon buttons.
+        // Reserve the widest response label, usage, separator, voice and icon buttons.
         let reserved = (18. + gap) * capabilities as f32
             + 156.
             + gap
-            + 2. * (26. + gap)
+            + 26. + gap
             + 16.
             + (32. + gap) * (if recover { 4. } else { 3. })
             + gap;
@@ -51,7 +51,7 @@ impl Desktop {
             self.model_picker(ui, false, width - reserved);
             self.capability_icons(ui, &current, 16., false);
             self.response_settings(ui, None);
-            self.usage_rings(ui, None);
+            self.usage_control(ui, None);
             ui.separator();
             self.attachment_menu(ui, false);
             self.composer_voice(ui, false);
@@ -116,11 +116,11 @@ impl Desktop {
             .or_else(|| ComposerMenu::current(ui.ctx()));
         match target {
             Some(ComposerMenu::ResponseSettings) => self.response_settings(ui, Some(anchor)),
-            Some(ComposerMenu::PlanUsage | ComposerMenu::Budget) => {
+            Some(ComposerMenu::Usage) => {
                 if anchor.clicked() {
                     ComposerMenu::dismiss(ui.ctx());
                 } else {
-                    self.usage_rings(ui, Some(anchor));
+                    self.usage_control(ui, Some(anchor));
                 }
             }
             _ => return false,
@@ -129,49 +129,18 @@ impl Desktop {
     }
 
     pub(super) fn more_message_tools(&mut self, ui: &mut egui::Ui) {
-        let model = &self.view.state.model;
-        let scope = route(model).0;
-        let plan = !crate::meter::windows(&self.view.state, model).is_empty();
-        let budget = self
-            .view
-            .state
-            .providers
-            .iter()
-            .any(|p| p.id == scope && p.metered());
         ui.separator();
-        // Leave room for both the draft and recovery actions on a narrow desktop.
-        let pair_meters = plan && budget && ui.available_width() >= 226.;
-        for (menu, icon, title, available) in [
-            (
-                ComposerMenu::ResponseSettings,
-                Icon::Brain,
-                "Response settings",
-                true,
-            ),
-            (ComposerMenu::RunOn, Icon::Screen, "Run on", true),
-            (ComposerMenu::PlanUsage, Icon::Cycle, "Plan usage", plan && !pair_meters),
-            (ComposerMenu::Budget, Icon::Plan, "API budget", budget && !pair_meters),
+        for (menu, icon, title) in [
+            (ComposerMenu::ResponseSettings, Icon::Brain, "Response settings"),
+            (ComposerMenu::RunOn, Icon::Screen, "Run on"),
+            (ComposerMenu::Usage, Icon::Cycle, "Usage"),
         ] {
-            if available && tool_row(ui, icon, title) {
+            if tool_row(ui, icon, title) {
                 // Open on the next frame so the tap on this row doesn't dismiss the new popup.
                 ComposerMenu::dismiss(ui.ctx());
                 self.requested_composer_menu = Some(menu);
                 ui.ctx().request_repaint();
             }
-        }
-        if pair_meters {
-            ui.columns(2, |cols| {
-                let menu = if tool_row(&mut cols[0], Icon::Cycle, "Plan usage") {
-                    ComposerMenu::PlanUsage
-                } else if tool_row(&mut cols[1], Icon::Plan, "API budget") {
-                    ComposerMenu::Budget
-                } else {
-                    return;
-                };
-                ComposerMenu::dismiss(cols[0].ctx());
-                self.requested_composer_menu = Some(menu);
-                cols[0].ctx().request_repaint();
-            });
         }
         ui.separator();
         if tool_row(ui, Icon::Plan, "Worklist") {
@@ -383,8 +352,7 @@ mod tests {
         frame(&mut app, vec![]);
         for (title, menu) in [
             ("Response settings", ComposerMenu::ResponseSettings),
-            ("Plan usage", ComposerMenu::PlanUsage),
-            ("API budget", ComposerMenu::Budget),
+            ("Usage", ComposerMenu::Usage),
         ] {
             let plus = tools(&ctx).unwrap();
             let choices = click(&mut app, plus.center());
@@ -406,7 +374,9 @@ mod tests {
             let panel = click(&mut app, visible_text(&choices, title).unwrap());
             assert!(ComposerMenu::current(&ctx) == Some(menu), "{title}");
             assert!(visible_text(&panel, title).is_some());
-            if matches!(menu, ComposerMenu::PlanUsage | ComposerMenu::Budget) {
+            if menu == ComposerMenu::Usage {
+                assert!(visible_text(&panel, "Details").is_some());
+                assert!(visible_text(&panel, "API budget").is_some());
                 assert!(visible_text(&panel, "Waterward").is_some(), "{title}");
                 assert!(visible_text(&panel, "4.2K  ·  100%").is_some(), "{title}");
             }

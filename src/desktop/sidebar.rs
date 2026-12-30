@@ -5,6 +5,11 @@ mod order;
 pub(super) use collections::Collections;
 use order::List;
 
+#[derive(Default)]
+pub(super) struct Reorder {
+    picked: Option<(List, Tab)>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
@@ -59,7 +64,7 @@ impl Tab {
                 "Automations",
                 Some(Page::Automations),
             ),
-            Self::Usage => ("usage", Icon::Cycle, "Usage", Some(Page::Usage)),
+            Self::Usage => ("usage", Icon::Cycle, "Usage", None),
             Self::Misc => ("misc", Icon::More, "Misc", None),
         }
     }
@@ -185,6 +190,7 @@ impl Desktop {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if drawer {
                     if crate::widgets::close_button(ui, "Close sidebar").clicked() {
+                        self.sidebar_reorder = None;
                         self.go_back(ui.ctx());
                     }
                 } else if button(
@@ -217,6 +223,9 @@ impl Desktop {
     }
 
     pub(super) fn sidebar_navigation(&mut self, ui: &mut egui::Ui, compact: bool) {
+        if compact || self.sidebar_tab != Tab::Misc {
+            self.sidebar_reorder = None;
+        }
         let tabs = Tab::bar(self.view.state.preferences.sidebar_tabs.as_deref());
         if tabs.contains(&Tab::Unread)
             || !matches!(self.sidebar_tab, Tab::Chats | Tab::Projects | Tab::Bobbins)
@@ -268,6 +277,9 @@ impl Desktop {
             self.collection_sidebar(ui, tab);
             return;
         }
+        if tab == Tab::Misc {
+            self.order_toolbar(ui);
+        }
         egui::ScrollArea::vertical()
             .id_salt(("sidebar-list", tab, self.threads.archived))
             .auto_shrink([false, false])
@@ -278,6 +290,7 @@ impl Desktop {
                 ui.push_id(tab, |ui| match tab {
                     Tab::Chats | Tab::Projects => self.thread_list(ui, tab == Tab::Projects),
                     Tab::Bobbins => self.bobbin_sidebar(ui),
+                    Tab::Usage => self.inline_usage(ui, true),
                     _ => self.misc_sidebar(ui, &tabs),
                 });
             });
@@ -337,6 +350,9 @@ impl Desktop {
         } else {
             34.
         };
+        let editing = self.sidebar_reorder.is_some();
+        let grip_height = if editing { 14. } else { 0. };
+        let height = height + grip_height;
         let list = if compact { List::Rail } else { List::Bar };
         let mut targets = Vec::new();
         let track =
@@ -350,8 +366,12 @@ impl Desktop {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     for &tab in row {
                         let (_, icon, name, _) = tab.info();
-                        let selected = self.sidebar_tab == tab
-                            || (tab == Tab::Misc && !tabs.contains(&self.sidebar_tab));
+                        let selected = if let Some(mode) = &self.sidebar_reorder {
+                            mode.picked == Some((list, tab))
+                        } else {
+                            self.sidebar_tab == tab
+                                || (tab == Tab::Misc && !tabs.contains(&self.sidebar_tab))
+                        };
                         let count = self.shortcut_count(tab, tabs);
                         let title = match (tab, count) {
                             (_, 0) => name.to_owned(),
@@ -382,7 +402,16 @@ impl Desktop {
                             );
                         }
                         let tint = if selected { accent() } else { muted() };
-                        let center = rect.center() - egui::vec2(0., if captions { 7. } else { 0. });
+                        let center = rect.center()
+                            - egui::vec2(0., grip_height * 0.5 + if captions { 7. } else { 0. });
+                        if editing {
+                            order::grip(
+                                ui,
+                                rect.center_bottom() - egui::vec2(0., 9.),
+                                true,
+                                selected || response.hovered(),
+                            );
+                        }
                         draw(
                             ui,
                             icon,
@@ -391,7 +420,7 @@ impl Desktop {
                         );
                         if captions {
                             ui.painter().text(
-                                rect.center_bottom() - egui::vec2(0., 6.),
+                                rect.center_bottom() - egui::vec2(0., 6. + grip_height),
                                 egui::Align2::CENTER_BOTTOM,
                                 match tab {
                                     Tab::Connected => "Linked",
@@ -419,8 +448,16 @@ impl Desktop {
                             self.save_order(list, &moved);
                         }
                         if response
-                            .on_hover_text(title)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if editing {
+                                format!("Drag {name} or select two tabs to move")
+                            } else {
+                                title
+                            })
+                            .on_hover_cursor(if editing {
+                                egui::CursorIcon::Grab
+                            } else {
+                                egui::CursorIcon::PointingHand
+                            })
                             .clicked()
                         {
                             clicked = Some(tab);
@@ -431,6 +468,8 @@ impl Desktop {
         }
         if !mobile && let Some(moved) = order::sidebar_drop(ui, list, &targets, tabs) {
             self.save_order(list, &moved);
+        } else if editing && let Some(tab) = clicked {
+            self.pick_position(list, tabs, tab);
         } else if let Some(tab) = clicked {
             self.select_shortcut(tab);
             if compact && tab.info().3.is_none() {
@@ -458,9 +497,8 @@ impl Desktop {
             if page == Page::Connected {
                 self.connected.activate(&self.tx);
             }
-            if page == Page::Usage {
-                crate::reporting::FOREGROUND.notify_one();
-            }
+        } else if tab == Tab::Usage {
+            crate::reporting::FOREGROUND.notify_one();
         }
     }
 
@@ -481,18 +519,7 @@ impl Desktop {
     fn misc_sidebar(&mut self, ui: &mut egui::Ui, tabs: &[Tab]) {
         let mobile = mobile_navigation(ui.ctx());
         let height = if mobile { 40. } else { 32. };
-        ui.horizontal(|ui| {
-            if ui.available_width() >= 184. {
-                ui.weak("Pin to tab bar");
-            }
-            if ui
-                .button("Reorder")
-                .on_hover_text("Arrange tabs and the Misc list")
-                .clicked()
-            {
-                self.open_section(settings::Section::Sidebar);
-            }
-        });
+        let editing = self.sidebar_reorder.is_some();
         let items = Tab::misc(&self.view.state.preferences.sidebar_misc_order);
         let mut rows = Vec::new();
         let track =
@@ -504,6 +531,31 @@ impl Desktop {
             let pinned = tabs.contains(&tab);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.;
+                let picked =
+                    self.sidebar_reorder.as_ref().and_then(|m| m.picked) == Some((List::Menu, tab));
+                let handle = editing.then(|| {
+                    let (rect, handle) = ui.allocate_exact_size(
+                        egui::vec2(if mobile { 36. } else { 24. }, height),
+                        egui::Sense::click_and_drag(),
+                    );
+                    order::grip(
+                        ui,
+                        rect.center(),
+                        false,
+                        picked || handle.hovered() || handle.dragged(),
+                    );
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new(("sidebar-grip", label)), rect)
+                    });
+                    let hint = format!("Drag {label} or select two rows to move");
+                    handle.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &hint)
+                    });
+                    handle
+                        .on_hover_cursor(egui::CursorIcon::Grab)
+                        .on_hover_text(hint)
+                });
                 let width = (ui.available_width() - height - 2.).max(1.);
                 let name = match tab {
                     Tab::Connected if width < 152. => "Linked",
@@ -511,24 +563,53 @@ impl Desktop {
                     Tab::Queue if width < 133. => "Queue",
                     _ => label,
                 };
-                let response = control(
-                    ui,
-                    icon,
-                    name,
-                    egui::vec2(width, height),
-                    page == Some(self.page),
-                );
-                badge(ui, &response, count);
+                let response = if editing {
+                    ui.add_sized(
+                        egui::vec2(width, height),
+                        egui::Button::new(name)
+                            .frame(false)
+                            .truncate()
+                            .selected(picked),
+                    )
+                } else {
+                    let response = control(
+                        ui,
+                        icon,
+                        name,
+                        egui::vec2(width, height),
+                        page == Some(self.page),
+                    );
+                    badge(ui, &response, count);
+                    response
+                };
                 let response = if mobile {
                     response
                 } else {
                     response.interact(egui::Sense::drag())
                 };
-                if !mobile {
+                if !mobile || editing {
+                    let row = if let Some(handle) = &handle {
+                        response.clone().union(handle.clone())
+                    } else {
+                        response.clone()
+                    };
                     if track {
-                        rows.push((tab, response.interact_rect));
+                        rows.push((tab, row.interact_rect));
                     }
-                    order::drag(ui, &response, &response, List::Menu, &items, tab);
+                    if let Some(moved) = order::drag(
+                        ui,
+                        if mobile {
+                            handle.as_ref().unwrap_or(&response)
+                        } else {
+                            &row
+                        },
+                        &row,
+                        List::Menu,
+                        &items,
+                        tab,
+                    ) {
+                        self.save_order(List::Menu, &moved);
+                    }
                 }
                 // A tooltip below a fully labelled row can cover the next drop target.
                 let response = if name != label {
@@ -536,7 +617,7 @@ impl Desktop {
                 } else {
                     response
                 };
-                if response.clicked() {
+                if response.clicked() || handle.is_some_and(|h| h.clicked()) {
                     clicked = Some(tab);
                 }
                 let hint = if pinned {
@@ -551,6 +632,8 @@ impl Desktop {
         }
         if !mobile && let Some(moved) = order::sidebar_drop(ui, List::Menu, &rows, &items) {
             self.save_order(List::Menu, &moved);
+        } else if editing && let Some(tab) = clicked {
+            self.pick_position(List::Menu, &items, tab);
         } else if let Some(tab) = clicked {
             self.select_shortcut(tab);
         }
@@ -759,6 +842,96 @@ mod tests {
     }
 
     #[test]
+    fn reorder_is_inline_and_supports_drag_tap_done_and_reset() {
+        for width in [320., 1180.] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, mut app) = fixture(dir.path(), 0);
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            app.tx = tx;
+            app.page = Page::Chat;
+            app.draft = "Keep editing".into();
+            app.sidebar_tab = Tab::Misc;
+            app.drawer = width == 320.;
+            let draw = |app: &mut Desktop, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 820.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.sidebar(ctx),
+                )
+            };
+            let click = |app: &mut Desktop, pos| {
+                draw(app, pointer(pos, true));
+                draw(app, pointer(pos, false));
+                draw(app, vec![])
+            };
+            let drag = |app: &mut Desktop, from, to| {
+                draw(app, pointer(from, true));
+                for pos in [from + vec2(7., 5.), to] {
+                    draw(app, vec![Event::PointerMoved(pos)]);
+                }
+                draw(app, pointer(to, false));
+                draw(app, vec![])
+            };
+            let grip = |label: &str| {
+                ctx.data(|d| {
+                    d.get_temp::<Rect>(egui::Id::new(("sidebar-grip", label)))
+                        .unwrap()
+                        .center()
+                })
+            };
+            let tab = |name| target(&ctx, name).center_bottom() - vec2(0., 9.);
+            draw(&mut app, vec![]);
+            let output = draw(&mut app, vec![]);
+            let height = target(&ctx, "Chats").height();
+            click(&mut app, visible_text(&output, "Reorder").unwrap());
+            draw(&mut app, vec![]);
+            assert!(app.sidebar_reorder.is_some());
+            assert!(target(&ctx, "Chats").height() > height);
+            assert!(commands.try_recv().is_err());
+            drag(&mut app, tab("Bobbins"), tab("Chats"));
+            assert_eq!(
+                Tab::bar(app.view.state.preferences.sidebar_tabs.as_deref())[0],
+                Tab::Bobbins,
+                "{width}"
+            );
+            drag(&mut app, grip("Recent"), grip("Pinned"));
+            assert_eq!(
+                app.view
+                    .state
+                    .preferences
+                    .sidebar_misc_order
+                    .first()
+                    .map(String::as_str),
+                Some("recent"),
+                "{width}"
+            );
+            click(&mut app, grip("Unread"));
+            let output = click(&mut app, grip("Recent"));
+            assert_eq!(app.view.state.preferences.sidebar_misc_order[0], "unread");
+            let output = click(&mut app, visible_text(&output, "Done").unwrap());
+            assert_eq!(target(&ctx, "Chats").height(), height);
+            assert!(app.sidebar_reorder.is_none());
+            assert_eq!(app.sidebar_tab, Tab::Misc);
+            assert_eq!(app.page, Page::Chat);
+            assert_eq!(app.draft, "Keep editing");
+            for _ in 0..3 {
+                assert!(commands.try_recv().unwrap().starts_with("/preferences "));
+            }
+            assert!(commands.try_recv().is_err());
+            let output = click(&mut app, visible_text(&output, "Reorder").unwrap());
+            click(&mut app, visible_text(&output, "Reset layout").unwrap());
+            assert!(app.view.state.preferences.sidebar_misc_order.is_empty());
+            assert!(app.view.state.preferences.sidebar_tabs.is_none());
+            app.go_back(&ctx);
+            assert!(app.sidebar_reorder.is_none());
+            assert_eq!(app.drawer, width == 320.);
+        }
+    }
+
+    #[test]
     fn order_handles_missing_views_and_preserves_misc_when_all_tabs_are_removed() {
         let old = vec![
             "notes".into(),
@@ -819,6 +992,76 @@ mod tests {
         );
         app.toggle_shortcut(Tab::Misc, &tabs);
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn nested_chat_uses_the_main_pane_and_summary_keeps_the_side_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 2);
+        let (views, rx) = std::sync::mpsc::channel();
+        app.rx = rx;
+        let original = app.view.state.chat_id;
+        app.draft = "Work in progress".into();
+        let other = app.view.state.chats.entry(74).or_default();
+        other.thread.title = "Water sampling".into();
+        other.thread.started = true;
+        let key = app
+            .view
+            .state
+            .start_helper(74, 1, "fixture", "Check units")
+            .unwrap();
+        app.view
+            .state
+            .chats
+            .get_mut(&74)
+            .unwrap()
+            .thread
+            .helper_runs[0]
+            .name = Some("Rowan".into());
+        let draw = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1210., 820.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()),
+            )
+        };
+        let click = |app: &mut Desktop, label: &str| {
+            draw(app, vec![]);
+            let frame = draw(app, vec![]);
+            let pos = visible_text(&frame, label).unwrap_or_else(|| panic!("Missing {label}"));
+            for pressed in [true, false] {
+                draw(app, pointer(pos, pressed));
+            }
+            draw(app, vec![])
+        };
+        let heading = "Rowan · Running · Check units";
+        click(&mut app, "▸");
+        let pending = click(&mut app, heading);
+        assert_eq!(app.page, Page::Subagent);
+        assert_eq!(app.view.state.chat_id, original);
+        assert!(visible_text(&pending, "Check units").is_some());
+        let mut next = app.view.clone();
+        next.state.switch_chat(Some(74)).unwrap();
+        views.send(next).unwrap();
+        let loaded = draw(&mut app, vec![]);
+        assert_eq!(app.main_helper, Some((74, key.clone())));
+        assert!(!app.reader.open);
+        assert!(visible_text(&loaded, "Check units").is_some());
+        assert_eq!(app.drafts_by_thread[&original], "Work in progress");
+        click(&mut app, "← Parent chat");
+        assert_eq!(app.page, Page::Chat);
+        app.reader.open = true;
+        app.reader.tab = side_tabs::Tab::Plan;
+        // Collapse the sidebar group so the only remaining Rowan row is in Summary.
+        click(&mut app, "▾");
+        click(&mut app, heading);
+        assert!(app.reader.open);
+        assert_eq!(app.reader.helper, Some((74, key)));
+        assert_eq!(app.page, Page::Chat);
+        assert!(app.main_helper.is_none());
     }
 
     #[test]
@@ -1116,6 +1359,10 @@ mod tests {
             assert!(commands.try_recv().is_err());
             let out = draw(&mut app, vec![]);
             click(&mut app, visible_text(&out, "Usage").unwrap());
+            assert_eq!(app.page, Page::Chat);
+            assert_eq!(app.sidebar_tab, Tab::Usage);
+            let out = draw(&mut app, vec![]);
+            click(&mut app, visible_text(&out, "Details").unwrap());
             assert_eq!(app.page, Page::Usage);
             assert!(!app.drawer);
             let out = click(&mut app, target(&ctx, "Bobbins").center());

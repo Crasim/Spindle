@@ -3050,7 +3050,7 @@ mod tests {
         check("memory", &mut app);
         app.settings_nav.section = settings::Section::Sandbox;
         check("sandbox", &mut app);
-        for section in [settings::Section::Conversation,settings::Section::Appearance,settings::Section::Sidebar, settings::Section::Region,
+        for section in [settings::Section::Conversation,settings::Section::Appearance, settings::Section::Region,
             settings::Section::Household, settings::Section::Limits,settings::Section::Council,settings::Section::Trust] {
             app.settings_nav.section=section;
             check("settings", &mut app);

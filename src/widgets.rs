@@ -310,7 +310,6 @@ pub enum Icon {
     Search,
     Clock,
     Chevron,
-    ChevronUp,
     Eye,
     Wave,
     Brain,
@@ -727,7 +726,6 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
             path(&[(15., 15.), (17., 15.)]);
         }
         Icon::Chevron => path(&[(7., 10.), (12., 15.), (17., 10.)]),
-        Icon::ChevronUp => path(&[(7., 14.), (12., 9.), (17., 14.)]),
         Icon::Memory => path(&[
             (6., 3.),
             (18., 3.),

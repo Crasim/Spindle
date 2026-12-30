@@ -101,12 +101,11 @@ pub(super) enum ProviderSetup {
     Configure(&'static str),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ComposerMenu {
     Models,
     ResponseSettings,
-    PlanUsage,
-    Budget,
+    Usage,
     Attachments,
     RunOn,
 }
@@ -144,7 +143,7 @@ impl ProviderKind {
 }
 
 impl ComposerMenu {
-    const ALL: [Self; 6] = [Self::Models, Self::ResponseSettings, Self::PlanUsage, Self::Budget, Self::Attachments, Self::RunOn];
+    const ALL: [Self; 5] = [Self::Models, Self::ResponseSettings, Self::Usage, Self::Attachments, Self::RunOn];
 
     fn id(self) -> egui::Id {
         egui::Id::new(("composer-menu", self))
@@ -154,8 +153,7 @@ impl ComposerMenu {
         match self {
             Self::Models => "Choose a model",
             Self::ResponseSettings => "Response settings",
-            Self::PlanUsage => "Plan usage",
-            Self::Budget => "API budget",
+            Self::Usage => "Usage",
             Self::Attachments => "Attach to message",
             Self::RunOn => "Run on",
         }
@@ -706,9 +704,8 @@ impl Desktop {
         }
         ui.weak("Local models and separate API accounts remain available. Other devices and external tools have their own settings.");
         ui.add_space(12.);
-        if ui.button("Open usage dashboard").clicked() {
-            self.page = Page::Usage;
-            crate::reporting::FOREGROUND.notify_one();
+        if ui.button("Usage details").clicked() {
+            self.open_usage_limits();
         }
     }
 
@@ -727,10 +724,6 @@ impl Desktop {
         }
         ui.add_space(6.);
         let section = self.settings_nav.section;
-        if section == Section::Sidebar {
-            self.sidebar_settings(ui);
-            return;
-        }
         if section.is_integration() {
             self.integration_settings(ui, section);
             return;
@@ -3365,101 +3358,106 @@ fn usage_bar(ui: &mut egui::Ui, fill: f32, color: Color) {
 }
 
 impl Desktop {
-    /// Rings beside the composer for the current model: plan windows and the API budget.
-    pub(super) fn usage_rings(&mut self, ui: &mut egui::Ui, anchor: Option<&egui::Response>) {
-        let model = self.view.state.model.clone();
-        let (scope, tag) = route(&model);
-        let windows = crate::meter::windows(&self.view.state, &model);
-        if let Some(top) = windows.first() {
-            let fill = top.used;
-            let ring = anchor.cloned().unwrap_or_else(|| {
-                let ring = usage_ring(ui, fill, ring_color(fill, false), |p, r| {
-                    draw_with(p, Icon::Cycle, r.shrink(7.5), muted());
-                });
-                ring.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Show plan usage"));
-                ring.on_hover_text("Show plan usage")
-            });
-            ComposerMenu::PlanUsage.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
-            ComposerMenu::PlanUsage.show(ui, &ring, 374., |ui, height| {
-                if ui.button("Open usage dashboard").clicked(){
-                    self.page=Page::Usage;
-                    crate::reporting::FOREGROUND.notify_one();
-                    ComposerMenu::dismiss(ui.ctx());
-                }
-                egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                    for w in &windows {
-                        ui.label(format!("{}  {:.0}%", w.name, w.used * 100.));
-                        usage_bar(ui, w.used, ring_color(w.used, false));
-                        if let Some(t) = w.reset {
-                            ui.weak(format!("Resets {}", crate::automation::local_time(t)));
-                        }
-                        ui.add_space(6.);
-                    }
-                    if self.usage_page.top_usage(ui, &self.view.state, &self.projects.recent, scope) {
-                        self.page = Page::Usage;
-                        ComposerMenu::dismiss(ui.ctx());
-                    }
-                    if ui.link("Usage limits…").clicked() {
-                        self.tasks.tab = 2;
-                        self.page = Page::Automations;
-                        ComposerMenu::dismiss(ui.ctx());
-                    }
-                });
-            });
-        } else {
-            self.requested_composer_menu.take_if(|m| *m == ComposerMenu::PlanUsage);
-            if ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::PlanUsage) {
-                ComposerMenu::dismiss(ui.ctx());
-            }
-        }
-        let Some(provider) = self
-            .view
-            .state
-            .providers
-            .iter()
-            .find(|p| p.id == scope && p.metered())
-        else {
-            self.requested_composer_menu.take_if(|m| *m == ComposerMenu::Budget);
-            if ComposerMenu::current(ui.ctx()) == Some(ComposerMenu::Budget) {
-                ComposerMenu::dismiss(ui.ctx());
-            }
-            return;
-        };
-        let spend = crate::meter::spend(&self.view.state, scope, crate::automation::now());
-        let fill = spend.fill();
+    /// One entry point, including models that report tokens but no plan limits.
+    pub(super) fn usage_control(&mut self, ui: &mut egui::Ui, anchor: Option<&egui::Response>) {
         let ring = anchor.cloned().unwrap_or_else(|| {
-            let ring = usage_ring(ui, fill, ring_color(fill, spend.credit_limited()), |p, r| {
-                p.text(r.center(), egui::Align2::CENTER_CENTER, "$", egui::FontId::proportional(11.), muted());
-            }).on_hover_text(format!(
-                "{}: ${:.2} of ${:.2} · ${:.2} left",
-                spend.budget.period.this(), spend.spent, spend.budget.dollars, spend.available(),
-            ));
-            ring.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Show API budget"));
-            ring
+            let state = &self.view.state;
+            let scope = route(&state.model).0;
+            let plan = crate::meter::windows(state, &state.model);
+            let budget = state.providers.iter().find(|p| p.id == scope && p.metered())
+                .map(|_| crate::meter::spend(state, scope, crate::automation::now()));
+            let mut fill = plan.first().map_or(0., |w| w.used);
+            let mut hint = "Usage".to_owned();
+            if let Some(w) = plan.first() {
+                hint.push_str(&format!("\n{} · {:.0}% used", w.name, w.used * 100.));
+            }
+            if let Some(b) = budget {
+                fill = fill.max(b.fill());
+                hint.push_str(&format!("\nAPI budget · ${:.2} available", b.available()));
+            }
+            let color = ring_color(fill, budget.is_some_and(|b| b.credit_limited()));
+            let ring = usage_ring(ui, fill, color, |p, r| {
+                draw_with(p, Icon::Cycle, r.shrink(7.5), muted());
+            });
+            ring.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Usage"));
+            ring.on_hover_text(hint)
         });
-        ComposerMenu::Budget.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
-        ComposerMenu::Budget.show(ui, &ring, 374., |ui, height| {
-            let priced = self.view.state.tuning.get(&model)
-                .is_some_and(|t| t.price_in.is_some() && t.price_out.is_some())
-                || provider.price(tag).is_some();
+        ComposerMenu::Usage.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
+        ComposerMenu::Usage.show(ui, &ring, 374., |ui, height| {
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                Self::budget_menu(&self.tx, ui, provider, &spend, priced);
-                if self.usage_page.top_usage(ui, &self.view.state, &self.projects.recent, scope) {
-                    self.page = Page::Usage;
-                    ComposerMenu::dismiss(ui.ctx());
-                }
+                self.inline_usage(ui, false);
             });
         });
     }
 
+    pub(super) fn inline_usage(&mut self, ui: &mut egui::Ui, sidebar: bool) {
+        let state = &self.view.state;
+        let (scope, tag) = route(&state.model);
+        let now = crate::automation::now();
+        let (details, limits) = ui.horizontal_wrapped(|ui| {
+            (ui.button("Details").clicked(), ui.link("Limits").clicked())
+        }).inner;
+        let windows = crate::meter::windows(state, &state.model);
+        let provider = state.providers.iter().find(|p| p.id == scope);
+        let budget = provider.filter(|p| p.metered());
+        if !windows.is_empty() || budget.is_some() {
+            ui.strong(provider.map_or(scope, |p| p.name.as_str()));
+        }
+        for w in &windows {
+            ui.label(format!("{} · {:.0}% used", w.name, w.used * 100.));
+            usage_bar(ui, w.used, ring_color(w.used, false));
+            if let Some(t) = w.reset {
+                ui.small(format!("Resets {}", crate::automation::local_time(t)));
+            }
+        }
+        if let Some(provider) = budget {
+            let spend = crate::meter::spend(state, scope, now);
+            let priced = state.tuning.get(&state.model)
+                .is_some_and(|t| t.price_in.is_some() && t.price_out.is_some())
+                || provider.price(tag).is_some();
+            ui.label(format!("${:.2} available", spend.available()));
+            usage_bar(ui, spend.fill(), ring_color(spend.fill(), spend.credit_limited()));
+            ui.collapsing("API budget", |ui| {
+                Self::budget_menu(&self.tx, ui, provider, &spend, priced);
+            });
+        }
+        // CLI readings are account-wide. Never assign one to the active API connection.
+        for (name, snapshot) in &state.reporting.accounts {
+            if let Some(w) = snapshot.windows.iter().max_by(|a,b| a.used.total_cmp(&b.used)) {
+                let fresh = snapshot.fresh(now);
+                ui.small(format!("{name} · {} · {:.0}%{}", w.name, w.used,
+                    if fresh { "" } else { " · stale" }));
+                let fill = (w.used / 100.) as f32;
+                usage_bar(ui, fill, if fresh { ring_color(fill, false) } else { muted() });
+                if let Some(reset) = w.reset.filter(|_| fresh) {
+                    ui.small(format!("Resets {}", crate::automation::local_time(reset)));
+                }
+            }
+        }
+        let source = if sidebar { "" } else { scope };
+        let selected = self.usage_page.top_usage(ui, state, &self.projects.recent, source);
+        let budgets = ui.link("Manage budgets").clicked();
+        if details || selected || limits || budgets {
+            ComposerMenu::dismiss(ui.ctx());
+            if limits {
+                self.open_usage_limits();
+            } else if budgets {
+                self.tasks.tab = 2;
+                self.navigate_to(Page::Automations);
+            } else {
+                if details {
+                    self.usage_page.start_details(source);
+                }
+                self.open_usage_details();
+            }
+        }
+    }
+
     fn budget_menu(tx: &UnboundedSender<String>, ui: &mut egui::Ui, provider: &crate::providers::Provider, spend: &crate::meter::Spend, priced: bool) {
         let scope = &provider.id;
-        let fill = spend.fill();
         let warn = spend.credit_limited();
         let mut changed = None;
-        ui.weak(&provider.name);
-        ui.add_space(4.);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "{}: ${:.2} of ${:.2}",
                 spend.budget.period.this(),
@@ -3467,7 +3465,6 @@ impl Desktop {
                 spend.budget.dollars
             ));
         });
-        usage_bar(ui, fill, ring_color(fill, warn));
         ui.weak(format!(
             "Resets {}",
             crate::automation::local_time(spend.reset)
@@ -3493,7 +3490,7 @@ impl Desktop {
         }
         ui.separator();
         let mut budget = spend.budget;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Budget");
             let id = ui.make_persistent_id(("budget-edit", &scope));
             let mut dollars = ui.data_mut(|d| *d.get_temp_mut_or(id, budget.dollars));

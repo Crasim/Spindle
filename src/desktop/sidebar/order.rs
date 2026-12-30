@@ -6,8 +6,6 @@ pub(super) enum List {
     Bar,
     Rail,
     Menu,
-    TabsEditor,
-    MiscEditor,
 }
 
 impl Tab {
@@ -39,7 +37,7 @@ fn move_to(items: &[Tab], item: Tab, target: Tab) -> Option<Vec<Tab>> {
 }
 
 // A drop moves to the target's slot. Don't save intermediate positions or accept
-// drops from another view (the tab bar and both editors can be visible together).
+// drops from another view (the bar and Misc have separate orders).
 #[derive(Clone, Copy)]
 struct Drag(List, Tab);
 
@@ -180,7 +178,7 @@ pub(super) fn drag(
     }
     // Desktop bar, rail and Misc share this preview, but commit in sidebar_drop.
     if ui.input(|i| i.pointer.any_released() && !i.key_pressed(egui::Key::Escape))
-        && (matches!(list, List::TabsEditor | List::MiscEditor) || mobile_navigation(ui.ctx()))
+        && mobile_navigation(ui.ctx())
     {
         egui::DragAndDrop::take_payload::<Drag>(ui.ctx());
         return move_to(items, source, tab);
@@ -188,19 +186,22 @@ pub(super) fn drag(
     None
 }
 
-fn step(ui: &mut egui::Ui, tab: Tab, up: bool, enabled: bool, side: f32) -> bool {
-    let label = format!("Move {} {}", tab.info().2, if up { "up" } else { "down" });
-    ui.add_enabled_ui(enabled, |ui| {
-        button(
-            ui,
-            if up { Icon::ChevronUp } else { Icon::Chevron },
-            &label,
-            false,
-            egui::Vec2::splat(side),
-            0,
-        )
-    })
-    .inner
+// Rotate the same six-dot grip for horizontal and vertical movement.
+pub(super) fn grip(ui: &egui::Ui, center: egui::Pos2, horizontal: bool, active: bool) {
+    for x in [-2.5, 2.5] {
+        for y in [-5., 0., 5.] {
+            let offset = if horizontal {
+                egui::vec2(y, x)
+            } else {
+                egui::vec2(x, y)
+            };
+            ui.painter().circle_filled(
+                center + offset,
+                1.4,
+                if active { accent() } else { muted() },
+            );
+        }
+    }
 }
 
 impl Desktop {
@@ -211,132 +212,61 @@ impl Desktop {
     }
 
     pub(super) fn save_order(&mut self, list: List, items: &[Tab]) {
+        if let Some(mode) = &mut self.sidebar_reorder {
+            mode.picked = None;
+        }
         let keys = items.iter().map(|t| t.info().0.to_owned()).collect();
         let prefs = &mut self.view.state.preferences;
         match list {
-            List::Bar | List::Rail | List::TabsEditor => prefs.sidebar_tabs = Some(keys),
-            List::Menu | List::MiscEditor => prefs.sidebar_misc_order = keys,
+            List::Bar | List::Rail => prefs.sidebar_tabs = Some(keys),
+            List::Menu => prefs.sidebar_misc_order = keys,
         }
         self.save_sidebar_layout();
     }
 
-    pub(in crate::desktop) fn sidebar_settings(&mut self, ui: &mut egui::Ui) {
-        let prefs = &self.view.state.preferences;
-        let tabs = Tab::bar(prefs.sidebar_tabs.as_deref());
-        let misc = Tab::misc(&prefs.sidebar_misc_order);
-        ui.weak("Drag a handle or use the arrows to change the order on this device. Pin a view in Misc to add it to the tab bar.");
-        ui.add_space(10.);
+    pub(super) fn order_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Tab bar");
-            if ui
-                .small_button("Reset layout")
-                .on_hover_text("Restore the default tabs and Misc order on this device")
-                .clicked()
-            {
-                self.view.state.preferences.sidebar_tabs = None;
-                self.view.state.preferences.sidebar_misc_order.clear();
-                self.save_sidebar_layout();
+            if self.sidebar_reorder.is_some() {
+                if ui.button(Text::new("Done").color(accent())).clicked() {
+                    self.sidebar_reorder = None;
+                }
+                if ui
+                    .small_button("Reset layout")
+                    .on_hover_text("Restore the default tabs and Misc order on this device")
+                    .clicked()
+                {
+                    self.sidebar_reorder = Some(Reorder::default());
+                    self.view.state.preferences.sidebar_tabs = None;
+                    self.view.state.preferences.sidebar_misc_order.clear();
+                    self.save_sidebar_layout();
+                }
+            } else {
+                if ui
+                    .button("Reorder")
+                    .on_hover_text("Arrange tabs and the Misc list")
+                    .clicked()
+                {
+                    self.sidebar_reorder = Some(Reorder::default());
+                }
+                if ui.available_width() >= 95. {
+                    ui.weak("Pin to tab bar");
+                }
             }
         });
-        self.order_editor(ui, List::TabsEditor, &tabs, &tabs);
-        ui.add_space(12.);
-        ui.heading("Misc");
-        ui.weak("These shortcuts have their own order.");
-        self.order_editor(ui, List::MiscEditor, &misc, &tabs);
     }
 
-    fn order_editor(&mut self, ui: &mut egui::Ui, list: List, items: &[Tab], pinned: &[Tab]) {
-        let side = if mobile_navigation(ui.ctx()) {
-            38.
-        } else {
-            32.
+    // Two taps also work for people who can't comfortably drag.
+    pub(super) fn pick_position(&mut self, list: List, items: &[Tab], tab: Tab) {
+        let Some(mode) = &mut self.sidebar_reorder else {
+            return;
         };
-        egui::Frame::new()
-            .fill(panel())
-            .corner_radius(10)
-            .inner_margin(5)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 1.;
-                for (index, &tab) in items.iter().enumerate() {
-                    let (_, icon, label, _) = tab.info();
-                    let row = ui.push_id((list, tab), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 1.;
-                            let (rect, handle) =
-                                ui.allocate_exact_size(egui::vec2(24., side), egui::Sense::drag());
-                            let color = if handle.hovered() || handle.dragged() {
-                                accent()
-                            } else {
-                                muted()
-                            };
-                            for dx in [-2.5, 2.5] {
-                                for dy in [-5., 0., 5.] {
-                                    ui.painter().circle_filled(
-                                        rect.center() + egui::vec2(dx, dy),
-                                        1.4,
-                                        color,
-                                    );
-                                }
-                            }
-                            let handle = handle.on_hover_text(format!("Drag {label} to reorder"));
-                            if ui.available_width() > 315. {
-                                crate::widgets::symbol(ui, icon, muted());
-                                ui.add_space(5.);
-                            }
-                            let width = (ui.available_width() - 3. * side - 3.).max(1.);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(width, side),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_width(width);
-                                    ui.add(egui::Label::new(label).truncate())
-                                        .on_hover_text(label);
-                                },
-                            );
-                            if tab == Tab::Misc {
-                                ui.allocate_space(egui::Vec2::splat(side));
-                            } else {
-                                let active = pinned.contains(&tab);
-                                let hint = if active {
-                                    format!("Unpin {label} from tab bar")
-                                } else {
-                                    format!("Pin {label} to tab bar")
-                                };
-                                if small_control_sized(
-                                    ui,
-                                    Icon::Pin,
-                                    &hint,
-                                    active,
-                                    egui::Vec2::splat(side),
-                                )
-                                .clicked()
-                                {
-                                    self.toggle_shortcut(tab, pinned);
-                                }
-                            }
-                            for up in [true, false] {
-                                let next = if up {
-                                    index.checked_sub(1)
-                                } else {
-                                    Some(index + 1)
-                                }
-                                .and_then(|i| items.get(i));
-                                if step(ui, tab, up, next.is_some(), side)
-                                    && let Some(&target) = next
-                                    && let Some(moved) = move_to(items, tab, target)
-                                {
-                                    self.save_order(list, &moved);
-                                }
-                            }
-                            handle
-                        })
-                        .inner
-                    });
-                    if let Some(moved) = drag(ui, &row.inner, &row.response, list, items, tab) {
-                        self.save_order(list, &moved);
-                    }
+        match mode.picked.take() {
+            Some((source, item)) if source == list => {
+                if let Some(moved) = move_to(items, item, tab) {
+                    self.save_order(list, &moved);
                 }
-            });
+            }
+            _ => mode.picked = Some((list, tab)),
+        }
     }
 }

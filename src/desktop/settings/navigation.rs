@@ -11,7 +11,6 @@ pub(in crate::desktop) enum Section {
     Limits,
     Conversation,
     Appearance,
-    Sidebar,
     Region,
     Updates,
     Trust,
@@ -63,11 +62,6 @@ impl Section {
                 Icon::Focus,
                 "Appearance",
                 "theme light dark system accent color display nerd stats notifications alerts startup sign in background tray close",
-            ),
-            Self::Sidebar => (
-                Icon::Sidebar,
-                "Sidebar",
-                "tabs arrange reorder drag drop sort shortcuts pinned recent unread misc bobbins projects chats notes layout",
             ),
             Self::Region => (
                 Icon::Globe,
@@ -155,7 +149,6 @@ const GROUPS: &[(&str, &[Section])] = &[
         &[
             Section::Conversation,
             Section::Appearance,
-            Section::Sidebar,
             Section::Region,
             Section::Updates,
         ],
@@ -443,10 +436,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::{
-        sidebar,
-        transcript_tests::{fixture, visible_text},
-    };
+    use crate::desktop::transcript_tests::{fixture, visible_text};
     use egui::{Event, Pos2, Rect, vec2};
 
     fn draw(
@@ -531,38 +521,11 @@ mod tests {
     }
 
     #[test]
-    fn arrow_moves_only_misc_and_reset_restores_both_orders_on_phone() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, mut app) = fixture(dir.path(), 0);
-        app.open_section(Section::Sidebar);
-        app.view.state.preferences.sidebar_tabs = Some(vec!["notes".into()]);
-        let width = 320.;
-        draw(&mut app, &ctx, width, vec![]);
-        let output = draw(&mut app, &ctx, width, vec![]);
-        let down = sidebar::target(&ctx, "Move Pinned down").center();
-        assert!(down.y < 850.);
-        click(&mut app, &ctx, width, down);
-        let prefs = &app.view.state.preferences;
-        assert_eq!(prefs.sidebar_misc_order[0], "recent");
-        assert_eq!(prefs.sidebar_misc_order[1], "pinned");
-        assert_eq!(prefs.sidebar_tabs.as_ref().unwrap(), &["notes"]);
-        click(
-            &mut app,
-            &ctx,
-            width,
-            visible_text(&output, "Reset layout").unwrap(),
-        );
-        assert!(app.view.state.preferences.sidebar_misc_order.is_empty());
-        assert!(app.view.state.preferences.sidebar_tabs.is_none());
-    }
-
-    #[test]
     fn search_covers_permissions_reserves_and_individual_preferences() {
         for (term, section) in [
             ("approval", Section::Trust),
             ("reserve", Section::Household),
             ("context", Section::Limits),
-            ("reorder", Section::Sidebar),
             ("tray", Section::Appearance),
             ("credits", Section::Updates),
             ("council", Section::Council),

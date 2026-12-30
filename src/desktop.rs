@@ -225,6 +225,7 @@ enum Page {
     Projects,
     Project,
     Chat,
+    Subagent,
     Queue,
     Automations,
     Notes,
@@ -312,7 +313,7 @@ pub struct Desktop {
     handles_system_back: bool,
     reported_view: Option<u64>,
     opening_thread: Option<(u64, std::time::Instant)>,
-    pending_helper: Option<(u64, String)>,
+    main_helper: Option<(u64, String)>,
     analytics: crate::project_usage::Analytics,
     usage_page: usage_page::Panel,
     connected: connected::Panel,
@@ -418,6 +419,7 @@ pub struct Desktop {
     /// The sidebar width last sent to be saved, so a drag is saved once.
     sidebar_sent: Option<u16>,
     sidebar_tab: sidebar::Tab,
+    sidebar_reorder: Option<sidebar::Reorder>,
     collections: sidebar::Collections,
     plan: notes::PlanPane,
     notebook: notebook::Notebook,
@@ -1435,7 +1437,7 @@ impl Desktop {
             handles_system_back: false,
             reported_view: None,
             opening_thread: None,
-            pending_helper: None,
+            main_helper: None,
             analytics: Default::default(),
             usage_page: Default::default(),
             connected: Default::default(),
@@ -1512,6 +1514,7 @@ impl Desktop {
             discarding: false,
             sidebar_sent: None,
             sidebar_tab: sidebar::Tab::default(),
+            sidebar_reorder: None,
             collections: Default::default(),
             plan: Default::default(),
             notebook: Default::default(),
@@ -1707,8 +1710,8 @@ impl Desktop {
             }
             _ => {}
         }
-        if text.trim() == "/usage" {
-            self.page = Page::Usage;
+        if text.trim() == "/usage" && self.page == Page::Chat {
+            self.requested_composer_menu = Some(settings::ComposerMenu::Usage);
         }
         if matches!(text.trim(), "/automation" | "/runs") {
             self.page = Page::Automations;
@@ -1772,6 +1775,7 @@ impl Desktop {
     }
 
     fn toggle_sidebar(&mut self) {
+        self.sidebar_reorder = None;
         let mut prefs = self.view.state.preferences.clone();
         prefs.compact_sidebar = !prefs.compact_sidebar;
         self.send(format!(
@@ -1901,9 +1905,10 @@ impl Desktop {
                     let compact = phone || ui.available_width() < 760.;
                     let title = match self.page {
                         Page::Chat => self.view.state.thread.label(&self.view.state.history),
+                        Page::Subagent => "Subagent conversation",
                         Page::Queue => "Work queue",
                         Page::Automations => "Automations",
-                        Page::Usage => "Usage",
+                        Page::Usage => "Usage details",
                         Page::Connected => "Connected chats",
                         Page::Notes => "Notes",
                         Page::Bobbins => "Bobbins",
@@ -3592,7 +3597,8 @@ impl Desktop {
             self.close_reader();
         }
         self.dismiss_details();
-        self.pending_helper = None;
+        self.main_helper = None;
+        self.sidebar_reorder = None;
         self.page = page;
         self.defer_projects_folder();
     }
@@ -3639,7 +3645,9 @@ impl Desktop {
             ctx.memory_mut(|mem| mem.close_popup());
             return;
         }
-        if self.drawer {
+        if self.sidebar_reorder.take().is_some() {
+            ctx.request_repaint();
+        } else if self.drawer {
             self.drawer = false;
             self.drawer_at = None;
         } else if self.has_detail_panel() {
@@ -3659,6 +3667,7 @@ impl Desktop {
         } else if self.reader.open {
             self.close_reader();
         } else {
+            self.main_helper = None;
             self.page = Page::Chat;
             self.focus = false;
         }
@@ -3949,14 +3958,6 @@ impl eframe::App for Desktop {
             self.view = v;
             self.collections = Default::default();
             self.analytics = Default::default();
-            if let Some((chat, _)) = &self.pending_helper
-                && *chat == self.view.state.chat_id
-                && let Some((chat, key)) = self.pending_helper.take()
-                && self.page == Page::Chat
-                && self.view.state.thread.helper_runs.iter().any(|r| r.conversation_id() == key)
-            {
-                self.reader.open_helper(chat, key);
-            }
             if started_views.elapsed() >= std::time::Duration::from_millis(8) {
                 ctx.request_repaint();
                 break;
@@ -4290,6 +4291,7 @@ impl eframe::App for Desktop {
                         let left = ui.available_rect_before_wrap().left();
                         chat_layout::column(ui, layout.column, |ui| self.conversation(ui, left));
                     }
+                    Page::Subagent => chat_layout::column(ui, layout.column, |ui| self.subagent_page(ui)),
                     Page::Notes => self.notes_page(ui),
                     Page::Bobbins => egui::ScrollArea::vertical().id_salt("bobbins").show(ui, |ui| self.bobbins_page(ui)).inner,
                     Page::ChatSearch => self.search_chats(ui),
@@ -5435,7 +5437,7 @@ mod transcript_tests {
                 scope:"test".into(), period:18000, cap:10, percent:90, used:3, reset:0, pause:false,
             });
             let frame = |app: &mut Desktop, events| {
-                let mut anchors = [Pos2::ZERO; 4];
+                let mut anchors = [Pos2::ZERO; 3];
                 let output = ctx.run(egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(width, height))),
                     events, ..Default::default()
@@ -5447,8 +5449,7 @@ mod transcript_tests {
                             anchors[1] = ui.cursor().min + egui::vec2(16., 13.);
                             app.response_settings(ui, None);
                             anchors[2] = ui.cursor().min + egui::vec2(13., 13.);
-                            anchors[3] = anchors[2] + egui::vec2(26. + ui.spacing().item_spacing.x, 0.);
-                            app.usage_rings(ui, None);
+                            app.usage_control(ui, None);
                         });
                     });
                     egui::CentralPanel::default().show(ctx, |ui| app.conversation(ui, ui.max_rect().left()));
@@ -5462,7 +5463,7 @@ mod transcript_tests {
                     }]);
                 }
             };
-            for (index, title) in ["Choose a model", "Response settings", "Plan usage", "API budget"].into_iter().enumerate() {
+            for (index, title) in ["Choose a model", "Response settings", "Usage"].into_iter().enumerate() {
                 let (_, anchors) = frame(&mut app, vec![]);
                 click(&mut app, anchors[index]);
                 let (out, _) = frame(&mut app, vec![]);
@@ -5502,8 +5503,9 @@ mod transcript_tests {
                         assert!(settings::ComposerMenu::current(&ctx).is_some());
                         app.go_back(&ctx);
                     }
-                    2 => app.go_back(&ctx),
                     _ => {
+                        assert!(visible_text(&out, "Details").is_some());
+                        assert!(visible_text(&out, "API budget").is_some());
                         frame(&mut app, vec![Event::Key {
                             key: Key::Escape, physical_key: None, pressed: true,
                             repeat: false, modifiers: Modifiers::NONE,

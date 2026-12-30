@@ -8,7 +8,8 @@
 - The default tabs are **Chats**, **Projects**, **Bobbins** and **Misc**. Chats lists standalone conversations, Projects groups conversations by folder and Bobbins shows your roster. Switching lists keeps your draft and scroll position. Search stays above the tabs and Settings stays at the bottom.
 - Choose a conversation or another destination in the sidebar to leave an open settings panel. Selecting the current chat returns to its messages. While Spindle is open, you can return to unfinished conversation settings or a new project draft. On a phone, closing the drawer without choosing a destination keeps your current panel open.
 - Open **Misc** and tap the pin beside a view to add it to the tab bar. Tap again to remove the shortcut. You can also pin Connected chats, Work queue, Notes, Automations and Usage. Misc always stays available. Each device remembers its own layout.
-- Drag a tab onto another tab to take its place. You can move **Misc** anywhere in the bar. On desktop you can also drag the rows inside Misc. For a touch-friendly editor, open **Misc → Reorder** or **Settings → Sidebar**. Use the handles or up and down arrows. The two lists have independent orders. **Reset layout** restores both defaults and keeps your pinned conversations and notes.
+- In **Misc**, select **Reorder** to show handles on the tabs and shortcuts. Drag an item to its new position, or tap it and then tap its destination in the same list. Moves save immediately on this device. Select **Done** to hide the handles. On desktop you can also drag directly without entering Reorder.
+- The tab bar and Misc list have independent orders. You can move **Misc** anywhere in the bar. **Reset layout** restores both defaults and keeps pinned conversations and notes.
 - On desktop, Spindle remembers whether you quit maximized or windowed for each workspace on this device. Windowed mode opens at the default size.
 - **Pinned**, **Recent** and **Unread** bring standalone chats, project conversations and notes together. Recent sorts by the last recorded conversation activity or file modification. Archived chats stay in Archive. In these lists, select the title to open an item, the icon on the left to change its read status or the pin on the right to keep it in Pinned.
 - Use **Pin** in a chat's menu or the pin beside a saved note's title. You can also right-click a note card to pin it or mark it unread. Spindle checks local notes and a connected Obsidian vault for changes while these views are in use. Existing notes start as read. Opening an updated note marks that version read. Note pins and read status stay on this device, separate from the Markdown files.
@@ -34,7 +35,7 @@
 - Adjust the per-request tool budget in **Settings → Run limits → Tool step limits**. Conversations default to 30 steps and Bobbins to 12.
 - In **Settings → Run limits**, cap model calls, total input and output tokens, or elapsed minutes per request or Bobbin run. Zero leaves that limit off. Calls include retries and helpers. Time starts at the first model call and includes waits. Spindle estimates missing token counts, so the last call can exceed the budget.
 - Spindle automatically renews the token allowance for the same run by default. Account budgets, household reserves, provider limits, model call counts and time limits still apply. To require approval each time, turn off **Settings → Run limits → Automatically continue at the token limit**. With approval enabled, choose **Continue** or **Cancel** beside the message box. An older failed reply can start a fresh run with **Continue interrupted request**.
-- Choose a **Model** alongside the first prompt on a project's page. Expand the arrow beside a chat in the sidebar or project to open its subagent conversations. Each subagent's tool steps stay together.
+- Choose a **Model** alongside the first prompt on a project's page. Expand the arrow beside a chat in the sidebar or project, then select a subagent to read its conversation in the main area. **Parent chat** takes you back. Select a subagent in **Summary** to inspect it in the side panel alongside the conversation.
 - **Projects** and **Conversation settings** show token usage by model. Bar length compares each model with the busiest model in that chart. The percentage is its share of total tokens. The legend gives exact counts. **Other input** excludes reported cache hits. A dash means no count was reported. Imported usage stays separate. **Runs** also shows recent calls that didn't produce saved replies.
 - **Ask a swarm** lets you assign up to eight roles. Pick the same model for several roles or mix connected models. Tap a glyph beside a role in the swarm editor or at the top of its conversation to choose from 24 shapes and 12 colors. The glyph also appears in the chat Summary. Use `/helpers` for a text history of helper calls.
 - Workers run one at a time and receive the shared brief independently. The chat model synthesizes the reports, explains which evidence supports a conclusion, and calls out unresolved disagreements or missing findings. A model can also start a swarm from a normal chat and receive the findings there. Use `/swarm Check boundary conditions --workers 3` for three workers on the chat model, or repeat `--worker role=model` to choose each model. Use `/steer --worker reviewer <correction>` for one role.
@@ -202,7 +203,7 @@ Click the model control beside the message box or press **Ctrl+K**. Search by mo
 
 On wide screens, the directory stays beside the selected section. On a phone, choose a section and use the back arrow to return to the list. Search by name or topic. For example, try `dictation`, `reserve`, `approval` or `reorder`. Press Enter to open the first result.
 
-- **Preferences** includes Conversations, Appearance, Sidebar, Web region and Updates. Change message size and send shortcuts in Conversations. Theme, accent color, startup and notification controls are in Appearance.
+- **Preferences** includes Conversations, Appearance, Web region and Updates. Change message size and send shortcuts in Conversations. Theme, accent color, startup and notification controls are in Appearance.
 - **AI and models** includes Model providers, Models, Household usage, Memory, Run limits and Review council. Context compaction is in Run limits.
 - **Tools and access** includes Trust and approvals, Sandbox, Computer use, Skills, Plugins and Connectors.
 - **Data and devices** includes Sync, Imports and Troubleshooting.
@@ -269,7 +270,15 @@ The [latest long-thread measurements](segmented-history-performance.md) compare 
 
 **Settings → Models** lists every connected model with a search box and a provider filter. Clear a model's checkbox to hide it from the picker. **Show all listed** and **Hide all listed** act on the current search and filter, so you can hide a provider's whole catalog and keep a few. Hidden models stay connected, and work already using them continues.
 
-Click the model name or press **Ctrl+K** to search and choose a model above the composer. The usage rings open compact views of plan usage or the API budget while the chat stays visible.
+Click the model name or press **Ctrl+K** to search and choose a model above the composer.
+
+### Check usage without leaving a chat
+
+Choose the **Usage** ring beside the composer, **+ → Usage** on a narrow screen, or type `/usage`. The summary shows the current provider’s last seven days on this device, including this chat’s share when available. **Misc → Usage** shows activity across providers in the sidebar. Switch between **Projects** and **Chats** to compare the largest contributors.
+
+Choose **Details** for a searchable list of conversations. Filter by time, device, provider, project or model. Select a row for exact token counts, model breakdowns, a chart over time and **Open chat**. **Cost** distinguishes reported charges from estimates. **Saved chats** includes older and archived conversations and lists imported usage separately.
+
+**Limits** shows account readings and reset times. A chat’s percentage is its share of recorded usage in the selected period. Providers report subscription limits at the account level, so Spindle can’t assign that percentage to individual chats.
 
 ### Thinking
 
@@ -297,7 +306,7 @@ Check **Automations → Health** for queue delays, pending decisions, the next s
 
 Under **Automations → Model fallback**, enable **Also use fallbacks when the provider disconnects or times out** to try the next eligible model on a connection failure. This is off by default. Each queued request uses its approved fallback list and skips models that already disconnected on that request. If a goal stops after planning, choose a model in the composer and select **Continue goal** on the failure message to use the saved plan. The equivalent commands are `/fallback disconnects on` and `/goal continue`.
 
-Use **Automations → Usage limits** or `/usage` to view Ollama Cloud’s seven-day account requests, included and purchased balances when supplied, and quota windows with reset times. Spindle queries the signed-in local Ollama service on startup, every five minutes, and on refresh. The hold percentage applies to cloud windows across devices. OpenAI and Anthropic connections show limits returned in response headers and model-level token counts for work sent through this workspace. [Ollama API specification](https://github.com/ollama/ollama/blob/main/docs/openapi.yaml)
+Use **Automations → Usage limits** to view Ollama Cloud’s seven-day account requests, included and purchased balances when supplied, and quota windows with reset times. Spindle queries the signed-in local Ollama service on startup, every five minutes, and on refresh. The hold percentage applies to cloud windows across devices. OpenAI and Anthropic connections show limits returned in response headers and model-level token counts for work sent through this workspace. [Ollama API specification](https://github.com/ollama/ollama/blob/main/docs/openapi.yaml)
 
 Open the destination chat, then **Automations → Schedules**. Enter the task, model, first local run time and optional repeat interval. Select **Schedule in this chat**. An overdue repeat runs once and advances to its next interval. It waits for the chat to be available and saves its answer there.
 

@@ -922,7 +922,8 @@ impl Desktop {
                     if edit == Some(id) || read == Some(id) {
                         close_row_options(ui);
                     }
-                    if expanded && let Some(key) = super::helper_activity::children(ui, id, runs) {
+                    let selected = if self.page == Page::Subagent { self.main_helper.as_ref() } else { None };
+                    if expanded && let Some(key) = super::helper_activity::children(ui, id, runs, selected) {
                         helper = Some((id, key));
                     }
                 });
@@ -1432,6 +1433,8 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 if app.page == Page::Project {
                     app.project_home(ui);
+                } else if app.page == Page::Subagent {
+                    app.subagent_page(ui);
                 } else {
                     app.thread_windows(ui);
                 }
@@ -1494,15 +1497,29 @@ mod tests {
         let state = &mut app.view.state;
         let chat = state.chat_id;
         state.thread.started = true;
+        state.thread.title = "AB".into();
+        let other = state.chats.entry(74).or_default();
+        other.thread.started = true;
+        other.thread.title = "BA".into();
         let key = state.start_helper(chat, 1, "fixture", "Verify the result").unwrap();
         state.thread.helper_runs[0].name = Some("Rowan".into());
+        app.draft = "Parent draft".into();
         frame(&mut app, &ctx, vec![]);
         let folded = frame(&mut app, &ctx, vec![]);
+        assert!((folded["AB"].x - folded["BA"].x).abs() <= 1.);
         assert!(!folded.keys().any(|s| s.contains("Rowan")));
         let expanded = click(&mut app, &ctx, folded["▸"], PointerButton::Primary);
+        assert!((expanded["AB"].x - expanded["BA"].x).abs() <= 1.);
         let child = *expanded.iter().find(|(s,_)|s.contains("Rowan")).unwrap().1;
-        click(&mut app, &ctx, child, PointerButton::Primary);
-        assert_eq!(app.reader.helper, Some((chat, key)));
+        let transcript = click(&mut app, &ctx, child, PointerButton::Primary);
+        assert_eq!(app.page, Page::Subagent);
+        assert_eq!(app.main_helper, Some((chat, key)));
+        assert!(!app.reader.open);
+        assert!(transcript.contains_key("Verify the result"));
+        click(&mut app, &ctx, transcript["← Parent chat"], PointerButton::Primary);
+        assert_eq!(app.page, Page::Chat);
+        assert!(app.main_helper.is_none());
+        assert_eq!(app.draft, "Parent draft");
     }
 
     #[test]
