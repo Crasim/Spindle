@@ -154,6 +154,8 @@ To send directly from Spindle into an existing local Codex thread, enable **Conn
 
 Choose **Open in Codex desktop** to [return to the same local chat](https://learn.chatgpt.com/docs/app/commands) without submitting a message. This shortcut opens the registered desktop app. It does not transfer the terminal's session-specific MCP grants.
 
+When a Codex branch references an earlier local thread, **View history** shows the original messages up to the fork point. **Delegated work** groups saved worker replies by original thread and branch. Sharing the branch sends only the branch's own messages. The original messages and worker details stay local. If Spindle cannot read the original thread, it marks the gap and still shows the branch's available messages.
+
 See [session commands and limits](cli-and-mcp.md#native-sessions-and-scoped-delegation) and the [Claude integration review](claude-integration-review.md).
 
 **Import a file** accepts session JSONL files and the ZIP or `conversations.json` from a Claude account export. Spindle copies the visible prompts and replies, recognizes sessions it has already imported, and leaves Imports open for your next selection. Use **Improve existing imported titles** to update older generic titles from their prompts.

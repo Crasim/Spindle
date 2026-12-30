@@ -51,7 +51,8 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
             && !s.unavailable
         {
             loaded.insert(key, &s.revision);
-            if key != selected || s.delegates.is_some() || !matches!(s.kind.as_str(), "claude-code"|"codex") {
+            if key != selected || (s.delegates.is_some() && !s.history_gap)
+                || !matches!(s.kind.as_str(), "claude-code"|"codex") {
                 stamps.insert(key, &s.stamp);
             }
         }
@@ -114,6 +115,9 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
             s.lines = old.lines.clone();
             if key == selected && old.stamp == s.stamp && s.delegates.is_none() {
                 s.delegates = old.delegates.clone();
+                s.inherited = old.inherited.clone();
+                s.inherited_jobs = old.inherited_jobs;
+                s.history_gap = old.history_gap;
             }
         }
         ensure!(

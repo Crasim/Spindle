@@ -71,16 +71,80 @@ class Connected(unittest.TestCase):
         self.addCleanup(self.h.close)
         self.addCleanup(self.oc.close)
 
-    def scan(self,previous=None,sources=SOURCES,bulk=(),wanted=None):
+    def scan(self,previous=None,sources=SOURCES,bulk=(),wanted=None,selected=""):
         prev=(previous or {}).get("entries",{})
-        req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,
-            index={v["fid"]:{i:j for i,j in v.items() if i!="lines"} for v in prev.values() if "fid" in v},
+        req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,selected=selected,
+            index={v["fid"]:{i:j for i,j in v.items() if i not in (
+                "lines","delegates","inherited","inherited_jobs","history_gap")} for v in prev.values() if "fid" in v},
             loaded={k:v["revision"] for k,v in prev.items() if v.get("lines")},
-            stamps={k:v["stamp"] for k,v in prev.items() if v.get("lines")})
+            stamps={k:v["stamp"] for k,v in prev.items() if v.get("lines") and
+                    (k!=selected or "delegates" in v or v["kind"] not in ("codex","claude-code"))})
         data=subprocess.check_output([sys.executable,"-I","-S","-X","utf8","-c",RUN],
             input=json.dumps([CODE,req]).encode(),env=self.env)
         self.assertNotIn(b"private thinking",data)
         return json.loads(data)
+
+    def test_codex_mixed_history_and_local_delegates(self):
+        item=dict(type="McpToolCall",id="job",server="spindle_session",tool="spindle_delegate",
+                  arguments=dict(model="worker",task="count"),status="completed",
+                  result=dict(content=[dict(type="text",text="local worker answer")],isError=False))
+        append(self.co,dict(type="event_msg",payload=dict(type="task_started")),
+               dict(type="response_item",payload=dict(type="message",role="user",content="next")),
+               dict(type="event_msg",payload=dict(type="item_completed",item=item)),
+               dict(type="response_item",payload=dict(type="message",role="assistant",content="summary")))
+        catalog=self.scan(sources=["codex"])
+        key=next(iter(catalog["entries"]))
+        shared=self.scan(catalog,sources=["codex"],bulk=["codex"],wanted=[])
+        self.assertNotIn("local worker answer",json.dumps(shared))
+        self.assertEqual([m["content"] for m in shared["entries"][key]["lines"]],
+                         ["first","secret reply","next","summary"])
+        opened=self.scan(shared,sources=["codex"],selected=key)["entries"][key]
+        self.assertEqual(opened["revision"],shared["entries"][key]["revision"])
+        self.assertEqual(opened["delegates"],[dict(model="worker",task="count",
+                                                   answer="local worker answer",failed=False)])
+        self.assertNotIn("lines",opened)
+
+    def test_paginated_codex_fork_only_shows_local_prefix(self):
+        def job(n):
+            return dict(type="event_msg",payload=dict(type="item_completed",item=dict(
+                type="McpToolCall",id=str(n),server="spindle_session",tool="spindle_delegate",
+                arguments=dict(model="worker",task="count"),status="completed",
+                result=dict(content=[dict(type="text",text=str(n))]))))
+
+        rows=[json.loads(line) for line in self.co.read_bytes().splitlines()]+[job(1)]
+        self.co.write_bytes(b"")
+        append(self.co,*(dict(row,ordinal=i) for i,row in enumerate(rows)))
+        end=self.co.stat().st_size
+        append(self.co,dict(job(2),ordinal=len(rows)))
+        child=self.co.with_name("fork.jsonl")
+        def write_fork(parent,offset):
+            child.write_bytes(b"")
+            append(child,dict(type="session_meta",payload=dict(id="branch",history_mode="paginated",
+                       forked_from_id=parent,forked_from_ordinal_exclusive=len(rows),
+                       history_base=dict(thread_id=parent,end_byte_offset=offset,end_ordinal_exclusive=len(rows)))),
+                   dict(type="event_msg",payload=dict(type="user_message",message="child")),job(3))
+
+        write_fork(SID,end)
+        catalog=self.scan(sources=["codex"])
+        key=next(k for k,v in catalog["entries"].items() if v["sid"]=="branch")
+        def read(selected):
+            return self.scan(catalog,sources=["codex"],wanted=[key],selected=selected)["entries"][key]
+
+        local=read(key)
+        self.assertEqual([m["content"] for m in local["inherited"]],["first","secret reply"])
+        self.assertEqual([m["answer"] for m in local["delegates"]],["1","3"])
+        self.assertEqual(local["inherited_jobs"],1)
+        shared=read("")
+        self.assertNotIn("inherited",shared)
+        self.assertNotIn("delegates",shared)
+        self.assertEqual([m["content"] for m in shared["lines"]],["child"])
+        self.assertEqual(local["revision"],shared["revision"])
+        for parent,offset in ((SID,end-1),(SID,self.co.stat().st_size),("branch",end),("../outside",end)):
+            write_fork(parent,offset)
+            partial=read(key)
+            self.assertTrue(partial["history_gap"])
+            self.assertNotIn("inherited",partial)
+            self.assertEqual([m["answer"] for m in partial["delegates"]],["3"])
 
     def test_live_wal_and_all_four(self):
         self.assertFalse(self.scan(sources=[])["entries"])

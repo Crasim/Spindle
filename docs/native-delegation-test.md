@@ -25,6 +25,22 @@ Claude Code and the selected Ollama Cloud models used their respective existing 
 - Spindle verified the desktop link scheme was registered on this computer. Unit tests cover local ID validation and reject shared copies and query injection. No personal desktop thread was opened or edited for the test.
 - The live CLI check and the desktop layout checks ran separately. Live Codex token streaming, a real Codex subscription inference, other operating systems and remote execution were outside this test.
 
+### Follow-up with a live Codex session on Windows
+
+The Windows beta.166 executable resumed a local conversation and finished three Ollama Cloud assignments. Codex reopened all three results. Spindle's saved history initially showed zero because the bundled Codex CLI recorded completed MCP events rather than separate function calls and outputs.
+
+The patched development build resumed a local Codex fork of that conversation. The same fictional ferry prompt went to Codex once. The terminal reported 33 seconds, three successful assignments and zero retries. Automatic approval review ran without manual intervention.
+
+| Worker | Callsign | Verified result |
+| --- | --- | --- |
+| `ergo:cloud` | Velvet Narwhal | One free seat after reserving five seats and seating 36 passengers. |
+| `glm-5.4:cloud` | Quartz Heron | Final arrival at 09:54 after 44 minutes. |
+| `deepseek-v4.1-flash:1214-cloud` | Amber Kestrel | A seven-minute delay misses the deadline by one minute. |
+
+Codex desktop reopened the branch. Native history returned both sets of worker results. The compiled Spindle reader passed cold, cached and forced reads, and a headless desktop panel rendered all six replies. The 19 inherited messages matched the original, whose checksum was unchanged. This test used one new prompt. It did not send another message to test model recall.
+
+The offline [companion fixtures](../tests/companion.py) cover both event formats, duplicate IDs, errors and unrelated tools. The [connected history tests](../tests/test_connected.py) cover mixed client versions, fork boundaries and local-only display.
+
 ## Regression checks
 
 The final filtered Rust suite passed 229 tests, with ten opt-in tests skipped in that run. Two additional loopback tests and the isolated native Codex round trip passed separately. The final Windows debug executable built successfully. See the [workflow](user-guide.md#keep-working-in-the-original-session) and [session limits](cli-and-mcp.md#native-sessions-and-scoped-delegation).

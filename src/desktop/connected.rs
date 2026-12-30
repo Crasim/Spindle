@@ -476,7 +476,10 @@ impl Panel {
             ui.label("Waiting for a complete transcript. Your existing branches are unchanged.");
             return;
         }
-        if row.lines.is_empty() {
+        if row.history_gap {
+            ui.weak("Earlier turns from the original Codex thread are unavailable on this device.");
+        }
+        if row.lines.is_empty() && row.inherited.is_empty() {
             ui.spinner();
             ui.label("Loading history…");
             return;
@@ -490,7 +493,7 @@ impl Panel {
                 98.
             })
         .max(80.);
-        let start = row.lines.len().saturating_sub(self.older + 40);
+        let start = (row.inherited.len() + row.lines.len()).saturating_sub(self.older + 40);
         egui::ScrollArea::vertical()
             .id_salt(("native-history", &row.key))
             .stick_to_bottom(true)
@@ -502,6 +505,10 @@ impl Panel {
                         .id_salt(("local-jobs",&row.key))
                         .show(ui,|ui| {
                             for (i,job) in jobs.iter().enumerate() {
+                                if row.inherited_jobs > 0 {
+                                    if i == 0 { ui.weak("Original thread"); }
+                                    if i == row.inherited_jobs { ui.weak("This branch"); }
+                                }
                                 let status = if job.failed {"Failed"} else if job.answer.is_empty() {"No saved reply"} else {"Replied"};
                                 egui::CollapsingHeader::new(format!("{} · {status}",job.model.trim_start_matches("@ollama-cloud/")))
                                     .id_salt(i).show(ui,|ui| {
@@ -522,7 +529,16 @@ impl Panel {
                 {
                     self.older += 40;
                 }
-                for l in &row.lines[start..] {
+                for (i, l) in row.inherited.iter().chain(row.lines.iter()).enumerate().skip(start) {
+                    if !row.inherited.is_empty() {
+                        if i == start && i < row.inherited.len() {
+                            ui.weak("Original thread · shown only on this device");
+                        }
+                        if i == row.inherited.len() {
+                            ui.separator();
+                            ui.weak("This branch");
+                        }
+                    }
                     if l.role == "user" {
                         ui.strong("You");
                     } else {
@@ -532,6 +548,9 @@ impl Panel {
                     ui.add_space(10.);
                 }
             });
+        if row.lines.is_empty() {
+            return;
+        }
         ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("connected-actions")

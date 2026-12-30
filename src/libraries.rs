@@ -70,6 +70,13 @@ pub struct Session {
     pub lines: Arc<Vec<Line>>,
     #[serde(skip_serializing)]
     pub delegates: Option<Arc<Vec<Delegate>>>,
+    /// Local Codex fork prefix. Never include parent contents in a child share.
+    #[serde(skip_serializing)]
+    pub inherited: Arc<Vec<Line>>,
+    #[serde(skip_serializing)]
+    pub inherited_jobs: usize,
+    #[serde(skip_serializing)]
+    pub history_gap: bool,
     pub unavailable: bool,
     #[serde(skip)]
     pub host: String,

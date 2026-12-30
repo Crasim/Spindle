@@ -141,8 +141,17 @@ def usage_counts(usage, kind):
     return {k: v for k, v in fields.items() if v is not None}
 
 
+def codex_turn_messages(messages, events):
+    # Older clients write visible message events. Newer turns in the same
+    # thread can have only response items, so choose once per turn.
+    if events and any(m["role"] == "user" for m in events) and (
+            any(m["role"] == "assistant" for m in events) or not any(m.get("role") == "assistant" for m in messages)):
+        return events
+    return messages
+
+
 def transcript(kind, path, names, *, records=None):
-    meta, messages, events = {}, [], []
+    meta, messages, events, previous = {}, [], [], []
     requests = {}
     for row in (rows(path) if records is None else records):
         tag = row.get("type")
@@ -154,6 +163,9 @@ def transcript(kind, path, names, *, records=None):
                         isinstance(source, dict) and source.get("subagent", {}).get("other") == "guardian_review"):
                     return None
                 meta = payload
+            elif tag == "event_msg" and payload.get("type") == "task_started":
+                previous.extend(codex_turn_messages(messages, events))
+                messages, events = [], []
             elif tag == "turn_context" and payload.get("model"):
                 meta["model"] = payload["model"]
             elif tag == "event_msg" and payload.get("type") in ("user_message", "agent_message"):
@@ -190,9 +202,9 @@ def transcript(kind, path, names, *, records=None):
         for key in set().union(*(r.keys() for r in requests.values())):
             counts[key] = max(counts.get(key, 0), sum(r.get(key, 0) for r in requests.values()))
         meta["usage"] = counts
-    if events and any(m["role"] == "user" for m in events) and (
-            any(m["role"] == "assistant" for m in events) or not any(m.get("role") == "assistant" for m in messages)):
-        messages = events
+    if kind == "codex":
+        previous.extend(codex_turn_messages(messages, events))
+        messages = previous
     return dict(meta, messages=messages, title=names.get(meta.get("id")) or meta.get("title"))
 
 

@@ -1,15 +1,24 @@
 """Read live local sessions. Loaded with the migration and usage readers under -I -S.
 Only selected threads and opted-in shares return message text.
 """
+import itertools
+
 
 def version_of(path):
     st = path.stat()
     return digest(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def json_rows(path, preview=False):
+def json_rows(path, preview=False, end=None):
     with path.open("rb") as f:
-        while line := f.readline(64 * 1024 * 1024 + 1):
+        while end is None or f.tell() < end:
+            line = f.readline(64 * 1024 * 1024 + 1)
+            if not line:
+                if end is not None:
+                    raise ValueError("Incomplete history prefix")
+                break
+            if end is not None and f.tell() > end:
+                raise ValueError("Invalid history boundary")
             if len(line) > 64 * 1024 * 1024:
                 raise ValueError("large line")
             if not line.strip():
@@ -91,9 +100,82 @@ def materialize(entry, messages):
         entry["lines"] = lines
 
 
+def codex_ancestors(meta, root, paths, seen, budget=LIMIT):
+    """Resolve a paginated fork strictly within the indexed local library."""
+    base = meta.get("history_base")
+    if not base:
+        return
+    sid = base.get("thread_id")
+    end = base.get("end_byte_offset")
+    ordinal = base.get("end_ordinal_exclusive")
+    if (meta.get("history_mode") != "paginated" or not isinstance(sid, str)
+            or sid != meta.get("forked_from_id") or sid in seen
+            or len(seen) > 8 or type(end) is not int or not 0 < end <= budget
+            or type(ordinal) is not int or ordinal != meta.get("forked_from_ordinal_exclusive")):
+        raise ValueError("Invalid history base")
+    path = paths.get(digest("codex", str(root), sid))
+    if not path or not regular(path):
+        raise ValueError("Parent unavailable")
+    records = json_rows(path, end=end)
+    first = next(records, {})
+    parent = first.get("payload", {})
+    if first.get("type") != "session_meta" or parent.get("id") != sid:
+        raise ValueError("Parent changed")
+    yield from codex_ancestors(parent, root, paths, seen | {sid}, budget - end)
+    last = None
+    for row in itertools.chain([first], records):
+        last = row.get("ordinal")
+        if type(last) is not int or last >= ordinal:
+            raise ValueError("Invalid parent ordinal")
+        yield row
+    if last != ordinal - 1:
+        raise ValueError("Incomplete parent history")
+
+
+def local_codex_history(records, root, paths, entry):
+    """Parent text is for local display only. Never fold it into shared lines."""
+    first = next(records, None)
+    if first is None:
+        return
+    meta = first.get("payload") or {}
+    prior = {}
+    if first.get("type") == "session_meta" and meta.get("history_base"):
+        try:
+            ancestors = codex_ancestors(meta, root, paths, {entry["sid"]})
+            chat = transcript("codex", None, {}, records=delegated_rows(ancestors, "codex", prior))
+            lines = list(visible(chat["messages"]))
+            if sum(len(line["content"].encode()) for line in lines) > 32*1024*1024:
+                raise ValueError("Parent too large")
+            entry["inherited"] = lines
+        except (ValueError, OSError, TypeError, AttributeError, RecursionError):
+            entry["history_gap"] = True
+            prior.clear()
+    yield from delegated_rows(itertools.chain([first], records), "codex", entry)
+    if prior.get("delegates"):
+        own = entry["delegates"]
+        entry["delegates"] = (prior["delegates"] + own)[-64:]
+        entry["inherited_jobs"] = len(entry["delegates"]) - len(own)
+
+
+def delegate_reply(call, result, failed, error=None):
+    if isinstance(result, dict):
+        failed = failed or result.get("isError") or result.get("is_error")
+        result = result.get("content")
+    try:
+        answer = body(result)
+    except (TypeError, AttributeError):
+        answer = ""
+    if isinstance(error, dict):
+        error = error.get("message")
+    if not answer and failed and isinstance(error, str):
+        answer = error
+    call.update(answer=answer[:32000], failed=bool(failed))
+
+
 def delegated_rows(rows, kind, entry):
     """Only expose the selected local session's own Spindle worker results."""
     calls = {}
+    completed = set()
     tool = "mcp__spindle_session__spindle_delegate"
     for row in rows:
         yield row
@@ -104,37 +186,52 @@ def delegated_rows(rows, kind, entry):
             parts = (row.get("message") or {}).get("content")
         elif kind == "codex" and tag == "response_item":
             parts = [row.get("payload")]
+        elif kind == "codex" and tag == "event_msg":
+            event = row.get("payload")
+            if not isinstance(event, dict) or event.get("type") != "item_completed":
+                continue
+            item = event.get("item")
+            if (not isinstance(item, dict) or item.get("type") != "McpToolCall"
+                    or item.get("server") != "spindle_session" or item.get("tool") != "spindle_delegate"):
+                continue
+            parts = [item]
         else:
             continue  # Includes Claude's duplicate API request records
         for item in parts if isinstance(parts, list) else ():
             if not isinstance(item, dict):
                 continue
             code = item.get("type")
-            if code in ("tool_use", "function_call") and item.get("name") == tool:
-                key = item.get("call_id") or item.get("id")
-                args = item.get("input") or item.get("arguments")
+            native = tag == "event_msg"
+            if native or (code in ("tool_use", "function_call") and item.get("name") == tool):
+                key = item.get("id") if native else item.get("call_id") or item.get("id")
+                if not isinstance(key, str) or not 0 < len(key) <= 256 or key in completed:
+                    continue
+                args = item.get("arguments") if native else item.get("input") or item.get("arguments")
                 if isinstance(args, str):
                     try:
                         args = json.loads(args)
                     except (ValueError, RecursionError):
                         continue
-                if (isinstance(key,str) and 0 < len(key) <= 256 and isinstance(args,dict)
-                        and isinstance(args.get("task"),str) and isinstance(args.get("model"),str)):
-                    if len(calls) >= 64:
-                        calls.pop(next(iter(calls)))
+                if (not isinstance(args, dict) or not isinstance(args.get("task"), str)
+                        or not isinstance(args.get("model"), str)):
+                    continue
+                if key not in calls and len(calls) >= 64:
+                    oldest = next(iter(calls))
+                    del calls[oldest]
+                    completed.discard(oldest)
+                if native or key not in calls:
                     calls[key] = dict(model=args["model"][:160], task=args["task"][:6000],
                                       answer="", failed=False)
+                if native:
+                    # The completed event has both halves. A duplicate legacy pair
+                    # must not replace its answer or clear its failure status.
+                    failed = item.get("status") != "completed" or item.get("error")
+                    delegate_reply(calls[key], item.get("result"), failed, item.get("error"))
+                    completed.add(key)
             elif code in ("tool_result", "function_call_output"):
                 key = item.get("tool_use_id") or item.get("call_id")
-                if isinstance(key,str) and key in calls:
-                    result = item.get("content",item.get("output"))
-                    if isinstance(result,dict):
-                        result = result.get("content")
-                    try:
-                        answer = body(result)
-                    except (TypeError, AttributeError):
-                        continue
-                    calls[key].update(answer=answer[:32000], failed=bool(item.get("is_error")))
+                if isinstance(key, str) and key in calls and key not in completed:
+                    delegate_reply(calls[key], item.get("content", item.get("output")), item.get("is_error"))
     entry["delegates"] = list(calls.values())
 
 
@@ -191,14 +288,16 @@ def file_sessions(kind,root,book):
         try:
             records = json_rows(path)
             if key == request.get("selected"):
-                records = delegated_rows(records, kind, entry)
+                records = (local_codex_history(records, root, paths, entry) if kind == "codex"
+                           else delegated_rows(records, kind, entry))
             chat = transcript(kind,path,names,records=records)
             if not chat or chat.get("id") != entry["sid"] or entry["stamp"] != version_of(path):
                 raise ValueError("session changed")
             entry["model"] = label(chat.get("model")) or entry["model"]
             if chat.get("title"):
                 entry["title"] = label(chat["title"])[:110]
-            materialize(entry,chat["messages"])
+            if not entry.get("inherited") or any(m.get("role") == "user" for m in chat["messages"]):
+                materialize(entry,chat["messages"])
             if background and "lines" in entry:
                 size = len(json.dumps(entry["lines"],ensure_ascii=False,separators=(",",":")).encode())
                 if size > 32*1024*1024:
@@ -207,7 +306,8 @@ def file_sessions(kind,root,book):
                 book["_bytes"] += size
                 book["_count"] += 1
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
-            entry.pop("delegates", None)
+            for field in ("delegates", "inherited", "inherited_jobs"):
+                entry.pop(field, None)
             entry["unavailable"] = True
             book["skipped"] += 1
 
