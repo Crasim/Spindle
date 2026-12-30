@@ -175,18 +175,30 @@ type ThreadRow = (u64, bool, bool, String, String, bool, Option<PathBuf>);
 
 fn thread_entries(
     mut rows: Vec<ThreadRow>,
-    library: &[(PathBuf, String)],
+    library: Option<&[(PathBuf, String)]>,
     archived: bool,
     hidden: bool,
     collapsed: &BTreeSet<PathBuf>,
 ) -> Vec<Entry<ThreadRow>> {
-    rows.retain(|row| row.2 == archived);
+    rows.retain(|row| row.2 == archived && row.6.is_some() == library.is_some());
     rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.3.cmp(&b.3)).then_with(|| b.0.cmp(&a.0)));
 
+    let Some(library) = library else {
+        let mut entries = vec![Entry::ChatsHeader];
+        let mut group: Option<String> = None;
+        for row in rows {
+            let heading = if row.1 { "Pinned" } else if row.3.is_empty() { "Recent" } else { &row.3 };
+            if group.as_deref() != Some(heading) {
+                group = Some(heading.to_owned());
+                entries.push(Entry::Heading(heading.to_owned(), false));
+            }
+            entries.push(Entry::Row(row));
+        }
+        return entries;
+    };
     let known: BTreeSet<_> = library.iter().map(|(path, _)| path.as_path()).collect();
     let mut projects = library.to_vec();
     let mut grouped = BTreeMap::<PathBuf, Vec<ThreadRow>>::new();
-    let mut standalone = Vec::new();
     for row in rows {
         if let Some(path) = &row.6 {
             if let Some(mine) = grouped.get_mut(path) {
@@ -198,8 +210,6 @@ fn thread_entries(
                 }
                 grouped.insert(path.clone(), vec![row]);
             }
-        } else {
-            standalone.push(row);
         }
     }
 
@@ -215,16 +225,6 @@ fn thread_entries(
             entries.push(Entry::Project(path, name, mine.len(), closed));
             if !closed { entries.extend(mine.into_iter().map(Entry::Row)); }
         }
-    }
-    entries.push(Entry::ChatsHeader);
-    let mut group: Option<String> = None;
-    for row in standalone {
-        let heading = if row.1 { "Pinned" } else if row.3.is_empty() { "Recent" } else { &row.3 };
-        if group.as_deref() != Some(heading) {
-            group = Some(heading.to_owned());
-            entries.push(Entry::Heading(heading.to_owned(), false));
-        }
-        entries.push(Entry::Row(row));
     }
     entries
 }
@@ -515,7 +515,7 @@ impl Desktop {
         );
     }
 
-    pub(super) fn thread_list(&mut self, ui: &mut egui::Ui, scroll_separately: bool) {
+    pub(super) fn thread_list(&mut self, ui: &mut egui::Ui, projects: bool) {
         let mut edit = None;
         let mut delete_dialog = None;
         let state = &self.view.state;
@@ -543,6 +543,9 @@ impl Desktop {
                     return None;
                 }
                 let (t, h) = state.thread_data(id)?;
+                if t.project.is_some() != projects {
+                    return None;
+                }
                 let visible = id != state.chat_id
                     || t.started
                     || !h.is_empty()
@@ -565,14 +568,9 @@ impl Desktop {
                 })
             })
             .collect();
-        ui.add_space(6.);
-        ui.horizontal(|ui| {
-            ui.strong(if self.threads.archived {
-                "Archive"
-            } else {
-                "Threads"
-            });
-            if self.threads.archived || rows.iter().any(|r| r.2) {
+        if self.threads.archived || rows.iter().any(|r| r.2) {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if self.threads.archived { "Archive" } else { "Threads" });
                 let label = if self.threads.archived {
                     "Show threads"
                 } else {
@@ -581,9 +579,10 @@ impl Desktop {
                 if ui.small_button(label).clicked() {
                     self.threads.archived = !self.threads.archived;
                 }
-            }
-        });
+            });
+        }
         let archived = self.threads.archived;
+        // Both tabs need the library for the Move to project menu.
         let library: Vec<_> = self
             .projects
             .recent
@@ -591,7 +590,10 @@ impl Desktop {
             .filter(|p| p.path != self.root)
             .map(|p| (p.path.clone(), p.name.clone()))
             .collect();
-        let entries = thread_entries(rows, &library, archived, self.threads.projects_hidden, &self.threads.collapsed);
+        let entries = thread_entries(
+            rows, projects.then_some(library.as_slice()), archived,
+            self.threads.projects_hidden, &self.threads.collapsed,
+        );
         let mut toggle = None;
         let mut start_in = None;
         let mut toggle_projects = false;
@@ -603,7 +605,7 @@ impl Desktop {
         // waiting for an approval show a dot.
         let waiting = crate::attention::waiting(&self.view);
         let mut helper = None;
-        let render_rows = |ui: &mut egui::Ui| {
+        ui.scope(|ui| {
             for entry in entries {
                 let (id, pinned, _, _, title, unread, in_project) = match entry {
                     Entry::ProjectsHeader(count, hidden) => {
@@ -785,6 +787,7 @@ impl Desktop {
                                 self.opening_thread = Some((id, std::time::Instant::now()));
                                 let _ = self.tx.send(format!("/open {id}"));
                                 self.page = Page::Chat;
+                                self.drawer = false;
                             }
                             let dots = ui
                                 .add(
@@ -903,12 +906,7 @@ impl Desktop {
                     }
                 });
             }
-        };
-        if scroll_separately {
-            egui::ScrollArea::vertical().id_salt("thread-list").show(ui, render_rows);
-        } else {
-            render_rows(ui);
-        }
+        });
         if let Some((id, key)) = helper { self.open_subagent(id, key); }
         if toggle_projects {
             self.threads.projects_hidden = !self.threads.projects_hidden;
@@ -919,6 +917,7 @@ impl Desktop {
         if new_chat {
             self.send("/new");
             self.page = Page::Chat;
+            self.drawer = false;
         }
         if let Some((path, choice)) = project_menu {
             self.project_menu(&path, choice);
@@ -934,6 +933,7 @@ impl Desktop {
         }
         if let Some(path) = start_in {
             self.new_chat_in(&path);
+            self.drawer = false;
         }
         if let Some(id) = edit {
             self.edit_thread(id);
@@ -1349,15 +1349,17 @@ mod tests {
             Entry::Row(row) => row.4,
         }).collect::<Vec<_>>();
         let collapsed = BTreeSet::from([discovered]);
-        assert_eq!(summarize(thread_entries(rows.clone(), &library, false, false, &collapsed)), [
+        assert_eq!(summarize(thread_entries(rows.clone(), Some(&library), false, false, &collapsed)), [
             "projects 3 false", "Known 2 false", "chat 3", "chat 1", "Empty 0 false", "discovered 2 true",
+        ]);
+        assert_eq!(summarize(thread_entries(rows.clone(), None, false, false, &collapsed)), [
             "chats", "Pinned", "chat 4", "Recent", "chat 7", "Ideas", "chat 5",
         ]);
-        assert_eq!(summarize(thread_entries(rows.clone(), &library, true, false, &collapsed)), [
-            "projects 2 false", "Known 1 false", "chat 6", "chats",
+        assert_eq!(summarize(thread_entries(rows.clone(), Some(&library), true, false, &collapsed)), [
+            "projects 2 false", "Known 1 false", "chat 6",
         ]);
-        assert_eq!(summarize(thread_entries(rows, &library, false, true, &collapsed)), [
-            "projects 3 true", "chats", "Pinned", "chat 4", "Recent", "chat 7", "Ideas", "chat 5",
+        assert_eq!(summarize(thread_entries(rows, Some(&library), false, true, &collapsed)), [
+            "projects 3 true",
         ]);
     }
     use egui::{Event, PointerButton, Pos2};
@@ -1749,6 +1751,7 @@ mod tests {
             description: String::new(),
             instructions: String::new(),
         }];
+        app.sidebar_tab = sidebar::Tab::Projects;
         frame(&mut app, &ctx, vec![]);
         let labels = frame(&mut app, &ctx, vec![]);
         let menu = click(&mut app, &ctx, labels["Plans"], PointerButton::Secondary);

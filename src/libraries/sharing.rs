@@ -29,6 +29,7 @@ pub fn publish(lib: &Library, sync: &SyncState, space: &mut Space) -> Result<usi
         .unwrap_or_default();
     let mut next = serde_json::Map::new();
     let mut changed = 0;
+    let mut selected = BTreeMap::<&str, &str>::new();
     for (selection, device) in &lib.shares {
         if device != owner {
             continue;
@@ -39,13 +40,35 @@ pub fn publish(lib: &Library, sync: &SyncState, space: &mut Space) -> Result<usi
         if !lib.enabled.contains(kind) || !valid(key) {
             continue;
         }
+        selected.insert(key, kind);
+    }
+    let scope = sync_scope(sync);
+    if !lib.sync_all.is_empty() {
+        // Include the previous set so a cold start or failed read cannot
+        // temporarily withdraw the entire library from other devices.
+        for (key, header) in &before {
+            if let Some(kind) = header["kind"].as_str()
+                && lib.syncs_all(kind, &scope)
+                && valid(key)
+            {
+                selected.insert(key, kind);
+            }
+        }
+        for (key, row) in &lib.index.entries {
+            if row.host.is_empty() && lib.syncs_all(&row.kind, &scope) && valid(key) {
+                selected.insert(key, &row.kind);
+            }
+        }
+    }
+    for (key, kind) in selected {
         let old = before.get(key);
-        let Some(row) = lib
-            .index
-            .entries
-            .get(key)
-            .filter(|r| r.kind == kind && !r.lines.is_empty() && !r.unavailable)
-        else {
+        let Some(row) = lib.index.entries.get(key).filter(|r| {
+            r.kind == kind
+                && r.host.is_empty()
+                && !r.unavailable
+                && !r.revision.is_empty()
+                && (!r.lines.is_empty() || old.is_some_and(|v| v["revision"] == r.revision))
+        }) else {
             // Hold the last complete mirror through startup and a partial write.
             // A successful rescan which no longer finds the source withdraws it.
             if let Some(previous) = old
@@ -65,6 +88,9 @@ pub fn publish(lib: &Library, sync: &SyncState, space: &mut Space) -> Result<usi
         } else {
             let bytes = serde_json::to_vec(&*row.lines)?;
             if bytes.len() > MAX_BYTES {
+                if let Some(previous) = old {
+                    next.insert(key.to_owned(), previous.clone());
+                }
                 continue;
             }
             // Split the canonical text at UTF-8 boundaries. Appends replace
@@ -132,6 +158,21 @@ pub fn receive(
     space: &Space,
     names: &BTreeMap<String, String>,
 ) {
+    // Background-only transcripts can leave the source's reader cache as soon
+    // as their pages have reached its sync store. Opening a chat reloads it.
+    let owner = &sync.identity.device.id;
+    let mut published = BTreeMap::new();
+    if !lib.sync_all.is_empty()
+        && let Some(manifest) =
+            latest(space, &format!("libraries-v1/{owner}"), owner).and_then(Value::as_object)
+    {
+        for (key, header) in manifest {
+            if let Some(rev) = header["revision"].as_str() {
+                published.insert(key.clone(), rev.to_owned());
+            }
+        }
+    }
+    lib.published = Arc::new(published);
     let mut peers = BTreeMap::new();
     for (device, name) in names {
         if device == &sync.identity.device.id || sync.source_paused(device) {

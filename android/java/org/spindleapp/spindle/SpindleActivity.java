@@ -804,11 +804,24 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
 
     private android.speech.SpeechRecognizer recognizer;
     private final AtomicReference<String> dictation = new AtomicReference<>(null);
+    private volatile long dictationId;
+    private boolean dictationDone;
+
+    // Keep only the newest hypothesis. A late callback cannot replace a final
+    // result or write to a different recording (including a notebook session).
+    private synchronized void reportDictation(long id, String value) {
+        if (id != dictationId || dictationDone) return;
+        dictationDone = !value.startsWith("partial:");
+        dictation.set(value);
+    }
 
     /** Start listening; the result comes back through takeDictation. */
-    public void startDictation(final boolean onDeviceOnly) {
+    public synchronized long startDictation(final boolean onDeviceOnly, final boolean preview) {
+        final long id = ++dictationId;
+        dictationDone = false;
         dictation.set(null);
         runOnUiThread(() -> {
+            if (id != dictationId) return;
             try {
                 if (recognizer != null) {
                     recognizer.destroy();
@@ -817,13 +830,13 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
                 if (onDeviceOnly) {
                     if (android.os.Build.VERSION.SDK_INT < 31
                         || !android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
-                        dictation.set("error:This phone can't recognize speech on the device. Turn off Keep my voice on this phone, or use a speech server.");
+                        reportDictation(id, "error:This phone can't recognize speech on the device. Turn off Keep my voice on this phone, or use a speech server.");
                         return;
                     }
                     recognizer = android.speech.SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
                 } else {
                     if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
-                        dictation.set("error:This phone has no speech recognition service.");
+                        reportDictation(id, "error:This phone has no speech recognition service.");
                         return;
                     }
                     recognizer = android.speech.SpeechRecognizer.createSpeechRecognizer(this);
@@ -834,12 +847,19 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
                     @Override public void onRmsChanged(float rms) { }
                     @Override public void onBufferReceived(byte[] buffer) { }
                     @Override public void onEndOfSpeech() { }
-                    @Override public void onPartialResults(Bundle results) { }
+                    @Override public void onPartialResults(Bundle results) {
+                        if (!preview || results == null) return;
+                        java.util.ArrayList<String> found =
+                            results.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (found != null && !found.isEmpty() && found.get(0) != null && !found.get(0).isEmpty()) {
+                            reportDictation(id, "partial:" + found.get(0));
+                        }
+                    }
                     @Override public void onEvent(int type, Bundle params) { }
                     @Override public void onResults(Bundle results) {
                         java.util.ArrayList<String> found =
                             results.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION);
-                        dictation.set("text:" + (found == null || found.isEmpty() ? "" : found.get(0)));
+                        reportDictation(id, "text:" + (found == null || found.isEmpty() ? "" : found.get(0)));
                     }
                     @Override public void onError(int code) {
                         String reason;
@@ -858,10 +878,11 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
                             default:
                                 reason = "error:Speech recognition stopped (" + code + ")";
                         }
-                        dictation.set(reason);
+                        reportDictation(id, reason);
                     }
                 });
                 android.content.Intent intent = new android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                intent.putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, preview);
                 intent.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
                 if (onDeviceOnly) {
@@ -869,30 +890,34 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
                 }
                 recognizer.startListening(intent);
             } catch (Exception e) {
-                dictation.set("error:" + e);
+                reportDictation(id, "error:" + e);
             }
         });
+        return id;
     }
 
-    public void stopDictation() {
+    public void stopDictation(long id) {
         runOnUiThread(() -> {
-            if (recognizer != null) {
+            if (id == dictationId && recognizer != null) {
                 recognizer.stopListening();
             }
         });
     }
 
-    public void cancelDictation() {
+    public synchronized void cancelDictation(long id) {
+        if (id != dictationId) return;
+        dictationDone = true;
+        dictation.set(null);
         runOnUiThread(() -> {
-            if (recognizer != null) {
+            if (id == dictationId && recognizer != null) {
                 recognizer.cancel();
             }
-            dictation.set(null);
         });
     }
 
-    /** "text:<words>", "error:<reason>", or null while still listening. */
-    public String takeDictation() {
+    /** The latest partial, final text or error, or null if nothing changed. */
+    public synchronized String takeDictation(long id) {
+        if (id != dictationId) return "error:Another microphone session started.";
         return dictation.getAndSet(null);
     }
 }

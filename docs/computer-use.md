@@ -181,7 +181,7 @@ Use this helper for dependency-free Java/XML apps that do not reference a genera
 
 The [built-in Java builder prototype](../android/builder/README.md) exercises the Termux-free path in a separate development APK.
 
-Use `/android-apk <task>` or open **Skill library → Built-in → /android-apk** for guidance on the Termux workflow, the built-in diagnostic, and existing Gradle projects. APK requests can also load the reference automatically. Spindle chooses a build route from the tools the session can actually use.
+Use `/android-apk <task>` or open **Settings → Skills → Built-in → /android-apk** for guidance on the Termux workflow, the built-in diagnostic, and existing Gradle projects. APK requests can also load the reference automatically. Spindle chooses a build route from the tools the session can actually use.
 
 Spindle's file-editing tools write plain text. Models can use the Python sandbox to generate formats such as `.docx`, `.xlsx`, `.pptx`, and `.pdf` when the required packages are available.
 

@@ -146,27 +146,29 @@ mod android {
     }
 
     /// Start Android's speech recognizer (on-device only when private).
-    pub fn start_dictation(private: bool) {
-        let _ = java(|env, activity| env.call_method(activity, "startDictation", "(Z)V", &[private.into()]).map(|_| ()));
+    pub fn start_dictation(private: bool, preview: bool) -> Option<i64> {
+        java(|env, activity| env.call_method(activity, "startDictation", "(ZZ)J", &[private.into(),preview.into()])?.j()).ok()
     }
 
-    pub fn stop_dictation() {
-        let _ = java(|env, activity| env.call_method(activity, "stopDictation", "()V", &[]).map(|_| ()));
+    pub fn stop_dictation(id: i64) {
+        let _ = java(|env, activity| env.call_method(activity, "stopDictation", "(J)V", &[id.into()]).map(|_| ()));
     }
 
-    pub fn cancel_dictation() {
-        let _ = java(|env, activity| env.call_method(activity, "cancelDictation", "()V", &[]).map(|_| ()));
+    pub fn cancel_dictation(id: i64) {
+        let _ = java(|env, activity| env.call_method(activity, "cancelDictation", "(J)V", &[id.into()]).map(|_| ()));
     }
 
-    /// What was said, an error, or None while still listening.
-    pub fn take_dictation() -> Option<Result<String, String>> {
+    pub enum Dictation { Preview(String), Final(String) }
+    pub fn take_dictation(id: i64) -> Option<Result<Dictation, String>> {
         let value = java(|env, activity| {
-            let value = env.call_method(activity, "takeDictation", "()Ljava/lang/String;", &[])?.l()?;
+            let value = env.call_method(activity, "takeDictation", "(J)Ljava/lang/String;", &[id.into()])?.l()?;
             Ok(if value.is_null() { String::new() } else { String::from(env.get_string(&value.into())?) })
         })
-        .ok()?;
+        .unwrap_or_else(|_| "error:Could not read the microphone result.".to_owned());
         if let Some(text) = value.strip_prefix("text:") {
-            Some(Ok(text.trim().to_owned()))
+            Some(Ok(Dictation::Final(text.trim().to_owned())))
+        } else if let Some(text) = value.strip_prefix("partial:") {
+            Some(Ok(Dictation::Preview(text.trim().to_owned())))
         } else {
             value.strip_prefix("error:").map(|e| Err(e.to_owned()))
         }

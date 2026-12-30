@@ -158,6 +158,118 @@ fn pool_mirror_replaces_pages_without_exposing_native_session_or_duplicating_tur
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
+#[test]
+fn sync_all_is_scoped_read_only_and_preserves_individual_choices() -> Result<()> {
+    let mut desktop = Space::create("desktop", None)?;
+    let mut phone = joined(&mut desktop, "phone");
+    let sync = SyncState::new(desktop.id.clone());
+    let remote = SyncState::new(phone.id.clone());
+    let scope = sync_scope(&sync);
+    let owner = &sync.identity.device.id;
+    let names = BTreeMap::from([(owner.clone(), "desktop".to_owned())]);
+    let mut source = State::default();
+    let mut peer = Library::default();
+    let mut c = Controller::default();
+    let mut book = Index::default();
+    let session = |kind: &str, id: u8| Session {
+        kind: kind.into(),
+        key: format!("{id:032x}"),
+        ..example()
+    };
+    let explicit = session("codex", 1);
+    let archived = Session {
+        archived: true,
+        ..session("codex", 2)
+    };
+    let claude = session("claude-code", 3);
+    for row in [
+        explicit.clone(),
+        archived.clone(),
+        claude.clone(),
+        session("opencode", 4),
+    ] {
+        source.libraries.enabled.insert(row.kind.clone());
+        book.entries.insert(row.key.clone(), row);
+    }
+    c.finish(&mut source, Ok(book));
+    let toggle = |kind: &str, on| Action::SyncAll(kind.into(), scope.clone(), on);
+    assert!(c.apply(&mut source, toggle("codex", true), &[]).is_err());
+    source.space = Some(sync.clone());
+    assert!(c.apply(&mut source, toggle("opencode", true), &[]).is_err());
+    assert!(
+        c.apply(
+            &mut source,
+            Action::SyncAll("codex".into(), "other pool".into(), true),
+            &[]
+        )
+        .is_err()
+    );
+    assert!(source.libraries.sync_all.is_empty());
+    assert_eq!(publish(&source.libraries, &sync, &mut desktop)?, 0);
+    c.apply(
+        &mut source,
+        Action::Share(explicit.key.clone(), explicit.revision.clone(), true),
+        &[],
+    )?;
+    c.apply(&mut source, toggle("codex", true), &[])?;
+    let mut exchange = |lib: &Library, space: &mut Space, recv: &mut Library| -> Result<usize> {
+        let n = publish(lib, &sync, space)?;
+        phone.receive(
+            space
+                .store
+                .records
+                .values()
+                .map(|r| r.bytes().unwrap())
+                .collect(),
+        )?;
+        receive(recv, &remote, &phone, &names);
+        Ok(n)
+    };
+    assert_eq!(exchange(&source.libraries, &mut desktop, &mut peer)?, 3);
+    assert_eq!(peer.peers.len(), 2);
+    assert!(peer.peers[&format!("{owner}/{}", archived.key)].archived);
+    assert!(peer.sync_all.is_empty() && peer.connected_send.is_empty());
+    assert!(!source.libraries.permits_send(&explicit.key));
+    let cold: Library = serde_json::from_slice(&serde_json::to_vec(&source.libraries)?)?;
+    assert!(cold.syncs_all("codex", &scope));
+    assert!(!cold.syncs_all("claude-code", &scope));
+    assert!(cold.scan_config(Some(&remote)).sync_all.is_empty());
+    assert_eq!(exchange(&cold, &mut desktop, &mut peer)?, 0);
+    assert_eq!(peer.peers.len(), 2);
+    c.apply(&mut source, toggle("claude-code", true), &[])?;
+    let future = session("claude-code", 5);
+    let mut later = Index::default();
+    later.entries = source.libraries.index.entries.clone();
+    later.entries.insert(future.key.clone(), future.clone());
+    c.finish(&mut source, Ok(later));
+    assert_eq!(exchange(&source.libraries, &mut desktop, &mut peer)?, 3);
+    assert_eq!(peer.peers.len(), 4);
+    assert!(peer.peers.contains_key(&format!("{owner}/{}", future.key)));
+    assert_eq!(exchange(&source.libraries, &mut desktop, &mut peer)?, 0);
+    c.apply(&mut source, toggle("codex", false), &[])?;
+    exchange(&source.libraries, &mut desktop, &mut peer)?;
+    assert_eq!(peer.peers.len(), 3);
+    assert!(
+        !peer
+            .peers
+            .contains_key(&format!("{owner}/{}", archived.key))
+    );
+    c.apply(
+        &mut source,
+        Action::Source("claude-code".into(), false),
+        &[],
+    )?;
+    exchange(&source.libraries, &mut desktop, &mut peer)?;
+    assert_eq!(peer.peers.len(), 1);
+    assert!(
+        peer.peers
+            .contains_key(&format!("{owner}/{}", explicit.key))
+    );
+    assert!(source.libraries.sync_all.is_empty());
+    Ok(())
+}
+
 fn index(s: Session) -> Index {
     Index {
         entries: BTreeMap::from([(s.key.clone(), s)]),
@@ -220,6 +332,32 @@ async fn isolated_read_only_branches() -> Result<()> {
     state.libraries.enabled = SOURCES.iter().map(|s| s.0.to_owned()).collect();
     let catalog = reader::scan(&state.libraries, "", false).await?;
     ensure!(catalog.entries.len() == 5, "Expected five sessions");
+    let mut config = state.libraries.clone();
+    config.sync_all.insert("codex".into(), "test".into());
+    config.sync_all.insert("claude-code".into(), "test".into());
+    let batch = reader::scan(&config, "", false).await?;
+    assert_eq!(
+        batch
+            .entries
+            .values()
+            .filter(|s| !s.lines.is_empty())
+            .count(),
+        2
+    );
+    let mut published = BTreeMap::new();
+    for (key, s) in &batch.entries {
+        if config.sync_all.contains_key(&s.kind) {
+            assert_eq!(s.lines.len(), 2);
+            published.insert(key.clone(), s.revision.clone());
+        }
+    }
+    let key = published.keys().next().unwrap().clone();
+    config.index = Arc::new(batch);
+    config.published = Arc::new(published);
+    config.index = Arc::new(reader::scan(&config, "", false).await?);
+    assert!(config.index.entries.values().all(|s| s.lines.is_empty()));
+    let opened = reader::scan(&config, &key, false).await?;
+    assert_eq!(opened.entries[&key].lines.len(), 2);
     let keys = catalog.entries.keys().cloned().collect::<Vec<_>>();
     c.finish(&mut state, Ok(catalog));
     for key in keys {
@@ -236,7 +374,7 @@ async fn isolated_read_only_branches() -> Result<()> {
             Action::Branch(key.clone(), "model".into()),
             &["model".into()],
         )?;
-        c.tick(&mut state.libraries);
+        c.tick(&mut state);
         let result = c.wait().await;
         c.finish(&mut state, result);
         ensure!(
@@ -313,6 +451,7 @@ fn native_send_requires_local_opt_in_and_current_source() -> Result<()> {
     }
     let previous: Library = serde_json::from_str(r#"{"enabled":["codex"]}"#)?;
     assert!(previous.connected_send.is_empty());
+    assert!(previous.sync_all.is_empty());
     Ok(())
 }
 

@@ -40,6 +40,7 @@ mod reader;
 mod visuals;
 mod remote_work;
 mod settings;
+mod sidebar;
 mod finance_import;
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
 mod update_panel;
@@ -222,7 +223,6 @@ enum Page {
     Chat,
     Queue,
     Automations,
-    Skills,
     Notes,
     ChatSearch,
     Attention,
@@ -416,6 +416,7 @@ pub struct Desktop {
     discarding: bool,
     /// The sidebar width last sent to be saved, so a drag is saved once.
     sidebar_sent: Option<u16>,
+    sidebar_tab: sidebar::Tab,
     plan: notes::PlanPane,
     notebook: notebook::Notebook,
     chat_search: chat_search::ChatSearch,
@@ -1511,6 +1512,7 @@ impl Desktop {
             zoom_changed: None,
             discarding: false,
             sidebar_sent: None,
+            sidebar_tab: sidebar::Tab::default(),
             plan: Default::default(),
             notebook: Default::default(),
             chat_search: Default::default(),
@@ -1621,6 +1623,11 @@ impl Desktop {
             || (!text.trim_start().starts_with('/') && self.view.state.history.is_empty())
         {
             self.threads.archived = false;
+            if text.trim() == "/new" {
+                self.sidebar_tab = sidebar::Tab::Chats;
+            } else if text.trim().starts_with("/new-in ") {
+                self.sidebar_tab = sidebar::Tab::Projects;
+            }
         }
         if let Some(arg) = text.trim().strip_prefix("/preview ") {
             let chat = self.view.state.chat_id;
@@ -1717,6 +1724,7 @@ impl Desktop {
             return Dispatch::Handled;
         }
         if text.trim() == "/bobbins" {
+            self.sidebar_tab = sidebar::Tab::Bobbins;
             self.page = Page::Bobbins;
             self.drawer = false;
             return Dispatch::Handled;
@@ -1807,53 +1815,7 @@ impl Desktop {
                     .inner_margin(if compact { 8 } else { 14 }),
             )
             .show(ctx, |ui| {
-                ui.add_space(7.);
-                ui.horizontal(|ui| {
-                    ui.image((self.logo.texture.id(), egui::vec2(38., 38.)));
-                    if !compact {
-                        ui.label(Text::new("Spindle").size(25.).strong().color(ink()));
-                    }
-                    if drawer {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if crate::widgets::close_button(ui, "Close sidebar").clicked() {
-                                self.go_back(ctx);
-                            }
-                        });
-                    }
-                });
-                if !drawer
-                    && control(
-                        ui,
-                        Icon::Sidebar,
-                        if compact { "" } else { "Collapse sidebar" },
-                        egui::vec2(ui.available_width(), 30.),
-                        false,
-                    )
-                    .on_hover_text(if compact {
-                        "Expand sidebar (Ctrl+B)"
-                    } else {
-                        "Collapse sidebar (Ctrl+B)"
-                    })
-                    .clicked()
-                {
-                    self.toggle_sidebar();
-                }
-                ui.add_space(4.);
-                // The full sidebar has + beside Chats; the narrow one keeps an icon here.
-                if compact
-                    && control(
-                        ui,
-                        Icon::New,
-                        "",
-                        egui::vec2(ui.available_width(), 37.),
-                        false,
-                    )
-                    .on_hover_text("New chat outside any project (Ctrl+N)")
-                    .clicked()
-                {
-                    self.send("/new");
-                    self.page = Page::Chat;
-                }
+                self.sidebar_header(ui, compact, drawer);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     let icon_only = compact || ui.available_width() < 175.;
                     if compact {
@@ -1895,14 +1857,7 @@ impl Desktop {
                     self.sidebar_update(ui, compact);
                     ui.separator();
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        if mobile_navigation(ctx) {
-                            egui::ScrollArea::vertical()
-                                .id_salt("mobile-sidebar-navigation")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| self.sidebar_contents(ui, compact, false));
-                        } else {
-                            self.sidebar_contents(ui, compact, true);
-                        }
+                        self.sidebar_navigation(ui, compact);
                     });
                 });
             });
@@ -1931,66 +1886,6 @@ impl Desktop {
         }
     }
 
-    fn sidebar_contents(&mut self, ui: &mut egui::Ui, compact: bool, scroll_threads_separately: bool) {
-        ui.add_space(10.);
-        let waiting = crate::attention::waiting(&self.view).len();
-        if waiting != 0 || self.page == Page::Attention {
-            let label = format!("Needs attention · {waiting}");
-            if control(ui, Icon::Shield, if compact { "" } else { &label },
-                egui::vec2(ui.available_width(), 37.), self.page == Page::Attention)
-                .on_hover_text(&label).clicked() {
-                self.page = Page::Attention;
-            }
-        }
-        // Keep the desktop conversation list at the same vertical position
-        // with eight shortcuts. Touch layouts keep the larger row targets.
-        let shortcut_height = if mobile_navigation(ui.ctx()) {
-            37.
-        } else {
-            (7. * 37. - ui.spacing().item_spacing.y) / 8.
-        };
-        for (page, icon, label) in [
-            (Page::ChatSearch, Icon::Search, "Search chats".into()),
-            (Page::Connected, Icon::Chat, "Connected chats".into()),
-            (
-                Page::Queue,
-                Icon::Queue,
-                format!("Work queue    {}", self.view.state.queue.len()),
-            ),
-            (Page::Skills, Icon::Skill, "Skill library".into()),
-            (Page::Notes, Icon::Memory, "Notes".into()),
-            (Page::Bobbins, Icon::Swarm, "Bobbins".into()),
-            (Page::Automations, Icon::Clock, "Automations".into()),
-            (Page::Usage, Icon::Cycle, "Usage".into()),
-        ] {
-            if control(
-                ui,
-                icon,
-                if compact { "" } else { &label },
-                egui::vec2(ui.available_width(), shortcut_height),
-                self.page == page,
-            )
-            .on_hover_text(label)
-            .clicked()
-            {
-                self.page = page;
-                if page==Page::Connected { self.connected.activate(&self.tx); }
-                if page==Page::Usage {crate::reporting::FOREGROUND.notify_one();}
-                if page == Page::ChatSearch {
-                    self.chat_search.activate();
-                }
-            }
-        }
-        if !compact {
-            if self.page==Page::Connected && self.connected.has_selection() && !narrow(ui.ctx()){
-                if ui.button("← Spindle chats").clicked(){self.page=Page::Chat;}
-                self.connected.list(ui,&self.view.state.libraries,&self.tx,"side");
-            }else{
-                self.thread_list(ui, scroll_threads_separately);
-            }
-        }
-    }
-
     fn header(&mut self, ctx: &egui::Context) {
         let phone = narrow(ctx);
         egui::TopBottomPanel::top("header")
@@ -2009,7 +1904,6 @@ impl Desktop {
                         Page::Automations => "Automations",
                         Page::Usage => "Usage",
                         Page::Connected => "Connected chats",
-                        Page::Skills => "Skill library",
                         Page::Notes => "Notes",
                         Page::Bobbins => "Bobbins",
                         Page::ChatSearch => "Search chats",
@@ -2283,6 +2177,9 @@ impl Desktop {
                             } else {
                                 self.reader.preview.focus_chat();
                             }
+                        }
+                        if self.voice.dictation_chat==Some(self.view.state.chat_id) {
+                            self.voice.preview(ui);
                         }
                         // Allocate the message controls before optional toolbar items can take their space.
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), if compact { 38. } else { 34. }),
@@ -3455,7 +3352,7 @@ impl Desktop {
     }
 
     fn skills(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Create skill").clicked() {
                 self.builder = true;
             }
@@ -3477,7 +3374,7 @@ impl Desktop {
         ui.group(|ui| {
             ui.label(Text::new("/council").strong().color(accent()));
             ui.label("Independent, read-only feedback from your saved review panel.");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Ask council").clicked() {
                     self.compose("/council ");
                 }
@@ -3519,7 +3416,7 @@ impl Desktop {
                     .id_salt((title, &name))
                     .show(ui, |ui| {
                         ui.label(&body);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if title == "Drafts" && ui.button("Install").clicked() {
                                 self.send(format!("/skills install {name}"));
                             }
@@ -4377,9 +4274,6 @@ impl eframe::App for Desktop {
                     Page::Project => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.project_home(ui));
                     }
-                    Page::Skills => {
-                        egui::ScrollArea::vertical().show(ui, |ui| self.skills(ui));
-                    }
                 }
             });
         conversation_ui::dismiss_hidden_popup(ctx);
@@ -4616,16 +4510,22 @@ impl Desktop {
     }
 
     fn poll_voice(&mut self, ctx: &egui::Context) {
+        let target=self.voice.dictation_chat.unwrap_or(self.view.state.chat_id);
+        let here=target==self.view.state.chat_id;
+        if !here && self.voice.recording().is_some() {
+            self.voice.stop_recording(ctx);
+        }
         let polled = self.voice.poll(ctx);
         if let Some(text) = polled.dictated {
             if text.is_empty() {
                 self.notice = "No speech was heard in the recording".into();
-            } else {
-                if !self.draft.is_empty() && !self.draft.ends_with([' ', '\n']) {
-                    self.draft.push(' ');
+            } else if here || self.view.state.thread_data(target).is_some() {
+                let draft=if here {&mut self.draft} else {self.drafts_by_thread.entry(target).or_default()};
+                if !draft.is_empty() && !draft.ends_with([' ', '\n']) {
+                    draft.push(' ');
                 }
-                self.draft.push_str(&text);
-                self.focus = true;
+                draft.push_str(&text);
+                if here {self.focus = true;}
             }
         }
         for (chat, name, text) in polled.attached {
@@ -4647,7 +4547,7 @@ impl Desktop {
             self.notice = e;
         }
         let state = &self.view.state;
-        if state.preferences.read_aloud
+        if state.preferences.read_aloud && self.voice.recording().is_none()
             && let Some(i) = self
                 .voice
                 .should_read(state.chat_id, &state.history, self.view.reply_in(state.chat_id).is_some())
@@ -4882,7 +4782,7 @@ mod transcript_tests {
     }
 
     #[test]
-    fn mobile_sidebar_scrolls_from_shortcuts_to_the_last_chat() {
+    fn mobile_sidebar_tabs_keep_their_scroll_position_and_open_the_last_chat() {
         use egui::{Event, PointerButton, TouchPhase};
 
         for size in [egui::vec2(360., 640.), egui::vec2(600., 320.)] {
@@ -4890,10 +4790,10 @@ mod transcript_tests {
             let (ctx, mut app) = fixture(dir.path(), 0);
             let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
             app.tx = tx;
-            for id in 10..30 {
+            for id in 10..50 {
                 let mut chat = crate::state::Conversation::default();
                 chat.thread.title = format!("Chat {id}");
-                if id >= 20 {
+                if id >= 30 {
                     chat.thread.project = Some(dir.path().join("Drawings"));
                 }
                 app.view.state.chats.insert(id, chat);
@@ -4918,31 +4818,41 @@ mod transcript_tests {
             };
             draw(vec![]);
             let before = draw(vec![]);
-            let start = visible_text(&before, "Work queue    0").unwrap();
+            let chats = sidebar::target(&ctx, "Chats").center();
+            let projects = sidebar::target(&ctx, "Projects").center();
             let footer = visible_text(&before, "Settings").unwrap();
+            assert!(visible_text(&before, "Chat 49").is_none());
+            if size.y >= 640. {
+                assert!(visible_text(&before, "Chat 29").is_some(), "show chats without a swipe");
+            }
             assert!(visible_text(&before, "Chat 10").is_none());
 
-            // The first gesture starts on a shortcut. Later swipes cross project and chat rows.
             let mut frame = before;
-            let mut saw_project = false;
-            for swipe in 0..20 {
-                let from = if swipe == 0 { start } else { egui::pos2(start.x, footer.y - 45.) };
-                let to = egui::pos2(from.x, 76.);
+            for _ in 0..20 {
+                let from = egui::pos2(chats.x, footer.y - 45.);
+                let to = egui::pos2(from.x, chats.y + 29.);
                 draw(touch(TouchPhase::Start, from));
                 draw(touch(TouchPhase::Move, from.lerp(to, 0.5)));
                 draw(touch(TouchPhase::Move, to));
                 draw(touch(TouchPhase::End, to));
                 frame = draw(vec![]);
-                saw_project |= visible_text(&frame, "Chat 29").is_some();
                 if visible_text(&frame, "Chat 10").is_some() { break; }
             }
-            assert!(saw_project, "project chats at {size:?}");
-            assert!(visible_text(&frame, "Search chats").is_none());
+            assert_eq!(sidebar::target(&ctx, "Chats").center(), chats);
             assert_eq!(visible_text(&frame, "Settings"), Some(footer));
             let last = visible_text(&frame, "Chat 10").expect("oldest chat above the footer");
             assert!(last.y < footer.y);
             // Let touch momentum settle before tapping the row.
-            for _ in 0..45 { frame = draw(vec![]); }
+            for _ in 0..45 { draw(vec![]); }
+            draw(touch(TouchPhase::Start, projects));
+            draw(touch(TouchPhase::End, projects));
+            frame = draw(vec![]);
+            assert!(visible_text(&frame, "Drawings  ·  20").is_some(), "project at {size:?}");
+            assert!(visible_text(&frame, "Chat 10").is_none());
+            if size.y >= 640. {assert!(visible_text(&frame, "Chat 49").is_some());}
+            draw(touch(TouchPhase::Start, chats));
+            draw(touch(TouchPhase::End, chats));
+            frame = draw(vec![]);
             let last = visible_text(&frame, "Chat 10").unwrap();
             draw(touch(TouchPhase::Start, last));
             draw(touch(TouchPhase::End, last));

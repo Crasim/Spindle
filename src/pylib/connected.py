@@ -1,5 +1,5 @@
 """Read live local sessions. Loaded with the migration and usage readers under -I -S.
-Only the selected and explicitly shared threads return message text.
+Only selected threads and opted-in shares return message text.
 """
 
 def version_of(path):
@@ -126,11 +126,20 @@ def file_sessions(kind,root,book):
                 paths[key] = path
             except (ValueError, OSError, TypeError, AttributeError, RecursionError):
                 book["skipped"] += 1
-    for key in paths.keys() & wanted:
+    # Keep the foreground thread responsive. A bulk scan adds a bounded batch
+    # of new or changed transcripts across both providers, newest first.
+    bulk = kind in request.get("bulk", ())
+    keys = paths.keys() if bulk else paths.keys() & wanted
+    for key in sorted(keys, key=lambda k: (k not in wanted, -listing[k]["updated"], k)):
         entry = listing[key]
         path = paths[key]
         if request["stamps"].get(key) == entry["stamp"] and request["loaded"].get(key):
             entry["revision"] = request["loaded"][key]
+            continue
+        background = key not in wanted
+        if background and (book["_count"] >= 64 or book["_bytes"] >= 8*1024*1024):
+            book["remaining"] += 1
+            entry.pop("revision", None)
             continue
         try:
             chat = transcript(kind,path,names,records=json_rows(path))
@@ -140,6 +149,13 @@ def file_sessions(kind,root,book):
             if chat.get("title"):
                 entry["title"] = label(chat["title"])[:110]
             materialize(entry,chat["messages"])
+            if background and "lines" in entry:
+                size = len(json.dumps(entry["lines"],ensure_ascii=False,separators=(",",":")).encode())
+                if size > 32*1024*1024:
+                    entry.pop("lines")
+                    raise ValueError("too large to share")
+                book["_bytes"] += size
+                book["_count"] += 1
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
             entry["unavailable"] = True
             book["skipped"] += 1
@@ -247,7 +263,7 @@ def database_sessions(kind,root,book):
 
 
 def library():
-    book = dict(entries={},errors={},skipped=0)
+    book = dict(entries={},errors={},skipped=0,remaining=0,_count=0,_bytes=0)
     for kind in request["sources"]:
         try:
             root = history_root(kind)
@@ -258,6 +274,7 @@ def library():
         except (OSError, ValueError, sqlite3.Error, RuntimeError):
             book["entries"] = {k:v for k,v in book["entries"].items() if v["kind"]!=kind}
             book["errors"][kind]="Unavailable. Check the history folder, permissions or database version."
+    del book["_count"], book["_bytes"]
     return book
 
 

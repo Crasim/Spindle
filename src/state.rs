@@ -1048,6 +1048,8 @@ pub struct Preferences {
     /// Android: built-in speech uses only on-device voices and recognition.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_speech: bool,
+    #[serde(default)]
+    pub live_dictation: crate::speech::LiveDictation,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -1115,6 +1117,7 @@ impl Default for Preferences {
             builtin_whisper: String::new(),
             builtin_voice: String::new(),
             private_speech: false,
+            live_dictation: Default::default(),
             fish_url: String::new(),
             fish_tts_model: String::new(),
             fish_voice: String::new(),

@@ -51,8 +51,9 @@ pub fn set_private(private: bool) {
 }
 
 /// On Android with built-in speech: Some(private) to listen with Android's recognizer.
+#[cfg(target_os="android")]
 pub fn system_dictation(settings: &crate::speech::Settings) -> Option<bool> {
-    (cfg!(target_os = "android") && settings.stt_local.as_deref() == Some(SYSTEM_VOICE))
+    (settings.stt_local.as_deref() == Some(SYSTEM_VOICE))
         .then(|| PRIVATE.load(Ordering::Relaxed))
 }
 

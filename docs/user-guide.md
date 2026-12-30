@@ -5,6 +5,7 @@
 ## Working in the desktop app
 
 - Start a conversation, select a model, and type a message. Enter sends it and Shift+Enter inserts a line break. Responses appear as Ollama generates them. Recent chats reopen from the sidebar.
+- **Chats** opens first and lists standalone conversations. **Projects** groups conversations by folder. **Bobbins** shows your roster. **Misc** contains Connected chats, Work queue, Notes, Automations and Usage. Switching tabs keeps your draft and your place in each list. Use the magnifying glass above the tabs to search across conversations. Settings stays at the bottom.
 - Open the shield in chat to choose [normal access, supervise a task or pop out the activity monitor](supervised-mode.md). Tool availability depends on the model and workspace permissions.
 - Choose **Draft a plan** or enter `/plan <task>`. Use `/plan revise <change>` and `/plan accept <revision>` to work from a specific draft. `/goal <objective>` sets a continuing objective for the chat.
 - While a chat is working, **Enter** sends a follow-up and **Ctrl+Enter** queues it for later. Swap these shortcuts in **Settings → Preferences → Conversation**. With enhancement workflows off, sending a follow-up by keyboard steers the next model step. You can always type `/steer <correction>` or `/queue add <task>` to choose when Spindle should act. **Stop** cancels inference and holds remaining work. The Work queue lets you remove or promote a waiting message.
@@ -35,8 +36,8 @@
 - As the chat narrows, Spindle groups message tools under **+**. The model picker, microphone and Send stay on the toolbar. Tap **+** to choose **Run on**, change response settings, check available usage meters, choose swarm workers or recover earlier work. Scroll the menu if the keyboard is open.
 - To keep this layout on a wider screen, enable **Settings → Preferences → Conversation → Always use compact toolbar**. Each device remembers its own choice.
 - Use **+** or the paperclip to attach **Files**, **Notes** or **Another conversation**. A screenshot and a log can go in one message. Check the action and destination under the composer before sending. If Spindle rejects the submission, it restores the draft and attachments to the original chat.
-- **Skill library** includes guides for image generation and editing, ComfyUI workflows, workspace files, HTML previews, web research, notes, project recall, Browser Link, and Android builds. Spindle includes one relevant built-in guide automatically for matching requests. You can also invoke any guide with `/<name> <task>`.
-- To add your own, create and test a draft in **Skill library**, or review and install a local UTF-8 `SKILL.md` with `name`, `description`, and instructions. Spindle copies the definition into the local registry. Reinstall to update it.
+- **Settings → Skills** includes guides for image generation and editing, ComfyUI workflows, workspace files, HTML previews, web research, notes, project recall, Browser Link, and Android builds. Spindle includes one relevant built-in guide automatically for matching requests. You can also invoke any guide with `/<name> <task>`.
+- To add your own, create and test a draft in **Settings → Skills**, or review and install a local UTF-8 `SKILL.md` with `name`, `description`, and instructions. Spindle copies the definition into the local registry. Reinstall to update it.
 
 ## Inline visuals
 
@@ -85,7 +86,7 @@ You can also use `/worklist show`, `/worklist answer <clarification>`, `/worklis
 
 ## Notes
 
-Open **Notes** in the sidebar and select **New note** to open the editor immediately. Give the note a title before saving it. The toolbar inserts headings, emphasis, lists, links, tables, images, and tags. **Preview** renders Markdown and local PNG or JPEG links. On Windows, **Add image file** copies an image beside the note. External image URLs open when clicked. Use **Save** or Ctrl+S, then **All notes** to see your sticky-note cards.
+Open **Misc → Notes** in the sidebar and select **New note** to open the editor immediately. Give the note a title before saving it. The toolbar inserts headings, emphasis, lists, links, tables, images, and tags. **Preview** renders Markdown and local PNG or JPEG links. On Windows, **Add image file** copies an image beside the note. External image URLs open when clicked. Use **Save** or Ctrl+S, then **All notes** to see your sticky-note cards.
 
 Choose **Obsidian vault** or **Settings → Connectors → Obsidian** to connect an accessible vault folder. Spindle opens the vault's Markdown files directly. Use **Refresh** to reload a saved note and discover new files. If the note changed on disk while you were editing, Spindle keeps your draft and reports the conflict. Android requires a folder the app can read and write.
 

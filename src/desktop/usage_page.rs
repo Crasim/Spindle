@@ -2,6 +2,8 @@
 use super::*;
 use crate::reporting::{self, DAY, Totals};
 use std::collections::BTreeMap;
+mod ranking;
+use ranking::{Breakdown, project_label, project_key};
 type Tx = tokio::sync::mpsc::UnboundedSender<String>;
 
 #[derive(Default)]
@@ -15,6 +17,10 @@ pub(super) struct Panel {
     provider: String,
     project: String,
     chat: String,
+    top_provider: String,
+    threads: bool,
+    expanded: bool,
+    scroll_top: bool,
     price: Option<(String, [f64; 4])>,
 }
 fn grouped(n: u64) -> String {
@@ -37,15 +43,25 @@ fn select(ui: &mut egui::Ui, id: &str, sel: &mut String, items: &BTreeMap<String
     if !items.contains_key(sel) {
         sel.clear();
     }
-    egui::ComboBox::from_id_salt(id)
-        .width(145.)
-        .selected_text(items.get(sel).map(String::as_str).unwrap_or(id))
-        .show_ui(ui, |ui| {
-            ui.selectable_value(sel, String::new(), id);
-            for (key, name) in items {
-                ui.selectable_value(sel, key.clone(), name);
-            }
-        });
+    // Reserve each selector's width before laying out its contents so the
+    // wrapped toolbar can move the whole control to the next line.
+    let width = ((ui.max_rect().width() - ui.spacing().item_spacing.x) / 2.).clamp(100., 145.);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ui.spacing().interact_size.y),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::ComboBox::from_id_salt(id)
+                .width(width)
+                .truncate()
+                .selected_text(items.get(sel).map(String::as_str).unwrap_or(id))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(sel, String::new(), id);
+                    for (key, name) in items {
+                        ui.selectable_value(sel, key.clone(), name);
+                    }
+                });
+        },
+    );
 }
 fn window(ui: &mut egui::Ui, w: &crate::usage::Window, now: i64, stale: bool) {
     ui.horizontal_wrapped(|ui| {
@@ -357,7 +373,19 @@ fn bars(ui: &mut egui::Ui, bins: &[Totals], start: i64, step: i64, cost: bool) {
         ui.weak("→ now");
     });
 }
-fn graph(panel: &mut Panel, state: &crate::state::State, ui: &mut egui::Ui, tx: &Tx) {
+fn period(range: usize, devices: bool, now: i64) -> (i64, i64, i64) {
+    let days = [1, 7, 30, 90][range];
+    let step = if days == 1 && !devices { 3600 } else { DAY };
+    let count = if step == 3600 { 24 } else { days };
+    (now / step * step - (count - 1) * step, step, count)
+}
+fn graph(
+    panel: &mut Panel,
+    state: &crate::state::State,
+    recent: &[crate::projects::Project],
+    ui: &mut egui::Ui,
+    tx: &Tx,
+) {
     let r = &state.reporting;
     let cost = panel.tab == 2;
     let mut feeds = BTreeMap::from([("local".to_owned(), "This device".to_owned())]);
@@ -387,10 +415,8 @@ fn graph(panel: &mut Panel, state: &crate::state::State, ui: &mut egui::Ui, tx: 
             ui.selectable_value(&mut panel.range, idx, *title);
         }
     });
-    let days = [1, 7, 30, 90][panel.range];
-    let step = if days == 1 && !devices { 3600 } else { DAY };
-    let count = if step == 3600 { 24 } else { days };
-    let start = crate::automation::now() / step * step - (count - 1) * step;
+    let now = crate::automation::now();
+    let (start, step, count) = period(panel.range, devices, now);
     if devices {
         ui.weak("Paired summaries are daily. Select This device for hourly detail.");
     }
@@ -410,25 +436,20 @@ fn graph(panel: &mut Panel, state: &crate::state::State, ui: &mut egui::Ui, tx: 
             .collect()
     };
     let mut projects = BTreeMap::new();
-    let mut chats = BTreeMap::new();
+    let mut chat_projects = BTreeMap::new();
     let mut models = BTreeMap::new();
     let mut providers = BTreeMap::new();
     for row in &rows {
         models.insert(row.model.clone(), row.model.clone());
-        providers.insert(row.source.clone(), row.source.clone());
+        providers.entry(row.source.clone()).or_insert_with(|| ranking::provider_name(state, &row.source));
         if let Some(id) = row.chat
+            && !chat_projects.contains_key(&id)
             && let Some((t, h)) = state.thread_data(id)
         {
-            if let Some(p) = &t.project {
-                projects.insert(
-                    p.to_string_lossy().into_owned(),
-                    p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            chats.insert(id.to_string(), t.label(h).to_owned());
+            let path = t.project.as_deref();
+            let key = project_key(path);
+            projects.entry(key.clone()).or_insert_with(|| project_label(path, recent));
+            chat_projects.insert(id, (key, t.label(h)));
         }
     }
     ui.horizontal_wrapped(|ui| {
@@ -439,17 +460,22 @@ fn graph(panel: &mut Panel, state: &crate::state::State, ui: &mut egui::Ui, tx: 
         } else {
             panel.project.clear();
         }
+        let chats: BTreeMap<_, _> = chat_projects.iter()
+            .filter(|(_, (key, _))| panel.project.is_empty() || *key == panel.project)
+            .map(|(id, (_, label))| (id.to_string(), label.to_string()))
+            .collect();
         if !chats.is_empty() {
             select(ui, "Local chats", &mut panel.chat, &chats);
         } else {
             panel.chat.clear();
         }
     });
-    let mut total = Totals::default();
     let mut bins = vec![Totals::default(); count as usize];
     let mut by_model: BTreeMap<&str, Totals> = BTreeMap::new();
+    let mut breakdown = Breakdown::default();
     for row in rows {
         if row.hour < start
+            || row.hour > now
             || (!panel.model.is_empty() && row.model != panel.model)
             || (!panel.provider.is_empty() && row.source != panel.provider)
         {
@@ -461,9 +487,8 @@ fn graph(panel: &mut Panel, state: &crate::state::State, ui: &mut egui::Ui, tx: 
         if !panel.project.is_empty()
             && !row
                 .chat
-                .and_then(|id| state.thread_data(id))
-                .and_then(|(t, _)| t.project.as_ref())
-                .is_some_and(|p| p.to_string_lossy() == panel.project)
+                .and_then(|id| chat_projects.get(&id))
+                .is_some_and(|(key, _)| *key == panel.project)
         {
             continue;
         }
@@ -474,7 +499,7 @@ fn graph(panel: &mut Panel, state: &crate::state::State, ui: &mut egui::Ui, tx: 
         if let Some((price, explicit)) = reporting::rate(state, &row.model) {
             t.price(price, explicit);
         }
-        total.add(&t);
+        breakdown.add(row.chat, &t);
         bin.add(&t);
         by_model.entry(&row.model).or_default().add(&t);
     }
@@ -482,8 +507,15 @@ fn graph(panel: &mut Panel, state: &crate::state::State, ui: &mut egui::Ui, tx: 
     if cost {
         ui.weak("Blue · reported cost     Green · API-equivalent estimate. Subscription bills and budgets are separate.");
     }
-    totals(ui, &total, cost);
+    totals(ui, &breakdown.total, cost);
     bars(ui, &bins, start, step, cost);
+    if panel.chat.is_empty() {
+        breakdown.detail(ui, panel, state, recent, cost);
+    } else if ui.link("← All threads").clicked() {
+        panel.chat.clear();
+        panel.threads = true;
+        panel.scroll_top = true;
+    }
     if by_model.is_empty() {
         ui.label("New Spindle activity appears here. Earlier saved turns remain in project and conversation analytics.");
     }
@@ -536,6 +568,9 @@ impl Desktop {
         }
         let state = &self.view.state;
         let r = &state.reporting;
+        if std::mem::take(&mut self.usage_page.scroll_top) {
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
         ui.horizontal_wrapped(|ui| {
             for (i, label) in ["Limits", "Tokens", "Cost"].iter().enumerate() {
                 ui.selectable_value(&mut self.usage_page.tab, i, *label);
@@ -552,6 +587,7 @@ impl Desktop {
         });
         ui.add_space(6.);
         if self.usage_page.tab == 0 {
+            self.usage_page.top_usage(ui, state, &self.projects.recent, "");
             ui.strong("Subscription accounts");
             ui.weak("Read account-wide limits from installed CLIs every five minutes and on return. No prompt is sent.");
             if !cfg!(target_os = "android") {
@@ -563,7 +599,7 @@ impl Desktop {
             }
             limits(ui, state);
         } else {
-            graph(&mut self.usage_page, state, ui, &self.tx);
+            graph(&mut self.usage_page, state, &self.projects.recent, ui, &self.tx);
         }
         ui.separator();
         ui.collapsing("History sources and device sharing", |ui| {
@@ -650,7 +686,7 @@ mod tests {
                                 limits(ui, &state);
                                 account_history(ui, &state.reporting.accounts["Codex"].daily);
                             } else {
-                                graph(&mut panel, &state, ui, &tx);
+                                graph(&mut panel, &state, &[], ui, &tx);
                             }
                             assert!(
                                 ui.min_rect().width() <= width,

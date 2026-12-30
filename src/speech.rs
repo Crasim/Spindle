@@ -8,6 +8,26 @@
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
+/// A remote preview can incur additional usage before the user finishes recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveDictation {
+    #[default]
+    Automatic,
+    Provider,
+    Off,
+}
+
+impl LiveDictation {
+    pub fn enabled(self, settings: &Settings) -> bool {
+        if settings.stt_model.is_empty() || self == Self::Off { return false; }
+        if settings.stt_local.is_some() || self == Self::Provider { return true; }
+        let model = settings.stt_model.to_ascii_lowercase();
+        settings.stt_fish.is_none() && loopback(&settings.url)
+            && !model.ends_with(":cloud") && !model.ends_with("-cloud")
+    }
+}
+
 /// Whether a text-to-speech and a speech-to-text model are available, kept up to date by the
 /// engine so the chat prompt only offers tools that can work.
 static AVAILABLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);

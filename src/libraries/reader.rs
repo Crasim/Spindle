@@ -30,6 +30,10 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
     let mut index = BTreeMap::new();
     let mut loaded = BTreeMap::new();
     let mut stamps = BTreeMap::new();
+    let bulk: Vec<_> = SYNC_ALL_SOURCES
+        .into_iter()
+        .filter(|kind| lib.enabled.contains(*kind) && lib.sync_all.contains_key(*kind))
+        .collect();
     for (key, s) in &lib.index.entries {
         if (!force || key != selected)
             && lib.enabled.contains(&s.kind)
@@ -38,9 +42,12 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
         {
             index.insert(&s.fid, s);
         }
+        let open = wanted.contains(key.as_str());
+        let saved = !open && lib.published.get(key) == Some(&s.revision);
         if (!force || key != selected)
-            && wanted.contains(key.as_str())
-            && !s.lines.is_empty()
+            && (open || bulk.contains(&s.kind.as_str()))
+            && (!s.lines.is_empty() || saved)
+            && !s.revision.is_empty()
             && !s.unavailable
         {
             loaded.insert(key, &s.revision);
@@ -50,7 +57,7 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
     let input = serde_json::to_vec(
         &json!([concat!(include_str!("../pylib/spindle_migrate.py"),"\n",
         include_str!("../pylib/usage_history.py"),"\n",include_str!("../pylib/connected.py")),
-        {"sources":lib.enabled,"index":index,"wanted":wanted,"loaded":loaded,"stamps":stamps}]),
+        {"sources":lib.enabled,"index":index,"wanted":wanted,"bulk":bulk,"loaded":loaded,"stamps":stamps}]),
     )?;
     let mut proc = cmd
         .kill_on_drop(true)
@@ -89,11 +96,13 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
             s.key == *key && lib.enabled.contains(&s.kind),
             "Source identity changed"
         );
-        if !wanted.contains(key.as_str()) {
+        let open = wanted.contains(key.as_str());
+        if !open && !bulk.contains(&s.kind.as_str()) {
             s.revision.clear();
         } else if s.lines.is_empty()
             && !s.revision.is_empty()
             && !s.unavailable
+            && (open || lib.published.get(key) != Some(&s.revision))
             && let Some(old) = lib
                 .index
                 .entries

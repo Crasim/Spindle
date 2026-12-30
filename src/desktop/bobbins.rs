@@ -322,6 +322,58 @@ fn choice<T: Copy + Eq>(ui: &mut egui::Ui, caption: &str, value: &mut T, options
 }
 
 impl Desktop {
+    pub(super) fn bobbin_sidebar(&mut self, ui: &mut egui::Ui) {
+        let screen = &mut self.bobbins;
+        if screen.editor.is_some() || screen.handoff.is_some() {
+            if ui.button("Resume Bobbin setup").clicked() {
+                self.page = Page::Bobbins;
+                self.drawer = false;
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 32. - ui.spacing().item_spacing.x).max(30.);
+            if thread_view::thread_button(ui, Text::new("All Bobbins").size(14.).strong(),
+                egui::vec2(width, 32.), self.page == Page::Bobbins && screen.selected.is_none()).clicked() {
+                screen.selected = None;
+                screen.project_filter = None;
+                screen.filter.clear();
+                screen.search.clear();
+                self.page = Page::Bobbins;
+                self.drawer = false;
+            }
+            if small(ui, Icon::New, "New Bobbin") {
+                screen.start_new(self.view.state.model.clone(), None);
+                self.page = Page::Bobbins;
+                self.drawer = false;
+            }
+        });
+        let mut profiles: Vec<_> = self.view.state.bobbins.profiles.iter()
+            .filter(|(_, p)| !p.archived).collect();
+        profiles.sort_by_cached_key(|(_, p)| (!p.pinned, p.draft.name.to_lowercase()));
+        if profiles.is_empty() {
+            ui.weak("Use + to create a Bobbin.");
+            return;
+        }
+        let activities = desk::attention(&self.view);
+        for (id, profile) in profiles {
+            let activity = activities.get(id.as_str()).and_then(|(_, focus)| *focus)
+                .map_or_else(|| idle_activity(&self.view, profile), |(_, a)| a);
+            let selected = self.page == Page::Bobbins && screen.selected.as_ref() == Some(id);
+            ui.push_id(id, |ui| ui.horizontal(|ui| {
+                picture(ui, &profile.draft, &mut screen.art, 30., Look {activity, ..Default::default()});
+                let size = egui::vec2(ui.available_width(), if mobile_navigation(ui.ctx()) {42.} else {34.});
+                let name = &profile.draft.name;
+                if thread_view::thread_button(ui, Text::new(name).size(14.), size, selected)
+                    .on_hover_text(format!("{name} · {}", activity.label())).clicked() {
+                    screen.select(id, Tab::Overview);
+                    self.page = Page::Bobbins;
+                    self.drawer = false;
+                }
+            }));
+        }
+    }
+
     pub(super) fn bobbins_page(&mut self, ui: &mut egui::Ui) {
         let mut screen = std::mem::take(&mut self.bobbins);
         screen.render(self, ui);
@@ -436,25 +488,28 @@ impl Screen {
         }
     }
 
+    fn start_new(&mut self, model: String, project: Option<PathBuf>) {
+        self.importing = false;
+        self.editor = Some(Editor::new(
+            None,
+            None,
+            Draft {
+                model,
+                picture: Picture::Companion,
+                continuity: true,
+                sigil: crate::bobbins::sigil::Sigil { motion: true, ..Default::default() },
+                project,
+                ..Draft::default()
+            },
+            false,
+        ));
+    }
+
     fn roster(&mut self, app: &mut Desktop, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Bobbins");
             if control(ui, Icon::New, "New Bobbin", egui::vec2(132., 33.), false).clicked() {
-                self.importing = false;
-                let model = app.view.state.model.clone();
-                self.editor = Some(Editor::new(
-                    None,
-                    None,
-                    Draft {
-                        model,
-                        picture: Picture::Companion,
-                        continuity: true,
-                        sigil: crate::bobbins::sigil::Sigil { motion: true, ..Default::default() },
-                        project: self.project_filter.clone(),
-                        ..Draft::default()
-                    },
-                    false,
-                ));
+                self.start_new(app.view.state.model.clone(), self.project_filter.clone());
             }
         });
         if ui.small_button("Import a shared Bobbin…").clicked() {

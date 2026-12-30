@@ -9,6 +9,7 @@ use super::*;
 use anyhow::{Context, Result, bail};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+mod live;
 
 /// The longest recording Spindle keeps (in seconds).
 const MAX_SECONDS: usize = 600;
@@ -17,6 +18,7 @@ const RATE: u32 = 16_000;
 
 struct Recording {
     _stream: cpal::Stream,
+    settings: crate::speech::Settings,
     samples: Arc<Mutex<Vec<f32>>>,
     rate: u32,
     channels: u16,
@@ -54,8 +56,13 @@ pub(super) struct Voice {
     recording: Option<Recording>,
     /// Android's recognizer is listening (private: on-device only), since when.
     dictating: Option<std::time::Instant>,
-    /// Set before recording: Some(private) uses Android's recognizer instead of recording.
-    pub system_dictation: Option<bool>,
+    #[cfg(target_os = "android")]
+    dictation_id: i64,
+    #[cfg(target_os = "android")]
+    finishing: Option<std::time::Instant>,
+    preview: Option<live::Preview>,
+    /// Keep a late final result in the chat that started dictation.
+    pub dictation_chat: Option<u64>,
     transcribing: Option<mpsc::Receiver<Result<String>>>,
     /// Speech being made, and which message (chat, index) it is for.
     making: Option<(mpsc::Receiver<Result<Vec<u8>>>, (u64, usize))>,
@@ -79,13 +86,26 @@ impl Voice {
         self.making.as_ref().is_some_and(|(_, m)| *m == at)
     }
 
-    pub fn start_recording(&mut self) -> Result<()> {
+    pub fn preview(&self, ui:&mut egui::Ui) {
+        if let Some(preview)=&self.preview {
+            preview.show(ui,self.transcribing());
+        }
+    }
+
+    pub fn start_recording(&mut self, settings: crate::speech::Settings, mode: crate::speech::LiveDictation, chat:Option<u64>) -> Result<()> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        anyhow::ensure!(self.recording().is_none() && !self.transcribing(), "A microphone recording is already in progress.");
+        anyhow::ensure!(!settings.stt_model.is_empty(),"Set up speech to text in Settings → Model providers → Voice first.");
+        let preview = mode.enabled(&settings).then(live::Preview::default);
+        self.stop_playing();
         #[cfg(target_os = "android")]
         anyhow::ensure!(crate::android::microphone_permission(), "Allow microphone access, then tap the microphone again.");
         #[cfg(target_os = "android")]
-        if let Some(private) = self.system_dictation {
-            crate::android::start_dictation(private);
+        if let Some(private) = crate::local_speech::system_dictation(&settings) {
+            self.dictation_id=crate::android::start_dictation(private,preview.is_some()).context("Could not start Android dictation")?;
+            self.finishing=None;
+            self.preview=preview;
+            self.dictation_chat=chat;
             self.dictating = Some(std::time::Instant::now());
             return Ok(());
         }
@@ -145,8 +165,11 @@ impl Voice {
             other => bail!("The microphone uses a sample format Spindle can't read ({other})"),
         };
         stream.play()?;
+        self.preview=preview;
+        self.dictation_chat=chat;
         self.recording = Some(Recording {
             _stream: stream,
+            settings,
             samples,
             rate,
             channels,
@@ -156,29 +179,40 @@ impl Voice {
     }
 
     /// Stop recording and send it off to be transcribed.
-    pub fn stop_recording(&mut self, ctx: &egui::Context, settings: crate::speech::Settings) {
+    pub fn stop_recording(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "android")]
         if self.dictating.is_some() {
             // Android finishes and hands back the words; poll picks them up.
-            crate::android::stop_dictation();
+            if self.finishing.is_none() {
+                self.finishing=Some(std::time::Instant::now());
+                crate::android::stop_dictation(self.dictation_id);
+            }
             return;
         }
         let Some(rec) = self.recording.take() else {
             return;
         };
-        let samples = std::mem::take(&mut *rec.samples.lock().unwrap());
         drop(rec._stream);
-        let wav = to_wav(&samples, rec.rate, rec.channels);
+        let samples = std::mem::take(&mut *rec.samples.lock().unwrap());
+        self.finish_audio(ctx,rec.settings,samples,rec.rate,rec.channels);
+    }
+
+    fn finish_audio(&mut self,ctx:&egui::Context,settings:crate::speech::Settings,samples:Vec<f32>,rate:u32,channels:u16) {
+        if let Some(preview)=&mut self.preview { preview.stop(); }
         self.transcribing = Some(background(Some(ctx), async move {
+            let wav = to_wav(&samples, rate, channels);
             crate::speech::transcribe(&settings, wav, "recording.wav").await
         }));
     }
 
     pub fn cancel_recording(&mut self) {
         self.recording = None;
+        self.preview=None;
+        self.dictation_chat=None;
         #[cfg(target_os = "android")]
         if self.dictating.take().is_some() {
-            crate::android::cancel_dictation();
+            self.finishing=None;
+            crate::android::cancel_dictation(self.dictation_id);
         }
     }
 
@@ -253,19 +287,38 @@ impl Voice {
     /// transcripts of attached files as (chat, name, text), and any error to show.
     pub fn poll(&mut self, ctx: &egui::Context) -> Polled {
         let mut out = Polled::default();
+        if self.recording().is_some_and(|elapsed|elapsed.as_secs()>=MAX_SECONDS as u64) {
+            self.stop_recording(ctx);
+        }
+        if let (Some(rec),Some(preview))=(&self.recording,&mut self.preview) {
+            preview.update(ctx,&rec.settings,&rec.samples,rec.rate,rec.channels);
+        }
         if self.recording.is_some() || self.dictating.is_some() || !self.attaching.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         #[cfg(target_os = "android")]
         if self.dictating.is_some()
-            && let Some(result) = crate::android::take_dictation()
+            && let Some(result) = crate::android::take_dictation(self.dictation_id)
         {
-            self.dictating = None;
             match result {
-                Ok(text) if !text.is_empty() => out.dictated = Some(text),
-                Ok(_) => out.error = Some("Didn't catch that. Tap the microphone and try again.".into()),
-                Err(e) => out.error = Some(e),
+                Ok(crate::android::Dictation::Preview(text)) => {
+                    if let Some(preview)=&mut self.preview { preview.text=text; }
+                }
+                final_result => {
+                    self.dictating=None;
+                    self.finishing=None;
+                    match final_result {
+                        Ok(crate::android::Dictation::Final(text)) if !text.is_empty()=>out.dictated=Some(text),
+                        Ok(_)=>out.error=Some("Didn't catch that. Tap the microphone and try again.".into()),
+                        Err(e)=>out.error=Some(e),
+                    }
+                }
             }
+        }
+        #[cfg(target_os="android")]
+        if self.finishing.is_some_and(|started|started.elapsed().as_secs()>20) {
+            self.cancel_recording();
+            out.error=Some("Android speech recognition timed out.".into());
         }
         if let Some(rx) = &self.transcribing {
             match rx.try_recv() {
@@ -280,6 +333,10 @@ impl Voice {
                 Err(mpsc::TryRecvError::Disconnected) => self.transcribing = None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        if self.recording().is_none() && !self.transcribing() {
+            self.preview=None;
+            self.dictation_chat=None;
         }
         if let Some((rx, at)) = &self.making {
             let at = *at;

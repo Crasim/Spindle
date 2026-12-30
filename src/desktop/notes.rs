@@ -2727,7 +2727,9 @@ mod tests {
         let labels = run(&mut app, &ctx, vec![]);
         assert!(!labels.contains_key("Make image"));
         assert!(!labels.contains_key("Cowork"));
-        assert!(labels["Collapse sidebar"].y < labels["Work queue    0"].y);
+        assert!(sidebar::target(&ctx, "Collapse sidebar (Ctrl+B)").bottom()
+            <= sidebar::target(&ctx, "Chats").top());
+        assert!(!labels.contains_key("Skill library"));
         assert_eq!(app.draft, "a moonlit lake");
     }
 

@@ -243,6 +243,7 @@ impl ComposerMenu {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IntegrationTab {
+    Skills,
     Plugins,
     ComputerUse,
     Connectors,
@@ -765,6 +766,7 @@ impl Desktop {
                 self.integration_tab = None;
             }
             for (tab, icon, label, width) in [
+                (IntegrationTab::Skills, Icon::Skill, "Skills", 92.),
                 (IntegrationTab::Plugins, Icon::Plug, "Plugins", 108.),
                 (IntegrationTab::ComputerUse, Icon::Screen, "Computer use", 155.),
                 (IntegrationTab::Connectors, Icon::Hub, "Connectors", 128.),
@@ -1346,6 +1348,7 @@ impl Desktop {
 
     fn integration_settings(&mut self, ui: &mut egui::Ui, tab: IntegrationTab) {
         ui.heading(match tab {
+            IntegrationTab::Skills => "Skills",
             IntegrationTab::Plugins => "Plugins",
             IntegrationTab::ComputerUse => "Computer use",
             IntegrationTab::Connectors => "Connectors",
@@ -1354,6 +1357,10 @@ impl Desktop {
         });
         ui.add_space(10.);
         match tab {
+            IntegrationTab::Skills => {
+                self.skills(ui);
+                return;
+            }
             IntegrationTab::Plugins => {
                 self.plugin_settings(ui);
                 return;
@@ -3471,7 +3478,7 @@ impl Desktop {
                 ring.on_hover_text("Show plan usage")
             });
             ComposerMenu::PlanUsage.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
-            ComposerMenu::PlanUsage.show(ui, &ring, 280., |ui, height| {
+            ComposerMenu::PlanUsage.show(ui, &ring, 374., |ui, height| {
                 if ui.button("Open usage dashboard").clicked(){
                     self.page=Page::Usage;
                     crate::reporting::FOREGROUND.notify_one();
@@ -3485,6 +3492,10 @@ impl Desktop {
                             ui.weak(format!("Resets {}", crate::automation::local_time(t)));
                         }
                         ui.add_space(6.);
+                    }
+                    if self.usage_page.top_usage(ui, &self.view.state, &self.projects.recent, scope) {
+                        self.page = Page::Usage;
+                        ComposerMenu::dismiss(ui.ctx());
                     }
                     if ui.link("Usage limits…").clicked() {
                         self.tasks.tab = 2;
@@ -3525,17 +3536,21 @@ impl Desktop {
             ring
         });
         ComposerMenu::Budget.open_if_requested(ui, &ring, &mut self.requested_composer_menu);
-        ComposerMenu::Budget.show(ui, &ring, 320., |ui, height| {
+        ComposerMenu::Budget.show(ui, &ring, 374., |ui, height| {
             let priced = self.view.state.tuning.get(&model)
                 .is_some_and(|t| t.price_in.is_some() && t.price_out.is_some())
                 || provider.price(tag).is_some();
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                self.budget_menu(ui, provider, &spend, priced);
+                Self::budget_menu(&self.tx, ui, provider, &spend, priced);
+                if self.usage_page.top_usage(ui, &self.view.state, &self.projects.recent, scope) {
+                    self.page = Page::Usage;
+                    ComposerMenu::dismiss(ui.ctx());
+                }
             });
         });
     }
 
-    fn budget_menu(&self, ui: &mut egui::Ui, provider: &crate::providers::Provider, spend: &crate::meter::Spend, priced: bool) {
+    fn budget_menu(tx: &UnboundedSender<String>, ui: &mut egui::Ui, provider: &crate::providers::Provider, spend: &crate::meter::Spend, priced: bool) {
         let scope = &provider.id;
         let fill = spend.fill();
         let warn = spend.credit_limited();
@@ -3603,7 +3618,7 @@ impl Desktop {
                 });
         });
         if let Some(budget) = changed {
-            let _ = self.tx.send(format!(
+            let _ = tx.send(format!(
                 "/budget {}",
                 serde_json::to_string(&(scope, budget)).expect("Serializable budget")
             ));

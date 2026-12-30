@@ -362,6 +362,7 @@ impl Notebook {
         ui: &mut egui::Ui,
         ime: &mut ComposerIme,
         speech: &crate::speech::Settings,
+        live: crate::speech::LiveDictation,
     ) -> Option<(String, String)> {
         if self.root.is_none() && self.library == Library::Spindle && self.status.is_empty() {
             self.refresh(ui.ctx());
@@ -558,14 +559,13 @@ impl Notebook {
                         }
                         if self.voice.recording().is_some() {
                             if small(ui, Icon::Stop, "Finish note dictation") {
-                                self.voice.stop_recording(ui.ctx(), speech.clone());
+                                self.voice.stop_recording(ui.ctx());
                             }
                             if crate::widgets::close_button(ui, "Cancel recording").clicked() { self.voice.cancel_recording(); }
                         } else if self.voice.transcribing() {
                             ui.spinner();
                         } else if small(ui, Icon::Mic, "Dictate into this note") {
-                            self.voice.system_dictation = crate::local_speech::system_dictation(&speech);
-                            if let Err(error) = self.voice.start_recording() { self.status = format!("{error:#}"); }
+                            if let Err(error) = self.voice.start_recording(speech.clone(), live, None) { self.status = format!("{error:#}"); }
                             note.preview = false;
                         }
                         #[cfg(any(windows, target_os = "linux"))]
@@ -596,6 +596,7 @@ impl Notebook {
                     if close {
                         return true;
                     }
+                    self.voice.preview(ui);
                     if note.modified() {
                         ui.weak("Unsaved edits");
                     }
@@ -916,7 +917,7 @@ impl super::Desktop {
 
     fn note_editor(&mut self, ui: &mut egui::Ui) {
         let settings = self.speech_settings();
-        if let Some((name, text)) = self.notebook.show(ui, &mut self.android_ime, &settings) {
+        if let Some((name, text)) = self.notebook.show(ui, &mut self.android_ime, &settings, self.view.state.preferences.live_dictation) {
             self.attach_text(name, text);
             self.page = Page::Chat;
         }
@@ -1444,7 +1445,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        notebook.show(ui, &mut ime, &Default::default());
+                        notebook.show(ui, &mut ime, &Default::default(), Default::default());
                     });
                 },
             )

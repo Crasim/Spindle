@@ -13360,7 +13360,7 @@ impl Engine {
                 }
             }
             if may_work && !background && matches!(mode,SessionMode::Window){ reports.tick(&mut self.state.reporting); }
-            if may_work && !background && matches!(mode,SessionMode::Window){ libraries.tick(&mut self.state.libraries); }
+            if may_work && !background && matches!(mode,SessionMode::Window){ libraries.tick(&mut self.state); }
             if may_work && usage_fetch.is_none() && tokio::time::Instant::now() >= next_usage && !background {
                 if credit_fetch.is_none() {
                     let client = self.api.0.clone();

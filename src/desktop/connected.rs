@@ -14,6 +14,7 @@ pub(super) struct Panel {
     pub(super) reopen: Option<u64>,
     older: usize,
     sharing: bool,
+    confirm_all: Option<(String, String)>,
     compose: bool,
     drafts: BTreeMap<String, (String, String)>,
     pending: Option<(String, u64)>,
@@ -54,6 +55,7 @@ impl Panel {
     }
     fn select(&mut self, key: String, tx: &Tx) {
         self.selected = key;
+        self.confirm_all = None;
         self.older = 0;
         self.sharing = false;
         self.compose = false;
@@ -107,11 +109,78 @@ impl Panel {
             });
         });
     }
+    fn sync_options(&mut self, ui: &mut egui::Ui, state: &crate::state::State, tx: &Tx) {
+        let lib = &state.libraries;
+        if !libraries::SYNC_ALL_SOURCES
+            .iter()
+            .any(|kind| lib.enabled.contains(*kind))
+        {
+            return;
+        }
+        ui.separator();
+        ui.strong("Sync all");
+        let Some(pool) = &state.space else {
+            self.confirm_all = None;
+            ui.weak("Pair a device in Settings → Sync to share all chats from this computer.");
+            return;
+        };
+        let scope = libraries::sync_scope(pool);
+        ui.weak("Share read-only copies with every device in this sync pool. Turning this off keeps individual shares.");
+        ui.push_id("sync-all", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for kind in libraries::SYNC_ALL_SOURCES {
+                    if !lib.enabled.contains(kind) {
+                        continue;
+                    }
+                    let mut on = lib.syncs_all(kind, &scope);
+                    if ui.checkbox(&mut on, label(kind)).changed() {
+                        self.sharing = false;
+                        self.confirm_all = on.then(|| (kind.to_owned(), scope.clone()));
+                        if !on {
+                            issue(tx, Action::SyncAll(kind.into(), scope.clone(), false));
+                        }
+                    }
+                }
+            })
+        });
+        if let Some((kind, confirmed_scope)) = self.confirm_all.clone() {
+            if confirmed_scope != scope
+                || !lib.enabled.contains(&kind)
+                || lib.syncs_all(&kind, &scope)
+            {
+                self.confirm_all = None;
+                return;
+            }
+            let name = label(&kind);
+            let count = lib
+                .index
+                .entries
+                .values()
+                .filter(|row| row.kind == kind)
+                .count();
+            ui.group(|ui|{
+                ui.strong(format!("Sync all {name} chats?"));
+                ui.label(format!("{count} found so far. Includes archived chats, future chats and new messages. Visible text can contain private information. Files stay separate. Copies may remain after you stop sharing."));
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button(format!("Sync all {name} chats")).clicked(){
+                        issue(tx,Action::SyncAll(kind,scope,true));
+                        self.confirm_all=None;
+                    }
+                    if ui.button("Cancel").clicked(){self.confirm_all=None;}
+                });
+            });
+        }
+    }
     fn actions(&mut self, ui: &mut egui::Ui, row: &Session, view: &View, tx: &Tx) {
         let state = &view.state;
         let lib = &state.libraries;
         let key = &row.key;
         let local = row.host.is_empty();
+        let all = local
+            && state
+                .space
+                .as_ref()
+                .is_some_and(|pool| lib.syncs_all(&row.kind, &libraries::sync_scope(pool)));
         ui.horizontal_wrapped(|ui| {
             if self.model.is_empty()
                 || (self.model != state.model && !view.models.contains(&self.model))
@@ -156,7 +225,14 @@ impl Panel {
             if local && let Some(pool) = &state.space {
                 let shared = lib.shares.get(&format!("{}:{key}", row.kind))
                     == Some(&pool.identity.device.id);
-                if shared {
+                if all {
+                    ui.weak(format!("Sync all · {}", label(&row.kind)))
+                        .on_hover_text(if shared {
+                            "Also shared individually. Turning off Sync all keeps this chat shared."
+                        } else {
+                            "Managed under Local libraries → Sync all."
+                        });
+                } else if shared {
                     if ui.button("Stop sharing").clicked() {
                         issue(tx, Action::Share(key.clone(), row.revision.clone(), false));
                     }
@@ -165,7 +241,7 @@ impl Panel {
                 }
             }
         });
-        if self.sharing && local {
+        if self.sharing && local && !all {
             ui.group(|ui|{
                 ui.label("Share this conversation and future visible messages with all devices in this sync pool? No project files are included. Earlier copies may remain after sharing stops.");
                 ui.horizontal_wrapped(|ui|{
@@ -286,6 +362,7 @@ impl Panel {
                     }
                 });
                 if !lib.enabled.is_empty() {
+                    self.sync_options(ui,&view.state,tx);
                     ui.separator();
                     ui.strong("Connected send · Experimental");
                     ui.weak("Off by default. Allow explicit replies through each local app’s account and permissions. Shared copies stay read-only.");
@@ -308,6 +385,12 @@ impl Panel {
         }
         for (kind, e) in &lib.index.errors {
             ui.weak(format!("{} · {e}", label(kind)));
+        }
+        if lib.index.remaining != 0 && !lib.sync_all.is_empty() {
+            ui.weak(format!(
+                "Preparing chats for sync · {} remaining",
+                lib.index.remaining
+            ));
         }
         if lib.index.skipped != 0 {
             ui.weak(format!(
@@ -455,8 +538,18 @@ fn connected_views_fit_narrow_and_desktop_panels() {
     index.entries.insert(row.key.clone(), row);
     v.state.libraries.index = std::sync::Arc::new(index);
     v.state.libraries.enabled.insert("claude-code".into());
+    v.state.libraries.enabled.insert("codex".into());
+    let pool = crate::sync::adapter::SyncState::new(
+        crate::sync::space::Space::create("desk", None).unwrap().id,
+    );
+    let scope = libraries::sync_scope(&pool);
+    v.state.space = Some(pool);
     for enabled in [false, true] {
         if enabled {
+            v.state
+                .libraries
+                .sync_all
+                .insert("claude-code".into(), scope.clone());
             v.state
                 .libraries
                 .connected_send
@@ -466,6 +559,7 @@ fn connected_views_fit_narrow_and_desktop_panels() {
             for selected in ["", "thread"] {
                 let mut panel = Panel {
                     selected: selected.into(),
+                    confirm_all: Some(("codex".into(), scope.clone())),
                     compose: enabled,
                     ..Default::default()
                 };
@@ -480,6 +574,9 @@ fn connected_views_fit_narrow_and_desktop_panels() {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
+                            if selected.is_empty() {
+                                panel.sync_options(ui, &v.state, &tx);
+                            }
                             panel.show(ui, &v, &tx);
                             assert!(
                                 ui.min_rect().width() <= width,

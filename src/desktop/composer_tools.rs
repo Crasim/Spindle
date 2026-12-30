@@ -67,9 +67,8 @@ impl Desktop {
     fn composer_voice(&mut self, ui: &mut egui::Ui, compact: bool) {
         if let Some(elapsed) = self.voice.recording() {
             let secs = elapsed.as_secs();
-            if small(ui, Icon::Stop, "Stop and write down what you said") {
-                let settings = self.speech_settings();
-                self.voice.stop_recording(ui.ctx(), settings);
+            if small(ui, Icon::Stop, "Finish dictation and insert the transcript") {
+                self.voice.stop_recording(ui.ctx());
             }
             if crate::widgets::close_button(ui, "Cancel recording").clicked() {
                 self.voice.cancel_recording();
@@ -92,15 +91,14 @@ impl Desktop {
             if small_control_sized(
                 ui,
                 Icon::Mic,
-                "Dictate: record from your microphone",
+                "Dictate into this message",
                 false,
                 size,
             )
             .clicked()
             {
-                self.voice.system_dictation =
-                    crate::local_speech::system_dictation(&self.speech_settings());
-                if let Err(e) = self.voice.start_recording() {
+                let settings=self.speech_settings();
+                if let Err(e) = self.voice.start_recording(settings, self.view.state.preferences.live_dictation, Some(self.view.state.chat_id)) {
                     self.notice = format!("{e:#}");
                 }
             }
@@ -334,6 +332,14 @@ mod tests {
         app.tx = tx;
         app.draft = "Hold this thought".into();
         app.view.state.model = "@test/small".into();
+        let chat = app.view.state.chat_id;
+        app.view.state.thread.project = Some("a/Waterward".into());
+        crate::reporting::record(
+            &mut app.view.state,
+            "@test/small",
+            &crate::automation::Observation { input: 4200, ..Default::default() },
+            Some(chat),
+        );
         app.view.state.providers.push(
             serde_json::from_value(serde_json::json!({
                 "id":"test", "name":"Test", "base":"https://example.com/v1",
@@ -400,6 +406,10 @@ mod tests {
             let panel = click(&mut app, visible_text(&choices, title).unwrap());
             assert!(ComposerMenu::current(&ctx) == Some(menu), "{title}");
             assert!(visible_text(&panel, title).is_some());
+            if matches!(menu, ComposerMenu::PlanUsage | ComposerMenu::Budget) {
+                assert!(visible_text(&panel, "Waterward").is_some(), "{title}");
+                assert!(visible_text(&panel, "4.2K  ·  100%").is_some(), "{title}");
+            }
             app.go_back(&ctx);
             assert!(ComposerMenu::current(&ctx).is_none());
         }

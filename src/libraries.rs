@@ -24,6 +24,12 @@ pub const SOURCES: [(&str, &str); 4] = [
     ("opencode", "OpenCode"),
     ("hermes", "Hermes"),
 ];
+pub const SYNC_ALL_SOURCES: [&str; 2] = ["codex", "claude-code"];
+
+/// Bind consent to the pool and device shown when the user made the choice.
+pub fn sync_scope(sync: &crate::sync::adapter::SyncState) -> String {
+    format!("{}:{}", sync.identity.keys.space, sync.identity.device.id)
+}
 pub fn label(kind: &str) -> &'static str {
     SOURCES
         .iter()
@@ -63,6 +69,7 @@ pub struct Index {
     pub entries: BTreeMap<String, Session>,
     pub errors: BTreeMap<String, String>,
     pub skipped: usize,
+    pub remaining: usize,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -73,6 +80,11 @@ pub struct Library {
     pub connected_send: BTreeSet<String>,
     /// Each explicit share belongs only to the original device in that pool.
     pub shares: BTreeMap<String, String>,
+    /// Separate from individual shares and native send permissions.
+    pub sync_all: BTreeMap<String, String>,
+    /// Revisions already in this device's signed manifest, for releasing cached text.
+    #[serde(skip)]
+    published: Arc<BTreeMap<String, String>>,
     /// Local navigation only. Refreshing the source never edits a working branch.
     pub branches: BTreeMap<String, (u64, String)>,
     #[serde(skip)]
@@ -97,6 +109,19 @@ pub struct Library {
     pub branched: Option<(String, u64)>,
 }
 impl Library {
+    pub fn syncs_all(&self, kind: &str, scope: &str) -> bool {
+        SYNC_ALL_SOURCES.contains(&kind)
+            && self.enabled.contains(kind)
+            && self.sync_all.get(kind).is_some_and(|saved| saved == scope)
+    }
+    fn scan_config(&self, sync: Option<&crate::sync::adapter::SyncState>) -> Self {
+        let mut config = self.clone();
+        let scope = sync.map(sync_scope);
+        config
+            .sync_all
+            .retain(|kind, _| scope.as_ref().is_some_and(|id| self.syncs_all(kind, id)));
+        config
+    }
     pub fn permits_send(&self, key: &str) -> bool {
         !cfg!(target_os = "android")
             && self.index.entries.get(key).is_some_and(|s| {
@@ -133,6 +158,7 @@ pub enum Action {
     Open(String),
     Refresh,
     Share(String, String, bool),
+    SyncAll(String, String, bool),
     Branch(String, String),
 }
 static ACTIONS: std::sync::Mutex<Vec<(String, Action)>> = std::sync::Mutex::new(Vec::new());
@@ -313,7 +339,7 @@ impl Controller {
                     self.selected = key.clone();
                     lib.sending = Some(key);
                     lib.feedback = None;
-                    let config = lib.clone();
+                    let config = lib.scan_config(state.space.as_ref());
                     self.job = Some(tokio::spawn(async move {
                         native::resume(config, s, text).await
                     }));
@@ -334,6 +360,7 @@ impl Controller {
                     lib.enabled.insert(kind);
                 } else {
                     lib.connected_send.remove(&kind);
+                    lib.sync_all.remove(&kind);
                     lib.enabled.remove(&kind);
                     lib.shares
                         .retain(|key, _| !key.starts_with(&format!("{kind}:")));
@@ -346,7 +373,27 @@ impl Controller {
                             .map(|(k, s)| (k.clone(), s.clone())),
                     );
                     lib.index = Arc::new(index);
+                    crate::sync::live::want(state, crate::sync::adapter::Want::Activity);
                 }
+            }
+            Action::SyncAll(kind, scope, on) => {
+                ensure!(
+                    !cfg!(target_os = "android")
+                        && SYNC_ALL_SOURCES.contains(&kind.as_str())
+                        && lib.enabled.contains(&kind),
+                    "Connect Codex or Claude Code on this computer first."
+                );
+                let sync = state.space.as_ref().context("Set up a sync pool first.")?;
+                ensure!(
+                    scope == sync_scope(sync),
+                    "The sync pool changed. Review the sharing choice again."
+                );
+                if on {
+                    lib.sync_all.insert(kind, scope);
+                } else {
+                    lib.sync_all.remove(&kind);
+                }
+                crate::sync::live::want(state, crate::sync::adapter::Want::Activity);
             }
             Action::Share(key, rev, on) => {
                 let owner = &state
@@ -426,12 +473,13 @@ impl Controller {
     pub fn scheduled(&self, lib: &Library) -> bool {
         !cfg!(target_os = "android") && !lib.enabled.is_empty() && !self.busy()
     }
-    pub fn tick(&mut self, lib: &mut Library) {
+    pub fn tick(&mut self, state: &mut State) {
         #[cfg(target_os = "android")]
-        let _ = lib;
+        let _ = state;
         #[cfg(not(target_os = "android"))]
-        if self.scheduled(lib) && Instant::now() >= self.next {
-            let config = lib.clone();
+        if self.scheduled(&state.libraries) && Instant::now() >= self.next {
+            let lib = &mut state.libraries;
+            let config = lib.scan_config(state.space.as_ref());
             let selected = self.selected.clone();
             // A branch always rereads its source even when metadata is unchanged.
             let force = self.pending.is_some();
@@ -472,6 +520,25 @@ impl Controller {
             );
         match result {
             Ok(book) => {
+                let catching_up = lib.index.remaining > 0;
+                let notify = book.remaining == 0
+                    && state.space.as_ref().is_some_and(|sync| {
+                        let scope = sync_scope(sync);
+                        lib.sync_all.keys().any(|k| lib.syncs_all(k, &scope))
+                            && (catching_up
+                                || lib.index.entries.len() != book.entries.len()
+                                || book.entries.iter().any(|(key, row)| {
+                                    lib.syncs_all(&row.kind, &scope)
+                                        && lib.index.entries.get(key).is_none_or(|old| {
+                                            old.revision != row.revision
+                                                || old.title != row.title
+                                                || old.archived != row.archived
+                                        })
+                                }))
+                    });
+                if book.remaining > 0 {
+                    self.next = Instant::now() + Duration::from_millis(750);
+                }
                 lib.index = Arc::new(book);
                 lib.checked = now();
                 lib.error = None;
@@ -483,6 +550,9 @@ impl Controller {
                     && let Err(e) = branch(state, &pending.key, pending.model)
                 {
                     state.libraries.error = Some(e.to_string());
+                }
+                if notify {
+                    crate::sync::live::want(state, crate::sync::adapter::Want::Activity);
                 }
             }
             Err(e) => {

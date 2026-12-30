@@ -71,9 +71,9 @@ class Connected(unittest.TestCase):
         self.addCleanup(self.h.close)
         self.addCleanup(self.oc.close)
 
-    def scan(self,previous=None,sources=SOURCES):
+    def scan(self,previous=None,sources=SOURCES,bulk=(),wanted=None):
         prev=(previous or {}).get("entries",{})
-        req=dict(sources=sources,wanted=list(prev),
+        req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,
             index={v["fid"]:{i:j for i,j in v.items() if i!="lines"} for v in prev.values() if "fid" in v},
             loaded={k:v["revision"] for k,v in prev.items() if v.get("lines")},
             stamps={k:v["stamp"] for k,v in prev.items() if v.get("lines")})
@@ -104,6 +104,42 @@ class Connected(unittest.TestCase):
         for key,row in synced["entries"].items():
             self.assertEqual(row["lines"][-1]["content"],"second",row)
             self.assertNotEqual(row["revision"],opened["entries"][key]["revision"])
+
+    def test_sync_all_batches_archived_and_future_chats_without_loading_other_sources(self):
+        archive=self.root/"archived_sessions"
+        archive.mkdir()
+        for i in range(70):
+            co=(archive if i%2 else self.co.parent)/f"{i}.jsonl"
+            append(co,dict(type="session_meta",payload=dict(id=f"codex-{i}",cwd=str(self.root))),
+                   dict(type="event_msg",payload=dict(type="user_message",message=f"Codex {i}")))
+            append(self.cl.parent/f"{i}.jsonl",dict(type="user",sessionId=f"claude-{i}",
+                   message=dict(role="user",content=f"Claude {i}")))
+        before=self.files()
+        options=dict(bulk=["codex","claude-code"],wanted=[])
+        prev=None
+        loaded={}
+        for remaining in (78,14,0,0):
+            result=self.scan(prev,**options)
+            self.assertEqual(result["remaining"],remaining)
+            batch={k:s for k,s in result["entries"].items() if s.get("lines")}
+            self.assertLessEqual(len(batch),64)
+            self.assertFalse(loaded.keys() & batch.keys())
+            loaded.update(batch)
+            # Mirror the Rust controller's reuse of unchanged transcripts.
+            result["entries"].update(loaded)
+            prev=result
+        self.assertEqual(len(loaded),142)
+        self.assertEqual(sum(row["archived"] for row in loaded.values()),35)
+        self.assertEqual({s["kind"] for s in loaded.values()},set(options["bulk"]))
+        self.assertEqual(self.files(),before)
+        append(self.cl.parent/"later.jsonl",dict(type="user",sessionId="later",
+               message=dict(role="user",content="new after opt-in")))
+        append(self.co,dict(type="event_msg",payload=dict(type="agent_message",message="continued")))
+        later=self.scan(prev,**options)
+        self.assertEqual({s["lines"][-1]["content"] for s in later["entries"].values() if s.get("lines")},
+                         {"continued","new after opt-in"})
+        only=self.scan(bulk=["claude-code"],wanted=[])
+        self.assertEqual({s["kind"] for s in only["entries"].values() if s.get("lines")},{"claude-code"})
 
     def test_unfinished_append_and_recovery(self):
         before=self.scan(self.scan())

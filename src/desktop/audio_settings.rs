@@ -41,6 +41,7 @@ pub(super) struct VoiceForm {
     builtin_whisper: String,
     builtin_voice: String,
     private_speech: bool,
+    live_dictation: crate::speech::LiveDictation,
     download: Option<(std::sync::Arc<crate::local_speech::Progress>, mpsc::Receiver<Result<()>>)>,
     download_status: String,
 }
@@ -120,6 +121,7 @@ impl VoiceForm {
                 prefs.builtin_whisper.clone()
             };
             self.private_speech = prefs.private_speech;
+            self.live_dictation = prefs.live_dictation;
             self.builtin_voice = if prefs.builtin_voice.is_empty() {
                 crate::local_speech::suggested_voice().to_owned()
             } else {
@@ -381,6 +383,27 @@ impl VoiceForm {
                 } else if cfg!(target_os = "android") && (self.tts_provider == "builtin" || self.stt_provider == "builtin") {
                     ui.weak("Uses Android's own voices and speech recognition, with nothing to download. The microphone button listens live.");
                 }
+                use crate::speech::LiveDictation;
+                let modes = [
+                    (LiveDictation::Automatic, "Automatic"),
+                    (LiveDictation::Provider, "Include remote services"),
+                    (LiveDictation::Off, "Off"),
+                ];
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Live dictation");
+                    egui::ComboBox::from_id_salt("live-dictation")
+                        .selected_text(modes.iter().find(|(mode,_)| *mode == self.live_dictation).unwrap().1)
+                        .show_ui(ui, |ui| {
+                            for (mode, label) in modes {
+                                ui.selectable_value(&mut self.live_dictation, mode, label);
+                            }
+                        });
+                });
+                ui.weak(match self.live_dictation {
+                    LiveDictation::Automatic => "Preview words as you speak with built-in speech or a local speech server. Android previews depend on your speech service.",
+                    LiveDictation::Provider => "Sends short clips to your selected service while recording. This may cost extra. Cancel cannot recall audio already sent.",
+                    LiveDictation::Off => "Only show the finished transcript.",
+                });
                 ui.checkbox(&mut self.read_aloud, "Read each reply aloud when it finishes");
                 if effective.tts_model.is_empty() && effective.stt_model.is_empty() {
                     ui.weak("Nothing can speak or hear yet. In Ollama: ollama pull lfm3-omni, or set up Fish below.");
@@ -416,7 +439,8 @@ impl VoiceForm {
                     || self.fish_voice != prefs.fish_voice
                     || self.builtin_whisper != prefs.builtin_whisper && self.stt_provider == "builtin"
                     || self.builtin_voice != prefs.builtin_voice && self.tts_provider == "builtin"
-                    || self.private_speech != prefs.private_speech;
+                    || self.private_speech != prefs.private_speech
+                    || self.live_dictation != prefs.live_dictation;
                 if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
                     let mut p = prefs.clone();
                     p.speech_url = if self.url.trim().is_empty() {
@@ -444,6 +468,7 @@ impl VoiceForm {
                     p.builtin_whisper = self.builtin_whisper.clone();
                     p.builtin_voice = self.builtin_voice.clone();
                     p.private_speech = self.private_speech;
+                    p.live_dictation = self.live_dictation;
                     self.url = p.speech_url.clone();
                     command = Some(format!(
                         "/preferences {}",

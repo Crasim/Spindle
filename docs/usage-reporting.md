@@ -1,6 +1,6 @@
 # Usage reporting in Spindle
 
-Open **Usage** in the sidebar or use `/usage`. Choose **Limits** to see how much of a subscription is left, **Tokens** to see where Spindle spent tokens, or **Cost** to review charges and estimates.
+Open **Misc → Usage** in the sidebar or use `/usage`. Choose **Limits** to see how much of a subscription is left, **Tokens** to see where Spindle spent tokens, or **Cost** to review charges and estimates.
 
 ## What the numbers mean
 
@@ -16,6 +16,14 @@ On first opening **Usage** on desktop, Spindle looks for installed Codex and Cla
 Spindle checks enabled sources every five minutes while the desktop is active, and on returning to the app after a minute since the last check. Manual refreshes within ten seconds of a check are coalesced. A failed check, expired reset or old reading is marked stale. The last known values remain visible. API response headers, including possible throughput limits, appear separately. Account budgets and the household reserve continue to use their own enforcement checks.
 
 For example, if another client uses 25 percentage points of the same weekly allowance, the next provider reading reflects that change once the provider updates. No file sync is needed. Spindle cannot attribute those points to a project from the percentage alone. Different accounts, organizations or separate API billing pools can have independent limits.
+
+## Find the busiest projects
+
+Open **Usage → Limits** to see the six biggest users of tokens on this device over seven days. Switch between **Projects** and **Threads** or pick a provider. The plan and API budget menus beside the message box show the same ranking for the active provider. Select a project to see its threads, then a thread to see its activity by time and model. **See full project usage** opens the complete list.
+
+The percentages divide each row by **all tracked tokens in the selection**, including rows outside the top six. A project using 40% of the recorded tokens might consume a different share of a subscription. The provider measures account limits separately. The seven days follow the dashboard’s UTC day boundaries and can differ from a plan’s reset window.
+
+Under **Tokens** or **Cost**, change the date range, provider, model or device to recalculate the ranking. Cost shares combine reported amounts and API-equivalent estimates for priced calls. Project membership follows each thread’s current folder. **No project** covers standalone threads. **Unattributed** includes calls without a matching local thread and totals shared by other devices. External history summaries have no local thread breakdown.
 
 ## Detail and privacy
 

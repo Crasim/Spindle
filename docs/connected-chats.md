@@ -1,6 +1,6 @@
 # Connected chats
 
-Open **Connected chats** in the sidebar. Expand **Local libraries** and switch on the harnesses you use. Spindle groups sessions by their recorded project and checks for new sessions and messages automatically. The original harness stays in charge of its files.
+Open **Misc → Connected chats** in the sidebar. Expand **Local libraries** and switch on the harnesses you use. Spindle groups sessions by their recorded project and checks for new sessions and messages automatically. The original harness stays in charge of its files.
 
 ## Work from the latest copy
 
@@ -29,6 +29,14 @@ The desktop reader uses Spindle’s Python runtime or a supported Python 3.11+ i
 | Hermes | `state.db` under `HERMES_HOME` or `~/.hermes` | `hermes chat --resume` with stdin, using a version supporting `--query-file` and `--oneshot`. Sessions without a recorded directory use the user's home directory. |
 
 OpenCode and Hermes apply their own tool permissions. Native calls use the harness’s account and can spend its allowance. They are separate from Spindle model routing and tool approvals. Reading a library never submits prompts. Only explicit sends on the source computer can launch the native CLI. Keep the desktop CLI executable on PATH. On Windows the CLI must be an executable.
+
+## Sync all Codex or Claude Code chats
+
+On the computer with the original history, open **Connected chats → Local libraries**. Connect the harness there. With a sync pool set up, select **Codex**, **Claude Code** or both under **Sync all**. Confirm each library once. Both switches start off and apply only to this computer and pool.
+
+Every device in that pool can read and branch from the visible messages in current, archived and future conversations. Enable **Archived** in the list to see archived chats. Spindle prepares the initial history in batches and checks for new messages automatically. Normal sync schedules and pauses still apply. Allow time for the source computer to finish syncing.
+
+Turning off **Sync all** withdraws the bulk listings on the next sync. Chats you shared individually stay shared. Disconnecting the library removes both choices. Earlier copies and branches may remain. Syncing a library never enables **Connected send** or shares project files, credentials from account settings, or native session IDs. Visible text and titles may contain private information.
 
 ## Privacy and sharing
 
