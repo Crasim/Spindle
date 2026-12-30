@@ -699,6 +699,10 @@ pub struct State {
     pub attachment: Option<Attachment>,
     pub drafts: BTreeMap<String, String>,
     pub skills: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) skill_grants: BTreeMap<String, crate::skill_safety::Grant>,
+    #[serde(skip)]
+    pub(crate) skill_review: Option<std::sync::Arc<crate::skill_safety::Review>>,
 }
 
 /// How much a reasoning model should think before answering.
@@ -1576,10 +1580,10 @@ impl State {
     }
 
     pub fn skill_definition(&self, name: &str) -> Option<&str> {
-        self.skills
-            .get(name)
-            .map(String::as_str)
-            .or_else(|| builtin_skill(name))
+        match self.skills.get(name) {
+            Some(text) => crate::skill_safety::approved(self, name).then_some(text.as_str()),
+            None => builtin_skill(name),
+        }
     }
 
     pub fn skill_catalog(&self, limit: usize, include_builtins: bool) -> String {
@@ -1587,19 +1591,16 @@ impl State {
             .chain(self.skills.keys().map(String::as_str).filter(|name| {
                 !include_builtins || builtin_skill(name).is_none()
             }))
-            .take(limit)
             .filter_map(|name| {
                 let definition = self.skill_definition(name)?;
-                let description: String = skill_description(definition)
-                    .chars()
-                    .take(140)
-                    .collect();
+                let description = crate::skill_safety::description(definition, 140);
                 Some(if description.is_empty() {
                     format!("/{name}")
                 } else {
                     format!("/{name} · {description}")
                 })
             })
+            .take(limit)
             .collect::<Vec<_>>()
             .join("\n")
     }

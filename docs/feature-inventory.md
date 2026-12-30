@@ -148,7 +148,7 @@ This is a reference to the controls, workflows, tools and integrations in the Sp
 ## Skills and plugins
 
 - **Settings → Skills.** Browse built-in and locally installed guides. Read a definition, use it with a task, or invoke its slash name. Matching prompts can receive relevant bundled instructions automatically. A model can list or read installed skills, subject to access policy. [Automatic selection](../src/engine/skill_guidance.rs) · [Library and builder](../src/desktop.rs) · [Built-in catalog](#bundled-skill-index)
-- **Authoring.** Give the skill builder a command name and brief, generate a draft, inspect the Markdown, try it with an example, copy/export it and install it. Import a local `SKILL.md` with name, description and instructions. Reinstall to update or remove an installed skill. Scheduled skill work records the definition and installed skills can be shared through opted-in sync. [Skill commands](../src/engine.rs) · [Skills UI](../src/desktop.rs) · [Sync](../src/sync/adapter.rs)
+- **Authoring.** Generate a draft, review the Markdown and enable a local copy before testing. Workspace imports can include reviewed examples and references. Scheduled work records the definition. Opt-in sync shares the main document. Each device makes its own approval decision. [Review and use skills](skill-review.md) · [Skills UI](../src/desktop.rs) · [Sync](../src/sync/adapter.rs)
 - **External tools in Plugins.** Find opens a tool-discovery request in chat. Inspect local capabilities or search npm, PyPI and GitHub releases. Review the package, source, version, ID and exposed commands. Copy the ID. An approved install can load a pinned npm CLI or a GitHub release asset with its digest. Run its declared command with arguments in the sandbox. PyPI package discovery and sandbox Python package installation have their own paths. [Catalog and installation](../src/tool_catalog.rs) · [Plugin cards](../src/desktop/settings.rs) · [Python packages](../src/packages.rs)
 
 - **Tool and skill distinction.** A skill contributes instructions. An installed tool contributes executable commands. An account connector contributes access to a specific user grant. The three have separate settings and checks. [Skill registry](../src/state.rs#L1149) · [External command registry](../src/tool_catalog.rs) · [Connector operations](../src/connectors/account.rs)
@@ -319,7 +319,7 @@ The parser recognizes **44 named operations**. The native function catalog defin
 | [`python`](../src/tools.rs#L660) | Run a Python script with optional arguments in the sandbox. |
 | [`read`](../src/tools.rs#L626) | Read a numbered page, resume a long line and keep or release an excerpt. |
 | [`read_note`](../src/tools.rs#L798) | Read one note and return its revision hash and continuation offset. |
-| [`read_skill`](../src/tools.rs#L673) | List installed skills or load a particular guide. |
+| [`read_skill`](../src/tools.rs) | List or search enabled guides, load a page or read a reviewed reference. |
 | [`remote_job`](../src/tools.rs#L687) | Request inventory, web reading, scripts, tools or builds on the selected peer. |
 | [`request_permission`](../src/tools.rs#L683) | Present one exact named tool action for a user decision. |
 | [`run_tool`](../src/tools.rs#L686) | Run a declared command from an installed tool in the sandbox. |

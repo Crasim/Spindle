@@ -4,6 +4,7 @@ use crate::tools::Call;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Bounds {
+    pub no_tools: bool,
     pub files: bool,
     pub browser_off: bool,
     pub execution_off: bool,
@@ -58,11 +59,37 @@ impl Bounds {
                 })
             })
         };
+        // Keep this narrow. "No tools installed" and "no tools except read"
+        // describe different situations from asking for an answer without tools.
+        let no_tools = prompt.split(['.', '!', '?', '\n', ';', ',']).any(|part| {
+            let part = part.trim();
+            [
+                "no tools",
+                "no tool calls",
+                "use no tools",
+                "without tools",
+                "without using tools",
+                "do not use tools",
+                "don't use tools",
+                "do not call tools",
+                "don't call tools",
+                "do not make tool calls",
+            ]
+            .iter()
+            .any(|phrase| {
+                part.strip_suffix(phrase).is_some_and(|before| {
+                    before.is_empty() || before.ends_with(char::is_whitespace)
+                })
+            })
+        });
         Self {
+            no_tools,
             files,
-            browser_off: files
+            browser_off: no_tools
+                || files
                 || prohibited(&["browser", "web browser", "browsing", "web browsing"]),
-            execution_off: files
+            execution_off: no_tools
+                || files
                 || prohibited(&[
                     "shell",
                     "powershell",
@@ -104,6 +131,9 @@ impl Bounds {
     }
 
     pub fn blocks(&self, call: &Call) -> bool {
+        if self.no_tools {
+            return true;
+        }
         if self.files {
             return !matches!(
                 call,
@@ -216,6 +246,17 @@ mod tests {
         assert!(!Bounds::parse("Create an HTML browser game").browser_off);
         let subset = Bounds::parse("No shell, browser, external services or code execution.");
         assert!(subset.browser_off && subset.execution_off);
+        for text in [
+            "Answer directly without tools.",
+            "No tool calls! Give me the summary.",
+            "Use no tools",
+        ] {
+            let scope = Bounds::parse(text);
+            assert!(scope.blocks(&Call::List { path: None }));
+            assert!(scope.browser_off && scope.execution_off);
+        }
+        assert!(!Bounds::parse("There are no tools installed.").no_tools);
+        assert!(!Bounds::parse("Use no tools except read.").no_tools);
     }
     #[test]
     fn interleaved_replies_stay_with_their_request() {

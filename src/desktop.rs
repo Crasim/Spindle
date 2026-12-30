@@ -3366,19 +3366,50 @@ impl Desktop {
             if ui.button("Create skill").clicked() {
                 self.builder = true;
             }
-            if ui.button("Install from workspace").clicked() {
+            if ui.button("Review workspace skill…").clicked() {
                 #[cfg(windows)]
                 if let Some(path) = rfd::FileDialog::new()
                     .set_directory(&self.root)
                     .add_filter("Skill definition", &["md"])
                     .pick_file()
                 {
-                    self.send(format!("/skills install {}", path.display()));
+                    self.send(format!("/skills review {}", path.display()));
                 }
                 #[cfg(not(windows))]
-                self.compose("/skills install ");
+                self.compose("/skills review ");
             }
         });
+        ui.label("Use /name or mention $name to attach a skill directly. New or changed skills need review on each device.");
+        if let Some(review) = self.view.state.skill_review.clone() {
+            ui.group(|ui| {
+                ui.strong(format!("Review /{}", review.name));
+                ui.label(&review.source);
+                ui.label("Only the Markdown below will be available to models. It may be sent to your model provider. Existing tool permissions still apply.");
+                ui.label("Static checks can miss hazards. Check the instructions and references before enabling.");
+                for reason in &review.blocked {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Blocked · {reason}"));
+                }
+                for warning in &review.warnings {
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                }
+                ui.push_id(&review.id, |ui| {
+                    for (name, text) in std::iter::once(("SKILL.md", &review.text))
+                        .chain(review.notes.iter().map(|(k, v)| (k.as_str(), v))) {
+                        ui.collapsing(name, |ui| {
+                            egui::ScrollArea::vertical().max_height(260.).show(ui, |ui| { ui.label(text); });
+                        });
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if review.blocked.is_empty() && ui.button("Enable reviewed text on this device").clicked() {
+                        self.send(format!("/skills approve {}", review.id));
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        self.send("/skills dismiss");
+                    }
+                });
+            });
+        }
         ui.add_space(12.);
         ui.heading("Built-in");
         ui.group(|ui| {
@@ -3416,19 +3447,22 @@ impl Desktop {
                 ui.label(Text::new("None yet").color(muted()));
             }
             for (name, body) in skills {
-                egui::CollapsingHeader::new(&name)
+                let enabled = title == "Installed" && crate::skill_safety::approved(&self.view.state, &name);
+                let label = if enabled { format!("/{name}") } else { format!("/{name} · Review required") };
+                egui::CollapsingHeader::new(label)
                     .id_salt((title, &name))
                     .show(ui, |ui| {
                         ui.label(&body);
                         ui.horizontal_wrapped(|ui| {
-                            if title == "Drafts" && ui.button("Install").clicked() {
-                                self.send(format!("/skills install {name}"));
+                            if !enabled && ui.button("Review…").clicked() {
+                                let action = if title == "Drafts" { "review" } else { "review-installed" };
+                                self.send(format!("/skills {action} {name}"));
                             }
-                            if ui.button("Try example").clicked() {
-                                self.compose(&format!("/skills test {name} "));
-                            }
-                            if title == "Installed" && ui.button("Use skill").clicked() {
+                            if enabled && ui.button("Use skill").clicked() {
                                 self.compose(&format!("/{name} "));
+                            }
+                            if enabled && ui.button("Disable on this device").clicked() {
+                                self.send(format!("/skills disable {name}"));
                             }
                             if ui.button("Copy Markdown").clicked() {
                                 ui.ctx().copy_text(body.clone());

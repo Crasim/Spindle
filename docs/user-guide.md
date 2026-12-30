@@ -46,7 +46,8 @@
 - To keep this layout on a wider screen, enable **Settings → Conversations → Always use compact toolbar**. Each device remembers its own choice.
 - Use **+** or the paperclip to attach **Files**, **Notes** or **Another conversation**. A screenshot and a log can go in one message. Check the action and destination under the composer before sending. If Spindle rejects the submission, it restores the draft and attachments to the original chat.
 - **Settings → Skills** includes guides for image generation and editing, ComfyUI workflows, workspace files, HTML previews, web research, notes, project recall, Browser Link, and Android builds. Spindle includes one relevant built-in guide automatically for matching requests. You can also invoke any guide with `/<name> <task>`.
-- To add your own, create and test a draft in **Settings → Skills**, or review and install a local UTF-8 `SKILL.md` with `name`, `description`, and instructions. Spindle copies the definition into the local registry. Reinstall to update it.
+- To add your own, open **Settings → Skills**. Choose **Review workspace skill…** or review a draft. Check the warnings, read the text and references, then choose **Enable reviewed text on this device**. You can disable it later without removing it from other devices.
+- Type `/skills find release notes` to look up a guide. Mention `$release-summary` in a message or start with `/release-summary` to supply the instructions directly. This works even when the model struggles with tool calls. See [reviewing skills](skill-review.md) for supported files, safety checks and limits.
 
 ## Inline visuals
 

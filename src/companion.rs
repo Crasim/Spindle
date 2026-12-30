@@ -24,6 +24,8 @@ pub(crate) mod launch;
 pub(crate) use launch::{Session, Watch, cli, start};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod skill_qa;
 
 const MAX_WORKERS: usize = 8;
 const CLOUD: &str = "@ollama-cloud/";

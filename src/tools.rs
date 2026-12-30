@@ -138,6 +138,12 @@ pub enum Call {
     ReadSkill {
         #[serde(default)]
         name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        query: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<usize>,
     },
     #[serde(rename = "call_model", alias = "spawn_agent")]
     CallModel {
@@ -393,8 +399,9 @@ impl Call {
             Call::ReadNote { path, .. } => format!("Read note {path}"),
             Call::WriteNote { title, .. } => format!("Create note {title}"),
             Call::PatchNote { path, .. } => format!("Edit note {path}"),
-            Call::ReadSkill { name } if name.trim().is_empty() => "List installed skills".into(),
-            Call::ReadSkill { name } => format!("Read skill {}", short(name, 60)),
+            Call::ReadSkill { name, query, .. } if name.trim().is_empty() && !query.is_empty() => format!("Find skill {}", short(query, 60)),
+            Call::ReadSkill { name, .. } if name.trim().is_empty() => "List enabled skills".into(),
+            Call::ReadSkill { name, .. } => format!("Read skill {}", short(name, 60)),
             Call::CallModel { helper: Some(name), accept: Some(_), .. } => format!("Accept work from {name}"),
             Call::CallModel { helper: Some(name), resume: true, .. } => format!("Resume swarm after {name}"),
             Call::CallModel { helper: Some(name), assignment, .. } if assignment.is_empty() => format!("Inspect helper {name}"),
@@ -707,8 +714,8 @@ pub fn definitions() -> serde_json::Value {
         f("web_search","Find public web pages. Provide a short search phrase without private workspace content.",serde_json::json!({"query":s("Public search terms")}), &["query"]),
         f(
             "read_skill",
-            "Load an installed skill's instructions, or list installed skills. Existing tool permissions apply.",
-            serde_json::json!({"name": s("Installed skill name; omit to list available skills")}),
+            "Find enabled skills with query, load by name, or omit both to list. Use name and query together for relevant passages. Only reviewed text is available. Existing tool permissions apply.",
+            serde_json::json!({"name":s("Skill name to load"), "query":s("Keywords or a short task description"), "reference":s("Exact reviewed reference listed by a skill"), "page":{"type":"integer","minimum":1,"description":"Original page, starting at 1. Overrides passage selection."}}),
             &[]
         ),
         f("message_helper", "Send a message to an existing named helper. Include the observed failure, expected result and requested work in the message.", serde_json::json!({"helper":s("Existing helper name"), "message":s("Full text to send to the helper"),"cli_model":s("Optional model switch for an external CLI helper. Omit to keep its current model.")}), &["helper","message"]),
@@ -1467,7 +1474,7 @@ fn normalize(value: &mut serde_json::Value) {
             "read_note" => &["library", "path", "offset"],
             "write_note" => &["library", "title", "content"],
             "patch_note" => &["library", "path", "find", "replace", "hash"],
-            "read_skill" => &["name"],
+            "read_skill" => &["name","query","reference","page"],
             "call_model" | "spawn_agent" => &["model", "cli_model", "assignment", "trust", "workers", "helper", "source", "accept", "resume"],
             "message_helper" => &["helper", "message", "assignment", "cli_model"],
             "ask_user" => &["question", "choices"],
@@ -2000,6 +2007,8 @@ pub(crate) fn read_file_page(root: &Path, call: &Call, path: &Path, window: u64,
 pub(crate) fn read_file_snapshot(root: &Path, call: &Call, path: &Path, window: u64,
     prior: &[&ReadSpan], resume: bool, snapshot: &mut Option<String>) -> Result<(String, Option<ReadSpan>)> {
     let Call::Read { start, lines, offset, context, .. } = call else { bail!("Not a read request") };
+    ensure!(!crate::skill_safety::skill_document(path),
+        "Use read_skill to load reviewed skill text. Workspace skills require review in Settings → Skills.");
     ensure!(*context != Some(PageContext::Release), "Release file excerpts through the active chat.");
     if !path.exists() {
         bail!("{}", missing_file(root, path));
@@ -2187,6 +2196,7 @@ pub(crate) fn run_scoped(
                 .take(9).map(str::to_ascii_lowercase).collect();
             if !(2..=8).contains(&terms.len()) { terms.clear(); }
             let mut collect = |path: &Path, hits: &mut Vec<String>| -> Result<()> {
+                if crate::skill_safety::skill_document(path) { return Ok(()); }
                 let body = text_of(path)?;
                 let name = rel(root, path);
                 for (n, line) in body.lines().enumerate() {

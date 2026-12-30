@@ -115,7 +115,7 @@ Spindle asks you to approve the selected model's reads, clicks, and text entry o
 
 ### Plugins and connectors
 
-Cowork shows the model descriptions of installed skills and lets it load a relevant skill with `read_skill`. Your existing tool permissions apply to actions the skill suggests.
+Cowork can search enabled guides with `read_skill`, load a page by name and request a reviewed reference. [Review new or changed skills](skill-review.md) on each device. Your existing tool permissions apply to actions the skill suggests.
 
 **Settings › Plugins** lists external tools installed on the device and opens a Cowork request to discover more. **Settings › Connectors** connects OneDrive, GitHub, Gmail, Google Drive, and Dropbox using a read-scoped access token. Tokens are verified against the service and encrypted on this device. Cowork can request read-only catalog lookups and Gmail snippets. Each lookup needs approval before results go to the selected model. Use **Disconnect** to remove the saved token.
 

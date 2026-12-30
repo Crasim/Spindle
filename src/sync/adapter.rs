@@ -1553,6 +1553,9 @@ fn import_with(
                     continue;
                 }
                 if let Some(t) = v["text"].as_str() {
+                    if state.skills.get(&name).map(String::as_str) != Some(t) {
+                        state.skill_grants.remove(&name);
+                    }
                     state.skills.insert(name.clone(), t.to_owned());
                     sync.base.insert(key, json!({ "text": t }));
                     n += 1;
@@ -1577,6 +1580,7 @@ fn import_with(
             }
             None => {
                 if sync.base.remove(&key).is_some() && state.skills.remove(&name).is_some() {
+                    state.skill_grants.remove(&name);
                     n += 1;
                 }
             }
@@ -3038,6 +3042,38 @@ mod tests {
         }
         assert_eq!(visited.len(),7);
         assert!(viewer.space.unwrap().pending_main.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skill_sync_never_transfers_a_local_approval() -> Result<()> {
+        let transports = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut sender = device_state(&desktop);
+        let mut receiver = device_state(&phone);
+        let review = |s: &mut State| -> Result<()> {
+            crate::skill_safety::stage(s, std::path::Path::new("."), "tidy", true)?;
+            let ticket = s.skill_review.as_ref().unwrap().id.clone();
+            crate::skill_safety::approve(s, &ticket)?;
+            Ok(())
+        };
+        let first = "---\nname: tidy\ndescription: Tidy notes\n---\nKeep the headings.";
+        sender.skills.insert("tidy".into(), first.into());
+        review(&mut sender)?;
+        round(&mut sender, &mut desktop, &transports, true).await?;
+        round(&mut receiver, &mut phone, &transports, true).await?;
+        assert_eq!(receiver.skills["tidy"], first);
+        assert!(receiver.skill_definition("tidy").is_none());
+        review(&mut receiver)?;
+        assert_eq!(receiver.skill_definition("tidy"), Some(first));
+        sender.skills.insert("tidy".into(), format!("{first} Sort by title."));
+        review(&mut sender)?;
+        round(&mut sender, &mut desktop, &transports, true).await?;
+        round(&mut receiver, &mut phone, &transports, true).await?;
+        assert!(receiver.skills["tidy"].contains("Sort by title"));
+        assert!(!receiver.skill_grants.contains_key("tidy"));
+        assert!(receiver.skill_definition("tidy").is_none());
         Ok(())
     }
 

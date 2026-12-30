@@ -79,6 +79,7 @@ mod rust_build;
 mod scan;
 mod service;
 mod speech;
+mod skill_safety;
 mod state;
 mod story;
 mod sync;

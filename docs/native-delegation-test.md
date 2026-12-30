@@ -41,6 +41,18 @@ Codex desktop reopened the branch. Native history returned both sets of worker r
 
 The offline [companion fixtures](../tests/companion.py) cover both event formats, duplicate IDs, errors and unrelated tools. The [connected history tests](../tests/test_connected.py) cover mixed client versions, fork boundaries and local-only display.
 
+### Claude Code on Windows beta.167
+
+Spindle resumed an existing Claude Code conversation with three earlier worker replies. The published Windows beta.167 executable started Claude Code 2.1.334 under the existing subscription. One new ferry exercise requested three calls to the session's MCP delegation tool. The run took 18 seconds with no manual approval, retry or follow-up prompt.
+
+| Worker | Callsign | Returned result |
+| --- | --- | --- |
+| `ergo:cloud` | Velvet Comet | One seat remaining |
+| `glm-5.4:cloud` | Amber Gull | Arrival at 09:54 |
+| `deepseek-v4.1-flash:1214-cloud` | Tidal Lark | Arrival at 10:01, one minute late |
+
+Claude concluded **NO-GO**. A fresh native resume displayed the new answers. The prior session bytes stayed intact. The Spindle reader matched the six tool calls and their replies across both rounds. A headless test of the compiled beta.167 conversation panel displayed all six on first open, cached reopen and forced refresh. This verifies persisted history and display. No second prompt tested what the model would recall.
+
 ## Regression checks
 
 The final filtered Rust suite passed 229 tests, with ten opt-in tests skipped in that run. Two additional loopback tests and the isolated native Codex round trip passed separately. The final Windows debug executable built successfully. See the [workflow](user-guide.md#keep-working-in-the-original-session) and [session limits](cli-and-mcp.md#native-sessions-and-scoped-delegation).
