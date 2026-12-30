@@ -7,6 +7,10 @@ use std::path::Path;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 mod shutdown;
 pub(crate) use shutdown::DesktopShutdown;
+#[cfg(not(target_os = "android"))]
+mod window_mode;
+#[cfg(not(target_os = "android"))]
+pub(crate) use window_mode::WindowMode;
 mod audio;
 mod attachments;
 mod chat_selection;
@@ -330,6 +334,8 @@ pub struct Desktop {
     tray: Option<crate::tray::Tray>,
     tray_retry: Option<std::time::Instant>,
     shutdown: Arc<DesktopShutdown>,
+    #[cfg(not(target_os = "android"))]
+    window_mode: Option<WindowMode>,
     voice_form: audio_settings::VoiceForm,
     projects: project_view::ProjectScreen,
     /// An image task opened from a file card (edit, extend or inpaint).
@@ -1438,6 +1444,8 @@ impl Desktop {
             tray: None,
             tray_retry: None,
             shutdown: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            window_mode: None,
             voice_form: Default::default(),
             projects: Default::default(),
             image_task: None,
@@ -3678,6 +3686,15 @@ impl eframe::App for Desktop {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(window) = &self.window_mode
+            && let Err(err) = window.save()
+        {
+            eprintln!("Could not save Spindle window mode: {err}");
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _time = crate::diagnostics::Timing::start("UI frame");
         if ctx.input(|input| input.key_pressed(egui::Key::Escape))
@@ -3688,6 +3705,10 @@ impl eframe::App for Desktop {
             self.send("/desktop-release");
         }
         if self.closing(ctx) { return; }
+        #[cfg(not(target_os = "android"))]
+        if let Some(window) = &mut self.window_mode {
+            ctx.input(|input| window.observe(input.viewport()));
+        }
         if ctx.input(|i| i.focused && (i.unstable_dt>5.0 || i.events.iter().any(|e|
             matches!(e,egui::Event::WindowFocused(true))))) {
             crate::sync::thread_live::RESUME.notify_one();
@@ -6468,8 +6489,12 @@ impl Desktop {
                 crate::tray::Action::Open => {
                     #[cfg(windows)]
                     if let Some(hwnd) = hwnd {
-                        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
-                        unsafe { ShowWindowAsync(hwnd as _, SW_RESTORE) };
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SW_SHOW, ShowWindowAsync};
+                        // SW_RESTORE also unmaximizes a window that was only hidden.
+                        unsafe {
+                            let hwnd = hwnd as _;
+                            ShowWindowAsync(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+                        }
                     }
                     ctx2.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx2.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

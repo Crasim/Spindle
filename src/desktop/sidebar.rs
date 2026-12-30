@@ -340,6 +340,11 @@ impl Desktop {
         } else {
             34.
         };
+        let list = if compact { List::Rail } else { List::Bar };
+        let mut targets = Vec::new();
+        let track =
+            !mobile && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_released());
+        let mut clicked = None;
         for row in tabs.chunks(columns) {
             ui.allocate_ui_with_layout(
                 egui::vec2(width, height),
@@ -409,7 +414,9 @@ impl Desktop {
                             );
                         }
                         badge(ui, &response, count);
-                        let list = if compact { List::Rail } else { List::Bar };
+                        if track {
+                            targets.push((tab, response.interact_rect));
+                        }
                         if let Some(moved) = order::drag(ui, &response, &response, list, tabs, tab)
                         {
                             self.save_order(list, &moved);
@@ -419,14 +426,19 @@ impl Desktop {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.select_shortcut(tab);
-                            if compact && tab.info().3.is_none() {
-                                self.toggle_sidebar();
-                            }
+                            clicked = Some(tab);
                         }
                     }
                 },
             );
+        }
+        if !mobile && let Some(moved) = order::sidebar_drop(ui, list, &targets, tabs) {
+            self.save_order(list, &moved);
+        } else if let Some(tab) = clicked {
+            self.select_shortcut(tab);
+            if compact && tab.info().3.is_none() {
+                self.toggle_sidebar();
+            }
         }
     }
 
@@ -486,6 +498,10 @@ impl Desktop {
             }
         });
         let items = Tab::misc(&self.view.state.preferences.sidebar_misc_order);
+        let mut rows = Vec::new();
+        let track =
+            !mobile && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_released());
+        let mut clicked = None;
         for &tab in &items {
             let (_, icon, label, page) = tab.info();
             let count = self.shortcut_count(tab, tabs);
@@ -512,12 +528,20 @@ impl Desktop {
                 } else {
                     response.interact(egui::Sense::drag())
                 };
-                if let Some(moved) = order::drag(ui, &response, &response, List::Menu, &items, tab)
-                {
-                    self.save_order(List::Menu, &moved);
+                if !mobile {
+                    if track {
+                        rows.push((tab, response.interact_rect));
+                    }
+                    order::drag(ui, &response, &response, List::Menu, &items, tab);
                 }
-                if response.on_hover_text(label).clicked() {
-                    self.select_shortcut(tab);
+                // A tooltip below a fully labelled row can cover the next drop target.
+                let response = if name != label {
+                    response.on_hover_text(label)
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    clicked = Some(tab);
                 }
                 let hint = if pinned {
                     format!("Unpin {label} from tab bar")
@@ -528,6 +552,11 @@ impl Desktop {
                     self.toggle_shortcut(tab, tabs);
                 }
             });
+        }
+        if !mobile && let Some(moved) = order::sidebar_drop(ui, List::Menu, &rows, &items) {
+            self.save_order(List::Menu, &moved);
+        } else if let Some(tab) = clicked {
+            self.select_shortcut(tab);
         }
     }
 }
@@ -548,6 +577,113 @@ mod tests {
                 modifiers: Default::default(),
             },
         ]
+    }
+
+    #[test]
+    fn first_drag_can_activate_window_but_losing_focus_cancels_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        app.sidebar_tab = Tab::Misc;
+        let mut draw = |focused, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 600.))),
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.sidebar(ctx),
+            );
+        };
+        draw(true, vec![]);
+        draw(true, vec![]);
+        let from = target(&ctx, "Bobbins").center();
+        let to = target(&ctx, "Projects").center();
+        draw(true, pointer(from, true));
+        draw(false, vec![Event::WindowFocused(false)]);
+        draw(false, pointer(to, false));
+        assert!(commands.try_recv().is_err());
+        draw(false, pointer(from, true));
+        draw(false, pointer(to, false));
+        commands
+            .try_recv()
+            .expect("complete drag before activation");
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.sidebar_tab, Tab::Misc);
+    }
+
+    #[test]
+    fn fast_sidebar_drops_use_the_pressed_item_even_when_events_are_batched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        app.sidebar_tab = Tab::Misc;
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.sidebar(ctx),
+            )
+        };
+        draw(vec![]);
+        let output = draw(vec![]);
+        let first = visible_text(&output, "Pinned").unwrap();
+        let second = visible_text(&output, "Recent").unwrap();
+        // No intermediate repaint between the movement and the release.
+        draw(pointer(second, true));
+        draw(pointer(first, false));
+        let saved = commands.try_recv().expect("fast upward drop");
+        let order = |saved: &str| {
+            let prefs: crate::state::Preferences =
+                serde_json::from_str(saved.strip_prefix("/preferences ").unwrap()).unwrap();
+            Tab::misc(&prefs.sidebar_misc_order)
+        };
+        assert_eq!(&order(&saved)[..2], &[Tab::Recent, Tab::Pinned]);
+        draw(vec![]);
+        // The entire gesture can also arrive in a single redraw on a busy UI.
+        let mut quick = pointer(first, true);
+        quick.extend(pointer(second, false));
+        draw(quick);
+        assert_eq!(
+            order(&commands.try_recv().expect("fast downward drop")),
+            SHORTCUTS
+        );
+        draw(vec![]);
+        // An abandoned drag or a drag starting at the pin cannot reorder a row.
+        draw(pointer(second, true));
+        draw(vec![Event::PointerGone]);
+        draw(pointer(first, false));
+        draw(pointer(
+            target(&ctx, "Pin Recent to tab bar").center(),
+            true,
+        ));
+        draw(pointer(first, false));
+        draw(pointer(first, true));
+        draw(pointer(egui::pos2(760., 450.), false));
+        assert!(commands.try_recv().is_err());
+        let bobbins = target(&ctx, "Bobbins").center();
+        let projects = target(&ctx, "Projects").center();
+        draw(pointer(bobbins, true));
+        draw(pointer(second, false));
+        assert!(commands.try_recv().is_err(), "cannot drag across lists");
+        let mut quick = pointer(bobbins, true);
+        quick.extend(pointer(projects, false));
+        draw(quick);
+        let saved = commands.try_recv().expect("fast horizontal drop");
+        let prefs: crate::state::Preferences =
+            serde_json::from_str(saved.strip_prefix("/preferences ").unwrap()).unwrap();
+        assert_eq!(
+            Tab::bar(prefs.sidebar_tabs.as_deref()),
+            [Tab::Chats, Tab::Bobbins, Tab::Projects, Tab::Misc]
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.sidebar_tab, Tab::Misc);
     }
 
     #[test]

@@ -967,6 +967,8 @@ fn main() -> Result<()> {
     providers::household::configure(state.household_reserve);
     let (_, preview) = tokio::sync::watch::channel(Default::default());
     let initial_accent = state.preferences.accent;
+    #[cfg(not(target_os = "android"))]
+    let window_dir = store.session_dir().to_owned();
     let engine = Engine {
         root: root.clone(),
         state,
@@ -1163,11 +1165,17 @@ fn main() -> Result<()> {
         let close = tx.clone();
         let workspace = root.clone();
         let shutdown = desktop_shutdown.clone();
+        let viewport = eframe::egui::ViewportBuilder::default()
+            .with_icon(desktop::spindle_icon(initial_accent))
+            .with_min_inner_size([820., 550.]);
+        #[cfg(target_os = "android")]
+        let viewport = viewport.with_inner_size([1180., 800.]);
+        #[cfg(not(target_os = "android"))]
+        let window = desktop::WindowMode::load(&window_dir);
+        #[cfg(not(target_os = "android"))]
+        let viewport = window.viewport(viewport);
         let options = eframe::NativeOptions {
-            viewport: eframe::egui::ViewportBuilder::default()
-                .with_icon(desktop::spindle_icon(initial_accent))
-                .with_inner_size([1180., 800.])
-                .with_min_inner_size([820., 550.]),
+            viewport,
             #[cfg(target_os = "android")]
             android_app: android::APP.get().cloned(),
             ..Default::default()
@@ -1187,6 +1195,8 @@ fn main() -> Result<()> {
                     initial_accent,
                 );
                 app.attach_shutdown(cc, shutdown);
+                #[cfg(not(target_os = "android"))]
+                app.attach_window_mode(window);
                 Ok(Box::new(app))
             }),
         );

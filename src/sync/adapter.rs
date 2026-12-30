@@ -3171,6 +3171,10 @@ mod tests {
         a.preferences.enter_sends = false;
         a.preferences.compact_composer = true;
         a.preferences.auto_check_updates = false;
+        a.preferences.sidebar_tabs = Some(vec!["bobbins".into(), "projects".into()]);
+        a.preferences.sidebar_misc_order = vec!["recent".into(), "pinned".into()];
+        b.preferences.sidebar_tabs = Some(vec!["notes".into()]);
+        b.preferences.sidebar_misc_order = vec!["unread".into()];
         a.preferences.zoom = 150;
         a.preferences.web_country = "US".into();
         b.preferences.web_country = "CA".into();
@@ -3195,6 +3199,14 @@ mod tests {
         round(&mut b, &mut sb, &ts, false).await.unwrap();
         assert!(!b.preferences.enter_sends);
         assert!(!b.preferences.compact_composer);
+        assert_eq!(b.preferences.sidebar_tabs.as_ref().unwrap(), &["notes"]);
+        assert_eq!(b.preferences.sidebar_misc_order, ["unread"]);
+        let exported = sa.value(Kind::Settings, "preferences").unwrap();
+        assert!(exported.get("sidebar_tabs").is_none());
+        assert!(exported.get("sidebar_misc_order").is_none());
+        a.preferences.sidebar_tabs.as_mut().unwrap().swap(0, 1);
+        a.preferences.sidebar_misc_order.swap(0, 1);
+        assert_eq!(pref_value(&a), exported, "a reorder should produce no preference delta");
         assert!(b.preferences.auto_check_updates, "update checks stay on each device");
         assert_eq!(b.preferences.zoom, 100, "zoom stays per device");
         assert_eq!(b.preferences.web_country, "CA", "country consent stays per device");

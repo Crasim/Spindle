@@ -43,6 +43,78 @@ fn move_to(items: &[Tab], item: Tab, target: Tab) -> Option<Vec<Tab>> {
 #[derive(Clone, Copy)]
 struct Drag(List, Tab);
 
+// egui may receive down, move and up in one repaint, or only move and up
+// together. Neither guarantees a drag_started frame. Resolve desktop gestures
+// from the two button positions after laying out all visible targets.
+pub(super) fn sidebar_drop(
+    ui: &egui::Ui,
+    list: List,
+    rows: &[(Tab, egui::Rect)],
+    items: &[Tab],
+) -> Option<Vec<Tab>> {
+    let id = ui.make_persistent_id(("sidebar-press", list));
+    let (cancel, press, release) = ui.input(|i| {
+        let mut press = None;
+        let mut release = None;
+        // Windows can deliver the full gesture before reporting activation.
+        // Cancel on a focus loss during the gesture, not a stale focus flag.
+        let mut cancel = i.key_pressed(egui::Key::Escape);
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => {
+                    if *pressed {
+                        press = Some(*pos);
+                        release = None;
+                    } else {
+                        release = Some(*pos);
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => cancel = true,
+                _ => {}
+            }
+        }
+        (cancel, press, release)
+    });
+    if cancel || press.is_some() {
+        ui.data_mut(|d| d.remove::<Tab>(id));
+    }
+    if cancel || (press.is_none() && release.is_none()) {
+        return None;
+    }
+    let hit = |pos| {
+        rows.iter()
+            .find(|(_, rect)| rect.contains(pos))
+            .map(|&(tab, _)| tab)
+    };
+    if let Some(pos) = press
+        && let Some(source) = hit(pos)
+        && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+    {
+        ui.data_mut(|d| d.insert_temp(id, source));
+    }
+    let pos = release?;
+    let source = ui.data_mut(|d| d.remove_temp::<Tab>(id))?;
+    if ui.input(|i| i.pointer.primary_clicked()) {
+        return None;
+    }
+    let target = hit(pos)?;
+    // Compact labels still need tooltips. A lingering hint should not swallow
+    // a release over the next item. Menus and dialogs still block drops.
+    let layer = ui.ctx().layer_id_at(pos)?;
+    if layer != ui.layer_id()
+        && (layer.order != egui::Order::Tooltip
+            || !ui.memory(|m| m.is_above_modal_layer(ui.layer_id())))
+    {
+        return None;
+    }
+    move_to(items, source, target)
+}
+
 pub(super) fn drag(
     ui: &egui::Ui,
     handle: &egui::Response,
@@ -106,7 +178,10 @@ pub(super) fn drag(
             stroke,
         );
     }
-    if ui.input(|i| i.pointer.any_released() && !i.key_pressed(egui::Key::Escape)) {
+    // Desktop bar, rail and Misc share this preview, but commit in sidebar_drop.
+    if ui.input(|i| i.pointer.any_released() && !i.key_pressed(egui::Key::Escape))
+        && (matches!(list, List::TabsEditor | List::MiscEditor) || mobile_navigation(ui.ctx()))
+    {
         egui::DragAndDrop::take_payload::<Drag>(ui.ctx());
         return move_to(items, source, tab);
     }
