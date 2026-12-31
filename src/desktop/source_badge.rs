@@ -7,16 +7,28 @@ pub(super) struct Badge<'a> {
     mode: &'static str,
 }
 
-pub(super) fn source_name(kind: &str) -> &'static str {
+pub(super) fn source_name(kind: &str) -> &str {
     match kind.strip_prefix("branch-").unwrap_or(kind) {
         "Spindle" => "Spindle",
         "spindle-export" => "Spindle export",
+        "transfer" => "Spindle transfer",
         "openai" => "ChatGPT",
         "claude" => "Claude",
         "open-webui" => "Open WebUI",
         "openclaw" => "OpenClaw",
         "Imported" => "Imported",
-        other => crate::libraries::label(other),
+        other => match crate::libraries::label(other) {
+            "Unknown"
+                if !other.is_empty()
+                    && other.len() <= 64
+                    && other
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "-_ .".contains(c)) =>
+            {
+                other
+            }
+            label => label,
+        },
     }
 }
 
@@ -39,7 +51,7 @@ impl<'a> Badge<'a> {
 
     pub(super) fn copy(thread: &'a ThreadInfo) -> Option<Self> {
         let origin = thread.imported_from.as_deref()?;
-        let kind = origin.split_once(':').map_or("", |(kind, _)| kind);
+        let kind = origin.split_once(':').map_or("Imported", |(kind, _)| kind);
         Some(match kind.strip_prefix("branch-") {
             Some(kind) => Self {
                 kind,
@@ -86,6 +98,11 @@ impl<'a> Badge<'a> {
                 include_bytes!("../../assets/sources/opencode.png"),
                 false,
             ),
+            "open-webui" => (
+                "openwebui",
+                include_bytes!("../../assets/sources/openwebui.png"),
+                true,
+            ),
             _ => return None,
         };
         let id = egui::Id::new(("source-logo", name));
@@ -110,34 +127,41 @@ impl<'a> Badge<'a> {
         ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
         Some((tex, tint))
     }
-    fn tag(self) -> Option<&'static str> {
-        match self.kind {
-            "open-webui" => Some("WebUI"),
-            "spindle-export" => Some("Export"),
-            "openclaw" => Some("Claw"),
-            "hermes" => Some("Hermes"),
-            _ => None,
-        }
+    fn monogram(self) -> (char, egui::Color32) {
+        use egui::Color32;
+        let initial = source_name(self.kind)
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .and_then(|c| c.to_uppercase().next())
+            .unwrap_or('?');
+        // Only the source selects the color. Sessions, branches and sync state
+        // for the same provider should always look alike.
+        let color = match self.kind {
+            "hermes" => Color32::from_rgb(116, 66, 171),
+            "openclaw" => Color32::from_rgb(178, 58, 45),
+            "spindle-export" | "transfer" => Color32::from_rgb(12, 110, 86),
+            "Imported" | "" => Color32::from_rgb(77, 91, 109),
+            other => {
+                const COLORS: [Color32; 6] = [
+                    Color32::from_rgb(42, 88, 165),
+                    Color32::from_rgb(151, 57, 112),
+                    Color32::from_rgb(137, 81, 19),
+                    Color32::from_rgb(22, 100, 128),
+                    Color32::from_rgb(84, 74, 161),
+                    Color32::from_rgb(65, 102, 37),
+                ];
+                COLORS[(egui::Id::new(other).value() % COLORS.len() as u64) as usize]
+            }
+        };
+        (initial, color)
     }
     pub(super) fn width(self) -> f32 {
-        if self.tag().is_some() { 46. } else { 16. }
+        16.
     }
     pub(super) fn show(self, ui: &mut egui::Ui) {
-        let size = egui::vec2(self.width(), 16.);
+        let size = egui::Vec2::splat(self.width());
         let description = self.description();
-        let r = if let Some(tag) = self.tag() {
-            let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 4., ui.visuals().faint_bg_color);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                tag,
-                egui::FontId::proportional(11.),
-                ui.visuals().text_color(),
-            );
-            r
-        } else if let Some((tex, tint)) = self.logo(ui.ctx()) {
+        let r = if let Some((tex, tint)) = self.logo(ui.ctx()) {
             let image = egui::Image::new((tex.id(), size));
             ui.add(if tint {
                 image.tint(ui.visuals().text_color())
@@ -145,8 +169,16 @@ impl<'a> Badge<'a> {
                 image
             })
         } else {
+            let (initial, color) = self.monogram();
             let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
-            crate::widgets::draw(ui, crate::widgets::Icon::Archive, rect, ui.visuals().text_color());
+            ui.painter().rect_filled(rect, 4., color);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                initial,
+                egui::FontId::proportional(12.),
+                egui::Color32::WHITE,
+            );
             r
         };
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &description));
@@ -163,10 +195,21 @@ mod tests {
         let mut t = ThreadInfo::default();
         assert!(Badge::copy(&t).is_none());
         t.model = "unrelated".into();
-        for origin in ["codex:a", "branch-claude-code:b", "opencode:c"] {
+        for origin in [
+            "codex:a",
+            "branch-claude-code:b",
+            "opencode:c",
+            "open-webui:d",
+        ] {
             t.imported_from = Some(origin.into());
             let badge = Badge::copy(&t).unwrap();
-            assert!(badge.logo(&ctx).is_some());
+            assert_eq!(badge.width(), 16.);
+            let (texture, tint) = badge.logo(&ctx).unwrap();
+            if origin == "open-webui:d" {
+                assert!(tint);
+                assert_eq!(texture.name(), "openwebui");
+                assert_eq!(badge.description(), "Open WebUI · Imported copy");
+            }
             assert_eq!(
                 badge.description().contains("Detached"),
                 origin.starts_with("branch-")
@@ -175,7 +218,7 @@ mod tests {
         t.imported_from = Some("custom:a".into());
         assert_eq!(
             Badge::copy(&t).unwrap().description(),
-            "Unknown · Imported copy"
+            "custom · Imported copy"
         );
         let mut row = crate::libraries::Session {
             kind: "codex".into(),
@@ -197,5 +240,37 @@ mod tests {
                 .description()
                 .contains("Synced")
         );
+    }
+
+    #[test]
+    fn fallback_is_one_letter_in_the_same_space_for_all_source_modes() {
+        let ctx = egui::Context::default();
+        let mut thread = ThreadInfo::default();
+        let mut colors = Vec::new();
+        for (kind, initial) in [
+            ("hermes", 'H'),
+            ("openclaw", 'O'),
+            ("spindle-export", 'S'),
+            ("custom", 'C'),
+        ] {
+            thread.imported_from = Some(format!("{kind}:one"));
+            let copy = Badge::copy(&thread).unwrap();
+            assert_eq!(copy.width(), 16.);
+            assert!(copy.logo(&ctx).is_none());
+            let (letter, color) = copy.monogram();
+            assert_eq!(initial, letter);
+            assert!(!colors.contains(&color));
+            colors.push(color);
+            let session = crate::libraries::Session {
+                kind: kind.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                Badge::connected(&session, false).monogram(),
+                (letter, color)
+            );
+            thread.imported_from = Some(format!("branch-{kind}:two"));
+            assert_eq!(Badge::copy(&thread).unwrap().monogram(), (letter, color));
+        }
     }
 }

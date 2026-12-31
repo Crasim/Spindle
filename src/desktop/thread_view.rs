@@ -1601,22 +1601,33 @@ mod tests {
                 }
             });
         });
-        fn collect(shape: &egui::Shape, labels: &mut BTreeMap<String, Pos2>) {
+        fn collect(
+            shape: &egui::Shape,
+            labels: &mut BTreeMap<String, Pos2>,
+            textures: &egui::epaint::textures::TextureManager,
+        ) {
             match shape {
                 egui::Shape::Text(t) => {
                     labels.insert(t.galley.text().into(), t.pos + t.galley.size() * 0.5);
                 }
+                egui::Shape::Rect(r) if r.brush.is_some() => {
+                    if let Some(texture) = textures.meta(shape.texture_id()) {
+                        labels.insert(format!("image:{}", texture.name), r.rect.center());
+                    }
+                }
                 egui::Shape::Vec(children) => {
                     for child in children {
-                        collect(child, labels);
+                        collect(child, labels, textures);
                     }
                 }
                 _ => {}
             }
         }
         let mut labels = BTreeMap::new();
+        let manager = ctx.tex_manager();
+        let textures = manager.read();
         for shape in &output.shapes {
-            collect(&shape.shape, &mut labels);
+            collect(&shape.shape, &mut labels, &textures);
         }
         labels
     }
@@ -1687,11 +1698,19 @@ mod tests {
         let remote = frame(&mut app, &ctx, vec![]);
         let over = frame(&mut app, &ctx, vec![Event::PointerMoved(remote["Example"])]);
         let away = frame(&mut app, &ctx, vec![Event::PointerGone]);
-        assert!(local["WebUI"].x - remote["WebUI"].x >= 18.);
-        assert!(remote["WebUI"].x - over["WebUI"].x >= 26.);
-        assert!(over["WebUI"].x > over["Example"].x);
-        assert_eq!(away["WebUI"], remote["WebUI"]);
+        let icon = "image:openwebui";
+        assert!(!local.contains_key("WebUI"));
+        assert!(local[icon].x - remote[icon].x >= 18.);
+        assert!(remote[icon].x - over[icon].x >= 26.);
+        assert!(over[icon].x > over["Example"].x);
+        assert_eq!(away[icon], remote[icon]);
         assert_eq!(over["Example"], remote["Example"]);
+
+        app.view.state.thread.imported_from = Some("hermes:demo".into());
+        let fallback = frame(&mut app, &ctx, vec![]);
+        assert!(!fallback.contains_key("Hermes"));
+        assert!(fallback["H"].distance(remote[icon]) <= 1.);
+        assert_eq!(fallback["Example"], remote["Example"]);
     }
 
     #[test]

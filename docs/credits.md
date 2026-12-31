@@ -20,6 +20,6 @@ Spindle relies on the work of these projects and their contributors.
 
 ### Design references
 
-The [OpenAI](https://lobehub.com/icons/openai), [Claude](https://lobehub.com/icons/claude) and [OpenCode](https://lobehub.com/icons/opencode) source icons come from [LobeHub Icons](https://github.com/lobehub/lobe-icons), © 2023 LobeHub, under the [MIT license](../assets/sources/LICENSE.txt). The marks identify the application that supplied a conversation.
+The [OpenAI](https://lobehub.com/icons/openai), [Claude](https://lobehub.com/icons/claude), [OpenCode](https://lobehub.com/icons/opencode) and [Open WebUI](https://lobehub.com/icons/openwebui) source icons come from [LobeHub Icons](https://github.com/lobehub/lobe-icons), © 2023 LobeHub, under the [MIT license](../assets/sources/LICENSE.txt). The marks identify the application that supplied a conversation.
 
 The project design draws workflow ideas from **OpenCode** and **Aider**. Spindle's Android builder design references build recipes and tools from **Termux**. [OpenCode](https://github.com/anomalyco/opencode) · [Aider](https://github.com/Aider-AI/aider) · [Termux](https://github.com/termux/termux-packages)

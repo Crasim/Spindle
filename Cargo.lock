@@ -4493,7 +4493,7 @@ dependencies = [
 
 [[package]]
 name = "spindle"
-version = "0.3.0-beta.173"
+version = "0.3.0-beta.174"
 dependencies = [
  "ab_glyph",
  "anyhow",

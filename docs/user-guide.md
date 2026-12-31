@@ -274,7 +274,7 @@ For direct requests, use `/image --aspect 16:9 --count 2 your prompt`. Set `--si
 
 Hover over a thread for **…**, right-click the title, or long-press it on touchscreens. You can rename, pin, mark unread, move to a project, branch, read, copy, archive, or delete a conversation. **Conversation settings** opens a panel for its title, next model, section, project, and compaction. **Back** or **Close** returns you to what you were viewing. **Branch** starts an independent conversation with the same history. Archived threads are available through **Archive** in the sidebar. Moving a chat changes where its new files are saved. Files already generated stay where they are.
 
-The source badge and remote computer icon stay visible after the title when applicable. A single marker on the left shows a pulsing brain for a response, a spinner for work in progress, a shield for an approval, or a dot for unread messages.
+The source badge and remote computer icon stay visible after the title when applicable. The badge shows the source logo or a single initial on a colored background. Hover over it for the full source name. A single marker on the left shows a pulsing brain for a response, a spinner for work in progress, a shield for an approval, or a dot for unread messages.
 
 **Settings → Imports → Mark imported conversations as read** is on by default for this device. Turn it off to flag new imports as unread. If previous imports are cluttering the unread list, use **Mark … previous imports as read** there. New messages and live synced chats still appear as unread.
 
