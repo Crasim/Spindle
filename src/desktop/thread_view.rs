@@ -299,7 +299,7 @@ pub(super) fn thread_button(
         size,
         egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
         |ui| {
-            ui.spacing_mut().button_padding = egui::vec2(9., 5.);
+            ui.spacing_mut().button_padding = egui::vec2(4., 5.);
             let inactive = &mut ui.visuals_mut().widgets.inactive;
             inactive.weak_bg_fill = Color::TRANSPARENT;
             inactive.bg_stroke = egui::Stroke::NONE;
@@ -316,11 +316,64 @@ pub(super) fn thread_button(
     .inner
 }
 
-pub(super) fn unread_dot(ui: &mut egui::Ui, unread: bool) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(7., 24.), egui::Sense::hover());
-    if unread {
-        ui.painter().circle_filled(rect.center(), 3.5, accent());
-        response.on_hover_text("Unread");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowStatus {
+    Approval,
+    Responding,
+    Working,
+    Unread,
+}
+
+pub(super) fn row_status(view: &crate::engine::View, id: u64, working: bool, waiting: bool, unread: bool) -> Option<RowStatus> {
+    let remote = view.remote_threads.get(&id);
+    if waiting || remote.is_some_and(|r| r.work.permission.is_some()) {
+        Some(RowStatus::Approval)
+    } else if view.reply_in(id).is_some() || remote.is_some_and(|r| !r.reconnecting && r.work.status == "Responding") {
+        Some(RowStatus::Responding)
+    } else if working {
+        Some(RowStatus::Working)
+    } else {
+        unread.then_some(RowStatus::Unread)
+    }
+}
+
+impl RowStatus {
+    pub(super) fn paint(self, ui: &egui::Ui, rect: egui::Rect) -> &'static str {
+        let center = rect.center();
+        let square = |side| egui::Rect::from_center_size(center, egui::Vec2::splat(side));
+        let animate = matches!(self, Self::Responding | Self::Working)
+            && ui.is_rect_visible(rect) && ui.style().animation_time > 0.;
+        let time = if animate {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+            ui.input(|i| i.time) as f32
+        } else { 0. };
+        match self {
+            Self::Approval => {
+                draw(ui, Icon::Shield, square(17.), accent());
+                "Waiting for your approval"
+            }
+            Self::Responding => {
+                let wave = (time * 3.8).sin();
+                draw(ui, Icon::Brain, square(17. + wave * 1.4), accent().gamma_multiply(0.84 + wave * 0.16));
+                "Model responding"
+            }
+            Self::Working => {
+                let points = (0..=16).map(|i| center + egui::Vec2::angled(time * 4.5 + i as f32 * 0.30) * 5.5).collect();
+                ui.painter().add(egui::Shape::line(points, egui::Stroke::new(1.8_f32, accent())));
+                "Working"
+            }
+            Self::Unread => {
+                ui.painter().circle_filled(center, 3.5, accent());
+                "Unread"
+            }
+        }
+    }
+}
+
+pub(super) fn status_slot(ui: &mut egui::Ui, status: Option<RowStatus>) {
+    if let Some(status) = status {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(16., 24.), egui::Sense::hover());
+        response.on_hover_text(status.paint(ui, rect));
     }
 }
 
@@ -844,58 +897,43 @@ impl Desktop {
                             if in_project.is_some() {
                                 ui.add_space(18.);
                             }
-                            expanded = super::helper_activity::toggle(ui, id, runs);
-                            super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Chat(id));
-                            unread_dot(ui, unread);
+                            ui.spacing_mut().item_spacing.x = 3.;
+                            let mobile = mobile_navigation(ui.ctx());
+                            let height = if mobile { 38. } else { 32. };
+                            let band = egui::Rect::from_min_size(ui.available_rect_before_wrap().min,
+                                egui::vec2(ui.available_width(), height));
+                            let show_menu = !cfg!(target_os = "android")
+                                && ui.rect_contains_pointer(band)
+                                && ui.input(|i| i.pointer.hover_pos().is_some() && !i.any_touches());
+                            let status = row_status(&self.view, id, working, waiting.contains_key(&id), unread);
+                            status_slot(ui, status);
                             let label = Text::new(&title).size(14.);
-                            let label = if unread {
-                                label.strong().color(accent())
-                            } else {
-                                label
-                            };
-                            let badge=super::source_badge::Badge::for_chat(state,id);
-                            let extra=badge.map_or(0.,|b|b.width()+ui.spacing().item_spacing.x);
-                            let width =
-                                (ui.available_width() - 32. - ui.spacing().item_spacing.x - extra)
-                                    .max(30.);
-                            let r = thread_button(
-                                ui,
-                                label,
-                                egui::vec2(width, 32.),
-                                id == state.chat_id && self.page == Page::Chat,
-                            )
-                            .on_hover_text(&title);
-                            if r.clicked() {
+                            let label = if unread { label.strong().color(accent()) } else { label };
+                            let badge = super::source_badge::Badge::for_chat(state, id);
+                            let gap = ui.spacing().item_spacing.x;
+                            let extra = badge.map_or(0., |b| b.width() + gap)
+                                + super::remote_work::chat_width(ui, &self.view, id)
+                                + if show_menu { 26. + gap } else { 0. }
+                                + if runs.is_empty() { 0. } else { 20. + gap };
+                            let width = (ui.available_width() - extra).max(16.);
+                            let r = thread_button(ui, label, egui::vec2(width, height),
+                                id == state.chat_id && self.page == Page::Chat).on_hover_text(&title);
+                            let context = r.secondary_clicked() || r.long_touched();
+                            if r.clicked() && !context {
                                 open_chat = Some(id);
                             }
-                            if let Some(badge)=badge {badge.show(ui);}
-                            let dots = ui
-                                .add(
-                                    egui::Button::new("")
-                                        .frame(false)
-                                        .min_size(egui::vec2(32., 30.)),
-                                )
-                                .on_hover_text(if working {
-                                    "Working · more options"
-                                } else if waiting.contains_key(&id) {
-                                    "Waiting for your approval · more options"
-                                } else {
-                                    "More options"
-                                });
-                            if working {
-                                ui.put(
-                                    egui::Rect::from_center_size(
-                                        dots.rect.center(),
-                                        egui::vec2(10., 10.),
-                                    ),
-                                    egui::Spinner::new().size(9.).color(accent()),
-                                );
-                            } else if waiting.contains_key(&id) {
-                                ui.painter().circle_filled(dots.rect.center(), 4., accent());
-                            } else {
-                                draw(ui, Icon::More, dots.rect.shrink(6.), muted());
+                            if let Some(badge) = badge { badge.show(ui); }
+                            super::remote_work::indicator(ui, &self.view, crate::sync::placement::Scope::Chat(id));
+                            let more = if show_menu {
+                                let dots = ui.add_sized(egui::vec2(26., height),
+                                    egui::Button::new("").frame(false)).on_hover_text("Conversation options");
+                                draw(ui, Icon::More, egui::Rect::from_center_size(dots.rect.center(), egui::Vec2::splat(18.)), muted());
+                                dots.clicked()
+                            } else { false };
+                            if !runs.is_empty() {
+                                expanded = super::helper_activity::toggle(ui, id, runs);
                             }
-                            dots.clicked() || r.secondary_clicked()
+                            more || context
                         })
                         .inner;
                     row_options(ui, options, "Conversation options", |ui| {
@@ -1375,6 +1413,17 @@ impl Desktop {
     }
 
     pub(super) fn conversation_import_panel(&mut self, ui: &mut egui::Ui) {
+        let mut read = !self.view.state.preferences.imports_unread;
+        if ui.checkbox(&mut read, "Mark imported conversations as read").changed() {
+            self.view.state.preferences.imports_unread = !read;
+            self.send(format!("/preferences {}", serde_json::to_string(&self.view.state.preferences).expect("Serializable preferences")));
+        }
+        ui.weak("Applies to imported history on this device. New messages and live synced conversations still appear as unread.");
+        let imports = self.view.state.unread.iter().filter(|id| self.view.state.historical_import(**id)).count();
+        if imports > 0 && ui.button(format!("Mark {imports} previous imports as read")).clicked() {
+            self.send("/read-imports");
+        }
+        ui.separator();
         let command = {
             let project = self.threads.migration.show(ui, &self.view.state, self.view.job.is_some(), &mut self.android_ime);
             if !self.threads.import_feedback.is_empty() { ui.label(&self.threads.import_feedback); }
@@ -1594,6 +1643,55 @@ mod tests {
             );
         }
         frame(app, ctx, vec![])
+    }
+
+    #[test]
+    fn one_sidebar_status_prioritizes_activity_over_unread() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        let id = app.view.state.chat_id;
+        assert_eq!(row_status(&app.view,id,false,false,false),None);
+        assert_eq!(row_status(&app.view,id,false,false,true),Some(RowStatus::Unread));
+        assert_eq!(row_status(&app.view,id,true,false,true),Some(RowStatus::Working));
+        let (_sender, reply) = tokio::sync::watch::channel(Default::default());
+        app.view.replies.insert(id,(1,reply));
+        assert_eq!(row_status(&app.view,id,true,false,true),Some(RowStatus::Responding));
+        assert_eq!(row_status(&app.view,id,true,true,true),Some(RowStatus::Approval));
+    }
+
+    #[test]
+    fn source_badge_stays_visible_with_remote_host_and_hover_menu() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let state = &mut app.view.state;
+        state.thread.started = true;
+        state.thread.title = "Example".into();
+        state.thread.imported_from = Some("open-webui:demo".into());
+        frame(&mut app, &ctx, vec![]);
+        let local = frame(&mut app, &ctx, vec![]);
+        let id = app.view.state.chat_id.to_string();
+        app.view.state.placement = serde_json::from_value(
+            serde_json::json!({"hosts": {(id): "laptop"}})
+        ).unwrap();
+        let remote = frame(&mut app, &ctx, vec![]);
+        let over = frame(&mut app, &ctx, vec![Event::PointerMoved(remote["Example"])]);
+        let away = frame(&mut app, &ctx, vec![Event::PointerGone]);
+        assert!(local["WebUI"].x - remote["WebUI"].x >= 18.);
+        assert!(remote["WebUI"].x - over["WebUI"].x >= 26.);
+        assert!(over["WebUI"].x > over["Example"].x);
+        assert_eq!(away["WebUI"], remote["WebUI"]);
+        assert_eq!(over["Example"], remote["Example"]);
     }
 
     #[test]

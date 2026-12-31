@@ -38,6 +38,10 @@ See the [Unreal glTF exporter](https://dev.epicgames.com/documentation/en-us/unr
 
 ### Show models from a reply
 
+Choose **Observer** under **Settings › Models › Trust** for a filename-only search. The `find_3d` tool discovers supported file extensions recursively and reports folder counts. It skips hidden folders, links and dependency caches. A partial scan is marked so the model can narrow its search. Discovery does not load geometry or confirm that a file renders.
+
+For other files, `present_file` adds a local viewer link to an image, document or diagram. Spindle supports simple SVG drawings and Spindle diagram JSON saved as `.diagram`. Large or unsupported diagrams show their source. Active HTML previews require separate access. The model receives confirmation of the link without the file contents.
+
 Ask the model to “Show me the 3D models in the fittings folder.” The read-only `present_3d` tool accepts a relative file path or a folder containing up to 128 model files directly inside it. For example, `{"name":"present_3d","args":{"path":"fittings"}}`. The model receives a count. It cannot verify the rendered appearance from that count.
 
 Choose **View 3D** on the reply. For a group, **This reply** cycles just those files. Choose **3D models** to widen the selection. Presentations store relative references, so reopening shows the current files. Another device needs its own matching files or file sync. The tool never enables sync or changes project access.

@@ -145,11 +145,9 @@ impl<'a> Badge<'a> {
                 image
             })
         } else {
-            let initial = description.chars().next().unwrap_or('?').to_string();
-            ui.add_sized(
-                size,
-                egui::Label::new(egui::RichText::new(initial).strong().small()),
-            )
+            let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
+            crate::widgets::draw(ui, crate::widgets::Icon::Archive, rect, ui.visuals().text_color());
+            r
         };
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &description));
         r.on_hover_text(description);

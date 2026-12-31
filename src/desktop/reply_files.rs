@@ -49,6 +49,8 @@ impl File<'_> {
             ("View 3D", Open)
         } else if crate::html_preview::is_html(Path::new(name)) {
             ("Preview", Open)
+        } else if self.location == Location::Preview {
+            ("View", Open)
         } else if super::image_artifact(name) {
             ("Edit image", reader::FileAction::ImageTask(crate::comfy::Task::Edit))
         } else {
@@ -85,7 +87,7 @@ impl<'a> Summary<'a> {
             self.files.entry(name).or_default();
         }
         self.add_attachments(&turn.artifacts);
-        for path in &turn.model_previews {
+        for path in turn.model_previews.iter().chain(&turn.file_previews) {
             self.files.entry(path).or_default().location = Location::Preview;
         }
         for preview in &turn.html_previews {

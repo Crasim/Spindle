@@ -887,6 +887,9 @@ pub struct Preferences {
     /// Independent order of the views listed inside Misc on this device.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar_misc_order: Vec<String>,
+    /// This device only. Live conversation updates keep their own unread state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imports_unread: bool,
     /// This device's keyboard overrides. Missing uses the registry default,
     /// an empty string explicitly leaves the action unbound.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1077,6 +1080,7 @@ impl Default for Preferences {
             compact_sidebar: false,
             sidebar_tabs: None,
             sidebar_misc_order: Vec::new(),
+            imports_unread: false,
             keyboard_shortcuts: BTreeMap::new(),
             sidebar_width: None,
             enter_sends: true,
@@ -1195,6 +1199,9 @@ pub struct ThreadInfo {
     /// Stable identity of a conversation copied from another local application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Length of the original bulk import. Later activity is a normal update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_messages: Option<usize>,
     /// Manual titles always take precedence over import repair suggestions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_edited: bool,
@@ -1359,6 +1366,9 @@ pub struct Turn {
     /// Workspace-relative 3D presentations. Binary files stay subject to file sync settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_previews: Vec<String>,
+    /// Workspace-relative references only. Resolved again on the device opening the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_previews: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pastes: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -140,6 +140,8 @@ impl Bounds {
                 Call::List { .. }
                     | Call::Finance(_)
                     | Call::Present3d { .. }
+                    | Call::PresentFile { .. }
+                    | Call::Find3d { .. }
                     | Call::Read { .. }
                     | Call::Search { .. }
                     | Call::Create { .. }

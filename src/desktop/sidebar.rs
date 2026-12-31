@@ -1353,7 +1353,8 @@ mod tests {
                 let name = tab.info().2;
                 let r = target(&ctx, name);
                 assert!(
-                    r.left() >= 0. && r.right() <= width as f32 + 1. && (r.top() - top).abs() < 1.
+                    r.left() >= 0. && r.right() <= width as f32 + 1. && (r.top() - top).abs() < 1.,
+                    "{name} at {r:?}, expected top {top}, width {width}, screen {screen}"
                 );
                 let out = click(&mut app, r.center());
                 assert_eq!(app.sidebar_tab, tab);

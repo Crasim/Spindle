@@ -64,10 +64,14 @@ pub enum Capability {
     Desktop,
     /// Send a bounded assignment to another connected model.
     CallModel,
+    /// Names and directory structure only. Never file contents.
+    DiscoverProject,
+    /// Ask the local reader to show a file, without sending it to the model.
+    PresentProject,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 15] = [
         Capability::ReadProject,
         Capability::Sandbox,
         Capability::ChangeProject,
@@ -81,11 +85,15 @@ impl Capability {
         Capability::Shell,
         Capability::Desktop,
         Capability::CallModel,
+        Capability::DiscoverProject,
+        Capability::PresentProject,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Capability::ReadProject => "Read project files",
+            Capability::DiscoverProject => "Find project files by name",
+            Capability::PresentProject => "Show files in the local viewer",
             Capability::Sandbox => "Work and run code in the sandbox",
             Capability::ChangeProject => "Change project files",
             Capability::Network => "Reach servers and the web",
@@ -111,6 +119,9 @@ impl Capability {
     pub fn of(risk: Risk, call: &crate::tools::Call) -> Capability {
         use crate::tools::Call;
         match call {
+            Call::List { .. } | Call::Find3d { .. } if risk == Risk::Read => return Capability::DiscoverProject,
+            Call::Search { query, .. } if risk == Risk::Read && query.starts_with("filename:") => return Capability::DiscoverProject,
+            Call::Present3d { .. } | Call::PresentFile { .. } if risk == Risk::Read => return Capability::PresentProject,
             Call::HostShell { .. } => return Capability::Shell,
             Call::DesktopControl(_) => return Capability::Desktop,
             Call::CallModel { .. } => return Capability::CallModel,
@@ -151,9 +162,13 @@ pub struct Level {
 }
 
 pub const UNTRUSTED: &str = "untrusted";
-const BUILTIN: [&str; 5] = [UNTRUSTED, "low", "medium", "high", "full"];
+pub const OBSERVER: &str = "observer";
+const BUILTIN: [&str; 6] = [UNTRUSTED, OBSERVER, "low", "medium", "high", "full"];
+const MEDIUM_RANK: usize = 3;
+const HIGH_RANK: usize = 4;
 
 fn built(id: &str, name: &str, permits: [Permit; 12]) -> Level {
+    let metadata = if id == OBSERVER { Permit::Allow } else { permits[0] };
     Level {
         id: id.into(),
         name: name.into(),
@@ -161,7 +176,7 @@ fn built(id: &str, name: &str, permits: [Permit; 12]) -> Level {
         permits: Capability::ALL.into_iter().zip(permits.into_iter().chain([match id {
             "medium" | "high" | "full" => Permit::Allow,
             _ => Permit::Deny,
-        }])).collect(),
+        }, metadata, metadata])).collect(),
         shell_allow: vec![],
         shell_deny: vec![],
     }
@@ -178,6 +193,7 @@ pub fn builtins() -> Vec<Level> {
     high.shell_allow.clone_from(&medium.shell_allow);
     vec![
         built(UNTRUSTED, "Untrusted", [D; 12]),
+        built(OBSERVER, "Observer", [D; 12]),
         built("low", "Low", [A, A, K, K, K, K, D, K, K, K, D, D]),
         medium,
         high,
@@ -192,22 +208,31 @@ const READ_ONLY_COMMANDS: [&str; 14] = [
 ];
 
 impl Level {
+    pub fn can_delegate(&self) -> bool { self.rank() >= MEDIUM_RANK }
+
     pub fn get(&self, capability: Capability) -> Permit {
+        if self.id == OBSERVER && !matches!(capability, Capability::DiscoverProject | Capability::PresentProject) {
+            return Permit::Deny;
+        }
         if capability == Capability::CallModel {
-            if self.rank() < 2 { return Permit::Deny; }
+            if !self.can_delegate() { return Permit::Deny; }
             return self.permits.get(&capability).copied().unwrap_or(Permit::Allow);
         }
         if capability.unavailable().is_some() {
             return Permit::Deny;
         }
-        self.permits.get(&capability).copied().unwrap_or(Permit::Deny)
+        self.permits.get(&capability).or_else(|| {
+            // Old, customized profiles controlled these operations via ReadProject.
+            matches!(capability, Capability::DiscoverProject | Capability::PresentProject)
+                .then(|| self.permits.get(&Capability::ReadProject)).flatten()
+        }).copied().unwrap_or(Permit::Deny)
     }
 
     pub fn builtin(&self) -> bool {
         BUILTIN.contains(&self.id.as_str())
     }
 
-    /// Where this level sits from Untrusted (0) to Full control (4).
+    /// Where this level sits from Untrusted (0) to Full control (5).
     pub fn rank(&self) -> usize {
         BUILTIN.iter().position(|b| *b == self.based_on).unwrap_or(0)
     }
@@ -215,8 +240,8 @@ impl Level {
     /// How broad standing approvals may be, in the older three-step terms.
     pub fn trust(&self) -> Trust {
         match self.rank() {
-            0 | 1 => Trust::Restricted,
-            2 => Trust::Standard,
+            MEDIUM_RANK => Trust::Standard,
+            n if n < MEDIUM_RANK => Trust::Restricted,
             _ => Trust::Trusted,
         }
     }
@@ -364,7 +389,7 @@ pub fn apply(
             };
             (Decision::Deny(reason), false)
         }
-        Permit::Allow if always_asks(call) || (risk == Risk::Destructive && level.rank() < 3) => {
+        Permit::Allow if always_asks(call) || (risk == Risk::Destructive && level.rank() < HIGH_RANK) => {
             match base {
                 Decision::Allow(Some(g)) => (Decision::Allow(Some(g)), false),
                 _ => (Decision::Ask, false),
@@ -426,12 +451,13 @@ pub fn effective(state: &crate::state::State, model: &str, chat: u64, project: O
     if let Some(rule) = project.and_then(|p| state.preferences.project_trust.get(p)) {
         if let Some(min) = rule.at_least.as_deref().map(|id| find(custom, id))
             && level.rank() < min.rank()
-            && model_level(state,model)!=UNTRUSTED
+            && !matches!(level.id.as_str(), UNTRUSTED | OBSERVER)
+            && !matches!(model_level(state,model).as_str(), UNTRUSTED | OBSERVER)
         {
             level = min;
             why = "raised by this project".into();
         }
-        // A project minimum cannot enroll an unknown model, or override a ceiling.
+        // Project minimums cannot enroll unknown models or override chat isolation.
         if let Some(max) = rule.at_most.as_deref().map(|id| find(custom, id))
             && level.rank() > max.rank()
         {
@@ -521,15 +547,40 @@ mod tests {
     fn the_levels_climb_from_chat_only_to_full_control() {
         let levels = builtins();
         assert!(levels[0].permits.values().all(|p| *p == Permit::Deny));
-        assert!(levels[4].permits.values().all(|p| *p == Permit::Allow));
+        assert!(levels.last().unwrap().permits.values().all(|p| *p == Permit::Allow));
         for pair in levels.windows(2) {
             assert!(pair[0].rank() < pair[1].rank());
             for c in Capability::ALL {
                 assert!(pair[0].permits[&c] <= pair[1].permits[&c], "{} drops from {} to {}", c.label(), pair[0].name, pair[1].name);
             }
         }
-        assert_eq!(levels[1].get(Capability::Sandbox), Permit::Allow, "Low works freely in the sandbox");
-        assert_eq!(levels[1].get(Capability::ChangeProject), Permit::Ask);
+        assert_eq!(levels[2].get(Capability::Sandbox), Permit::Allow, "Low works freely in the sandbox");
+        assert_eq!(levels[2].get(Capability::ChangeProject), Permit::Ask);
+    }
+
+    #[test]
+    fn observer_discovery_and_presentation_are_independent_of_content() {
+        let mut observer = find(&[], OBSERVER);
+        for cap in Capability::ALL {
+            assert_eq!(observer.get(cap), if matches!(cap,Capability::DiscoverProject | Capability::PresentProject) { Permit::Allow } else { Permit::Deny });
+        }
+        assert_eq!(observer.trust(), Trust::Restricted);
+        assert_eq!(find(&[], "low").get(Capability::CallModel), Permit::Deny);
+        assert_eq!(find(&[], "medium").trust(), Trust::Standard);
+        let q = |s: &str| Call::Search { path: None, query: s.into() };
+        assert_eq!(Capability::of(Risk::Read, &q("filename:box")), Capability::DiscoverProject);
+        assert_eq!(Capability::of(Risk::Read, &q("box")), Capability::ReadProject);
+        assert_eq!(Capability::of(Risk::ReadOutside, &q("filename:box")), Capability::ReadOutside);
+        observer.permits.insert(Capability::Shell,Permit::Allow);
+        assert_eq!(observer.get(Capability::Shell),Permit::Deny);
+        let mut old = find(&[], "low");
+        old.permits.remove(&Capability::DiscoverProject);
+        old.permits.remove(&Capability::PresentProject);
+        old.permits.insert(Capability::ReadProject, Permit::Chat);
+        assert_eq!(old.get(Capability::DiscoverProject),Permit::Chat);
+        assert_eq!(old.get(Capability::PresentProject),Permit::Chat);
+        old.permits.insert(Capability::DiscoverProject, Permit::Allow);
+        assert_eq!(old.get(Capability::ReadProject),Permit::Chat);
     }
 
     #[test]
@@ -561,7 +612,7 @@ mod tests {
         let edited_medium = find(&custom, "medium");
         assert_eq!(edited_medium.name, "Medium", "built-in names stay");
         assert_eq!(edited_medium.get(Capability::Shell), if cfg!(target_os = "android") { Permit::Deny } else { Permit::Allow });
-        assert_eq!(all(&custom).len(), 5);
+        assert_eq!(all(&custom).len(), BUILTIN.len());
         assert!(edited(&custom, "medium") && !edited(&custom, "high"));
         assert_eq!(find(&[], "medium").get(Capability::Shell), if cfg!(target_os = "android") { Permit::Deny } else { Permit::Ask });
     }
@@ -599,7 +650,14 @@ mod tests {
         assert_eq!((level.id.as_str(), why.as_str()), ("medium", "capped by this project"));
         state.preferences.project_trust.insert(project.clone(), ProjectRule { at_most: None, at_least: Some("full".into()) });
         assert_eq!(effective(&state, "other/model", state.chat_id, Some(&project)).0.id, UNTRUSTED);
+        state.tuning.entry("observer-model".into()).or_default().trust_level = Some(OBSERVER.into());
+        assert_eq!(effective(&state,"observer-model",state.chat_id,Some(&project)).0.id, OBSERVER);
         assert_eq!(effective(&state, model, state.chat_id, Some(&project)).0.id, "full");
+        for id in [OBSERVER, UNTRUSTED] {
+            state.thread.trust_bump.as_mut().unwrap().level = id.into();
+            assert_eq!(effective(&state,model,state.chat_id,Some(&project)).0.id,id);
+        }
+        state.thread.trust_bump.as_mut().unwrap().level = "high".into();
         state.preferences.project_trust.get_mut(&project).unwrap().at_most = Some("medium".into());
         assert_eq!(effective(&state, model, state.chat_id, Some(&project)).0.id, "medium");
         assert_eq!(next_allowing(&[], Capability::Shell, &shell("npm install"), &find(&[], "low")).unwrap().id, "full");

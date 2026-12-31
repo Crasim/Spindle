@@ -230,6 +230,10 @@ pub enum Call {
     PreviewHtml { path: String },
     #[serde(rename = "present_3d")]
     Present3d { path: String },
+    #[serde(rename = "find_3d")]
+    Find3d { path: String },
+    #[serde(rename = "present_file")]
+    PresentFile { path: String },
     /// Read text aloud into a WAV file in the working folder.
     Speak {
         text: String,
@@ -302,6 +306,8 @@ impl Call {
             Call::Browser { .. } => "browser",
             Call::PreviewHtml { .. } => "preview_html",
             Call::Present3d { .. } => "present_3d",
+            Call::Find3d { .. } => "find_3d",
+            Call::PresentFile { .. } => "present_file",
             Call::Image { .. } => "image",
             Call::ImageModels {} => "image_models",
             Call::HttpRequest(_) => "http_request",
@@ -329,7 +335,8 @@ impl Call {
             Call::DeviceStatus {} | Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
             Call::HostShell { .. } | Call::DesktopControl(_) | Call::CallModel { .. }
             | Call::AskUser { .. } | Call::RequestPermission { .. } => ".",
-            Call::Browser { path, .. } | Call::PreviewHtml { path } | Call::Present3d { path } => path,
+            Call::Browser { path, .. } | Call::PreviewHtml { path } | Call::Present3d { path }
+            | Call::Find3d { path } | Call::PresentFile { path } => path,
             Call::Image { path, .. } => path.as_deref().unwrap_or("image.png"),
             Call::Speak { path, .. } => path.as_deref().unwrap_or("speech.wav"),
             Call::Transcribe { path } => path,
@@ -438,6 +445,8 @@ impl Call {
             Call::Browser { .. } => format!("Check {p} in a browser"),
             Call::PreviewHtml { .. } => format!("Present HTML preview of {p}"),
             Call::Present3d { .. } => format!("Show 3D models from {p}"),
+            Call::Find3d { .. } => format!("Find 3D models under {p}"),
+            Call::PresentFile { .. } => format!("Show file {p}"),
             Call::Image { options, source, .. } if options.task.is_some_and(|t| !t.prompt()) => format!(
                 "{} {}",
                 options.task.unwrap().label(),
@@ -769,6 +778,18 @@ pub fn definitions() -> serde_json::Value {
             "browser",
             "Open an HTML page from the working folder in a headless browser. Returns console messages, errors with file:line, network requests and a screenshot.",
             serde_json::json!({"path": s("Page, e.g. snake.html"), "script": s("Optional JavaScript to run after it loads, e.g. to press keys or click, returning a value"), "wait_ms": {"type": "integer", "description": "How long to watch after loading, default 1500"}}),
+            &["path"]
+        ),
+        f(
+            "find_3d",
+            "Recursively find supported 3D assets by filename only. Returns folder paths and counts for present_3d. Never reads file contents.",
+            serde_json::json!({"path": s("Relative folder, use . for the entire project")}),
+            &["path"]
+        ),
+        f(
+            "present_file",
+            "Show an existing image, diagram, PDF, office or text document in the local reader. Only the link is recorded. The model does not receive file contents.",
+            serde_json::json!({"path": s("Relative file path inside this workspace")}),
             &["path"]
         ),
         f(
@@ -1331,7 +1352,7 @@ fn normalize(value: &mut serde_json::Value) {
                     args.insert("path".into(), serde_json::json!(p));
                 }
             }
-            "present_3d" => rename(&["file","filename","folder","model"], "path"),
+            "present_3d" | "find_3d" | "present_file" => rename(&["file","filename","folder","model"], "path"),
             "preview_html" => rename(&["file", "filename", "page"], "path"),
             "web_open" => rename(&["address", "link"], "url"),
             "speak" => {
@@ -1475,7 +1496,7 @@ fn normalize(value: &mut serde_json::Value) {
             "test" => &["path"],
             "python" => &["file", "args", "code"],
             "browser" => &["path", "script", "wait_ms"],
-            "present_3d" | "preview_html" => &["path"],
+            "present_3d" | "find_3d" | "present_file" | "preview_html" => &["path"],
             "web_open" => &["url", "start", "diagnostics"],
             "browser_tab" => &["action", "url", "target", "text", "expect"],
             "desktop_control" => &["action", "window", "x", "y", "text","view","steps"],
@@ -1801,8 +1822,8 @@ pub(crate) fn classify_resolved(root: &Path, call: &Call, sandboxed: bool, path:
         ensure!(inside && !crate::policy::protected(&path), "Choose a file inside this working folder");
         return Ok((Risk::Read, path));
     }
-    if let Call::Present3d {path:raw}=call {
-        ensure!(inside && crate::model_preview::validate(root,raw)? == path, "Choose a model in this working folder");
+    if let Call::Present3d {path:raw} | Call::Find3d {path:raw} | Call::PresentFile {path:raw} = call {
+        ensure!(inside && crate::model_preview::validate(root,raw)? == path, "Choose a path in this working folder");
         return Ok((Risk::Read, path));
     }
     if matches!(call, Call::PreviewHtml { .. }) {
@@ -1942,7 +1963,7 @@ fn matching_filenames(root:&Path,name:&str,visible:fn(&str)->bool)->Result<Strin
         }
     }
     hits.sort();
-    Ok(format!("{} matching names under {}{}\n{}",hits.len(),root.display(),if stopped{" (partial results)"}else{""},hits.join("\n")))
+    Ok(format!("{} matching names relative to the selected folder{}\n{}",hits.len(),if stopped{" (partial results)"}else{""},hits.join("\n")))
 }
 
 fn skip_dir(name: &str) -> bool {
@@ -2149,6 +2170,7 @@ pub(crate) fn run_scoped(
     };
     let out = match call {
         Call::Finance(q) => q.run(path)?,
+        Call::Find3d { path: raw } => crate::model_preview::discover(root,raw,path,visible)?,
         Call::List { .. } => {
             ensure!(path.is_dir(), "{} is not a folder", rel(root, path));
             let mut entries: Vec<(bool, String, u64)> = std::fs::read_dir(path)?
@@ -2356,7 +2378,7 @@ pub(crate) fn run_scoped(
         | Call::Setup {}
         | Call::Install { .. }
         | Call::Browser { .. }
-        | Call::PreviewHtml { .. } | Call::Present3d { .. }
+        | Call::PreviewHtml { .. } | Call::Present3d { .. } | Call::PresentFile { .. }
         | Call::DeviceStatus {} | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_)
         | Call::Speak { .. }
         | Call::Transcribe { .. } => {

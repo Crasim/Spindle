@@ -339,6 +339,7 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
                     .iter()
                     .map(|m| json!({
                         "model": m,
+                        "trust": crate::trust::model_level(&v.state, m),
                         "size_b": crate::ollama::known_size(m),
                         "vision": v.vision.contains(m),
                         "current": *m == v.state.model,
@@ -530,6 +531,8 @@ pub fn status(v: &View, root: &Path, chat: u64) -> Result<Value> {
         "retry_at": queued.and_then(|q| q.retry_at),
         "run_id": queued.map(|q| q.run_id()).or_else(|| t.turns.values().next_back()?.run_id),
         "steps": steps,
+        "presented_models": t.turns.range(last_user..).flat_map(|(_,turn)| &turn.model_previews).collect::<Vec<_>>(),
+        "presented_files": t.turns.range(last_user..).flat_map(|(_,turn)| &turn.file_previews).collect::<Vec<_>>(),
         "answer": answer,
         "files": files,
         "folder": chat_folder(v, root, chat),

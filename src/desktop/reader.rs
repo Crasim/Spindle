@@ -1129,6 +1129,14 @@ impl ReaderPane {
                                 ui.set_width(width);
                                 if text.is_empty() {
                                     ui.label("No extractable text in this section.");
+                                } else if doc.kind == "Diagram" {
+                                    let ext = crate::documents::extension(&self.file);
+                                    if let Some(visual) = visuals::Visual::parse(&ext, text) {
+                                        visual.show(ui, None, &Default::default());
+                                    } else {
+                                        ui.weak("This diagram uses unsupported features. Showing the source.");
+                                        ui.label(egui::RichText::new(text).monospace());
+                                    }
                                 } else if doc.kind == "Markdown" || doc.kind == "Word" {
                                     markdown(ui, text, false);
                                 } else {

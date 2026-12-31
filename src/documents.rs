@@ -10,7 +10,7 @@ use std::{
 
 pub const EXTENSIONS: &[&str] = &[
     "md", "markdown", "txt", "doc", "docx", "csv", "tsv", "xls", "xlsx", "xlsm", "xlsb", "pdf",
-    "html", "htm", "rtf",
+    "html", "htm", "rtf", "svg", "diagram",
 ];
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
@@ -1135,6 +1135,15 @@ pub fn parse(ext: &str, bytes: Vec<u8>) -> Result<Document> {
     let ext = ext.to_ascii_lowercase();
     match ext.as_str() {
         "md" | "markdown" => Document::text("Markdown", decode(&bytes)?),
+        "svg" | "diagram" => {
+            let text = decode(&bytes)?;
+            if text.len() > 48 * 1024 {
+                return Document::text("Diagram source", text);
+            }
+            let mut doc = Document::new("Diagram");
+            doc.sections.push(Section { title: "Diagram".into(), body: Body::Text(text) });
+            Ok(doc)
+        }
         "txt" => Document::text("Text", decode(&bytes)?),
         "rtf" => Document::text("Rich Text", rtf_text(&String::from_utf8_lossy(&bytes))?),
         "html" | "htm" => Document::text(

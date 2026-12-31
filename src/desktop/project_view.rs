@@ -638,23 +638,27 @@ impl Desktop {
                 let runs = self.view.state.thread_data(*id).map_or(&[][..], |(t, _)| t.helper_runs.as_slice());
                 let mut expanded = false;
                 ui.horizontal(|ui| {
-                    expanded = super::helper_activity::toggle(ui, *id, runs);
-                    super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Chat(*id));
-                    super::thread_view::unread_dot(ui, self.view.state.unread.contains(id));
-                    if self.view.working_in(*id) {
-                        ui.add(egui::Spinner::new().size(12.).color(accent()))
-                            .on_hover_text("Working");
-                    }
-                        let source = super::source_badge::Badge::for_chat(&self.view.state, *id);
-                        let extra = source.map_or(0., |badge| badge.width() + ui.spacing().item_spacing.x);
-                        let width = (ui.available_width() - 42. - extra).max(30.);
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    let unread = self.view.state.unread.contains(id);
+                    let working = self.view.working_in(*id);
+                    let waiting = self.view.state.requests.iter().any(|p| p.chat == *id && !p.approved);
+                    let status = super::thread_view::row_status(&self.view, *id, working, waiting, unread);
+                    super::thread_view::status_slot(ui, status);
+                    let source = super::source_badge::Badge::for_chat(&self.view.state, *id);
+                    let extra = source.map_or(0., |badge| badge.width() + ui.spacing().item_spacing.x)
+                        + super::remote_work::chat_width(ui, &self.view, *id)
+                        + if runs.is_empty() { 0. } else { 23. };
+                    let width = (ui.available_width() - if working { 0. } else { 42. } - extra).max(16.);
+                    let label = Text::new(title).size(15.);
                     if super::thread_view::thread_button(
-                        ui, Text::new(title).size(15.), egui::vec2(width, 32.), false,
+                        ui, if unread { label.strong().color(accent()) } else { label }, egui::vec2(width, 32.), false,
                     ).clicked() {
                         open = Some(*id);
                     }
-                        if let Some(badge) = source { badge.show(ui); }
-                        if !self.view.working_in(*id) && small(ui, Icon::Archive, "Archive conversation") {
+                    if let Some(badge) = source { badge.show(ui); }
+                    super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Chat(*id));
+                    expanded = super::helper_activity::toggle(ui, *id, runs);
+                    if !working && small(ui, Icon::Archive, "Archive conversation") {
                         super::thread_view::action(&self.tx, *id, crate::threads::Action::Archive(true));
                     }
                 });
@@ -713,7 +717,7 @@ impl Desktop {
                     ui.label("Model trust");
                 })
                 .response
-                .on_hover_text("Cap trust here or set a minimum for trusted models. A minimum cannot elevate Untrusted models or override normal access restrictions.");
+                .on_hover_text("Cap trust here or set a minimum for trusted models. A minimum cannot override Observer or Untrusted on a model or chat.");
                 let levels = crate::trust::all(custom);
                 for (label, slot) in [("At most", &mut rule.at_most), ("At least", &mut rule.at_least)] {
                     ui.horizontal(|ui| {

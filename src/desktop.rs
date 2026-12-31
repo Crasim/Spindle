@@ -2720,7 +2720,7 @@ impl Desktop {
                         } else {
                             expanded_step = action_row;
                             if let Some(turn) = expanded_step && !has_progress && message.images.is_empty()
-                                && turn.files.is_empty() && turn.artifacts.is_empty() && turn.html_previews.is_empty() && turn.model_previews.is_empty()
+                                && turn.files.is_empty() && turn.artifacts.is_empty() && turn.html_previews.is_empty() && turn.model_previews.is_empty() && turn.file_previews.is_empty()
                                 && turn.plan.is_none() && turn.remembered.is_empty()
                             {
                                 note = tool_activity::step(ui, state, index, turn, pending_result).or(note);
@@ -4679,7 +4679,7 @@ impl Desktop {
                 for a in &t.artifacts {
                     add(&a.path, false, &a.text, false);
                 }
-                for name in &t.model_previews {
+                for name in t.model_previews.iter().chain(&t.file_previews) {
                     add(name,false,"",true);
                 }
                 for a in &t.html_previews {
@@ -4723,6 +4723,10 @@ fn preview_disk(state: &crate::state::State, workspace: &Path, name: &str) -> Op
 }
 
 fn resolve_preview(root: &Path, name: &str) -> Option<PathBuf> {
+    if crate::model_preview::reader_file(Path::new(name)) {
+        let path = crate::model_preview::validate(root, name).ok()?;
+        return (crate::model_preview::reader_file(&path) && path.is_file()).then_some(path);
+    }
     if crate::model_preview::is_model(Path::new(name)){
         let path=crate::model_preview::validate(root,name).ok()?;
         return (crate::model_preview::is_model(&path) && path.is_file()).then_some(path);

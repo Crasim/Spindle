@@ -8,19 +8,15 @@ mod sections;
 mod tests;
 pub(super) use replies::Quote;
 
-// Reserve the same disclosure column for every sibling, including leaf chats.
+// A trailing disclosure keeps the beginning of every sibling title aligned.
 pub(super) fn toggle(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> bool {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(20., 30.),
-        if runs.is_empty() {
-            egui::Sense::hover()
-        } else {
-            egui::Sense::click()
-        },
-    );
     if runs.is_empty() {
         return false;
     }
+    // The menu can appear between pointer-down and pointer-up. Use a stable
+    // target even when the number of earlier widgets in the row changes.
+    let (_, rect) = ui.allocate_space(egui::vec2(20., 30.));
+    let response = ui.interact(rect, ui.make_persistent_id(("toggle-helpers", chat)), egui::Sense::click());
     let id = egui::Id::new(("nested-subagents", chat));
     let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
     let hint = if expanded {

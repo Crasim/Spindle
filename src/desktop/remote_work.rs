@@ -121,6 +121,12 @@ fn device_button(ui: &mut egui::Ui, device: &str, remote: bool) -> egui::Respons
         .on_hover_text(title)
 }
 
+pub(super) fn chat_width(ui: &egui::Ui, view: &crate::engine::View, chat: u64) -> f32 {
+    if view.remote_threads.contains_key(&chat) || view.state.chat_host(chat).is_some() {
+        18. + ui.spacing().item_spacing.x
+    } else { 0. }
+}
+
 pub(super) fn indicator(ui:&mut egui::Ui,view:&crate::engine::View,scope:Scope){
     let state=&view.state;
     let (active,default)=match &scope {
@@ -134,7 +140,9 @@ pub(super) fn indicator(ui:&mut egui::Ui,view:&crate::engine::View,scope:Scope){
     let (rect,response)=ui.allocate_exact_size(egui::vec2(18.,22.),egui::Sense::hover());
     draw_with(ui.painter(),Icon::Screen,egui::Rect::from_center_size(rect.center(),egui::Vec2::splat(16.)),accent());
     if let Some(r)=active {
-        ui.painter().circle_filled(rect.right_top()+egui::vec2(-1.,3.),3.,accent());
+        if matches!(scope, Scope::Project(_)) {
+            ui.painter().circle_filled(rect.right_top()+egui::vec2(-1.,3.),3.,accent());
+        }
         response.on_hover_text(format!("{name} · {}",if r.reconnecting{"Reconnecting"}else{&r.work.status}));
     }else{response.on_hover_text(format!("Run on · {name}"));}
 }

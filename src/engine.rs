@@ -29,6 +29,7 @@ mod skill_guidance;
 pub(crate) mod model_calls;
 mod questions;
 pub(crate) mod preflight;
+mod observer;
 mod swarm;
 mod helper_session;
 mod inline_visuals;
@@ -2101,6 +2102,12 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 self.state.switch_chat(None)?;
                 Ok("New conversation".into())
             }
+            "/read-imports" => {
+                let ids: Vec<_> = self.state.unread.iter().copied()
+                    .filter(|id| self.state.historical_import(*id)).collect();
+                for id in &ids { self.state.unread.remove(id); }
+                Ok(format!("Marked {} imported conversations as read on this device.", ids.len()))
+            }
             "/import-harness" => {
                 let status = crate::migration::receive(&mut self.state, args)?;
                 self.complete_import(&status, true);
@@ -3634,6 +3641,13 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
             r#"- Edit in place: {{"name":"patch","args":{{"path":"{file}","find":"exact text","replace":"new text","hash":"hash from read"}}}}"#
         ),
     ];
+    if crate::model_preview::requested(&asked) {
+        tools.push(observer::FIND.into());
+        tools.push(observer::SHOW.into());
+    }
+    if mentions(&["present_file", "show", "display", "present", "preview", "viewer"]) {
+        tools.push(observer::FILE.into());
+    }
     if crate::finance::relevant(&asked) && !state.bobbins.runs.contains_key(&chat) {
         tools.push(crate::finance::GUIDE.into());
     }
@@ -3759,9 +3773,6 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     tools.push(r#"- {"name":"read_skill","args":{"query":"words"}} or name to load. Omit to list."#.into());
     if mentions(&["import chat", "import conversation"]) || mentions(&["codex", "claude"]) && mentions(&["import", "migrate", "bring", "copy"]) {
         tools.push(r#"- Open the local chat picker: {"name":"import_conversations","args":{"source":"codex"}}. Source is codex or claude. The user chooses which chats to copy."#.into());
-    }
-    if crate::model_preview::requested(&asked) {
-        tools.push(r#"- Show saved 3D work with {"name":"present_3d","args":{"path":"models"}}. Use a relative model file or folder of GLB, glTF, FBX, OBJ, PLY, 3MF, STL or Godot binary meshes/scenes. For proprietary packages or runtime scripts, present an exported model. A presentation link does not verify how it renders."#.into());
     }
     if !bounds.browser_off && !bounds.execution_off && mentions(&["html", "interactive preview"]) {
         let html = if crate::html_preview::is_html(Path::new(&page)) { page.as_str() } else { "index.html" };
@@ -5115,6 +5126,21 @@ fn route_resolved_call(
         }
     };
     let bounds = Bounds::current(state, chat);
+    // Enforce Observer before preparing a patch, file read or remote job.
+    let origin_project = state.thread_data(chat).and_then(|(t,_)| t.project.as_deref());
+    let actor = crate::trust::for_actor(state, model, chat, origin_project,
+        crate::trust::parent_at(state, chat, permission_row(state, chat))).0;
+    let observing = actor.id == crate::trust::OBSERVER;
+    if observing && !observer::allowed(&env.call) && !matches!(env.call, crate::tools::Call::AskUser { .. }) {
+        record_permission(state, chat, None, PermissionEvent {
+            trust: None, time: automation::now(), request: None, tool: env.call.name().into(),
+            decision: PermissionDecision::Blocked, sandbox_prerequisite: None,
+        });
+        set_tool_note(state, chat, env.call.summary(), "Blocked by Observer");
+        continue_tool_result(state, chat, model, steps, chat_read_only,
+            format!("Tool result {}\nObserver permits filename discovery and local viewer links only. No action taken.",env.id),false);
+        return;
+    }
     let outside_draft=background_draft::blocked(state,chat,model,&env.call);
     if bounds.blocks(&env.call) || !bounds.path_allowed(&env.call) || outside_draft {
         record_permission(state, chat, None, PermissionEvent {
@@ -5311,7 +5337,7 @@ fn route_resolved_call(
     }
     // With the sandbox on, a project chat works in its own copy of the project. Any other chat
     // works in its own file folder, which only Spindle uses, so its edits need no approval.
-    let sandboxed = crate::execution::ready(state);
+    let sandboxed = !observing && crate::execution::ready(state);
     let catalog_lookup = matches!(
         env.call,
         crate::tools::Call::WebSearch { .. }
@@ -5333,7 +5359,7 @@ fn route_resolved_call(
     let tools_root = if (sandboxed || existing_copy.is_some()) && project_chat && !is_bobbin && !device_status && !catalog_lookup && !browser_tab && !connector && !host_access && !applied_history && !matches!(&env.call, crate::tools::Call::TestBinary { .. } | crate::tools::Call::SaveBuild { .. } | crate::tools::Call::LoadTool { .. }) {
         let data = crate::runtime::data_dir();
         let request = latest_user_turn(state, chat);
-        let refresh = state.thread_data(chat).is_some_and(|(thread, _)| thread.sandbox_request != request);
+        let refresh = !observing && state.thread_data(chat).is_some_and(|(thread, _)| thread.sandbox_request != request);
         let working = match existing_copy {
             Some(copy) if refresh => crate::workcopy::refresh(&copy, &root).map(|()| copy),
             Some(copy) => Ok(copy),
@@ -5341,7 +5367,7 @@ fn route_resolved_call(
         };
         match working.and_then(|copy| copy.canonicalize().context("Open the sandbox copy")) {
             Ok(copy) => {
-                if let Some(thread) = thread_of(state, chat) {
+                if !observing && let Some(thread) = thread_of(state, chat) {
                     thread.sandbox_request = request;
                 }
                 copy
@@ -5368,6 +5394,12 @@ fn route_resolved_call(
         root.clone()
     };
     let contained = tools_root != root || !project_chat;
+    if observing && crate::model_preview::validate(&tools_root, env.call.raw_path()).is_err() {
+        set_tool_note(state, chat, env.call.summary(), "Blocked by Observer");
+        continue_tool_result(state,chat,model,steps,chat_read_only,
+            format!("Tool result {}\nChoose a visible relative path inside this working folder.",env.id),false);
+        return;
+    }
     // A model can refine its own output in a private chat/work copy without
     // replacing a single byte. Classify the actual new path, including its grants.
     if contained && !is_bobbin && destination.is_none() && !ask_permission
@@ -5843,6 +5875,7 @@ Error: {detail}",
     // isolated file edit into a new prompt. Explicit Ask, denial and project writes stand.
     let routine = (matches!(risk, crate::policy::Risk::Read | crate::policy::Risk::Sandboxed) &&
         matches!(pending.call.call, crate::tools::Call::List { .. } | crate::tools::Call::Read { .. }
+            | crate::tools::Call::Find3d { .. } | crate::tools::Call::Present3d { .. } | crate::tools::Call::PresentFile { .. }
             | crate::tools::Call::Search { .. } | crate::tools::Call::Finance(_) | crate::tools::Call::FindTools { .. } | crate::tools::Call::DeviceStatus {}))
         || (bounds.files && risk == crate::policy::Risk::Sandboxed && pending.remote.is_none()
             && matches!(pending.call.call, crate::tools::Call::Patch { .. } | crate::tools::Call::Create { .. }));
@@ -6529,6 +6562,7 @@ impl Engine {
             };
             let mut output_preview = None;
             let mut models = Vec::new();
+            let mut reader_link = None;
             let mut edit = None;
             let mut repeated_read = false;
             let mut snapshot = None;
@@ -6537,6 +6571,11 @@ impl Engine {
                     let count=names.len();
                     models=names;
                     format!("Added {count} model link(s) to the reply. The user can rotate, zoom and step through them. Files are loaded on demand. Rendering has not been verified.")
+                })
+            } else if let crate::tools::Call::PresentFile { path } = &p.call.call {
+                crate::model_preview::present_file(&p.root, path, &p.target).map(|name| {
+                    reader_link = Some(name);
+                    "Added a local viewer link to this reply. File contents were not read.".into()
                 })
             } else if matches!(p.call.call, crate::tools::Call::PreviewHtml { .. }) {
                 preview(&p.root, &p.target).map(|artifact| {
@@ -6566,7 +6605,12 @@ impl Engine {
                         format!("Updated {path}. The previous version is saved in file history.")
                     })
             } else {
-                let visible: fn(&str) -> bool = if self.state.bobbins.runs.contains_key(&p.chat) { crate::bobbins::visible_file } else { |_| true };
+                let visible: fn(&str) -> bool = if crate::trust::Capability::of(p.risk,&p.call.call) == crate::trust::Capability::DiscoverProject
+                    && crate::trust::for_actor(&self.state,&p.model,p.chat,p.project.as_deref(),
+                        crate::trust::parent_at(&self.state,p.chat,p.permission_row)).0.get(crate::trust::Capability::ReadProject) == crate::trust::Permit::Deny {
+                        crate::model_preview::visible
+                    }
+                    else if self.state.bobbins.runs.contains_key(&p.chat) { crate::bobbins::visible_file } else { |_| true };
                 let writes_live_files = p.project.as_ref().is_none_or(|project| p.root == *project);
                 crate::tools::run_scoped(&p.root, &p.call.call, &p.target, p.confirmed_change(), visible,
                     writes_live_files.then_some(&mut edit), &mut snapshot)
@@ -6577,11 +6621,12 @@ impl Engine {
             {
                 output_preview = preview(&p.root, &p.target).ok();
             }
-            if output_preview.is_some() || edit.is_some() || !models.is_empty() {
+            if output_preview.is_some() || edit.is_some() || !models.is_empty() || reader_link.is_some() {
                 let index = self.state.thread_data(p.chat).map_or(0, |(_, h)| h.len().saturating_sub(1));
                 if let Some(turn) = thread_of(&mut self.state, p.chat).and_then(|t| t.turns.get_mut(&index)) {
                     turn.html_previews.extend(output_preview);
                     turn.model_previews.extend(models);
+                    turn.file_previews.extend(reader_link);
                     turn.edits.extend(edit);
                 }
             }
@@ -7006,12 +7051,14 @@ fn finish_turn(
         .filter(|_| !report_only && task.steps < state.preferences.tool_steps.for_run(true))
         .and_then(|run| run.check_back(state, &answer));
     let builtin = wants_builtin_browser(browser_request_text(state, origin, &task.text, task.tool_result));
+    let observing = observer::level(state, &task, &turn.model).id == crate::trust::OBSERVER;
     if matches!(task.mode, Mode::Conversation)
         && !answer.starts_with(crate::generation::LOOPED)
         && let (clean, Some(Ok(browser_call))) = crate::tools::extract(&answer)
         && ((!task.tool_result && matches!(browser_call.call, crate::tools::Call::BrowserTab(crate::browser_link::Action::Read { .. })))
             || matches!(browser_call.call, crate::tools::Call::WebOpen { .. } | crate::tools::Call::WebSearch { .. }
                 | crate::tools::Call::Image { .. } | crate::tools::Call::ImageModels {})
+            || (observing && observer::allowed(&browser_call.call))
             || (builtin && matches!(browser_call.call, crate::tools::Call::PreviewHtml { .. })))
     {
         if builtin || !matches!(browser_call.call, crate::tools::Call::BrowserTab(_)) || can_request_browser(state) {
@@ -7164,7 +7211,7 @@ fn finish_turn(
             }
             answer = clean;
         }
-        if let Some(root) = root.filter(|_| !is_bobbin || bobbin_files) {
+        if let Some(root) = root.filter(|_| !observing && (!is_bobbin || bobbin_files)) {
             let files = state.files_root(root, origin);
             let saved = crate::artifacts::outputs(&files, origin, &task.text, &answer);
             if !is_bobbin && !saved.files.is_empty() && matches!(task.mode, Mode::Chat) {
@@ -7319,6 +7366,9 @@ fn finish_turn(
         for (_, prior) in thread.turns.range_mut(from..) {
             for name in std::mem::take(&mut prior.model_previews) {
                 if shown.insert(name.clone()) {turn.model_previews.push(name);}
+            }
+            for name in std::mem::take(&mut prior.file_previews) {
+                if shown.insert(name.clone()) {turn.file_previews.push(name);}
             }
             for file in std::mem::take(&mut prior.html_previews) {
                 latest.insert(file.path.clone(), file);
@@ -9610,6 +9660,86 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].host, peer.id);
         assert!(engine.jobs.started.is_none(), "no local runner started");
+        Ok(())
+    }
+
+    #[test]
+    fn observer_round_trip_only_links_local_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let project = root.join("Game");
+        std::fs::create_dir_all(project.join("props/scenes"))?;
+        std::fs::create_dir_all(project.join(".private"))?;
+        crate::projects::create(&project, "Game")?;
+        for name in ["props/scenes/test.obj", "props/scenes/two.scn", "props/part.res",
+            "props/plan.png","props/brief.pdf","props/graph.svg",".private/p.glb",".env","private.key"] {
+            std::fs::write(project.join(name), "SECRET-CONTENTS")?;
+        }
+        let mut e = fixture(&root);
+        e.state.thread.project = Some(project.clone());
+        e.command("/trust model one observer", false)?;
+        e.command("Find all the saved 3D model assets in this project and present them using present_3d. Inspect names only. Do not modify files, run commands, execute code, use the browser or access the network.",false)?;
+        let first = e.state.queue.front().unwrap();
+        let access = observer::level(&e.state, first, "one");
+        assert_eq!(access.id, "observer");
+        observer::check(first, &access)?;
+        assert!(observer::check(first, &crate::trust::find(&[],"untrusted")).is_err());
+        let menu = crate::tools::offered(&observer::instructions(&access));
+        assert_eq!(menu.len(), 5);
+        for (name,path,expect) in [
+            ("list",".","props/"),
+            ("find_3d",".","3 supported"),
+            ("present_3d","props/scenes","Added 2 model"),
+            ("present_3d","props","Added 1 model"),
+            ("present_file","props/plan.png","local viewer link"),
+            ("present_file","props/brief.pdf","local viewer link"),
+            ("present_file","props/graph.svg","local viewer link"),
+        ] {
+            let call = serde_json::json!({"name":name, "args":{"path":path}}).to_string();
+            finish_turn(&mut e.state,call,Turn::default(),Some(&root))?;
+            e.dispatch_ready(false)?;
+            assert!(e.state.requests.is_empty());
+            let response = &e.state.queue.front().context("Expected tool result")?.text;
+            assert!(response.contains(expect), "{name} returned {response}");
+            assert!(!response.contains("SECRET-CONTENTS") && !response.contains(".private") && !response.contains("private.key"));
+        }
+        finish_turn(&mut e.state,"Here they are.".into(),Turn::default(),Some(&root))?;
+        let t = e.state.thread.turns.values().next_back().unwrap();
+        assert_eq!(t.model_previews.len(),3);
+        assert_eq!(t.file_previews,["props/plan.png","props/brief.pdf","props/graph.svg"]);
+        assert!(t.artifacts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn observer_blocks_unoffered_tools_and_hidden_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let project = root.join("Game");
+        std::fs::create_dir(&project)?;
+        crate::projects::create(&project,"Game")?;
+        std::fs::write(project.join("brief.txt"),"SECRET-CONTENTS")?;
+        for call in [
+            r#"{"name":"read","args":{"path":"brief.txt"}}"#,
+            r#"{"name":"search","args":{"query":"SECRET"}}"#,
+            r#"{"name":"list","args":{"path":".."}}"#,
+            r#"{"name":"list","args":{"path":".spindle"}}"#,
+            r#"{"name":"present_file","args":{"path":"../brief.txt"}}"#,
+            r#"{"name":"create","args":{"path":"created.txt","content":"forbidden"}}"#,
+            r#"{"name":"preview_html","args":{"path":"a.html"}}"#,
+        ] {
+            let mut e = fixture(&root);
+            e.state.thread.project = Some(project.clone());
+            e.command("/trust model one observer",false)?;
+            e.command("List the files in this project",false)?;
+            finish_turn(&mut e.state,call.into(),Turn::default(),Some(&root))?;
+            e.dispatch_ready(false)?;
+            assert!(e.state.requests.is_empty());
+            let t = e.state.thread.turns.values().next_back().unwrap();
+            assert!(t.tool.as_ref().is_some_and(|s| s.status == "Blocked by Observer"),"{call}: {:?}",t.tool.as_ref().map(|x|&x.status));
+            assert!(!e.state.queue.front().unwrap().text.contains("SECRET-CONTENTS"));
+            assert!(!project.join("created.txt").exists());
+        }
         Ok(())
     }
 
@@ -12411,6 +12541,35 @@ mod tests {
     }
 
     #[test]
+    fn imported_history_cleanup_preserves_live_branches_and_later_activity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut e = fixture(root.path());
+        for n in 100..400 {
+            let mut c = Conversation::default();
+            c.thread.imported_from = Some(format!("openai:{n}"));
+            c.history.push(Message::new("user","Imported message"));
+            e.state.insert_import(n, c);
+            e.state.note_synced_chat(n, true);
+        }
+        assert!(e.state.unread.is_empty());
+        e.state.preferences.imports_unread = true;
+        e.state.insert_import(400, Conversation::default());
+        assert!(e.state.unread.contains(&400));
+        e.state.preferences.imports_unread = false;
+        e.state.unread.extend(100..400);
+        for (i,source) in ["claude-code","codex","opencode"].into_iter().enumerate() {
+            let id = 401 + i as u64;
+            e.state.chats.entry(id).or_default().thread.imported_from = Some(format!("branch-{source}:new"));
+            e.state.note_synced_chat(id,true);
+        }
+        e.state.chats.get_mut(&100).unwrap().history.push(Message::new("assistant","Latest reply"));
+        e.state.note_synced_chat(100,false);
+        e.command("/read-imports",false)?;
+        assert_eq!(e.state.unread.into_iter().collect::<Vec<_>>(),[100,401,402,403]);
+        Ok(())
+    }
+
+    #[test]
     fn imports_multiple_chats_and_then_groups_them_without_switching_or_duplicating() -> Result<()> {
         use crate::conversation_import::{ProjectSelection, Selection};
         let root = tempfile::tempdir()?;
@@ -13783,6 +13942,20 @@ impl Engine {
                                     }
                                     let scoped = worklist::active(&self.state, task).is_some();
                                     let limited = supervision::restricted(&self.state,task,&model);
+                                    let access = observer::level(&self.state, task, &model);
+                                    let ordinary = !limited && !scoped && !self.state.bobbins.runs.contains_key(&origin);
+                                    if ordinary && let Err(error) = observer::check(task, &access) {
+                                        // The CLI waits for its tagged acknowledgement on this same
+                                        // view. Its status query gets the explanation from the chat.
+                                        let stopped = stop_failed_task(&mut self.state, &error.to_string());
+                                        if !notice.starts_with("ext:") {
+                                            notice_chat = Some(origin);
+                                            notice = stopped;
+                                        }
+                                        if background { break; }
+                                        continue;
+                                    }
+                                    let observing = ordinary && access.id == crate::trust::OBSERVER;
                                     let use_history = !limited && !scoped &&
                                         matches!(task.mode, Mode::Chat | Mode::Conversation | Mode::Plan(_));
                                     let tuning = self.state.tuning.get(&model).cloned().unwrap_or_default();
@@ -13818,8 +13991,8 @@ impl Engine {
                                     let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
                                     let on_primary = model == primary;
                                     let summarizing = matches!(task.mode, Mode::Summary(_));
-                                    let enhance_input = !summarizing && !limited && !scoped && enhancement::eligible(&self.state, task);
-                                    let recovery = (!summarizing && !limited && !scoped).then(|| enhancement::Recovery::for_step(&self.state, task)).flatten();
+                                    let enhance_input = !observing && !summarizing && !limited && !scoped && enhancement::eligible(&self.state, task);
+                                    let recovery = (!observing && !summarizing && !limited && !scoped).then(|| enhancement::Recovery::for_step(&self.state, task)).flatten();
                                     let review_available = matches!(recovery, Some(enhancement::Recovery::Review | enhancement::Recovery::AccessStopped | enhancement::Recovery::NeedsForeground))
                                         && enhancement::Recovery::unused(&self.state, origin);
                                     let native_tools = !limited && matches!(route(&model).0, "ollama" | "ollama-cloud")
@@ -13902,6 +14075,14 @@ impl Engine {
                                             }
                                         }
                                     };
+                                    if observing && !summarizing && matches!(task.mode, Mode::Chat | Mode::Conversation)
+                                        && !Bounds::parse(browser_request_text(&self.state, origin, &task.text, task.tool_result)).no_tools
+                                        && let Some(system) = msgs.first_mut() {
+                                        system.content = observer::instructions(&access);
+                                        if !self.state.preferences.over_18 {
+                                            system.content.push_str("\nKeep language and content suitable for minors.");
+                                        }
+                                    }
                                     if let Some(recovery) = recovery.filter(|_| !preparing) {
                                         let plan = prepared.get(&id).and_then(|p| p.plan.as_ref());
                                         recovery.apply(&self.state, task, plan, &mut msgs, window);

@@ -773,7 +773,7 @@ impl crate::engine::Engine {
                 chat.thread.project = project.as_ref().map(|p| p.path.clone());
                 self.state.serial += 1;
                 if let Some(origin) = &chat.thread.imported_from { known.insert(origin.clone(), self.state.serial); }
-                self.state.chats.insert(self.state.serial, chat);
+                self.state.insert_import(self.state.serial, chat);
                 count += 1;
             }
         }

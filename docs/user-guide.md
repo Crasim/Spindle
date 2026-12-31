@@ -272,7 +272,11 @@ In **Settings → Models → Image generation**, refresh ComfyUI to discover che
 
 For direct requests, use `/image --aspect 16:9 --count 2 your prompt`. Set `--size 1280x720` for pixel dimensions, `--transparent` for an alpha PNG, or `--workflow "Workflow name"` to use a registered graph. Built-in alpha output uses a background-removal model installed on ComfyUI. Custom workflows can produce their own alpha output.
 
-Click **…** beside any thread, or right-click it, to expand its options in the sidebar. You can rename, pin, mark unread, move to a project, branch, read, copy, archive, or delete a conversation. **Conversation settings** opens a panel for its title, next model, section, project, and compaction. **Back** or **Close** returns you to what you were viewing. **Branch** starts an independent conversation with the same history. Archived threads are available through **Archive** in the sidebar. Moving a chat changes where its new files are saved. Files already generated stay where they are.
+Hover over a thread for **…**, right-click the title, or long-press it on touchscreens. You can rename, pin, mark unread, move to a project, branch, read, copy, archive, or delete a conversation. **Conversation settings** opens a panel for its title, next model, section, project, and compaction. **Back** or **Close** returns you to what you were viewing. **Branch** starts an independent conversation with the same history. Archived threads are available through **Archive** in the sidebar. Moving a chat changes where its new files are saved. Files already generated stay where they are.
+
+The source badge and remote computer icon stay visible after the title when applicable. A single marker on the left shows a pulsing brain for a response, a spinner for work in progress, a shield for an approval, or a dot for unread messages.
+
+**Settings → Imports → Mark imported conversations as read** is on by default for this device. Turn it off to flag new imports as unread. If previous imports are cluttering the unread list, use **Mark … previous imports as read** there. New messages and live synced chats still appear as unread.
 
 **Delete conversation** asks for confirmation and removes the thread and its queued work and schedules. Removal defaults to this device. See [Where a chat is deleted](#where-a-chat-is-deleted) to remove synced copies too. Earlier encrypted revision files, independent branches, generated files and backups have their own retention. Re-export the phone companion from Projects to use the updated thread list.
 
@@ -541,13 +545,18 @@ Approving the server for a run also covers `http_request` calls to the same serv
 
 Each model has a trust level that decides what it may do on this device without asking. Choose a model's level from the **Trust** menu on its row in **Settings › Models**; the row also shows how many of its attempts were blocked. Edit what each level allows in **Settings › Trust and approvals**.
 
-- **Untrusted** (every new model): chat only. Anything else it tries is blocked and listed under **What blocked models tried**, with the full command or file it attempted, so you can check a new model before relying on it.
+- **Untrusted** is the chat-only default for new models. You can review blocked tool attempts under **What blocked models tried**.
+- **Observer** can find filenames in the current working folder and add links to your local viewer. It cannot read file contents, edit the project, run code, browse, or delegate. A cloud model can see returned names and folder paths. Messages, attachments and prior chat history still go to the selected model as usual. Use a fresh chat for a clean boundary.
 - **Low**: reads the project and works in the sandbox; asks before changing files, reaching servers or installing. No shell or app control.
 - **Medium**: also changes project files; asks once per chat for the web; asks for outside files, installs and shell commands (read-only commands such as `git status` or `Get-ChildItem` run without asking).
 - **High**: also reads outside files and reaches the web freely; asks once per chat for shell commands and outside changes.
 - **Full control**: everything, including shell commands and mouse/keyboard control, without asking.
 
-Every level is editable: click a cell to change it, or click a level's name to edit its shell rules. A changed built-in level is marked with * and has **Reset to default**. Make your own level with **New level from…**: rename it, click cells to change them, and add shell patterns that are always allowed (`git *`) or never allowed (`*Remove-Item*-Recurse*`). Allowed patterns only match a single command; anything chained, piped or redirected still asks.
+Choose **Observer** in **Settings › Models › Trust** or enter `/trust chat observer` for one chat. A project minimum cannot automatically raise Observer or Untrusted. Try “Find the saved 3D models in this project and present them by folder.” Select **View 3D** on a result, then use **This reply** to step through the models. See [Review files](review-files.md).
+
+Spindle checks explicit requests to find, present or read project files before sending them to a model. If a needed permission is blocked, it explains which setting to check. Ambiguous prompts can still reach the model. Spindle checks actual tool calls separately.
+
+To customize Observer, choose **New level from…** and copy it. **Find project files by name**, **Show files in the local viewer** and **Read project files** have independent controls. On editable levels, click a cell to change it or click a level's name to edit its shell rules. A changed built-in level is marked with * and has **Reset to default**. Shell patterns can allow a single command such as `git *` or deny matching commands. Chained commands, pipes and redirection still ask.
 
 A project can cap trust (**At most**, for sensitive work or large files) or raise it (**At least**, for throwaway tests) from **Model trust** on the project's page. The limit is kept on this device rather than in the project folder, so a model that can change project files can't change it. An approval card can also **Trust as High for this chat**; if you then switch models in that chat, Spindle asks whether the new model keeps that trust or uses its own level. Sending messages and changing accounts always ask, and no model can change trust levels. On Android, shell and app control are shown but not available yet. `/trust model <model> <level>`, `/trust chat <level>|off` do the same from the composer.
 

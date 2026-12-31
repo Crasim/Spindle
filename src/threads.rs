@@ -201,6 +201,33 @@ impl State {
                 .count(),
         )
     }
+    pub(crate) fn insert_import(&mut self, id: u64, mut chat: Conversation) {
+        chat.thread.imported_messages = Some(chat.history.len());
+        self.chats.insert(id, chat);
+        if self.preferences.imports_unread {
+            self.note_thread_update(id);
+        }
+    }
+
+    pub(crate) fn historical_import(&self, id: u64) -> bool {
+        self.thread_data(id).is_some_and(|(thread, history)| {
+            if let Some(n) = thread.imported_messages {
+                return history.len() == n;
+            }
+            // Earlier imports had only an origin. Live branches have separate
+            // identities. Leave chats with subsequent Spindle replies alone.
+            thread.imported_from.as_deref().is_some_and(|source| !source.starts_with("branch-"))
+                && thread.turns.values().next_back().is_none_or(|turn| turn.run_id.is_none())
+        })
+    }
+
+    pub(crate) fn note_synced_chat(&mut self, id: u64, first_copy: bool) {
+        if first_copy && !self.preferences.imports_unread && self.historical_import(id) {
+            return;
+        }
+        self.note_thread_update(id);
+    }
+
     pub(crate) fn note_thread_update(&mut self, id: u64) {
         if self.viewed_chat != Some(id) {
             self.unread.insert(id);
@@ -586,6 +613,7 @@ pub(crate) fn make_branch(c: &mut Conversation) {
     c.thread.pinned = false;
     c.thread.archived = false;
     c.thread.imported_from = None;
+    c.thread.imported_messages = None;
     c.thread.imported_usage = None;
     c.thread.prompt_versions.clear();
     c.thread.prompt_family = None;

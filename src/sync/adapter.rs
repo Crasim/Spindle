@@ -683,6 +683,7 @@ const LOCAL_PREFS: &[&str] = &[
     "compact_sidebar",
     "sidebar_tabs",
     "sidebar_misc_order",
+    "imports_unread",
     "keyboard_shortcuts",
     "text_size",
     "nerd_stats",
@@ -1261,6 +1262,9 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             "turns": turns,
         });
         if thread.title_edited { value["title_edited"]=json!(true); }
+        if let Some(count) = thread.imported_messages {
+            value["imported_messages"] = json!(count);
+        }
         if let Some(origin) = &thread.imported_from {
             value["imported_from"] = json!(origin);
             if let Some(usage) = &thread.imported_usage {
@@ -2062,7 +2066,7 @@ fn import_with(
             "summary": summary,
             "branch_summaries": branch_summaries,
             "helper_runs": transcript.helper_runs,
-            "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"], &v["imported_usage"], &v["title_edited"]],
+            "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"], &v["imported_messages"], &v["imported_usage"], &v["title_edited"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
             if let (Some(id),Some(t))=(local,view.main.last()) && id==state.chat_id &&
@@ -2171,6 +2175,9 @@ fn import_with(
             thread.title = t.to_owned();
             thread.title_edited = v["title_edited"].as_bool().unwrap_or(false);
         }
+        if let Some(count) = v["imported_messages"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+            thread.imported_messages = Some(count);
+        }
         if let Some(origin) = v["imported_from"].as_str().filter(|id| id.len() <= 150) {
             thread.imported_from = Some(origin.to_owned());
             if let Ok(usage) = serde_json::from_value::<crate::project_usage::Imported>(v["imported_usage"].clone())
@@ -2255,7 +2262,7 @@ fn import_with(
             sync.branches.insert(id, branches);
         }
         if messages_changed || branches_changed || helpers_changed || local.is_none() {
-            state.note_thread_update(id);
+            state.note_synced_chat(id, local.is_none());
         }
         if before != after || added > 0 {
             crate::diagnostics::sync(state, id, crate::diagnostics::SyncDecision::BranchesChanged { before, after, added }, vec![]);
@@ -2370,6 +2377,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     thread.forked_from = previous.thread.forked_from;
     HelperRun::merge(&mut thread.helper_runs, previous.thread.helper_runs);
     thread.imported_from = previous.thread.imported_from;
+    thread.imported_messages = previous.thread.imported_messages;
     thread.imported_usage = previous.thread.imported_usage;
     thread.model = previous.thread.model;
     thread.compaction = previous.thread.compaction;
@@ -3344,6 +3352,7 @@ mod tests {
         a.preferences.auto_check_updates = false;
         a.preferences.sidebar_tabs = Some(vec!["bobbins".into(), "projects".into()]);
         a.preferences.sidebar_misc_order = vec!["recent".into(), "pinned".into()];
+        a.preferences.imports_unread = true;
         b.preferences.sidebar_tabs = Some(vec!["notes".into()]);
         b.preferences.sidebar_misc_order = vec!["unread".into()];
         a.preferences.keyboard_shortcuts.insert("Search".into(), "F6".into());
@@ -3374,12 +3383,14 @@ mod tests {
         assert!(!b.preferences.compact_composer);
         assert_eq!(b.preferences.sidebar_tabs.as_ref().unwrap(), &["notes"]);
         assert_eq!(b.preferences.sidebar_misc_order, ["unread"]);
+        assert!(!b.preferences.imports_unread);
         assert_eq!(b.preferences.keyboard_shortcuts["Search"], "F8");
         let exported = sa.value(Kind::Settings, "preferences").unwrap();
         assert!(exported.get("keyboard_shortcuts").is_none());
         a.preferences.keyboard_shortcuts.clear();
         assert!(exported.get("sidebar_tabs").is_none());
         assert!(exported.get("sidebar_misc_order").is_none());
+        assert!(exported.get("imports_unread").is_none());
         a.preferences.sidebar_tabs.as_mut().unwrap().swap(0, 1);
         a.preferences.sidebar_misc_order.swap(0, 1);
         assert_eq!(pref_value(&a), exported, "a reorder should produce no preference delta");
@@ -3765,6 +3776,29 @@ mod tests {
                 .description,
             "Edited while away"
         );
+    }
+
+    #[tokio::test]
+    async fn imported_history_arrives_read_but_new_replies_are_unread() {
+        let mut a_space = Space::create("Desktop", None).unwrap();
+        let mut b_space = joined(&mut a_space, "Phone");
+        let mut a = device_state(&a_space);
+        let mut b = device_state(&b_space);
+        let ts = [(0, Transport::Memory(Hub::default()))];
+        say(&mut a, "user", "Original question");
+        say(&mut a, "assistant", "Imported history");
+        a.thread.imported_from = Some("openai:history".into());
+        a.thread.imported_messages = Some(a.history.len());
+        round(&mut a,&mut a_space,&ts,false).await.unwrap();
+        round(&mut b,&mut b_space,&ts,false).await.unwrap();
+        let id = *b.chats.keys().next().unwrap();
+        assert_eq!(b.chats[&id].thread.imported_messages, Some(2));
+        assert!(!b.unread.contains(&id));
+        say(&mut a,"user","New reply after import");
+        round(&mut a,&mut a_space,&ts,false).await.unwrap();
+        round(&mut b,&mut b_space,&ts,false).await.unwrap();
+        assert!(b.unread.contains(&id));
+        assert!(!b.historical_import(id));
     }
 
     #[tokio::test]

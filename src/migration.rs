@@ -480,7 +480,7 @@ fn attach(state: &mut State, ready: Ready) -> Result<String> {
         chat.thread.project = Some(ready.path.clone());
         chat.thread.model.clone_from(&state.model);
         serial += 1;
-        state.chats.insert(serial, chat);
+        state.insert_import(serial, chat);
         count += 1;
     }
     state.serial = serial;

@@ -424,7 +424,7 @@ fn reconcile(root: &Path, state: &mut State, pair: &mut Pairing) -> Result<usize
         } else {
             state.chats.insert(id, c);
         }
-        state.note_thread_update(id);
+        state.note_synced_chat(id, reused.is_none() && !preserved_conflict);
         if preserved_conflict {
             crate::diagnostics::sync(state, id, crate::diagnostics::SyncDecision::PreservedSeparateChat { active_local_work }, parent_id.into_iter().collect());
         }

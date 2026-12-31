@@ -38,6 +38,7 @@ fn metadata(t: &ThreadInfo) -> String {
         t.prompt_versions,
         t.prompt_family,
         t.imported_from,
+        t.imported_messages,
         t.title_edited,
         t.imported_usage,
         t.summary,

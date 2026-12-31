@@ -281,14 +281,21 @@ impl Desktop {
                         } else {
                             "Mark as unread"
                         };
-                        let icon_button = small_control_sized(ui, icon, read, false, size);
-                        if row.unread {
-                            ui.painter().circle_filled(
-                                icon_button.rect.right_top() + egui::vec2(-4., 5.),
-                                3.5,
-                                accent(),
-                            );
-                        }
+                        let status = match row.source {
+                            Source::Chat(id) => {
+                                let waiting = state.requests.iter().any(|p| p.chat==id && !p.approved);
+                                thread_view::row_status(&self.view, id, self.view.working_in(id), waiting, row.unread)
+                            }
+                            Source::Note(_) => row.unread.then_some(thread_view::RowStatus::Unread),
+                        };
+                        let icon_button = if let Some(status) = status {
+                            let r = ui.add_sized(size, egui::Button::new("").frame(false));
+                            let detail = status.paint(ui, r.rect);
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, read));
+                            r.on_hover_text(format!("{detail} · {read}"))
+                        } else {
+                            small_control_sized(ui, icon, read, false, size)
+                        };
                         if icon_button.clicked() {
                             clicked = Some((row, Some(Action::Unread(!row.unread))));
                         }
@@ -296,7 +303,11 @@ impl Desktop {
                             Source::Chat(id)=>super::super::source_badge::Badge::for_chat(state,id),
                             _=>None
                         };
-                        let width = (ui.available_width() - side - 1. - badge.map_or(0.,|b|b.width()+1.)).max(1.);
+                        let remote = match row.source {
+                            Source::Chat(id) => super::super::remote_work::chat_width(ui, &self.view, id),
+                            Source::Note(_) => 0.,
+                        };
+                        let width = (ui.available_width() - side - 1. - remote - badge.map_or(0.,|b|b.width()+1.)).max(1.);
                         let label = Text::new(title).size(14.);
                         let label = if row.unread {
                             label.strong().color(accent())
@@ -314,6 +325,9 @@ impl Desktop {
                             clicked = Some((row, None));
                         }
                         if let Some(badge)=badge {badge.show(ui);}
+                        if let Source::Chat(id) = row.source {
+                            super::super::remote_work::indicator(ui, &self.view, crate::sync::placement::Scope::Chat(id));
+                        }
                         let pin = if row.pinned { "Unpin" } else { "Pin" };
                         if small_control_sized(ui, Icon::Pin, pin, row.pinned, size).clicked() {
                             clicked = Some((row, Some(Action::Pin(!row.pinned))));

@@ -11,6 +11,157 @@ pub(crate) fn supported(ext: &str) -> bool {
 pub(crate) fn is_model(path: &Path) -> bool {
     supported(&crate::documents::extension(path))
 }
+/// Only inert reader formats. HTML previews execute in a different surface
+/// and must continue through their own checks.
+pub(crate) fn reader_file(path: &Path) -> bool {
+    matches!(
+        crate::documents::extension(path).as_str(),
+        "png"
+            | "jpeg"
+            | "jpg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "diagram"
+            | "csv"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "rtf"
+            | "json"
+            | "log"
+            | "cfg"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+    )
+}
+
+pub(crate) fn visible(name: &str) -> bool {
+    crate::bobbins::visible_file(name)
+        && !name.chars().any(char::is_control)
+        && !matches!(
+            crate::documents::extension(Path::new(name)).as_str(),
+            "kdbx" | "p12" | "env" | "keychain" | "keystore"
+        )
+        && !name.eq_ignore_ascii_case(crate::workcopy::MANIFEST)
+}
+
+pub(crate) fn present_file(root: &Path, raw: &str, expected: &Path) -> Result<String> {
+    let path = validate(root, raw)?;
+    ensure!(
+        path == expected && reader_file(&path) && path.is_file(),
+        "Choose an existing image, diagram or document in this working folder"
+    );
+    Ok(path
+        .strip_prefix(root.canonicalize()?)?
+        .to_str()
+        .context("Expected a UTF-8 path")?
+        .replace('\\', "/"))
+}
+
+/// Summarize direct children by folder. Only names, sizes and directory
+/// entries are inspected, even when the model has full access.
+pub(crate) fn discover(
+    root: &Path,
+    raw: &str,
+    expected: &Path,
+    allowed: fn(&str) -> bool,
+) -> Result<String> {
+    let start = validate(root, raw)?;
+    ensure!(
+        start == expected && start.is_dir(),
+        "Choose a project folder"
+    );
+    let root = root.canonicalize()?;
+    let mut pending = vec![start];
+    let mut groups = std::collections::BTreeMap::new();
+    let mut visited = 0;
+    let mut partial = false;
+    let timer = std::time::Instant::now();
+    'walk: while let Some(folder) = pending.pop() {
+        if folder.canonicalize().ok().as_ref() != Some(&folder) {
+            partial = true;
+            continue;
+        }
+        let Ok(entries) = folder.read_dir() else {
+            partial = true;
+            continue;
+        };
+        for item in entries {
+            visited += 1;
+            if visited > 100_000 || timer.elapsed().as_secs() >= 8 {
+                partial = true;
+                break 'walk;
+            }
+            let Ok(entry) = item else {
+                partial = true;
+                continue;
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !visible(&name) || !allowed(&name) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                partial = true;
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if !entry
+                    .metadata()
+                    .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
+                {
+                    continue;
+                }
+            }
+            if kind.is_dir() {
+                if !matches!(name.as_str(), "node_modules" | "__pycache__") {
+                    pending.push(entry.path());
+                }
+            } else if kind.is_file() && is_model(&entry.path()) {
+                let relative = folder
+                    .strip_prefix(&root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let key = if relative.is_empty() {
+                    ".".into()
+                } else {
+                    relative
+                };
+                let count = groups.entry(key).or_insert(0usize);
+                *count += 1;
+                if groups.len() > 128 {
+                    partial = true;
+                    break 'walk;
+                }
+            }
+        }
+    }
+    let mut result = format!(
+        "{} supported 3D filenames{}. Direct counts by folder (use present_3d once per folder with up to 128 files).",
+        groups.values().sum::<usize>(),
+        if partial {
+            " (partial scan, narrow the folder)"
+        } else {
+            ""
+        }
+    );
+    for (folder, count) in groups {
+        result.push_str(&format!("\n{}: {count}", serde_json::to_string(&folder)?));
+    }
+    Ok(result)
+}
 pub(crate) fn source_hint(ext: &str) -> Option<&'static str> {
     match ext {
         "uasset" | "umap" => {
@@ -76,12 +227,15 @@ pub(crate) fn validate(root: &Path, raw: &str) -> Result<std::path::PathBuf> {
             && !raw.contains(':')
             && !raw
                 .split(['\\', '/'])
-                .any(|s| s.is_empty() || s == ".." || s.starts_with('.') && s != "."),
+                .any(|s| s != "." && (s.is_empty() || !visible(s))),
         "Use a relative model path inside the workspace"
     );
     let (path, inside) = crate::tools::resolve(root, raw)?;
     ensure!(
-        inside && !crate::policy::protected(&path) && !crate::policy::protected(Path::new(raw)),
+        inside
+            && root.canonicalize()?.join(raw) == path
+            && !crate::policy::protected(&path)
+            && !crate::policy::protected(Path::new(raw)),
         "The model must be inside this workspace"
     );
     Ok(path)
@@ -122,7 +276,7 @@ pub(crate) fn present(root: &Path, raw: &str, expected: &Path) -> Result<Vec<Str
             let entry = entry?;
             if entry.file_type()?.is_file()
                 && is_model(&entry.path())
-                && !entry.file_name().to_string_lossy().starts_with('.')
+                && visible(&entry.file_name().to_string_lossy())
             {
                 add(&entry.path())?;
             }
@@ -143,6 +297,40 @@ pub(crate) fn present(root: &Path, raw: &str, expected: &Path) -> Result<Vec<Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn observer_links_stay_in_visible_folders_and_do_not_launch_code() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        for raw in [
+            ".ssh/secret.png",
+            "../x",
+            ".spindle/a",
+            ".git/config",
+            "C:/outside",
+            "/tmp/out.glb",
+            "dir/.hidden/x",
+            "key.pem",
+        ] {
+            assert!(super::validate(&root, raw).is_err(), "{raw}");
+        }
+        for name in [
+            "script.ps1",
+            "page.html",
+            "tool.exe",
+            "db.kdbx",
+            "shortcut.lnk",
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, b"test")?;
+            assert!(super::present_file(&root, name, &path).is_err());
+        }
+        let path = root.join("example.svg");
+        std::fs::write(&path, "<svg/>")?;
+        assert_eq!(crate::documents::read(&path)?.kind, "Diagram");
+        assert!(super::present_file(&root, "example.svg", &root.join("different.svg")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn offers_model_presentations_for_natural_requests() {
         for text in [

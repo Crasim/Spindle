@@ -274,7 +274,7 @@ impl crate::engine::Engine {
             chat.thread.project = Some(project.path.clone());
             chat.thread.model.clone_from(&self.state.model);
             self.state.serial += 1;
-            self.state.chats.insert(self.state.serial, chat);
+            self.state.insert_import(self.state.serial, chat);
         }
         Ok(format!(
             "Imported {} with {count} chat{}",
