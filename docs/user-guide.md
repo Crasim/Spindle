@@ -49,6 +49,30 @@
 - To add your own, open **Settings → Skills**. Choose **Review workspace skill…** or review a draft. Check the warnings, read the text and references, then choose **Enable reviewed text on this device**. You can disable it later without removing it from other devices.
 - Type `/skills find release notes` to look up a guide. Mention `$release-summary` in a message or start with `/release-summary` to supply the instructions directly. This works even when the model struggles with tool calls. See [reviewing skills](skill-review.md) for supported files, safety checks and limits.
 
+## Keyboard shortcuts
+
+Press **Ctrl+/** or open **Misc → Shortcuts** for the live guide. Search by action or key. **This view** highlights the current chat, project, note, Bobbin or file review. **All shortcuts** includes other views. Select an action to edit its shortcut.
+
+Press **Ctrl+Shift+P** or open **Misc → Commands** to find and run a command. Type a few words, use the arrow keys to select a result and press **Enter**. **Esc** closes the palette and still stops active computer control.
+
+Open **Settings → Keyboard shortcuts** to select a binding or **Assign**. Press a combination with Ctrl or Alt, or a function key from F1 to F12. If another action uses it, choose **Move shortcut** to unbind the old action or **Cancel** to keep both unchanged. **Clear** removes a binding, **Reset** restores one action and **Restore defaults** resets the whole keyboard layout on this device. The guide and menu hints follow your changes. Common editing keys are reserved. Set the behavior of Enter and Ctrl+Enter in **Settings → Conversations**.
+
+## Archive and cleanup
+
+Open a chat’s menu and choose **Archive**, or choose **Archive project** from the project menu. Archiving a project hides its folder and chats on this device. Its files, sync settings, schedules and individual chat archive choices stay in place. Archiving an individual chat follows its usual sync settings.
+
+Go to **Misc → Archive** to search by name, open items and restore them. Pin Archive in Misc for quicker access. Restore a project to bring back its active chats. A chat that was archived separately stays archived until you restore it too.
+
+For cleanup, filter the archive, select individual archived chats or **Select idle chats**, and choose **Restore selected** or **Delete selected…**. Chats with active work or schedules are excluded. Chats hidden only by archiving a project are also excluded. **Delete project…** has a separate confirmation that includes the project’s active and archived chats. Review the sync and file options before confirming.
+
+### Where a chat is deleted
+
+**This device only** is the default. Spindle removes the chat here and remembers to skip it when syncing. Other devices keep their copies. Choose Archive instead if you might want to restore the chat here later.
+
+On the device that first synced the chat, you can select **All devices** and confirm **Delete on all devices**. Other devices apply the deletion when they next sync the conversation. Offline devices and busy chats may take longer. Changing **Run on** does not change which device can delete everywhere.
+
+For a batch, the all-device option appears only if this device is the verified original for every selected chat. Copies, ambiguous branches and older shares with unknown origin only offer local removal. Deleting a chat leaves saved files and earlier encrypted revisions on disk. Spindle does not delete the original conversations in other apps.
+
 ## Inline visuals
 
 Ask for a diagram, chart, illustrated guide, or status panel in chat. For example, “Show the production chain as a flowchart and plot output by shift.” Tap a chart to inspect its values, a picture to open its preview, or **</>** to copy the visual source. See [inline visuals and examples](inline-visuals.md) for chart formats, diagrams, and galleries.
@@ -204,7 +228,7 @@ For direct requests, use `/image --aspect 16:9 --count 2 your prompt`. Set `--si
 
 Click **…** beside any thread, or right-click it, to expand its options in the sidebar. You can rename, pin, mark unread, move to a project, branch, read, copy, archive, or delete a conversation. **Conversation settings** opens a panel for its title, next model, section, project, and compaction. **Back** or **Close** returns you to what you were viewing. **Branch** starts an independent conversation with the same history. Archived threads are available through **Archive** in the sidebar. Moving a chat changes where its new files are saved. Files already generated stay where they are.
 
-**Delete conversation** asks for confirmation, removes the thread and its queued work and schedules, and propagates the deletion when project sync runs. Earlier encrypted revision files, independent branches, generated files and backups have their own retention. Re-export the phone companion from Projects to use the updated thread list.
+**Delete conversation** asks for confirmation and removes the thread and its queued work and schedules. Removal defaults to this device. See [Where a chat is deleted](#where-a-chat-is-deleted) to remove synced copies too. Earlier encrypted revision files, independent branches, generated files and backups have their own retention. Re-export the phone companion from Projects to use the updated thread list.
 
 The composer shows the latest reported context usage, the active model’s context window when available, and generation speed. Streaming speed uses a visible-text estimate. Final speed uses provider timing when available or reported output tokens divided by elapsed request time. The model answering a new chat supplies its title in the same response. For models that omit a title, Spindle uses the first line of the prompt. Each thread remembers the selected model, and individual responses retain their actual answering model.
 

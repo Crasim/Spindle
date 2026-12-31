@@ -19,6 +19,7 @@ pub(super) enum Tab {
     Pinned,
     Recent,
     Unread,
+    Archive,
     Connected,
     Queue,
     Notes,
@@ -27,10 +28,11 @@ pub(super) enum Tab {
     Misc,
 }
 const DEFAULT_TABS: [Tab; 3] = [Tab::Chats, Tab::Projects, Tab::Bobbins];
-const SHORTCUTS: [Tab; 11] = [
+const SHORTCUTS: [Tab; 12] = [
     Tab::Pinned,
     Tab::Recent,
     Tab::Unread,
+    Tab::Archive,
     Tab::Connected,
     Tab::Queue,
     Tab::Notes,
@@ -50,6 +52,7 @@ impl Tab {
             Self::Pinned => ("pinned", Icon::Pin, "Pinned", None),
             Self::Recent => ("recent", Icon::Clock, "Recent", None),
             Self::Unread => ("unread", Icon::Eye, "Unread", None),
+            Self::Archive => ("archive", Icon::Archive, "Archive", Some(Page::Archive)),
             Self::Connected => (
                 "connected",
                 Icon::Hub,
@@ -150,7 +153,7 @@ impl Desktop {
                 if button(
                     ui,
                     Icon::Sidebar,
-                    "Expand sidebar (Ctrl+B)",
+                    &self.hint(Hotkey::Sidebar,"Expand sidebar"),
                     false,
                     egui::vec2(38., 32.),
                     0,
@@ -160,7 +163,7 @@ impl Desktop {
                 if button(
                     ui,
                     Icon::New,
-                    "New chat outside any project (Ctrl+N)",
+                    &self.hint(Hotkey::NewChat,"New chat outside any project"),
                     false,
                     egui::vec2(38., 34.),
                     0,
@@ -196,7 +199,7 @@ impl Desktop {
                 } else if button(
                     ui,
                     Icon::Sidebar,
-                    "Collapse sidebar (Ctrl+B)",
+                    &self.hint(Hotkey::Sidebar,"Collapse sidebar"),
                     false,
                     size,
                     0,
@@ -212,7 +215,7 @@ impl Desktop {
         if button(
             ui,
             Icon::Search,
-            "Search chats",
+            &self.hint(Hotkey::Search, "Search chats"),
             self.page == Page::ChatSearch,
             size,
             0,
@@ -636,6 +639,15 @@ impl Desktop {
             self.pick_position(List::Menu, &items, tab);
         } else if let Some(tab) = clicked {
             self.select_shortcut(tab);
+        }
+        if !editing {
+            ui.separator();
+            for (action, label) in [(Hotkey::Palette, "Commands"), (Hotkey::Guide, "Shortcuts")] {
+                let binding = action.key(&self.view.state.preferences);
+                if ui.add(egui::Button::new(label).shortcut_text(binding)).clicked() {
+                    self.open_commands(ui.ctx(), action == Hotkey::Guide);
+                }
+            }
         }
     }
 }

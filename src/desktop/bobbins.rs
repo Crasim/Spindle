@@ -341,7 +341,7 @@ impl Desktop {
                 screen.search.clear();
                 open = true;
             }
-            if small(ui, Icon::New, "New Bobbin") {
+            if small(ui, Icon::New, &super::Hotkey::NewBobbin.hint(&self.view.state.preferences, "New Bobbin")) {
                 screen.start_new(self.view.state.model.clone(), None);
                 open = true;
             }
@@ -487,7 +487,10 @@ impl Screen {
         }
     }
 
-    fn start_new(&mut self, model: String, project: Option<PathBuf>) {
+    pub(super) fn can_start_new(&self) -> bool {
+        self.editor.is_none() && !self.importing
+    }
+    pub(super) fn start_new(&mut self, model: String, project: Option<PathBuf>) {
         self.importing = false;
         self.editor = Some(Editor::new(
             None,
@@ -507,7 +510,8 @@ impl Screen {
     fn roster(&mut self, app: &mut Desktop, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Bobbins");
-            if control(ui, Icon::New, "New Bobbin", egui::vec2(132., 33.), false).clicked() {
+            if control(ui, Icon::New, "New Bobbin", egui::vec2(132., 33.), false)
+                .on_hover_text(app.hint(super::Hotkey::NewBobbin, "New Bobbin")).clicked() {
                 self.start_new(app.view.state.model.clone(), self.project_filter.clone());
             }
         });

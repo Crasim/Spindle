@@ -223,6 +223,40 @@ impl Notebook {
             || self.voice.recording().is_some() || self.voice.transcribing()
     }
 
+    pub(super) fn editing(&self) -> bool {
+        self.note.is_some() && self.root.is_some()
+    }
+
+    pub(super) fn new_draft(&mut self) {
+        if self.has_unsaved_work() { return; }
+        self.note = Some(Note::draft());
+        self.chat_focus = false;
+        self.focus_editor = true;
+        self.status.clear();
+    }
+
+    pub(super) fn save_shortcut(&mut self, ctx: &egui::Context) {
+        if let (Some(note),Some(root))=(&mut self.note,&self.root) {
+            match note.save(root) {
+                Ok(()) => {
+                    self.status = "Note saved".into();
+                    self.refresh(ctx);
+                }
+                Err(error) => self.status = format!("{error:#}"),
+            }
+        }
+    }
+
+    pub(super) fn export_shortcut(&mut self) {
+        if let Some(note)=&self.note {
+            self.status = match export_markdown(note) {
+                Ok(Some(path)) => format!("Exported {}", crate::projects::display_path(&path)),
+                Ok(None) => String::new(),
+                Err(error) => format!("Couldn't export Markdown: {error:#}"),
+            };
+        }
+    }
+
     pub(super) fn capture(&mut self, text: String) {
         self.capture = Some(text);
         self.chat = false;
@@ -407,8 +441,10 @@ impl Notebook {
         ui: &mut egui::Ui,
         ime: &mut ComposerIme,
         speech: &crate::speech::Settings,
-        live: crate::speech::LiveDictation,
+        prefs: &crate::state::Preferences,
     ) -> Option<(String, String)> {
+        use super::Hotkey;
+        let live = prefs.live_dictation;
         self.activity.update(ui.ctx());
         if !self.activity.error.is_empty() { ui.weak(&self.activity.error); }
         if self.root.is_none() && self.library == Library::Spindle && self.status.is_empty() {
@@ -510,10 +546,8 @@ impl Notebook {
         }
         let mut attachment = None;
         let mut refresh = false;
-        if self.note.is_none() && super::thread_view::menu_item(ui, Icon::New, "New note") {
-            self.note = Some(Note::draft());
-            self.focus_editor = true;
-            self.status.clear();
+        if self.note.is_none() && super::thread_view::menu_item(ui, Icon::New, &Hotkey::NewNote.hint(prefs, "New note")) {
+            self.new_draft();
         }
         if let Some(note) = &mut self.note {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -563,10 +597,8 @@ impl Notebook {
                         }
                         if ui
                             .add_enabled_ui(note.modified() || note.draft_title.is_some(),
-                                |ui| crate::widgets::control(ui, Icon::Check, "Save", egui::vec2(76., 30.), false).clicked()).inner
-                            || ui.input_mut(|input| {
-                                input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)
-                            })
+                            |ui| crate::widgets::control(ui, Icon::Check, "Save", egui::vec2(76., 30.), false)
+                                .on_hover_text(Hotkey::Save.hint(prefs, "Save note")).clicked()).inner
                         {
                             match note.save(&root) {
                                 Ok(()) => {
@@ -588,7 +620,7 @@ impl Notebook {
                                 .into_owned();
                             attachment = Some((name, note.saved.clone()));
                         }
-                        if small(ui, Icon::Import, "Export Markdown") {
+                        if small(ui, Icon::Import, &Hotkey::ExportNote.hint(prefs, "Export Markdown")) {
                             self.status = match export_markdown(note) {
                                 Ok(Some(path)) => format!("Exported {}", crate::projects::display_path(&path)),
                                 Ok(None) => String::new(),
@@ -998,7 +1030,7 @@ impl super::Desktop {
 
     fn note_editor(&mut self, ui: &mut egui::Ui) {
         let settings = self.speech_settings();
-        if let Some((name, text)) = self.notebook.show(ui, &mut self.android_ime, &settings, self.view.state.preferences.live_dictation) {
+        if let Some((name, text)) = self.notebook.show(ui, &mut self.android_ime, &settings, &self.view.state.preferences) {
             self.attach_text(name, text);
             self.page = Page::Chat;
         }
@@ -1526,7 +1558,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        notebook.show(ui, &mut ime, &Default::default(), Default::default());
+                        notebook.show(ui, &mut ime, &Default::default(), &Default::default());
                     });
                 },
             )

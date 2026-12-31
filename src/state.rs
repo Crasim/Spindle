@@ -590,6 +590,10 @@ pub struct State {
     /// Explicitly attached snapshots used in chats for the matching project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_notes: BTreeMap<PathBuf, Vec<Attachment>>,
+    /// A local visibility choice. A project archive never changes the individual
+    /// archived bits on its chats or the project's files and sync policy.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) archived_projects: std::collections::BTreeSet<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) project_source_sizes: BTreeMap<PathBuf, crate::compaction::SourceSizePolicy>,
     #[serde(default, skip_serializing_if = "crate::bobbins::Registry::is_empty")]
@@ -882,6 +886,10 @@ pub struct Preferences {
     /// Independent order of the views listed inside Misc on this device.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar_misc_order: Vec<String>,
+    /// This device's keyboard overrides. Missing uses the registry default,
+    /// an empty string explicitly leaves the action unbound.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyboard_shortcuts: BTreeMap<String, String>,
     /// Width the user dragged the sidebar to; `None` uses the default for the window size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u16>,
@@ -1068,6 +1076,7 @@ impl Default for Preferences {
             compact_sidebar: false,
             sidebar_tabs: None,
             sidebar_misc_order: Vec::new(),
+            keyboard_shortcuts: BTreeMap::new(),
             sidebar_width: None,
             enter_sends: true,
             enter_steers: true,

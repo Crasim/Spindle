@@ -107,7 +107,7 @@ impl ChatSearch {
             let Some((thread, history)) = state.thread_data(id) else {
                 continue;
             };
-            if (thread.archived && self.filters.hide_archived)
+            if (state.hidden_by_archive(thread) && self.filters.hide_archived)
                 || (self.filters.project.is_some() && self.filters.project != thread.project)
                 || self
                     .filters
@@ -140,7 +140,7 @@ impl ChatSearch {
                     .as_deref()
                     .and_then(Path::file_name)
                     .map_or_else(|| "Chats".into(), |n| n.to_string_lossy().into_owned());
-                if thread.archived {
+                if state.hidden_by_archive(thread) {
                     location.push_str(" · Archived");
                 }
                 if let Some((parent, _)) = thread.forked_from {

@@ -246,6 +246,12 @@ pub struct SyncState {
     /// Local chat ID → synced chat ID.
     #[serde(default)]
     pub chats: BTreeMap<u64, String>,
+    /// Suppress incoming copies on this device independently of the shared log.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    removed_chats: BTreeSet<String>,
+    /// Only explicit origin-device requests may publish a deletion.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    chat_deletions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) resend_chats: BTreeSet<u64>,
     /// Local project folder → its sync settings.
@@ -362,6 +368,10 @@ pub enum Want {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DetachedSpace {
     #[serde(default)]
+    removed_chats: BTreeSet<String>,
+    #[serde(default)]
+    chat_deletions: BTreeSet<String>,
+    #[serde(default)]
     project_aliases: BTreeMap<String, String>,
     switches: Switches,
     projects: BTreeMap<PathBuf, ProjectSync>,
@@ -405,6 +415,8 @@ pub fn disconnect(state: &mut State) {
                 switches: sync.switches,
                 projects: sync.projects,
                 chats: sync.chats,
+                removed_chats: sync.removed_chats,
+                chat_deletions: sync.chat_deletions,
                 project_base: sync
                     .base
                     .into_iter()
@@ -442,6 +454,8 @@ pub fn reconnect(state: &mut State, identity: Identity) -> SyncState {
         sync.switches = previous.switches;
         sync.projects = previous.projects;
         sync.chats = previous.chats;
+        sync.removed_chats = previous.removed_chats;
+        sync.chat_deletions = previous.chat_deletions;
         sync.base = previous.project_base;
         sync.seen = previous.chat_fingerprints;
         sync.branches = previous.branches;
@@ -504,6 +518,8 @@ impl SyncState {
             accepted_starts: Default::default(),
             admitted_records: None,
             chats: BTreeMap::new(),
+            removed_chats: BTreeSet::new(),
+            chat_deletions: BTreeSet::new(),
             resend_chats: BTreeSet::new(),
             projects: BTreeMap::new(),
             remote_projects: BTreeMap::new(),
@@ -667,6 +683,7 @@ const LOCAL_PREFS: &[&str] = &[
     "compact_sidebar",
     "sidebar_tabs",
     "sidebar_misc_order",
+    "keyboard_shortcuts",
     "text_size",
     "nerd_stats",
     "auto_check_updates",
@@ -812,6 +829,41 @@ fn me(sync: &SyncState) -> String {
     sync.identity.device.id.clone()
 }
 
+impl SyncState {
+    /// The original publisher's device prefix is part of the permanent chat ID.
+    /// Last editor, current branch and the Run on selection can all change.
+    pub(crate) fn originated_here(&self, id: u64) -> bool {
+        self.chats.get(&id).is_some_and(|gid| self.owns_chat_key(gid))
+    }
+
+    fn owns_chat_key(&self, gid: &str) -> bool {
+        gid.split_once('-').is_some_and(|(origin, number)| {
+            self.identity.device.id.get(..12) == Some(origin) && number.parse::<u64>().is_ok()
+        })
+    }
+
+    pub(crate) fn remove_chat(&mut self, id: u64, everywhere: bool) {
+        let Some(gid) = self.chats.remove(&id) else { return; };
+        if everywhere && self.owns_chat_key(&gid) {
+            self.chat_deletions.insert(gid.clone());
+            self.wanted = Some(Want::Now);
+        }
+        self.branches.remove(&id);
+        self.resend_chats.remove(&id);
+        self.selected_versions.remove(&gid);
+        self.pending_versions.remove(&gid);
+        self.main.remove(&gid);
+        self.pending_main.remove(&gid);
+        self.pending_merges.remove(&gid);
+        self.dropped.remove(&gid);
+        self.seen.remove(&format!("chat:{gid}"));
+        self.seen.remove(&format!("chat:held:{gid}"));
+        self.seen.remove(&format!("chatview:{gid}"));
+        self.seen.remove(&format!("chat-loading:{gid}"));
+        self.removed_chats.insert(gid);
+    }
+}
+
 /// Find a chat's messages and notes for writing.
 fn chat_mut(
     state: &mut State,
@@ -924,6 +976,14 @@ pub(super) fn put_item(
 
 fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result<usize> {
     let mut n = super::remote::export(sync, space)?;
+    for gid in sync.chat_deletions.clone() {
+        // A replacement device identity cannot claim an earlier device's chats.
+        if !sync.owns_chat_key(&gid) || space.item(Kind::Chat, &gid).is_empty() { continue; }
+        if space.value(Kind::Chat, &gid).is_some() {
+            n += usize::from(space.delete(Kind::Chat, &gid)?.is_some());
+        }
+        sync.chat_deletions.remove(&gid);
+    }
     n += crate::reporting::publish(&state.reporting,sync,space)?;
     n += crate::libraries::publish(&state.libraries,sync,space)?;
     n += super::remote::delegation::publish(sync, space, &state.preferences)?;
@@ -1162,6 +1222,9 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             .map(|r| r.1.device.clone())
             .unwrap_or_else(|| device.clone());
         let before = space.value(Kind::Chat, &gid);
+        // Fetch precedes export. Never resurrect a remote deletion with stale
+        // local edits before import gets to apply it.
+        if before.is_none() && !records.is_empty() { continue; }
         let saved_main = || sync.main.get(&gid).cloned();
         let main = if sync.pending_main.contains(&gid) || sync.pending_merges.contains_key(&gid) {
             saved_main()
@@ -1847,6 +1910,7 @@ fn import_with(
     let _ = remote_schedules;
     // Conversations.
     for (gid, v) in space.items(Kind::Chat) {
+        if sync.removed_chats.contains(&gid) { continue; }
         let local = sync.chats.iter().find(|(_, g)| **g == gid).map(|(l, _)| *l);
         let mut fast_forward = false;
         if let Some(id) = local {
@@ -1878,13 +1942,9 @@ fn import_with(
         }
         let Some(v) = v else {
             // Deleted elsewhere: remove here unless work is running in it.
-            if let Some(l) = local && l != state.chat_id
-            {
-                state.chats.remove(&l);
-                sync.chats.remove(&l);
-                sync.branches.remove(&l);
-                sync.selected_versions.remove(&gid);
-                sync.pending_versions.remove(&gid);
+            if let Some(l) = local {
+                state.forget_thread(l)?;
+                sync.remove_chat(l, false);
                 n += 1;
             }
             continue;
@@ -2759,6 +2819,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_chat_removal_is_durable_and_only_the_original_host_can_delete_everywhere() -> Result<()> {
+        use crate::threads::DeleteScope;
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut laptop = joined(&mut desktop, "Laptop");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        let mut c = device_state(&laptop);
+        say(&mut a, "user", "Shared prompt");
+        say(&mut a, "assistant", "Reply");
+        let original = a.chat_id;
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut c, &mut laptop, &network, false).await?;
+        let gid = a.space.as_ref().unwrap().chats[&original].clone();
+        let copy = *b.chats.keys().next().unwrap();
+        let open = *c.chats.keys().next().unwrap();
+        assert_eq!(a.delete_scope(original), DeleteScope::Origin);
+        assert_eq!(b.delete_scope(copy), DeleteScope::Replica);
+        assert!(b.delete_chat(copy, true).is_err());
+        assert!(b.thread_data(copy).is_some());
+        // A member publishing a deletion directly still does not own this ID.
+        phone.delete(Kind::Chat, &gid)?;
+        assert!(phone.value(Kind::Chat, &gid).is_some());
+        b.delete_chat(copy, false)?;
+        let mut b: State = serde_json::from_slice(&serde_json::to_vec(&b)?)?;
+        say(&mut a, "user", "More work");
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert!(b.chats.is_empty());
+        assert!(phone.value(Kind::Chat, &gid).is_some());
+        round(&mut c, &mut laptop, &network, false).await?;
+        c.switch_chat(Some(open))?;
+        assert_eq!(c.history.len(), 3);
+        a.delete_chat(original, true)?;
+        let mut a: State = serde_json::from_slice(&serde_json::to_vec(&a)?)?;
+        round(&mut a, &mut desktop, &network, false).await?;
+        assert!(desktop.value(Kind::Chat, &gid).is_none());
+        laptop.put(Kind::Chat, &gid, json!({"title":"A late offline edit"}))?;
+        c.thread.title = "Local edit before reconnect".into();
+        round(&mut c, &mut laptop, &network, false).await?;
+        assert!(c.thread_data(open).is_none());
+        assert!(c.chats.is_empty() && c.history.is_empty());
+        round(&mut b, &mut phone, &network, false).await?;
+        assert!(phone.value(Kind::Chat, &gid).is_none());
+        assert!(b.chats.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removing_a_host_copy_only_does_not_publish_a_delete() -> Result<()> {
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let mut pc = Space::create("PC", None)?;
+        let mut phone = joined(&mut pc, "Phone");
+        let mut a = device_state(&pc);
+        let mut b = device_state(&phone);
+        say(&mut a, "user", "Keep on phone");
+        round(&mut a, &mut pc, &network, false).await?;
+        a.delete_chat(a.chat_id, false)?;
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(b.chats.len(), 1);
+        assert!(a.chats.is_empty());
+        let identity = pc.id.clone();
+        disconnect(&mut a);
+        a.space = Some(reconnect(&mut a, identity));
+        round(&mut a, &mut pc, &network, false).await?;
+        assert!(a.chats.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn global_opt_out_holds_new_chats_and_remote_tombstones() -> Result<()> {
         let network = [(0, Transport::Memory(Hub::default()))];
         let mut desktop = Space::create("Desktop", None)?;
@@ -3211,6 +3344,8 @@ mod tests {
         a.preferences.sidebar_misc_order = vec!["recent".into(), "pinned".into()];
         b.preferences.sidebar_tabs = Some(vec!["notes".into()]);
         b.preferences.sidebar_misc_order = vec!["unread".into()];
+        a.preferences.keyboard_shortcuts.insert("Search".into(), "F6".into());
+        b.preferences.keyboard_shortcuts.insert("Search".into(), "F8".into());
         a.preferences.zoom = 150;
         a.preferences.web_country = "US".into();
         b.preferences.web_country = "CA".into();
@@ -3237,7 +3372,10 @@ mod tests {
         assert!(!b.preferences.compact_composer);
         assert_eq!(b.preferences.sidebar_tabs.as_ref().unwrap(), &["notes"]);
         assert_eq!(b.preferences.sidebar_misc_order, ["unread"]);
+        assert_eq!(b.preferences.keyboard_shortcuts["Search"], "F8");
         let exported = sa.value(Kind::Settings, "preferences").unwrap();
+        assert!(exported.get("keyboard_shortcuts").is_none());
+        a.preferences.keyboard_shortcuts.clear();
         assert!(exported.get("sidebar_tabs").is_none());
         assert!(exported.get("sidebar_misc_order").is_none());
         a.preferences.sidebar_tabs.as_mut().unwrap().swap(0, 1);

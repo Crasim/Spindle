@@ -33,7 +33,7 @@ fn rows(state: &State, notes: &[NoteItem], tab: Tab) -> Vec<Row> {
             continue;
         };
         let unread = state.unread.contains(&id);
-        if thread.archived || !include(thread.pinned, unread) {
+        if state.hidden_by_archive(thread) || !include(thread.pinned, unread) {
             continue;
         }
         if !thread.started
@@ -141,6 +141,10 @@ mod tests {
         assert_eq!(sources(Tab::Recent), [Chat(10), Note(0), Chat(20)]);
         assert_eq!(sources(Tab::Pinned), [Chat(10), Note(0)]);
         assert_eq!(sources(Tab::Unread), [Note(0), Chat(20)]);
+        state.archived_projects.insert("Plans".into());
+        for tab in [Tab::Recent, Tab::Pinned, Tab::Unread] {
+            assert!(!rows(state, &notes, tab).iter().any(|r| matches!(r.source, Chat(10 | 30 | 40))));
+        }
         app.notebook.activity.items = notes;
         assert_eq!(app.unread_count(), 2);
     }
@@ -161,7 +165,7 @@ impl Desktop {
             let chats = state
                 .unread
                 .iter()
-                .filter(|&&id| state.thread_data(id).is_some_and(|(t, _)| !t.archived))
+                .filter(|&&id| state.thread_data(id).is_some_and(|(t, _)| !state.hidden_by_archive(t)))
                 .map(|id| families.get(id).unwrap_or(id))
                 .collect::<BTreeSet<_>>();
             chats.len()

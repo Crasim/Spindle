@@ -63,12 +63,31 @@ pub struct Pairing {
     seen: BTreeSet<String>,
     #[serde(default)]
     pending_deletes: BTreeSet<String>,
+    #[serde(default)]
+    own_chats: BTreeSet<u64>,
+    #[serde(default)]
+    local_removals: BTreeSet<String>,
     pub remote_work: BTreeMap<u64, String>,
 }
 
 impl Pairing {
-    pub fn delete(&mut self, id: u64) {
+    pub(crate) fn originated_here(&self, id: u64) -> bool {
+        self.own_chats.contains(&id) && self.tracks(id)
+    }
+
+    pub(crate) fn remove_local(&mut self, id: u64) {
         if let Some(head) = self.heads.remove(&id) {
+            self.local_removals.insert(head);
+        }
+        self.own_chats.remove(&id);
+        self.fingerprints.remove(&id);
+        self.remote_work.remove(&id);
+    }
+
+    pub fn delete(&mut self, id: u64) {
+        self.own_chats.remove(&id);
+        if let Some(head) = self.heads.remove(&id) {
+            self.local_removals.insert(head.clone());
             self.pending_deletes.insert(head);
         }
         self.fingerprints.remove(&id);
@@ -163,6 +182,8 @@ pub fn pair(root: &Path, pass: &str) -> Result<Pairing> {
         fingerprints: Default::default(),
         seen: Default::default(),
         pending_deletes: Default::default(),
+        own_chats: Default::default(),
+        local_removals: Default::default(),
         remote_work: Default::default(),
     })
 }
@@ -286,6 +307,7 @@ fn reconcile(root: &Path, state: &mut State, pair: &mut Pairing) -> Result<usize
             provider_base,
         };
         let revision = publish_record(&dir, pair, &record)?;
+        if record.parent.is_none() { pair.own_chats.insert(id); }
         pair.seen.insert(revision.clone());
         pair.heads.insert(id, revision);
         pair.fingerprints.insert(id, hash);
@@ -333,6 +355,11 @@ fn reconcile(root: &Path, state: &mut State, pair: &mut Pairing) -> Result<usize
             break;
         };
         let r = waiting.remove(&rev).unwrap();
+        if r.parent.as_ref().is_some_and(|p| pair.local_removals.contains(p)) {
+            pair.local_removals.insert(rev.clone());
+            pair.seen.insert(rev);
+            continue;
+        }
         if r.deleted {
             let parent = r
                 .parent
@@ -345,9 +372,7 @@ fn reconcile(root: &Path, state: &mut State, pair: &mut Pairing) -> Result<usize
                 .map(|(&id, _)| id)
             {
                 state.forget_thread(id)?;
-                pair.heads.remove(&id);
-                pair.remote_work.remove(&id);
-                pair.fingerprints.remove(&id);
+                pair.remove_local(id);
             }
             pair.seen.insert(rev);
             changes += 1;
@@ -443,6 +468,26 @@ mod tests {
     }
 
     #[test]
+    fn removing_legacy_copy_suppresses_later_revisions_without_deleting_the_source() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        projects::create(root.path(), "Project")?;
+        let mut a = State { sync: Some(pair(root.path(), "local deletion test")?), ..Default::default() };
+        let mut b = State { sync: Some(pair(root.path(), "local deletion test")?), ..Default::default() };
+        reply(&mut a, "first", "reply");
+        refresh(root.path(), &mut a)?;
+        refresh(root.path(), &mut b)?;
+        let id = *b.chats.keys().next().unwrap();
+        assert!(b.delete_chat(id, true).is_err());
+        b.delete_chat(id, false)?;
+        reply(&mut a, "second", "reply");
+        refresh(root.path(), &mut a)?;
+        refresh(root.path(), &mut b)?;
+        assert!(b.chats.is_empty());
+        assert_eq!(a.history.len(), 4);
+        Ok(())
+    }
+
+    #[test]
     fn paused_deletion_removes_thread_on_existing_and_fresh_devices() {
         let root = tempfile::tempdir().unwrap();
         projects::create(root.path(), "Project").unwrap();
@@ -460,8 +505,7 @@ mod tests {
         refresh(root.path(), &mut b).unwrap();
         let id = *b.chats.keys().next().unwrap();
         b.switch_chat(Some(id)).unwrap();
-        a.sync.as_mut().unwrap().delete(0);
-        a.forget_thread(0).unwrap();
+        a.delete_chat(0, true).unwrap();
         let mut a: State = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
         refresh(root.path(), &mut a).unwrap();
         refresh(root.path(), &mut b).unwrap();

@@ -295,7 +295,8 @@ impl Desktop {
         ui.set_max_width(ui.available_width().min(810.));
         ui.label(Text::new("Projects").size(31.));
         ui.horizontal(|ui| {
-            if ui.button("Create project").clicked() {
+            if ui.button("Create project")
+                .on_hover_text(super::Hotkey::CreateProject.hint(&self.view.state.preferences, "Create project")).clicked() {
                 screen.start_create();
             }
             #[cfg(windows)]
@@ -440,7 +441,12 @@ impl Desktop {
         ui.heading("Project library");
         let mut new_chat = None;
         let mut project_home = None;
+        let mut archive = None;
+        let manage_archive = ui.link("View archive").clicked();
+        let mut shown = 0;
         for p in screen.recent.clone() {
+            if self.view.state.archived_projects.contains(&p.path) { continue; }
+            shown += 1;
             egui::Frame::new().fill(panel()).inner_margin(14).corner_radius(10).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -453,16 +459,23 @@ impl Desktop {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Open project").clicked() { project_home = Some(p.path.clone()); }
                     if ui.button("New chat").clicked() { new_chat = Some(p.path.clone()); }
+                    if ui.button("Archive").on_hover_text("Hide this project and its chats on this device. Keep all files.").clicked() {
+                        archive = Some(p.path.clone());
+                    }
                 });
             });
             ui.add_space(8.);
         }
-        if screen.recent.is_empty() {
+        if shown == 0 {
             ui.label(
                 Text::new("Create or open a project to add it to your library.").color(muted()),
             );
         }
-        if let Some(path) = new_chat {
+        if let Some(path) = archive {
+            self.set_project_archive(&path, true);
+        } else if manage_archive {
+            self.navigate_to(Page::Archive);
+        } else if let Some(path) = new_chat {
             self.new_chat_in(&path);
         } else if let Some(path) = project_home {
             self.open_project(&path);
@@ -505,6 +518,7 @@ impl Desktop {
         };
         let chats = self.project_chats(&project.path, false);
         let archived = self.project_chats(&project.path, true);
+        let project_archived = self.view.state.archived_projects.contains(&project.path);
         self.project_note_section(ui, &project.path);
         let wide = ui.available_width() > 900.;
         let main_width = if wide {
@@ -618,11 +632,14 @@ impl Desktop {
                         ui.add(egui::Spinner::new().size(12.).color(accent()))
                             .on_hover_text("Working");
                     }
-                    let width = ui.available_width();
+                    let width = (ui.available_width() - 42.).max(30.);
                     if super::thread_view::thread_button(
                         ui, Text::new(title).size(15.), egui::vec2(width, 32.), false,
                     ).clicked() {
                         open = Some(*id);
+                    }
+                    if !self.view.working_in(*id) && small(ui, Icon::Archive, "Archive conversation") {
+                        super::thread_view::action(&self.tx, *id, crate::threads::Action::Archive(true));
                     }
                 });
                 self.analytics.chat(ui, &self.view.state, *id);
@@ -634,7 +651,12 @@ impl Desktop {
                 ui.separator();
                 ui.strong("Archived conversations");
                 for (id, title) in &archived {
-                    ui.weak(format!("#{id}   {title}"));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.link(format!("#{id}   {title}")).clicked() { open = Some(*id); }
+                        if ui.small_button("Restore").clicked() {
+                            super::thread_view::action(&self.tx, *id, crate::threads::Action::Archive(false));
+                        }
+                    });
                     self.analytics.chat(ui, &self.view.state, *id);
                 }
             }
@@ -752,6 +774,9 @@ impl Desktop {
             if row(ui, Icon::Copy, "Folder path", "Copy") {
                 ui.ctx().copy_text(projects::display_path(&project.path));
             }
+            if row(ui, Icon::Archive, "On this device", if project_archived { "Restore project" } else { "Archive project" }) {
+                action = Some("archive");
+            }
             if row(ui, Icon::Settings, "Sync and sharing", "Manage") {
                 action = Some("manage");
             }
@@ -812,6 +837,10 @@ impl Desktop {
             self.send(cmd);
         }
         let saved = match action {
+            Some("archive") => {
+                self.set_project_archive(&project.path, !project_archived);
+                None
+            }
             #[cfg(not(target_os = "android"))]
             Some("requirements") => Some((|| -> anyhow::Result<_> {
                 let current=projects::existing(&project.path)?.ok_or_else(||anyhow::anyhow!("Project unavailable"))?;
@@ -1064,7 +1093,8 @@ impl Desktop {
             .projects
             .deleting
             .as_ref()
-            .map_or(0, |d| self.project_chats(&d.project.path, false).len());
+            .map_or(0, |d| self.project_chats(&d.project.path, false).len()
+                + self.project_chats(&d.project.path, true).len());
         let paired = self.view.state.space.is_some();
         if let Some(DeleteProject { project, typed, everywhere, files }) = &mut self.projects.deleting {
             let ime = &mut self.android_ime;
@@ -1263,6 +1293,7 @@ impl Desktop {
 /// Actions from a project's sidebar menu.
 #[derive(Clone, Copy)]
 pub(super) enum ProjectMenu {
+    Archive,
     NewChat,
     Open,
     Rename,
@@ -1277,6 +1308,7 @@ pub(super) enum ProjectMenu {
 impl Desktop {
     pub(super) fn project_menu(&mut self, path: &Path, choice: ProjectMenu) {
         match choice {
+            ProjectMenu::Archive => self.set_project_archive(path, true),
             ProjectMenu::NewChat => self.new_chat_in(path),
             ProjectMenu::Open => self.open_project(path),
             ProjectMenu::Rename => {

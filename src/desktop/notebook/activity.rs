@@ -365,7 +365,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        book.show(ui, &mut ime, &Default::default(), Default::default());
+                        book.show(ui, &mut ime, &Default::default(), &Default::default());
                     });
                 },
             );

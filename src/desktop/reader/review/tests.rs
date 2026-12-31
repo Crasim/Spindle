@@ -26,6 +26,34 @@ fn only_links_known_chat_outputs() {
 }
 
 #[test]
+fn keyboard_review_respects_text_focus_and_images_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = crate::desktop::transcript_tests::fixture(root.path(), 0);
+    app.navigate_to(crate::desktop::Page::Chat);
+    app.reader.open = true;
+    app.reader.tab = Tab::Library;
+    app.reader.reviews.library.select(
+        vec!["first.png".into(), "first.json".into(), "last.png".into()],
+        Path::new("first.png"), None,
+    );
+    let mut step = |editing| {
+        let events = [true, false].map(|pressed| egui::Event::Key {
+            key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(egui::RawInput { events: events.into(), ..Default::default() }, |ctx| {
+            ctx.memory_mut(|m| if editing { m.request_focus(egui::Id::new("editor")) } else { m.stop_text_input() });
+            app.keyboard_input(ctx);
+            assert_eq!(ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)), editing);
+        });
+        app.reader.reviews.library.position()
+    };
+    assert_eq!(step(true), (0, 2));
+    assert_eq!(step(false), (1, 2));
+    assert_eq!(step(false), (1, 2));
+}
+
+#[test]
 fn stepping_respects_order_and_images_skip_sidecars() {
     let mut review = Review::default();
     let items = [

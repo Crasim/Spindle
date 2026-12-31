@@ -2162,6 +2162,37 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     .unwrap_or_else(|e| serde_json::json!({"error": format!("{e:#}")}));
                 Ok(format!("ext:{tag}:{reply}"))
             }
+            "/archive-cleanup" | "/archive-cleanup-everywhere" => {
+                let everywhere = cmd == "/archive-cleanup-everywhere";
+                let ids: std::collections::BTreeSet<u64> = serde_json::from_str(args)?;
+                ensure!(!ids.is_empty(), "Select archived conversations first");
+                // Re-check the whole selection before removing anything. A sync,
+                // restore or a new job may have arrived during confirmation.
+                for &id in &ids {
+                    ensure!(self.state.thread_data(id).is_some_and(|(t, _)| t.archived),
+                        "Chat #{id} is no longer archived. Review the selection.");
+                    ensure!(!everywhere || self.state.delete_scope(id) == crate::threads::DeleteScope::Origin,
+                        "Chat #{id} is not originally from this device. Review the selection.");
+                    ensure!(self.state.thread_work(id) == (0, 0) && !self.jobs.owns(id)
+                        && !self.state.requests.iter().any(|r| r.chat == id),
+                        "Chat #{id} has active work or schedules. Finish or remove them first.");
+                }
+                for &id in &ids {
+                    self.state.delete_chat(id, everywhere)?;
+                }
+                Ok(format!("Removed {} archived conversations", ids.len()))
+            }
+            "/project-archive" => {
+                let (path, archive): (PathBuf, bool) = serde_json::from_str(args)?;
+                ensure!(path.is_absolute(), "Choose a project folder");
+                if archive {
+                    self.state.archived_projects.insert(path);
+                    Ok("Project archived on this device. Find it in Misc → Archive.".into())
+                } else {
+                    self.state.archived_projects.remove(&path);
+                    Ok("Project restored on this device".into())
+                }
+            }
             "/project-delete" => {
                 let path: PathBuf = serde_json::from_str(args)
                     .context("Use /project-delete <project folder as JSON>")?;
@@ -2177,6 +2208,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     self.thread_action(*id, crate::threads::Action::Delete)?;
                 }
                 crate::projects::forget(&path)?;
+                self.state.archived_projects.remove(&path);
                 self.state.project_notes.remove(&path);
                 Ok(format!(
                     "Project deleted · {} conversations removed",
@@ -12004,6 +12036,44 @@ mod tests {
         assert!(e.state.memories.is_empty());
         e.command("/remember Uses Zola", false).unwrap();
         assert_eq!(e.state.memories[0].text, "Uses Zola");
+    }
+
+    #[test]
+    fn project_archive_keeps_files_and_chat_flags_and_cleanup_rechecks_selection() -> Result<()> {
+        use crate::threads::Action;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("Plans");
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join("keep.md"), "untouched")?;
+        let mut e = fixture(&root);
+        let archive = |value: bool| format!("/project-archive {}", serde_json::json!([path, value]));
+        for id in [200, 201, 202] {
+            let mut c = crate::state::Conversation::default();
+            c.thread.title = format!("Chat {id}");
+            c.thread.project = Some(path.clone());
+            c.thread.archived = id != 201;
+            e.state.chats.insert(id, c);
+        }
+        e.command(&archive(true), false)?;
+        let saved: crate::state::State = serde_json::from_slice(&serde_json::to_vec(&e.state)?)?;
+        assert!(saved.archived_projects.contains(&path));
+        assert!(saved.hidden_by_archive(&saved.chats[&201].thread));
+        assert!(!saved.chats[&201].thread.archived);
+        assert!(e.command("/archive-cleanup [200,201]", false).is_err());
+        assert!(e.state.chats.contains_key(&200));
+        e.command(&archive(false), false)?;
+        assert!(!e.state.hidden_by_archive(&e.state.chats[&201].thread));
+        assert!(e.state.hidden_by_archive(&e.state.chats[&200].thread));
+        e.thread_action(200, Action::Archive(false))?;
+        assert!(e.command("/archive-cleanup [200,202]", false).is_err());
+        assert!(e.state.chats.contains_key(&202));
+        e.thread_action(200, Action::Archive(true))?;
+        e.command("/archive-cleanup [200,202]", false)?;
+        assert!(!e.state.chats.contains_key(&200) && !e.state.chats.contains_key(&202));
+        assert!(e.state.chats.contains_key(&201));
+        assert_eq!(std::fs::read_to_string(path.join("keep.md"))?, "untouched");
+        Ok(())
     }
 
     #[test]

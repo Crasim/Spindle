@@ -39,6 +39,10 @@ pub(crate) struct Link {
     destination: String,
     project: Option<PathBuf>,
     chats: BTreeMap<u64, String>,
+    #[serde(default)]
+    removed: BTreeSet<String>,
+    #[serde(default)]
+    pending_deletes: BTreeSet<String>,
     pub name: String,
     pub invite: String,
     progress: Progress,
@@ -46,6 +50,25 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    pub(crate) fn tracks(&self, id: u64) -> bool {
+        self.chats.contains_key(&id)
+    }
+
+    pub(crate) fn originated_here(&self, id: u64) -> bool {
+        self.chats.get(&id).is_some_and(|gid| {
+            // Branches of a single-item share use one common stream. Do not
+            // delete another branch as a side effect of deleting one chat.
+            self.chats.values().filter(|other| *other == gid).count() == 1
+                && (gid == "thread" || gid.split_once('-').is_some_and(|(origin, _)| origin == self.identity.device.id))
+        })
+    }
+
+    pub(crate) fn remove_chat(&mut self, id: u64, everywhere: bool) {
+        if let Some(gid) = self.chats.remove(&id) {
+            if everywhere { self.pending_deletes.insert(gid.clone()); }
+            if !self.chats.values().any(|g| g == &gid) { self.removed.insert(gid); }
+        }
+    }
     pub fn id(&self) -> &str {
         &self.identity.keys.space
     }
@@ -148,6 +171,7 @@ struct Stream {
     turns: Vec<chat::Turn>,
 }
 struct Update {
+    deleted: BTreeSet<String>,
     link: Link,
     streams: Vec<Stream>,
     joined: bool,
@@ -217,6 +241,8 @@ async fn setup(state: &State, cmd: Command, dir: &Path) -> Result<(Link, bool)> 
                     destination,
                     project: path,
                     chats,
+                    removed: Default::default(),
+                    pending_deletes: Default::default(),
                     name,
                     invite: code(&invite)?,
                     progress: Progress::default(),
@@ -271,6 +297,8 @@ async fn setup(state: &State, cmd: Command, dir: &Path) -> Result<(Link, bool)> 
                     destination,
                     project: None,
                     chats: Default::default(),
+                    removed: Default::default(),
+                    pending_deletes: Default::default(),
                     name: String::new(),
                     invite: String::new(),
                     progress: Progress::default(),
@@ -347,6 +375,12 @@ async fn exchange(state: State, cmd: Command, dir: PathBuf) -> Result<Update> {
             "This device is no longer a member"
         );
         let mut published = 0;
+        for gid in link.pending_deletes.clone() {
+            if space.value(Kind::Chat, &gid).is_some() {
+                published += usize::from(space.delete(Kind::Chat, &gid)?.is_some());
+            }
+            link.pending_deletes.remove(&gid);
+        }
         for id in std::iter::once(state.chat_id).chain(
             state
                 .chats
@@ -366,6 +400,7 @@ async fn exchange(state: State, cmd: Command, dir: PathBuf) -> Result<Update> {
                 .or_insert_with(|| format!("{}-{id}", space.id.device.id));
             let turns = chat::chain(&lines(&state, id));
             let records = space.item(Kind::Chat, gid);
+        if link.removed.contains(gid) || records.iter().any(|r| r.2.deleted) { continue; }
             let known = chat::collect(&records);
             ensure!(!known.has_gaps(), "Waiting for missing chat history");
             let first = records.is_empty();
@@ -386,11 +421,17 @@ async fn exchange(state: State, cmd: Command, dir: PathBuf) -> Result<Update> {
         }
     }
     let mut streams = vec![];
+    let mut deleted = BTreeSet::new();
     for (gid, meta) in space.items(Kind::Chat) {
         if link.project.is_none() && gid != "thread" {
             continue;
         }
         let records = space.item(Kind::Chat, &gid);
+        if meta.is_none() || records.iter().any(|r| r.2.deleted) {
+            deleted.insert(gid);
+            continue;
+        }
+        if link.removed.contains(&gid) { continue; }
         let Some((_, first, _)) = records.first() else {
             continue;
         };
@@ -423,6 +464,7 @@ async fn exchange(state: State, cmd: Command, dir: PathBuf) -> Result<Update> {
         chrono::Local::now().format("%H:%M")
     );
     Ok(Update {
+        deleted,
         link,
         streams,
         joined,
@@ -433,6 +475,7 @@ async fn exchange(state: State, cmd: Command, dir: PathBuf) -> Result<Update> {
 // Concurrent lines stay as independent chats and can both continue syncing.
 fn accept(state: &mut State, update: Update) -> Result<()> {
     let Update {
+        deleted,
         mut link,
         streams,
         joined,
@@ -441,7 +484,27 @@ fn accept(state: &mut State, update: Update) -> Result<()> {
         state.item_shares.projects.insert(p.clone());
     }
     let mut changed = 0;
+    // A user may have removed a chat while the transport held its snapshot.
+    if let Some(current) = state.item_shares.links.iter().find(|l| l.id() == link.id()) {
+        link.removed.extend(current.removed.iter().cloned());
+        link.pending_deletes.extend(current.pending_deletes.difference(&deleted).cloned());
+        link.chats.retain(|_, gid| !link.removed.contains(gid));
+    }
+    let gone: Vec<_> = link.chats.iter().filter_map(|(&id, gid)| deleted.contains(gid).then_some(id)).collect();
+    for id in gone {
+        if state.thread_data(id).is_some() {
+            if state.thread_work(id).0 != 0 || state.requests.iter().any(|r|r.chat==id)
+                || state.browser_reads.contains_key(&id) || state.space.as_ref().is_some_and(|s|s.remote.waiting_in(id)) {
+                continue;
+            }
+            state.forget_thread(id)?;
+            changed += 1;
+        }
+        state.item_shares.received.remove(&id);
+        link.remove_chat(id, false);
+    }
     for stream in streams {
+        if link.removed.contains(&stream.gid) { continue; }
         let mut best = None;
         let mut covered = false;
         for (&id, gid) in &link.chats {
@@ -840,6 +903,18 @@ mod tests {
         ] {
             assert!(room.items(kind).is_empty());
         }
+        assert!(b.delete_chat(id, true).is_err());
+        b.delete_chat(id, false)?;
+        refresh(&mut b, dir).await?;
+        assert!(b.chats.is_empty());
+        assert_eq!(c.chats.len(), 1);
+        a.delete_chat(1, true)?;
+        refresh(&mut a, dir).await?;
+        refresh(&mut c, dir).await?;
+        assert!(c.chats.is_empty());
+        // Removing the active chat can move its sibling out of the inactive
+        // map and into the main display. Verify the content in either slot.
+        assert_eq!(a.thread_data(2).unwrap().1[0].content, "private sibling");
         Ok(())
     }
 

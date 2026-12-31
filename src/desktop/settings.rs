@@ -507,7 +507,7 @@ impl Desktop {
         button.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &full_label)
         });
-        let button = button.on_hover_text(format!("{full_label}  ·  Ctrl+K"));
+        let button = button.on_hover_text(self.hint(Hotkey::Model, &full_label));
         let menu = ComposerMenu::Models;
         let open = menu.open_if_requested(ui, &button, &mut self.requested_composer_menu);
         if open || (button.clicked() && ComposerMenu::current(ui.ctx()) != Some(menu)) {
@@ -724,6 +724,10 @@ impl Desktop {
         }
         ui.add_space(6.);
         let section = self.settings_nav.section;
+        if section == Section::Shortcuts {
+            self.shortcut_settings(ui);
+            return;
+        }
         if section.is_integration() {
             self.integration_settings(ui, section);
             return;

@@ -266,18 +266,14 @@ impl Review {
         files: &[ChatFile],
         root: Option<&Path>,
         dirty: bool,
+        prefs: &crate::state::Preferences,
     ) -> Option<Pick> {
         let mut picked = None;
         self.current()?;
         let (at, count) = self.position();
-        let arrows = ui
-            .ctx()
-            .memory(|m| m.focused().is_none() && !m.any_popup_open())
-            && !ui.ctx().wants_keyboard_input();
-        let mut back =
-            arrows && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
-        let mut forward =
-            arrows && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+        use crate::desktop::Hotkey;
+        let mut back = false;
+        let mut forward = false;
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
@@ -289,9 +285,9 @@ impl Review {
                 .on_hover_text(hint)
                 .clicked()
             };
-            back |= btn(ui, at > 0, "←", "Previous file (Left)");
+            back |= btn(ui, at > 0, "←", &Hotkey::Previous.hint(prefs,"Previous file"));
             ui.label(format!("{} / {}", at + 1, count));
-            forward |= btn(ui, at + 1 < count, "→", "Next file (Right)");
+            forward |= btn(ui, at + 1 < count, "→", &Hotkey::Next.hint(prefs,"Next file"));
             if btn(
                 ui,
                 true,
@@ -440,6 +436,20 @@ fn child(ui: &mut egui::Ui, rect: egui::Rect, id: &str) -> egui::Ui {
 }
 
 impl ReaderPane {
+    pub(in crate::desktop) fn reviewing(&self) -> bool {
+        self.open && self.history.is_none() && match self.tab {
+            Tab::Library => self.reviews.library.current().is_some(),
+            Tab::Files => self.reviews.files.current().is_some(),
+            _ => false,
+        }
+    }
+    pub(in crate::desktop) fn step_review(&mut self, forward: bool) {
+        if !self.reviewing() { return; }
+        let review=if self.tab==Tab::Library { &mut self.reviews.library } else { &mut self.reviews.files };
+        let (pos,total)=review.position();
+        if forward && pos+1<total { review.go(pos+1); }
+        if !forward && pos>0 { review.go(pos-1); }
+    }
     pub(in crate::desktop) fn clear_reviews(&mut self) {
         self.reviews = Reviews::default();
     }
@@ -589,6 +599,7 @@ impl ReaderPane {
                 &self.chat_files,
                 library.then_some(folder.as_path()),
                 self.dirty,
+                &state.preferences,
             ) {
                 self.picked = Some(pick);
             }

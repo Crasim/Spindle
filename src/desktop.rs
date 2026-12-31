@@ -7,6 +7,9 @@ use std::path::Path;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 mod shutdown;
 mod factory_panel;
+mod shortcuts;
+mod archive;
+use shortcuts::Action as Hotkey;
 pub(crate) use shutdown::DesktopShutdown;
 #[cfg(not(target_os = "android"))]
 mod window_mode;
@@ -220,6 +223,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
+    Archive,
     Connected,
     Usage,
     Bobbins,
@@ -380,6 +384,8 @@ pub struct Desktop {
     provider_kind: settings::ProviderKind,
     settings_nav: settings::Navigation,
     factory: factory_panel::Panel,
+    shortcuts: shortcuts::Panel,
+    archive: archive::Panel,
     browser_setup: settings::BrowserSetup,
     app_control_manage: bool,
     app_control_results: Vec<(&'static str,bool)>,
@@ -1488,6 +1494,8 @@ impl Desktop {
             provider_kind: Default::default(),
             settings_nav: Default::default(),
             factory: Default::default(),
+            shortcuts: Default::default(),
+            archive: Default::default(),
             browser_setup: Default::default(),
             app_control_manage: false,
             app_control_results: Vec::new(),
@@ -1551,12 +1559,12 @@ impl Desktop {
     /// Ctrl+Scroll (and egui's Ctrl+Plus/Minus) zooms the whole window; Ctrl+0 resets. The
     /// level is saved once it settles.
     fn zoom(&mut self, ctx: &egui::Context) {
-        let (delta, reset) = ctx.input(|i| {
-            (
-                i.zoom_delta(),
-                i.modifiers.command && i.key_pressed(egui::Key::Num0),
-            )
-        });
+        let delta = ctx.input(|i| i.zoom_delta());
+        let reset = self.take_hotkey(ctx, Hotkey::ZoomReset);
+        // egui also implements Ctrl+0. Suppress its fallback when reassigned.
+        if !reset {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0));
+        }
         let before = ctx.zoom_factor();
         let after = if reset {
             1.0
@@ -1841,7 +1849,7 @@ impl Desktop {
                             egui::vec2(if compact { 38. } else { 89. }, 32.),
                             self.page == Page::Settings,
                         )
-                        .on_hover_text("Settings")
+                        .on_hover_text(self.hint(Hotkey::Settings, "Settings"))
                         .clicked()
                         {
                             self.open_settings();
@@ -1918,6 +1926,7 @@ impl Desktop {
                         Page::Notes => "Notes",
                         Page::Bobbins => "Bobbins",
                         Page::ChatSearch => "Search chats",
+                        Page::Archive => "Archive",
                         Page::Attention => "Needs attention",
                         Page::Settings => "Settings",
                         Page::Projects => "Projects",
@@ -2098,7 +2107,7 @@ impl Desktop {
                     ui.label(format!("Attached for next task: {}", file.path));
                 }
                 let id = ui.make_persistent_id("prompt");
-                let menu_open = settings::ComposerMenu::current(ctx).is_some() || self.requested_composer_menu.is_some()
+                let menu_open = self.shortcuts.active() || settings::ComposerMenu::current(ctx).is_some() || self.requested_composer_menu.is_some()
                     || ctx.memory(|mem| mem.any_popup_open());
                 if !menu_open && (std::mem::take(&mut self.focus) || typing_into_chat(ui, id)) {
                     ui.memory_mut(|m| m.request_focus(id));
@@ -2346,7 +2355,7 @@ impl Desktop {
                                                     },
                                                 );
                                                 let row = ui.add(egui::SelectableLabel::new(selected, job));
-                                                let keys = shortcut(cmd.trim_end());
+                                                let keys = Hotkey::slash(&self.view.state.preferences, cmd.trim_end());
                                                 if !keys.is_empty() {
                                                     ui.painter().text(
                                                         row.rect.right_center() - egui::vec2(8., 0.),
@@ -3631,6 +3640,9 @@ impl Desktop {
     }
 
     fn navigate_to(&mut self, page: Page) {
+        if self.page == Page::Archive && page != Page::Archive {
+            self.archive = Default::default();
+        }
         if self.page == Page::Settings {
             self.leave_settings();
         } else if self.drawer && self.reader.open {
@@ -3682,6 +3694,7 @@ impl Desktop {
     }
 
     fn go_back(&mut self, ctx: &egui::Context) {
+        if self.shortcuts.dismiss() { ctx.request_repaint(); return; }
         if ctx.memory(|mem| mem.any_popup_open()) {
             ctx.memory_mut(|mem| mem.close_popup());
             return;
@@ -3716,7 +3729,7 @@ impl Desktop {
 
     #[cfg(target_os = "android")]
     fn update_system_back(&mut self, ctx: &egui::Context) {
-        let enabled = self.drawer || self.reader.open || self.has_detail_panel() || self.page != Page::Chat
+        let enabled = self.shortcuts.active() || self.drawer || self.reader.open || self.has_detail_panel() || self.page != Page::Chat
             || self.focus_mode.is_some() || self.overview.is_some() || self.worklist_ui.open || ctx.memory(|mem| mem.any_popup_open());
         if enabled != self.handles_system_back {
             crate::android::set_back_navigation(enabled);
@@ -3801,6 +3814,7 @@ impl eframe::App for Desktop {
             crate::computer_use::stop(None);
             self.send("/desktop-release");
         }
+        self.keyboard_input(ctx);
         if self.closing(ctx) { return; }
         #[cfg(not(target_os = "android"))]
         if let Some(window) = &mut self.window_mode {
@@ -3810,16 +3824,6 @@ impl eframe::App for Desktop {
             matches!(e,egui::Event::WindowFocused(true))))) {
             crate::sync::thread_live::RESUME.notify_one();
             crate::reporting::FOREGROUND.notify_one();
-        }
-        if self.page == Page::Chat
-            && !self.has_detail_panel() && !self.drawer
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
-        {
-            self.show_models();
-        }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F)) {
-            self.navigate_to(Page::ChatSearch);
-            self.chat_search.activate();
         }
         // Return to the native message loop between bursts of snapshots. Keep
         // every receipt in order, including when a reply is streaming.
@@ -4054,10 +4058,6 @@ impl eframe::App for Desktop {
             self.generating = None;
         }
         drop(preview);
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
-            self.new_conversation();
-            self.focus = true;
-        }
         if std::mem::take(&mut self.share_pending) {
             let state = &self.view.state;
             ctx.copy_text(crate::threads::transcript(
@@ -4065,12 +4065,6 @@ impl eframe::App for Desktop {
                 &state.history,
             ));
             self.notice = "Conversation copied as Markdown".into();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
-            self.toggle_sidebar();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
-            self.reader.pick(&self.root);
         }
         for path in ctx.input(|i| {
             i.raw
@@ -4342,6 +4336,7 @@ impl eframe::App for Desktop {
                     Page::Notes => self.notes_page(ui),
                     Page::Bobbins => egui::ScrollArea::vertical().id_salt("bobbins").show(ui, |ui| self.bobbins_page(ui)).inner,
                     Page::ChatSearch => self.search_chats(ui),
+                    Page::Archive => self.archive_page(ui),
                     Page::Connected => {
                         #[cfg(not(target_os = "android"))]
                         self.connected.companion.set_root(&self.root);
@@ -6354,15 +6349,6 @@ fn sidebar_range(screen: f32) -> (f32, f32) {
     (160_f32.min(max), max)
 }
 
-/// Keyboard shortcut shown beside a command in the list.
-fn shortcut(command: &str) -> &'static str {
-    match command {
-        "/new" => "Ctrl+N",
-        "/model" => "Ctrl+K",
-        "/open" => "Ctrl+O",
-        _ => "",
-    }
-}
 
 /// Commands and installed skills that start with the word being typed. Empty once the
 /// draft has a space or newline, or doesn't start with "/".
@@ -6408,7 +6394,7 @@ mod command_tests {
         assert!(super::command_matches("/image-g", &skills).iter()
             .any(|(c, description)| c == "/image-generation " && description.contains("aspect ratio")));
         assert_eq!(all[0].0, "/new");
-        assert!(all.iter().any(|(c, _)| c == "/model") && super::shortcut("/model") == "Ctrl+K");
+        assert!(all.iter().any(|(c, _)| c == "/model") && super::Hotkey::slash(&Default::default(),"/model") == "Ctrl+K");
         let co = super::command_matches("/co", &skills);
         assert!(co.iter().all(|(c, _)| c.starts_with("/co")));
         assert!(co.iter().any(|(c, _)| c == "/council"));

@@ -12,6 +12,26 @@ use std::path::PathBuf;
 /// The ID of the one devices item.
 const DEVICES: &str = "devices";
 
+// A synced conversation ID is never reused. A late offline edit must not
+// recreate the conversation after the originating device removed it.
+fn merged_item(kind: Kind, records: &[(&String, &Envelope, &Body)]) -> Option<Value> {
+    if kind == Kind::Chat && records.iter().any(|(_, _, body)| body.deleted) {
+        return None;
+    }
+    lww(records)
+}
+
+fn allowed_record(kind: Kind, envelope: &Envelope, body: &Body) -> bool {
+    if kind != Kind::Chat || !body.deleted { return true; }
+    // Personal sync uses the original device prefix. Project item shares
+    // use the full device ID. Other IDs use the legacy membership rules.
+    match body.id.split_once('-') {
+        Some((origin, number)) if number.parse::<u64>().is_ok() =>
+            envelope.device == origin || envelope.device.get(..12) == Some(origin),
+        _ => true,
+    }
+}
+
 /// What a device keeps about the space (stored inside Spindle's encrypted state).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Identity {
@@ -167,13 +187,13 @@ impl Space {
         self.store
             .item(kind, &tag)
             .into_iter()
-            .filter(|r| ensure_member(&members, r.1).is_ok())
+            .filter(|r| ensure_member(&members, r.1).is_ok() && allowed_record(kind, r.1, r.2))
             .collect()
     }
 
     /// The merged value of a last-write-wins item.
     pub fn value(&self, kind: Kind, id: &str) -> Option<Value> {
-        lww(&self.item(kind, id))
+        merged_item(kind, &self.item(kind, id))
     }
 
     /// Every item of a kind: (id, merged value or None when deleted).
@@ -181,9 +201,9 @@ impl Space {
         let members = self.members();
         let mut values = Vec::new();
         for mut records in self.store.grouped(kind) {
-            records.retain(|r| ensure_member(&members, r.1).is_ok());
+            records.retain(|r| ensure_member(&members, r.1).is_ok() && allowed_record(kind, r.1, r.2));
             if let Some((_, _, body)) = records.first() {
-                values.push((body.id.clone(), lww(&records)));
+                values.push((body.id.clone(), merged_item(kind, &records)));
             }
         }
         // Preserve decoded item order even though the index uses encrypted tags.

@@ -104,7 +104,7 @@ pub(super) fn popup<R>(
 }
 
 impl Desktop {
-    fn enter_focus_mode(&mut self) {
+    pub(super) fn enter_focus_mode(&mut self) {
         let chat = self.view.state.chat_id;
         self.overview = None;
         self.focus_mode = Some((chat, std::mem::take(&mut self.reader.open)));
@@ -137,12 +137,7 @@ impl Desktop {
         if !available || ctx.memory(|mem| mem.any_popup_open()) {
             return;
         }
-        let shortcut = ctx.input_mut(|i| {
-            i.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::Space,
-            )
-        });
+        let shortcut = self.take_hotkey(ctx, super::Hotkey::Focus);
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if self.focus_mode.is_some() && (shortcut || escape) {
             self.exit_focus_mode();
@@ -213,7 +208,7 @@ impl Desktop {
                 self.overview = (!open).then_some(chat);
             }
             if !bobbin {
-                let focus = small_control(ui, Icon::Focus, "Focus mode · Ctrl+Shift+Space", false);
+                let focus = small_control(ui, Icon::Focus, &self.hint(super::Hotkey::Focus, "Focus mode"), false);
                 #[cfg(test)]
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(egui::Id::new("focus-mode-button"), focus.rect));

@@ -37,10 +37,52 @@ pub enum Action {
     Move(PathBuf),
     BranchTo(PathBuf),
     SetProject(Option<PathBuf>),
+    /// The default delete is always local. Propagation requires a separate,
+    /// explicit request and an origin check against current sync bindings.
     Delete,
+    DeleteEverywhere,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteScope {
+    Local,
+    Origin,
+    Replica,
 }
 
 impl State {
+    pub(crate) fn delete_scope(&self, id: u64) -> DeleteScope {
+        let mut scope = DeleteScope::Local;
+        if let Some(sync) = self.space.as_ref().filter(|s| s.chats.contains_key(&id)) {
+            if !sync.originated_here(id) { return DeleteScope::Replica; }
+            scope = DeleteScope::Origin;
+        }
+        if let Some(pair) = self.sync.as_ref().filter(|p| p.tracks(id)) {
+            if !pair.originated_here(id) { return DeleteScope::Replica; }
+            scope = DeleteScope::Origin;
+        }
+        for link in self.item_shares.links.iter().filter(|l| l.tracks(id)) {
+            if self.item_shares.received.contains(&id) || !link.originated_here(id) {
+                return DeleteScope::Replica;
+            }
+            scope = DeleteScope::Origin;
+        }
+        scope
+    }
+
+    pub(crate) fn delete_chat(&mut self, id: u64, everywhere: bool) -> Result<()> {
+        ensure!(!everywhere || self.delete_scope(id) == DeleteScope::Origin,
+            "Only the original syncing device can delete this chat everywhere");
+        self.forget_thread(id)?;
+        if let Some(sync) = &mut self.space { sync.remove_chat(id, everywhere); }
+        if let Some(pair) = &mut self.sync {
+            if everywhere { pair.delete(id); } else { pair.remove_local(id); }
+        }
+        self.item_shares.received.remove(&id);
+        for link in &mut self.item_shares.links { link.remove_chat(id, everywhere); }
+        Ok(())
+    }
+
     /// Group versions from existing edit markers and from the durable family marker.
     pub(crate) fn prompt_families(&self) -> std::collections::BTreeMap<u64, u64> {
         fn root(parents: &std::collections::BTreeMap<u64, u64>, mut id: u64) -> u64 {
@@ -78,6 +120,10 @@ impl State {
     /// Compaction policy a thread uses when it has no override of its own: the thread's
     /// model setting if one exists, otherwise the workspace default.
     /// The model a thread will use next.
+    pub(crate) fn hidden_by_archive(&self, thread: &ThreadInfo) -> bool {
+        thread.archived || thread.project.as_ref().is_some_and(|p| self.archived_projects.contains(p))
+    }
+
     pub fn thread_model(&self, id: u64) -> &str {
         if id == self.chat_id {
             &self.model
@@ -178,7 +224,7 @@ impl State {
                 .chats
                 .iter()
                 .rev()
-                .find(|(_, c)| !c.thread.archived)
+                .find(|(_, c)| !self.hidden_by_archive(&c.thread))
                 .map(|(&n, _)| n);
             self.switch_chat(next)?;
         }
@@ -509,9 +555,10 @@ impl Engine {
                     dest.name
                 )
             }
-            Action::Delete => {
-                self.delete_managed(id)?;
-                "Deleted".into()
+            Action::Delete | Action::DeleteEverywhere => {
+                let everywhere = matches!(action, Action::DeleteEverywhere);
+                self.state.delete_chat(id, everywhere)?;
+                if everywhere { "Deleted here · deletion queued for sync" } else { "Deleted on this device" }.into()
             }
         };
         Ok(format!("Thread #{id} · {result}"))

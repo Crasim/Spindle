@@ -961,7 +961,7 @@ impl ReaderPane {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .small_button("Open…")
-                        .on_hover_text("Open a document (Ctrl+O)")
+                        .on_hover_text(super::Hotkey::Document.hint(&state.preferences,"Open a document"))
                         .clicked()
                     {
                         self.pick(root);

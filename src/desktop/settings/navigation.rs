@@ -10,6 +10,7 @@ pub(in crate::desktop) enum Section {
     Council,
     Limits,
     Conversation,
+    Shortcuts,
     Appearance,
     Region,
     Updates,
@@ -59,6 +60,7 @@ impl Section {
                 "Conversations",
                 "chat font message text size composer toolbar compact keyboard enter send queue follow ups steering enhancements age guidance minors 18",
             ),
+            Self::Shortcuts => (Icon::Settings, "Keyboard shortcuts", "hotkeys keys bindings keyboard commands palette guide remap shortcuts"),
             Self::Appearance => (
                 Icon::Focus,
                 "Appearance",
@@ -151,6 +153,7 @@ const GROUPS: &[(&str, &[Section])] = &[
         "Preferences",
         &[
             Section::Conversation,
+            Section::Shortcuts,
             Section::Appearance,
             Section::Region,
             Section::Updates,

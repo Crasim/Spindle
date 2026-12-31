@@ -242,6 +242,7 @@ struct Editor {
     project: Option<PathBuf>,
     saved_project: Option<PathBuf>,
     confirm_delete: bool,
+    delete_everywhere: bool,
     feedback: String,
 }
 pub(super) fn action(tx: &UnboundedSender<String>, id: u64, a: Action) {
@@ -384,6 +385,29 @@ fn export_message(result: anyhow::Result<Option<PathBuf>>) -> String {
         Err(err) => format!("Could not export the conversation: {err:#}"),
     }
 }
+pub(super) fn deletion_scope(ui: &mut egui::Ui, scope: crate::threads::DeleteScope, everywhere: &mut bool) {
+    use crate::threads::DeleteScope;
+    if scope != DeleteScope::Origin { *everywhere = false; }
+    match scope {
+        DeleteScope::Origin => {
+            ui.strong("This is the original syncing device.");
+            ui.horizontal_wrapped(|ui| {
+                ui.radio_value(everywhere, false, "This device only");
+                ui.radio_value(everywhere, true, "All devices");
+            });
+            if *everywhere {
+                ui.colored_label(ui.visuals().warn_fg_color, "Other devices remove their copies when they next sync.");
+            } else {
+                ui.weak("Other copies stay available. Sync will keep this copy off this device.");
+            }
+        }
+        DeleteScope::Replica => {
+            ui.label("This device only. Deleting everywhere requires the original syncing device.");
+        }
+        DeleteScope::Local => { ui.weak("This device only."); }
+    }
+}
+
 impl Editor {
     fn changed(&self) -> bool {
         self.title != self.saved_title
@@ -419,6 +443,7 @@ impl Editor {
         id: u64,
         label: &str,
         work: (usize, usize),
+        scope: crate::threads::DeleteScope,
         tx: &UnboundedSender<String>,
     ) {
         let danger = |label| Text::new(label).color(Color::LIGHT_RED);
@@ -427,13 +452,14 @@ impl Editor {
             "Delete “{}”?",
             label.chars().take(60).collect::<String>()
         ));
-        ui.label(format!("Permanently removes this thread from the list, including {tasks} queued or running tasks and {schedules} schedules. Paired devices apply the deletion when they sync. Earlier encrypted revisions and saved files stay on disk."));
-        ui.horizontal(|ui| {
+        ui.label(format!("Removes this chat, including {tasks} queued or running tasks and {schedules} schedules. Earlier encrypted revisions and saved files stay on disk."));
+        deletion_scope(ui, scope, &mut self.delete_everywhere);
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Keep conversation").clicked() {
                 self.confirm_delete = false;
             }
-            if ui.button(danger("Delete conversation")).clicked() {
-                action(tx, id, Action::Delete);
+            if ui.button(danger(if self.delete_everywhere { "Delete on all devices" } else { "Delete conversation" })).clicked() {
+                action(tx, id, if self.delete_everywhere { Action::DeleteEverywhere } else { Action::Delete });
                 self.confirm_delete = false;
             }
         });
@@ -517,7 +543,7 @@ impl Desktop {
                 vec![]
             })
             .into_iter()
-            .filter(|p| p.path != self.root)
+        .filter(|p| p.path != self.root && !self.view.state.archived_projects.contains(&p.path))
             .collect();
         self.threads.editors.insert(
             id,
@@ -533,6 +559,7 @@ impl Desktop {
                 project: thread.project.clone(),
                 saved_project: thread.project.clone(),
                 confirm_delete: false,
+                delete_everywhere: false,
                 feedback,
             },
         );
@@ -550,6 +577,11 @@ impl Desktop {
         let mut unread_families = BTreeSet::new();
         let mut working_families = BTreeSet::new();
         for (&id, &family) in &families {
+            if !state.thread_data(id).is_some_and(|(t, _)| t.project.is_some() == projects
+                && t.archived == self.threads.archived
+                && !t.project.as_ref().is_some_and(|p| state.archived_projects.contains(p))) {
+                continue;
+            }
             let shown = representatives.entry(family).or_insert(id);
             if id == state.chat_id || (*shown != state.chat_id && id > *shown) {
                 *shown = id;
@@ -569,7 +601,7 @@ impl Desktop {
                     return None;
                 }
                 let (t, h) = state.thread_data(id)?;
-                if t.project.is_some() != projects {
+                if t.project.is_some() != projects || t.project.as_ref().is_some_and(|p| state.archived_projects.contains(p)) {
                     return None;
                 }
                 let visible = id != state.chat_id
@@ -594,6 +626,7 @@ impl Desktop {
                 })
             })
             .collect();
+        let mut manage_archive = false;
         if self.threads.archived || rows.iter().any(|r| r.2) {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(if self.threads.archived { "Archive" } else { "Threads" });
@@ -605,7 +638,12 @@ impl Desktop {
                 if ui.small_button(label).clicked() {
                     self.threads.archived = !self.threads.archived;
                 }
+                if ui.small_button("Manage").on_hover_text(Hotkey::Archive.hint(&state.preferences, "Manage archived projects and chats")).clicked() {
+                    manage_archive = true;
+                }
             });
+        } else if projects && !state.archived_projects.is_empty() {
+            manage_archive = ui.link("View archive").clicked();
         }
         let archived = self.threads.archived;
         // Both tabs need the library for the Move to project menu.
@@ -613,7 +651,7 @@ impl Desktop {
             .projects
             .recent
             .iter()
-            .filter(|p| p.path != self.root)
+            .filter(|p| p.path != self.root && !state.archived_projects.contains(&p.path))
             .map(|p| (p.path.clone(), p.name.clone()))
             .collect();
         let entries = thread_entries(
@@ -654,7 +692,7 @@ impl Desktop {
                             {
                                 toggle_projects = true;
                             }
-                            if small(ui, Icon::New, "Create a project") {
+                        if small(ui, Icon::New, &Hotkey::CreateProject.hint(&state.preferences, "Create a project")) {
                                 manage = true;
                             }
                         });
@@ -664,7 +702,7 @@ impl Desktop {
                         ui.add_space(4.);
                         ui.horizontal(|ui| {
                             left_label_with(ui, Text::new("Chats").size(14.).strong(), 1);
-                            if small(ui, Icon::New, "New chat outside any project (Ctrl+N)") {
+                            if small(ui, Icon::New, &Hotkey::NewChat.hint(&self.view.state.preferences,"New chat outside any project")) {
                                 new_chat = true;
                             }
                         });
@@ -768,6 +806,9 @@ impl Desktop {
                                     pick(M::Export);
                                 }
                                 ui.separator();
+                                if menu_item(ui, Icon::Archive, "Archive project") {
+                                    pick(M::Archive);
+                                }
                                 if menu_item(ui, Icon::Trash, "Delete project…") {
                                     pick(M::Delete);
                                 }
@@ -906,11 +947,7 @@ impl Desktop {
                         if menu_item(
                             ui,
                             Icon::Archive,
-                            if self.threads.archived {
-                                "Restore"
-                            } else {
-                                "Archive"
-                            },
+                            if self.threads.archived { "Restore" } else { "Archive" },
                         ) {
                             action(&self.tx, id, Action::Archive(!self.threads.archived));
                         }
@@ -929,6 +966,10 @@ impl Desktop {
                 });
             }
         });
+        if manage_archive {
+            self.threads.archived = false;
+            self.navigate_to(Page::Archive);
+        }
         if let Some(id) = open_chat {
             self.open_conversation(id);
         }
@@ -973,6 +1014,7 @@ impl Desktop {
         if let Some(id) = delete_dialog {
             if let Some(e) = self.threads.editors.get_mut(&id) {
                 e.confirm_delete = true;
+                e.delete_everywhere = false;
             }
         }
     }
@@ -1000,7 +1042,7 @@ impl Desktop {
                 let mut open = true;
                 super::detail_panel(ui, "Delete conversation?", "Back", &mut open, |ui| {
                     ui.push_id(("delete-conversation", id), |ui| {
-                        editor.delete_confirmation(ui, id, label, state.thread_work(id), &self.tx);
+                        editor.delete_confirmation(ui, id, label, state.thread_work(id), state.delete_scope(id), &self.tx);
                     });
                 });
                 if !open {
@@ -1190,6 +1232,7 @@ impl Desktop {
                             .clicked()
                         {
                             editor.confirm_delete = true;
+                            editor.delete_everywhere = false;
                         }
                         if ui
                             .link(Text::new("Export conversation…").size(13.).color(muted()))
@@ -1590,6 +1633,40 @@ mod tests {
         );
         assert!(!app.threads.editors[&id].confirm_delete);
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn original_device_offers_explicit_deletion_scope_and_resets_after_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = crate::desktop::transcript_tests::fixture(root.path(), 2);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        let id = app.view.state.chat_id;
+        let space = crate::sync::space::Space::create("Desktop", None).unwrap();
+        let mut sync = crate::sync::adapter::SyncState::new(space.id.clone());
+        sync.chats.insert(id, format!("{}-{id}", &space.id.device.id[..12]));
+        app.view.state.space = Some(sync);
+        app.edit_thread(id);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        frame(&mut app, &ctx, vec![]);
+        let labels = frame(&mut app, &ctx, vec![]);
+        let confirm = click(&mut app, &ctx, labels["Delete…"], PointerButton::Primary);
+        assert!(confirm.contains_key("This device only") && confirm.contains_key("All devices"));
+        assert!(!app.threads.editors[&id].delete_everywhere);
+        let confirm = click(&mut app, &ctx, confirm["All devices"], PointerButton::Primary);
+        assert!(confirm.contains_key("Delete on all devices"));
+        let window = click(&mut app, &ctx, confirm["Keep conversation"], PointerButton::Primary);
+        let confirm = click(&mut app, &ctx, window["Delete…"], PointerButton::Primary);
+        assert!(!app.threads.editors[&id].delete_everywhere && commands.try_recv().is_err());
+        let confirm = click(&mut app, &ctx, confirm["All devices"], PointerButton::Primary);
+        click(&mut app, &ctx, confirm["Delete on all devices"], PointerButton::Primary);
+        assert_eq!(commands.try_recv().unwrap(), format!("/thread {id} \"delete_everywhere\""));
+        app.view.state.space.as_mut().unwrap().chats.insert(id, "other-1".into());
+        app.threads.editors.get_mut(&id).unwrap().confirm_delete = true;
+        let copy = frame(&mut app, &ctx, vec![]);
+        assert!(!copy.contains_key("All devices"));
+        click(&mut app, &ctx, copy["Delete conversation"], PointerButton::Primary);
+        assert_eq!(commands.try_recv().unwrap(), format!("/thread {id} \"delete\""));
     }
 
     #[test]
