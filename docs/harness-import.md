@@ -16,6 +16,8 @@ Choose a local model or an API connection billed separately from family chat. To
 
 ## Review a project
 
+For an [Open WebUI chat export](https://github.com/open-webui/open-webui/blob/main/src/lib/components/chat/Settings/DataControls.svelte), choose **Open WebUI** and add its JSON. The native preview offers one checkbox per chat. It follows the selected message through its parents. Import [Open WebUI notes](https://github.com/open-webui/open-webui/blob/main/backend/open_webui/models/notes.py) separately under **Import a file**. See [export and reset](user-guide.md#export-and-reset-this-device) for portable Spindle text exports.
+
 If a source needs Python and the reader is missing, **Set up Python** downloads Spindle’s verified build on supported x64 Windows and Linux desktops. A JSON transfer works without Python. To check installed programs, open [Optional tools and downloads](user-guide.md#optional-tools-and-downloads).
 
 1. Open **Settings → Imports**. Choose a source, pick its folder or export, then click **Add source**. Repeat for other harnesses. On a mounted network share, select just the profile snapshot or export.

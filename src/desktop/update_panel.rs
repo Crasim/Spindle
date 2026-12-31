@@ -416,7 +416,7 @@ impl Desktop {
                 .any(|images| !images.is_empty())
     }
 
-    fn update_blocker(&self, discard_drafts: bool) -> Option<&'static str> {
+    pub(super) fn update_blocker(&self, discard_drafts: bool) -> Option<&'static str> {
         if self.any_submission_pending()
             || self.view.busy
             || self.view.job.is_some()

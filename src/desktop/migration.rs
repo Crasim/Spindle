@@ -347,6 +347,7 @@ impl Import {
             "claude-code" => "Select a .claude folder or session JSONL.",
             "openclaw" => "Select an OpenClaw home with agents/*/sessions or a session JSONL.",
             "opencode" => "Select an OpenCode session export or an offline opencode.db.",
+            "open-webui" => "Choose the Open WebUI chat export JSON. Select individual chats to group into a project. For notes or a direct import use Import a file below.",
             "hermes" => "Select a Hermes profile snapshot, offline state.db or session export.",
             "transfer" => {
                 "Select a JSON transfer created with spindle_migrate.py. Open it on its own."
@@ -374,8 +375,9 @@ impl Import {
             &mut self.include_notes,
             "Also preview Markdown skills, instructions and memory notes",
         );
-        if self.sources.iter().any(|(kind, _)| kind != "transfer")
-            || (self.sources.is_empty() && SOURCES[self.kind].0 != "transfer")
+        let needs_python=|kind:&str|!matches!(kind,"transfer"|"open-webui");
+        if self.sources.iter().any(|(kind, _)| needs_python(kind))
+            || (self.sources.is_empty() && needs_python(SOURCES[self.kind].0))
         {
             if self.python.is_none_or(|(time, _)| time.elapsed().as_secs() >= 2) {
                 self.python = Some((std::time::Instant::now(), migration::interpreter().is_some()));

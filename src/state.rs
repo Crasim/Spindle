@@ -1754,6 +1754,7 @@ impl Store {
     }
 
     pub fn open(root: &Path) -> Result<(Self, State)> {
+        let _gate=crate::factory::Device::local()?.gate()?;
         Self::open_directory(&Self::directory(root)?)
     }
 

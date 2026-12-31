@@ -100,9 +100,10 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
         new Thread(() -> {
             java.io.File copy = null;
             try {
-                String title = attachment ? documentName(uri) : "";
+                String title = documentName(uri);
+                boolean note = !attachment && title.toLowerCase(java.util.Locale.ROOT).endsWith(".md");
                 int dot = title.lastIndexOf('.');
-                String suffix = dot >= 0 && title.substring(dot).matches("[.][a-zA-Z0-9]{1,12}") ? title.substring(dot) : ".tmp";
+                String suffix = attachment && dot >= 0 && title.substring(dot).matches("[.][a-zA-Z0-9]{1,12}") ? title.substring(dot) : note ? ".md" : ".tmp";
                 String prefix = attachment ? "chat-attach-" : "chat-import-";
                 copy = java.io.File.createTempFile(prefix, suffix, getFilesDir());
                 try (java.io.InputStream input = getContentResolver().openInputStream(uri);
@@ -118,7 +119,7 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
                         output.write(buffer, 0, count);
                     }
                 }
-                String previous = destination.getAndSet("file:" + copy.getName() + (attachment ? "\n" + title : ""));
+                String previous = destination.getAndSet("file:" + copy.getName() + (attachment || note ? "\n" + title : ""));
                 if (previous != null && previous.startsWith("file:")) {
                     String stored = previous.substring(5).split("\n", 2)[0];
                     if (stored.startsWith(prefix)) new java.io.File(getFilesDir(), stored).delete();
@@ -504,7 +505,8 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
         boolean safeTextName = text && name.length() <= 160 && !name.startsWith(".")
                 && name.indexOf('/') < 0 && name.indexOf('\\') < 0
                 && name.chars().noneMatch(Character::isISOControl);
-        if (!safeTextName && !name.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}[.](apk|exe|elf)")) {
+        boolean archive = name.matches("Spindle-(chat|data|chats|notes)-[0-9.-]{1,72}[.](json|zip)");
+        if (!safeTextName && !archive && !name.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}[.](apk|exe|elf)")) {
             throw new IllegalArgumentException("Invalid download name");
         }
         if (android.os.Build.VERSION.SDK_INT < 29) {
@@ -518,6 +520,7 @@ public final class SpindleActivity extends NativeActivity implements TextWatcher
         android.content.ContentValues values = new android.content.ContentValues();
         values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
         String mime = name.endsWith(".apk") ? "application/vnd.android.package-archive"
+                : archive ? (lower.endsWith(".zip") ? "application/zip" : "application/json")
                 : markdown ? "text/markdown" : text ? "text/plain" : "application/octet-stream";
         values.put(android.provider.MediaStore.Downloads.MIME_TYPE, mime);
         values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);

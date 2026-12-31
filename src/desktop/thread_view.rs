@@ -1303,14 +1303,16 @@ impl Desktop {
         #[cfg(not(target_os = "android"))]
         ui.separator();
         ui.strong("Import a file");
-        ui.weak("Use a Codex or Claude Code session file, or a Claude account export (.jsonl, .json, .zip).");
+        ui.weak("Open WebUI chats and notes (.json), Markdown notes (.md), Spindle exports (.json or notes .zip), Codex or Claude Code sessions (.jsonl), and Claude account exports (.json, .zip).");
+        ui.weak("In Open WebUI, use Settings → Data Controls → Export Chats. Choose the JSON here to import the selected branch of each chat. Notes go to Spindle notes. Existing items are kept. Normal sync rules apply.");
+        ui.weak("For Open WebUI notes, open a note and choose ⋯ → Download → Plain text (.md).");
         ui.add_space(8.);
         #[cfg(not(target_os = "android"))]
         let mut selected: Option<std::path::PathBuf> = None;
         #[cfg(windows)]
         if ui.button("Choose file…").clicked() {
             selected = rfd::FileDialog::new()
-                .add_filter("Conversation files", &["json", "jsonl", "zip"])
+                .add_filter("Chats and notes", &["json", "jsonl", "zip", "md"])
                 .pick_file();
         }
         #[cfg(target_os = "android")]

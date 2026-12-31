@@ -19,6 +19,7 @@ pub(in crate::desktop) enum Section {
     ComputerUse,
     Sync,
     Imports,
+    Reset,
     Connectors,
     Skills,
     Plugins,
@@ -101,8 +102,9 @@ impl Section {
             Self::Imports => (
                 Icon::Import,
                 "Imports",
-                "history migration conversations chats codex claude hermes opencode",
+                "history migration conversations chats codex claude hermes opencode open webui open-webui notes markdown restore",
             ),
+            Self::Reset => (Icon::Cycle, "Export and reset", "factory local device clear erase delete data history backup conversations chats notes"),
             Self::Connectors => (
                 Icon::Hub,
                 "Connectors",
@@ -129,6 +131,7 @@ impl Section {
                 | Self::Plugins
                 | Self::Connectors
                 | Self::Imports
+                | Self::Reset
                 | Self::ComputerUse
                 | Self::Troubleshooting
         )
@@ -177,7 +180,7 @@ const GROUPS: &[(&str, &[Section])] = &[
     ),
     (
         "Data and devices",
-        &[Section::Sync, Section::Imports, Section::Troubleshooting],
+        &[Section::Sync, Section::Imports, Section::Reset, Section::Troubleshooting],
     ),
 ];
 
@@ -521,6 +524,28 @@ mod tests {
     }
 
     #[test]
+    fn factory_review_is_available_at_phone_and_desktop_widths(){
+        for width in [320.,1050.] {
+            let dir=tempfile::tempdir().unwrap();
+            let (ctx,mut app)=fixture(dir.path(),0);
+            app.open_section(Section::Reset);
+            app.settings_nav.index=false;
+            draw(&mut app,&ctx,width,vec![]);
+            let page=draw(&mut app,&ctx,width,vec![]);
+            assert!(visible_text(&page,"Export chats and notes…").is_some());
+            assert!(visible_text(&page,"Review factory reset…").is_some());
+            assert!(visible_text(&page,"Reset and restart").is_none());
+            for (choice, action) in [("Notes only","Export notes…"), ("Markdown ZIP","Export Markdown ZIP…"), ("Chats only","Export chats…")] {
+                let page=draw(&mut app,&ctx,width,vec![]);
+                click(&mut app,&ctx,width,visible_text(&page,choice).unwrap());
+                let updated=draw(&mut app,&ctx,width,vec![]);
+                assert!(visible_text(&updated,action).is_some(),"{choice} at {width}");
+                assert!(visible_text(&updated,"Reset and restart").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn search_covers_permissions_reserves_and_individual_preferences() {
         for (term, section) in [
             ("approval", Section::Trust),
@@ -530,6 +555,8 @@ mod tests {
             ("credits", Section::Updates),
             ("council", Section::Council),
             ("send enter", Section::Conversation),
+            ("factory reset", Section::Reset),
+            ("open webui", Section::Imports),
         ] {
             assert!(section.matches(term));
             assert_eq!(

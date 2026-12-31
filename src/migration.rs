@@ -30,6 +30,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("openclaw", "OpenClaw"),
     ("hermes", "Hermes"),
     ("opencode", "OpenCode"),
+    ("open-webui", "Open WebUI"),
     ("transfer", "Spindle transfer"),
 ];
 
@@ -58,6 +59,8 @@ pub struct Reference {
 }
 #[derive(Deserialize)]
 pub struct Chat {
+    #[serde(skip)]
+    native: Option<crate::state::ThreadInfo>,
     pub origin: String,
     pub title: String,
     #[serde(default)]
@@ -176,6 +179,31 @@ pub fn inspect(sources: &[(String, PathBuf)], notes: bool) -> Result<Inventory> 
             .read_to_end(&mut bytes)?;
         return parse(&bytes);
     }
+    if sources.iter().any(|(kind,_)|kind=="open-webui"){
+        let other:Vec<_>=sources.iter().filter(|(kind,_)|kind!="open-webui").cloned().collect();
+        let mut book=if other.is_empty(){
+            Inventory{format:"spindle-harness".into(),version:1,groups:vec![],notes:vec![],skipped:Default::default()}
+        }else{inspect(&other,notes)?};
+        for (_,path) in sources.iter().filter(|(kind,_)|kind=="open-webui"){
+            ensure!(path.is_absolute() && files::regular(path)? && path.extension().is_some_and(|e|e.eq_ignore_ascii_case("json")), "Choose an Open WebUI JSON export");
+            let batch=conversation_import::load_batch(path)?;
+            ensure!(batch.chats.iter().all(|c|c.thread.imported_from.as_deref().is_some_and(|s|s.starts_with("open-webui:"))),"Choose an Open WebUI export");
+            if batch.skipped>0 {*book.skipped.entry("Unreadable or empty".into()).or_default()+=batch.skipped;}
+            if !batch.notes.is_empty(){*book.skipped.entry("Notes · use Import a file to add these to Spindle notes".into()).or_default()+=batch.notes.len();}
+            for chat in batch.chats {
+                let t=chat.thread;
+                let usage=t.imported_usage.clone().unwrap_or_default();
+                let row=Chat{
+                    origin:t.imported_from.clone().unwrap(),title:t.title.clone(),archived:t.archived,
+                    model:usage.model.clone(),usage,native:Some(t),
+                    messages:chat.history.iter().map(|m| Line{role:m.role.clone(),content:m.content.clone()}).collect(),
+                };
+                book.groups.push(Group{name:row.title.clone(),folder:String::new(),chats:vec![row]});
+            }
+        }
+        ensure!(!book.groups.is_empty(),"No chats found. For Open WebUI notes choose Import a file.");
+        return Ok(book);
+    }
     let python = interpreter().context(
         "Install Spindle’s Python runtime or open a Spindle transfer made with spindle_migrate.py",
     )?;
@@ -255,6 +283,7 @@ impl Plan {
                     .collect();
                 let mut chat = conversation_import::conversation(Some(&row.title), messages)
                     .context("Missing visible conversation")?;
+                if let Some(original)=&row.native { chat.thread=original.clone(); }
                 chat.thread.imported_from = Some(row.origin.clone());
                 chat.thread.archived = row.archived;
                 chat.thread.imported_usage = Some(Imported {

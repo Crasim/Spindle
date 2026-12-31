@@ -9,8 +9,29 @@ use std::{
 };
 
 use crate::{ollama::Message, state::Conversation};
+mod open_webui;
+use open_webui::Batch;
+pub(crate) use open_webui::save_note;
 
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_MARKDOWN_FILES: usize = 10_000;
+
+// Only the random temporary name is ever joined to Android app storage.
+// The document provider's display name is untrusted note metadata.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_file(value: &str) -> Result<(&str, String)> {
+    let (name, display) = value.split_once('\n').unwrap_or((value, ""));
+    let digits = name.strip_prefix("chat-import-")
+        .and_then(|s| s.strip_suffix(".tmp").or_else(|| s.strip_suffix(".md")));
+    ensure!(digits.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
+        "Invalid Android import file");
+    let title = if name.ends_with(".md") {
+        Path::new(display).file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+    Ok((name, title))
+}
 
 #[derive(Clone, Copy)]
 pub enum Source {
@@ -216,12 +237,23 @@ fn json_lines(path: &Path, limit: u64) -> impl Iterator<Item = Value> {
         .filter_map(|line| serde_json::from_str(line.ok()?.trim_start_matches('\u{feff}')).ok())
 }
 
+#[cfg(test)]
 pub fn load(path: &Path) -> Result<Vec<Conversation>> {
+    Ok(load_batch(path)?.chats)
+}
+
+pub(crate) fn load_batch(path: &Path) -> Result<Batch> {
     let mut file = File::open(path).context("Could not open the selected conversation file")?;
     let mut bytes = Vec::new();
     let mut signature = [0; 4];
     let is_zip = file.read_exact(&mut signature).is_ok() && &signature == b"PK\x03\x04";
     file.rewind()?;
+    if path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("md")) {
+        let mut text=String::new();
+        file.take(1024*1024+1).read_to_string(&mut text)?;
+        ensure!(text.len()<=1024*1024 && !text.trim().is_empty(),"Choose a non-empty Markdown note up to 1 MiB");
+        return Ok(Batch{notes:vec![(path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),text)],..Default::default()});
+    }
     if is_zip
         || path
             .extension()
@@ -231,10 +263,10 @@ pub fn load(path: &Path) -> Result<Vec<Conversation>> {
         let mut matches = zip
             .file_names()
             .filter(|name| name.rsplit('/').next() == Some("conversations.json"));
-        let name = matches
-            .next()
-            .context("No conversations.json in the export ZIP")?
-            .to_owned();
+        let Some(name) = matches.next().map(str::to_owned) else {
+            drop(matches);
+            return open_webui::markdown_zip(zip);
+        };
         ensure!(
             matches.next().is_none(),
             "Choose an export with one conversations.json file"
@@ -255,11 +287,13 @@ pub fn load(path: &Path) -> Result<Vec<Conversation>> {
                 .take_while(|byte| byte.is_ascii_whitespace())
                 .count();
             if skip < available.len() {
-                if available[skip] == b'[' {
+                if available[skip] == b'[' || (available[skip]==b'{'
+                    && path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json") || ext=="tmp")
+                    && reader.get_ref().metadata()?.len() <= MAX_BYTES) {
                     reader.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
                     break;
                 }
-                return Ok(vec![load_session(reader)?]);
+                return Ok(Batch{chats:vec![load_session(reader)?],..Default::default()});
             }
             if skip == 0 {
                 bail!("The selected conversation file is empty");
@@ -269,14 +303,17 @@ pub fn load(path: &Path) -> Result<Vec<Conversation>> {
     }
     ensure!(
         bytes.len() as u64 <= MAX_BYTES,
-        "Claude export exceeds 64 MB"
+        "Conversation export exceeds 64 MiB"
     );
     let text = std::str::from_utf8(&bytes).context("Expected a UTF-8 conversation file")?;
     let text = text.trim_start_matches('\u{feff}').trim();
-    let mut chats = Vec::new();
-    if text.starts_with('[') {
-        let export: Vec<Value> =
-            serde_json::from_str(text).context("Could not read the Claude conversations export")?;
+    let value=match serde_json::from_str::<Value>(text) {
+        Ok(v)=>v,
+        Err(_) if text.starts_with('{')=> return Ok(Batch{chats:vec![load_session(text.as_bytes())?],..Default::default()}),
+        Err(e)=>return Err(e).context("Could not read the JSON export"),
+    };
+    let mut batch=Batch::default();
+    if let Some(export)=value.as_array().filter(|a|a.iter().any(|v|v["chat_messages"].is_array())) {
         for chat in export {
             let messages = chat["chat_messages"]
                 .as_array()
@@ -302,16 +339,21 @@ pub fn load(path: &Path) -> Result<Vec<Conversation>> {
             if let Some(mut chat_info) = conversation(chat["name"].as_str(), messages) {
                 chat_info.thread.imported_from =
                     chat["uuid"].as_str().map(|id| format!("claude:{id}"));
-                chats.push(chat_info);
+                batch.chats.push(chat_info);
             }
         }
+    } else {
+        batch=Batch::from_json(&value);
+        if batch.chats.is_empty() && batch.notes.is_empty() && (value.get("type").is_some() || value.get("sessionId").is_some()){
+            batch.chats.push(load_session(text.as_bytes())?);
+        }
     }
-    if chats.is_empty() {
+    if batch.chats.is_empty() && batch.notes.is_empty() {
         bail!(
-            "No user messages found. Choose a Codex session, Claude Code session, or Claude export."
+            "No readable chats or notes found. Choose an Open WebUI JSON export, Markdown note, Codex session, Claude Code session or Claude export."
         );
     }
-    Ok(chats)
+    Ok(batch)
 }
 
 fn load_session(mut reader: impl BufRead) -> Result<Conversation> {
@@ -522,13 +564,24 @@ fn title_from_history<'a>(history: impl IntoIterator<Item = &'a Message>) -> Opt
 }
 
 fn conversation_title(title: Option<&str>, prompt: Option<&str>) -> String {
-    title.filter(|s| !generic_title(s)).or(prompt).unwrap_or("Untitled conversation")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(96)
-        .collect()
+    // Open WebUI can use an entire pasted prompt for a title. Stop reading
+    // once the label is full and don't leave a space at the cut point.
+    let source = title.filter(|s| !generic_title(s)).or(prompt).unwrap_or("Untitled conversation");
+    let mut label = String::new();
+    let mut remaining = 96;
+    for word in source.split_whitespace() {
+        if !label.is_empty() {
+            if remaining < 2 { break; }
+            label.push(' ');
+            remaining -= 1;
+        }
+        for ch in word.chars() {
+            label.push(ch);
+            remaining -= 1;
+            if remaining == 0 { return label; }
+        }
+    }
+    label
 }
 
 impl crate::engine::Engine {
@@ -571,6 +624,8 @@ impl crate::engine::Engine {
         let mut attached = 0;
         let mut skipped = 0;
         let mut failed = 0;
+        let mut notes=0;
+        let mut existing_notes=0;
         for source in paths {
             if let Some(workspace) = &workspace {
                 let kind = if source.origin.starts_with("codex:") { Source::Codex } else { Source::ClaudeCode };
@@ -581,14 +636,31 @@ impl crate::engine::Engine {
                     continue;
                 }
             }
-            let mut chats = match load(&source.path) {
-                Ok(chats) => chats,
+            let batch = match load_batch(&source.path) {
+                Ok(batch) => batch,
                 Err(_) if discovered => {
                     failed += 1;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
+            let mut chats=batch.chats;
+            if !discovered {
+                failed+=batch.skipped;
+                if !batch.notes.is_empty(){
+                    let root=crate::notebook::Library::Spindle.open_editor()?;
+                    for (mut title,text) in batch.notes {
+                        if source.path.extension().is_some_and(|s|s.eq_ignore_ascii_case("md")) && !source.title.is_empty() {
+                            title = source.title.clone();
+                        }
+                        match save_note(&root,&title,&text){
+                            Ok(true)=>notes+=1,
+                            Ok(false)=>existing_notes+=1,
+                            Err(_)=>failed+=1,
+                        }
+                    }
+                }
+            }
             if discovered {
                 if chats.len() != 1
                     || chats[0].thread.imported_from.as_deref() != Some(&source.origin)
@@ -642,6 +714,7 @@ impl crate::engine::Engine {
             if count == 1 { "" } else { "s" }
         );
         if let Some(project) = project { status.push_str(&format!(" into {}", project.name)); }
+        if notes+existing_notes>0 { status.push_str(&format!(" · {notes} new Spindle notes · {existing_notes} notes already present")); }
         if attached != 0 { status.push_str(&format!(" · {attached} existing chats added to the project")); }
         if skipped != 0 {
             status.push_str(&format!(" · {skipped} already imported"));

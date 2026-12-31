@@ -6,6 +6,7 @@ use eframe::egui::{self, Color32 as Color, RichText as Text};
 use std::path::Path;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 mod shutdown;
+mod factory_panel;
 pub(crate) use shutdown::DesktopShutdown;
 #[cfg(not(target_os = "android"))]
 mod window_mode;
@@ -378,6 +379,7 @@ pub struct Desktop {
     /// Settings › Model providers: which kind of provider is shown (chat, image or voice).
     provider_kind: settings::ProviderKind,
     settings_nav: settings::Navigation,
+    factory: factory_panel::Panel,
     browser_setup: settings::BrowserSetup,
     app_control_manage: bool,
     app_control_results: Vec<(&'static str,bool)>,
@@ -1485,6 +1487,7 @@ impl Desktop {
             share_pending: false,
             provider_kind: Default::default(),
             settings_nav: Default::default(),
+            factory: Default::default(),
             browser_setup: Default::default(),
             app_control_manage: false,
             app_control_results: Vec::new(),
@@ -4009,6 +4012,7 @@ impl eframe::App for Desktop {
         self.tick_updates(ctx);
         #[cfg(any(windows, target_os = "linux"))]
         if self.shutdown.restarting() && self.closing(ctx) { return; }
+        if self.page != Page::Settings || self.settings_nav.index || self.settings_nav.section != settings::Section::Reset { self.factory.cancel(); }
         let light = match self.view.state.preferences.theme {
             Theme::Light => true,
             Theme::Dark => false,

@@ -28,6 +28,7 @@ mod comfy;
 mod comfy_api;
 mod media_quality;
 mod finance;
+mod factory;
 mod connectors;
 mod conversation_import;
 #[cfg(not(target_os = "android"))]
@@ -1081,6 +1082,7 @@ fn main() -> Result<()> {
         // The engine has already saved and joined its writer. Dropping Tokio
         // normally can wait forever for a blocked network or tool worker.
         shutdown_workers(runtime);
+        let result=result.and_then(|()| shutdown.apply_reset());
         match &result {
             Ok(()) => shutdown.finish(),
             Err(error) => shutdown.failed(error),

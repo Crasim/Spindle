@@ -2129,21 +2129,21 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 if temporary {
                     bail!("Use /import-chat with a conversation file");
                 }
+                #[cfg(not(target_os = "android"))]
+                let title = String::new();
                 #[cfg(target_os = "android")]
-                let path = if temporary {
-                        let name = path.to_str().context("Invalid Android import file")?;
-                        ensure!(
-                            name.strip_prefix("chat-import-").and_then(|s| s.strip_suffix(".tmp"))
-                                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
-                            "Invalid Android import file"
-                        );
-                        crate::android::APP.get().and_then(|app| app.internal_data_path())
-                            .context("Android app storage is unavailable")?.join(name)
+                let (path, title) = if temporary {
+                    let (name, title) = crate::conversation_import::android_file(
+                        path.to_str().context("Invalid Android import file")?
+                    )?;
+                    let dir = crate::android::APP.get().and_then(|app| app.internal_data_path())
+                        .context("Android app storage is unavailable")?;
+                    (dir.join(name), title)
                 } else {
-                    path
+                    (path, String::new())
                 };
                 let result = self.import_conversations(vec![crate::conversation_import::Selection {
-                    path: path.clone(), title: String::new(), origin: String::new(), archived: false,
+                    path: path.clone(), title, origin: String::new(), archived: false,
                 }], false, None);
                 if temporary {
                     let _ = std::fs::remove_file(&path);
@@ -12267,6 +12267,28 @@ mod tests {
         engine.command("/cancel-import", false).unwrap();
         assert!(engine.jobs.import_request.is_none());
         assert!(engine.state.queue[0].text.contains("closed the import picker"));
+    }
+
+    #[test]
+    fn open_webui_single_and_array_exports_repeat_without_duplicates()->Result<()>{
+        use serde_json::json;
+        use std::fs;
+        let tmp=tempfile::tempdir()?;
+        let item=json!({"title":"Offline","chat":{"messages":[{"role":"system","content":"ignore"},{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi"}]}});
+        let path=tmp.path().join("export.json");
+        fs::write(&path,serde_json::to_vec_pretty(&item)?)?;
+        let mut engine=fixture(tmp.path());
+        let cmd=format!("/import-chat {}",json!(path));
+        assert!(engine.command(&cmd,false)?.starts_with("Imported 1"));
+        fs::write(&path,serde_json::to_vec(&vec![&item,&item])?)?;
+        assert!(engine.command(&cmd,false)?.contains("2 already imported"));
+        assert_eq!(engine.state.chats.len(),1);
+        assert_eq!(engine.state.chats.values().next().unwrap().history.len(),2);
+        #[cfg(not(target_os="android"))]{
+            let book=crate::migration::inspect(&[("open-webui".into(),path.clone())],false)?;
+            assert_eq!(book.groups[0].chats[0].title,"Offline");
+        }
+        Ok(())
     }
 
     #[test]

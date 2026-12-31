@@ -97,6 +97,15 @@ pub(crate) fn load_key(target: &str) -> Result<Option<String>> {
     }
 }
 
+#[cfg(all(windows,not(test)))]
+pub(crate) fn forget_local_key(address:&str)->Result<()> {
+    let base=base_url(address);
+    let default=default_endpoint();
+    save_credential(&credential(&default),"")?;
+    if !base.is_empty() && base!=default {save_credential(&credential(&base),"")?;}
+    Ok(())
+}
+
 pub(crate) fn store_key(address: &str, key: &str) -> Result<()> {
     let base = base_url(address);
     let base = if base.is_empty() { default_endpoint() } else { base };

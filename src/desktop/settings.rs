@@ -1275,6 +1275,10 @@ impl Desktop {
                 self.conversation_import_panel(ui);
                 return;
             }
+            Section::Reset => {
+                self.factory_panel(ui);
+                return;
+            }
             Section::ComputerUse => {}
             _ => unreachable!("not an integration"),
         }

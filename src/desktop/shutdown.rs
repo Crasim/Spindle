@@ -15,12 +15,34 @@ pub(crate) struct DesktopShutdown {
     closing: AtomicBool,
     finished: AtomicBool,
     restarting: AtomicBool,
+    reset: Mutex<Option<usize>>,
     detached: AtomicBool,
     problem: Mutex<Option<Problem>>,
     wake_window: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl DesktopShutdown {
+    // Only the local settings panel can arm a reset. A normal /exit, a
+    // dropped UI, or a failed final save must never be interpreted as consent.
+    pub(super) fn request_reset(&self,tx:&UnboundedSender<String>,spaces:usize)->anyhow::Result<()> {
+        anyhow::ensure!(!self.closing.swap(true,Ordering::AcqRel),"Spindle is already closing");
+        *self.reset.lock().unwrap()=Some(spaces);
+        if tx.send("/exit".into()).is_err(){
+            self.reset.lock().unwrap().take();
+            anyhow::bail!("The workspace engine has already stopped");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_reset(&self)->anyhow::Result<()>{
+        if let Some(expected)=self.reset.lock().unwrap().take(){
+            crate::factory::Device::local()?.reset(expected)?;
+            #[cfg(any(windows,target_os="linux"))]
+            self.restarting.store(true,Ordering::Release);
+        }
+        Ok(())
+    }
+
     pub(crate) fn restarting(&self) -> bool {
         self.restarting.load(Ordering::Acquire)
     }
@@ -75,6 +97,7 @@ impl DesktopShutdown {
     }
 
     pub(crate) fn failed(&self, error: &anyhow::Error) {
+        self.reset.lock().unwrap().take();
         self.restarting.store(false, Ordering::Release);
         self.show_problem(error, None);
     }
@@ -123,7 +146,9 @@ impl DesktopShutdown {
             } else {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(if self.restarting() {
+                    ui.label(if self.reset.lock().unwrap().is_some() {
+                        "Closing the workspace for a local factory reset…"
+                    } else if self.restarting() {
                         "Saving the workspace and restarting Spindle…"
                     } else {
                         "Saving the workspace and closing Spindle…"

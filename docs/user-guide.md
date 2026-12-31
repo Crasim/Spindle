@@ -104,6 +104,35 @@ Open a chat, then select **Attach to chat** on a saved note. A snapshot of that 
 
 Use **Tag** or type a tag such as `#release/checklist`. Spindle also recognizes `tags` in Obsidian front matter. Ask the model to search Spindle notes or your Obsidian vault by text or by tag. Each search separately asks permission to share matching names and short excerpts with that model. Attaching a note only shares that note's snapshot.
 
+## Import Open WebUI chats and notes
+
+In Open WebUI, open **Settings → Data Controls → Export Chats**. Choose the downloaded JSON in **Spindle → Settings → Imports → Import a file**. This imports the selected conversation path in each chat. To preview and group only some chats into a project on desktop, choose **Open WebUI** at the top of Imports, add the JSON and click **Preview projects**. Neither path requires Python or a running Open WebUI server.
+
+Open WebUI exports chats and notes separately. In **Notes**, open a note and choose **⋯ → Download → Plain text (.md)**. In Spindle, choose **Import a file** and select the Markdown file. Repeat for each note. Spindle also reads a notes JSON file containing single or multi-page Markdown notes. Notes go into Spindle's own notebook, even if you have an Obsidian vault open. Matching notes are skipped. If a title conflicts with different text, the importer gives the incoming note a suffix.
+
+Chats keep visible text, archive and pin flags, and available reply model and time information. Spindle condenses long or multiline titles into one line of up to 96 characters. The message text stays intact. Alternate generations, hidden instructions, executable calls and attached files are excluded. If the active branch is ambiguous or broken, check the skipped count. Re-importing a chat with the same source ID keeps the existing Spindle copy. Normal sync rules apply to imported chats.
+
+## Export and reset this device
+
+You can export at any time without starting a reset. Save your drafts first. Open **Settings → Data and devices → Export and reset**, choose what to include and select **Export**.
+
+| Option | What you get |
+| --- | --- |
+| Chats and notes | JSON with conversation text from every local workspace and all saved Spindle notes |
+| Chats only | JSON with conversation text from every local workspace |
+| Notes only | JSON with saved Spindle notes, excluding external vaults |
+| Markdown ZIP | One Markdown file per saved Spindle note under `notes/`, usable in other editors |
+
+For one note, use **Export Markdown** in the editor. For a single thread, use **Export conversation** from its menu. On desktop, **Projects → Export project** can include files with the project's chats. A Bobbin's **Export** tab saves a shareable template.
+
+On Windows choose a new filename outside the app data folder. Linux and Android use Downloads. Keep the **unencrypted** files private. Credentials, settings, work queues, tool logs, attached files and project files are excluded from the bulk exports. Private text in a conversation or note stays in the copy.
+
+To restore text, use **Settings → Imports → Import a file** for each file. Restored chats appear in the current workspace. Notes are imported by title into the notebook root. Large JSON exports split into numbered files up to 64 MiB each. A single conversation over that size needs a separate export. For more than 10,000 notes or 64 MiB of Markdown, use **Notes only**.
+
+**Reset is separate and optional.** Check the counts and open your saved copy before continuing. Close other Spindle instances and finish active work. Choose **Review factory reset…** only if you intend to clear **every Spindle workspace on this device**. Type **RESET** and confirm. Desktop Spindle restarts. Reopen the Android app after it closes.
+
+This removes local sessions, preferences, project listings, saved connections, pairings, notes, Bobbins, internal work copies and history. Unsaved drafts and queued work are lost. It leaves project folders, external vaults, separately installed tools, other devices and the shared sync pool alone. Rejoining sync can bring data back. Separately authenticated applications and operating system permissions are managed outside Spindle.
+
 ## Threads and generated files
 
 ### Local conversation storage and backups
