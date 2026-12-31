@@ -128,9 +128,37 @@ Open a chat, then select **Attach to chat** on a saved note. A snapshot of that 
 
 Use **Tag** or type a tag such as `#release/checklist`. Spindle also recognizes `tags` in Obsidian front matter. Ask the model to search Spindle notes or your Obsidian vault by text or by tag. Each search separately asks permission to share matching names and short excerpts with that model. Attaching a note only shares that note's snapshot.
 
+### Manage several notes
+
+In **Notes**, filter by name, choose **Select**, and tap cards or **Select all**. On desktop, Ctrl-click toggles a card and Shift-click selects a range. Changing the filter clears the selection so hidden notes cannot be removed by mistake.
+
+- **Attach to…** lets you choose the current chat or find another conversation. You can also use **Attach → Notes → Select multiple** while composing. Saved copies appear in the draft for review. The message limit is eight files and 16 MiB total. If there are fewer free slots than notes, Spindle combines them into one Markdown file with headings. A failed batch leaves your existing draft intact.
+- **Manage** lets you pin, unpin, mark read or mark unread in one step.
+- **Remove…** shows the selection before moving files. To undo it, open **Trash**, select the notes and choose **Restore**. A newer file at the original path is never overwritten. The hidden `.spindle-trash` folder is inside the selected library. Moving Obsidian files can affect other devices through vault sync. Earlier copies in chats and projects stay in place.
+
+### Unicode text
+
+Spindle reads UTF-8 and byte-order-marked UTF-16 Markdown, plain text attachments and JSON chat exports. Editing an existing Markdown note preserves its original encoding. Extra fonts for symbols, math, music and emoji are included offline. East Asian and other scripts also use available system fonts. Emoji render in monochrome. Some joined emoji and scripts that require complex shaping may show separate glyphs.
+
+## Recognize and update imported conversations
+
+On desktop, go to **Settings → Imports**. For Claude Code, select the home folder, its **projects** directory, one session directory inside it or a session JSONL file. The first recorded working directory determines the project. Check the full path when projects have the same name. A session in a subfolder can appear under the subfolder name. The source folder names can be encoded.
+
+**Preview projects** shows previous destinations and counts new chats by source ID. Reimporting a group skips known chats, including ones you renamed. Check the suggested destination before accepting. The local Codex and Claude Code scanner also lets you search **Projects** by folder path or chat title. It uses the original workspace. See the [import guide](harness-import.md) to copy into a different folder.
+
+For an existing import, use **Review imported titles**. Compare the old and suggested titles, select the changes you want, and choose **Apply**. Suggestions come from the first readable request when the original name looks like an ID, placeholder or message wrapper. A chat renamed since the preview is skipped. The original messages stay intact.
+
+Hover over a source badge or open **Conversation settings** to see where a copy came from. **Connected chats** identifies the source and whether it is read-only, synced or enabled for experimental connected send. An imported copy or detached branch keeps its source label when you change models or execution devices. A source badge by itself does not enable sending.
+
+If you removed a project before stopping sync, **Stop sync** can use the saved project association. Repeating it leaves the folder removed and preserves files on other devices.
+
 ## Import Open WebUI chats and notes
 
-In Open WebUI, open **Settings → Data Controls → Export Chats**. Choose the downloaded JSON in **Spindle → Settings → Imports → Import a file**. This imports the selected conversation path in each chat. To preview and group only some chats into a project on desktop, choose **Open WebUI** at the top of Imports, add the JSON and click **Preview projects**. Neither path requires Python or a running Open WebUI server.
+In Open WebUI, use a folder’s **⋯ → Export** or **Settings → Data Controls → Export Chats**. For standalone chats, choose the JSON under **Spindle → Settings → Imports → Import a file**.
+
+For a project, choose **Settings → Imports → Open WebUI**, add the JSON and choose **Preview projects**. On Android tap **Preview Open WebUI project…**. Spindle groups chats by folder ID within each export. If a folder name is missing, review the chat titles and edit the suggested project name. Chats without IDs for their folders stay individually selectable. You can split folders into individual chats or select multiple groups for one project. For separate projects, import one group at a time. Choose a new folder or explicitly merge with an existing project. These transfers work offline without Python.
+
+To send project chats back, choose **Export project → Open WebUI JSON**, then import the JSON from Open WebUI’s Data Controls. Spindle writes the [Open WebUI message tree format](https://docs.openwebui.com/features/chat/chat-export-format/) and includes the project name for Spindle previews. The file is limited to 64 MiB. [Open WebUI’s chat importer](https://docs.openwebui.com/features/chat/files-import-export/) does not create folders. Move the chats into the destination folder there. Folder instructions, knowledge files and attachments need separate handling. Use the desktop Spindle ZIP to move a native project with optional files.
 
 Open WebUI exports chats and notes separately. In **Notes**, open a note and choose **⋯ → Download → Plain text (.md)**. In Spindle, choose **Import a file** and select the Markdown file. Repeat for each note. Spindle also reads a notes JSON file containing single or multi-page Markdown notes. Notes go into Spindle's own notebook, even if you have an Obsidian vault open. Matching notes are skipped. If a title conflicts with different text, the importer gives the incoming note a suffix.
 

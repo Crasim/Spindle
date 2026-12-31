@@ -2,6 +2,63 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn open_webui_folder_ids_survive_mixed_exports_and_utf16() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("絵本.json");
+    let chat = |id: &str, folder: Option<&str>| {
+        json!({
+            "id":id, "folder_id":folder, "title":id, "chat":{"messages":[
+                {"role":"user","content":"A🫠𝄞字"}, {"role":"assistant","content":"☀️e\u{301}"}
+            ]}
+        })
+    };
+    let rows = json!([
+        chat("1", Some("../../bad")),
+        chat("2", Some("b")),
+        chat("3", Some("../../bad")),
+        chat("4", None)
+    ]);
+    for le in [true, false] {
+        let mut buf = Vec::new();
+        for word in format!("\u{feff}{rows}").encode_utf16() {
+            buf.extend(if le {
+                word.to_le_bytes()
+            } else {
+                word.to_be_bytes()
+            });
+        }
+        fs::write(&path, buf)?;
+        let book = Arc::new(inspect(&[("open-webui".into(), path.clone())], false)?);
+        assert_eq!(book.groups.len(), 3);
+        assert_eq!(book.groups[0].name, "絵本");
+        assert_eq!(book.groups[0].chats.len(), 2);
+        assert!(book.groups.iter().all(|g| g.folder.is_empty()));
+        assert_eq!(book.groups[1].chats[0].title, "2");
+        assert_eq!(book.groups[2].chats[0].title, "4");
+        let folder = dir.path().join(if le { "le" } else { "be" });
+        let ready = Plan {
+            book,
+            groups: vec![0],
+            notes: vec![],
+            name: "絵本".into(),
+            folder: folder.clone(),
+            existing: false,
+            files: Files::default(),
+        }
+        .prepare()?;
+        let mut state = State::default();
+        attach(&mut state, ready)?;
+        assert_eq!(state.chats.len(), 2);
+        for chat in state.chats.values() {
+            assert_eq!(chat.thread.project, Some(folder.canonicalize()?));
+            assert_eq!(chat.history[0].content, "A🫠𝄞字");
+            assert_eq!(chat.history[1].content, "☀️e\u{301}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn desktop_reader_uses_embedded_scanner_and_cross_machine_paths() -> Result<()> {
     if interpreter().is_none() {
         return Ok(());

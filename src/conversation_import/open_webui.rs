@@ -58,6 +58,8 @@ pub(super) fn markdown_zip(mut zip: zip::ZipArchive<std::fs::File>) -> Result<Ba
 #[derive(Default)]
 pub(crate) struct Batch {
     pub chats: Vec<Conversation>,
+    // Preview metadata only. A foreign folder ID must never become a local path.
+    pub folders: std::collections::BTreeMap<usize, (String, Option<String>)>,
     pub notes: Vec<(String, String)>,
     pub skipped: usize,
 }
@@ -257,6 +259,20 @@ impl Batch {
     }
     fn push(&mut self, row: &Value, note: bool) {
         if let Some(c) = read_chat(row) {
+            let project = &row["meta"]["spindle_project"];
+            let folder = field(row, "folder_id")
+                .or_else(|| field(&row["chat"], "folder_id"))
+                .or_else(|| field(&row["folder"], "id"))
+                .or_else(|| field(project, "id"));
+            if let Some(id) = folder.filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
+            {
+                let title = field(row, "folder_name")
+                    .or_else(|| field(&row["folder"], "name"))
+                    .or_else(|| field(project, "name"))
+                    .map(|s| s.chars().filter(|ch| !ch.is_control()).take(100).collect());
+                self.folders
+                    .insert(self.chats.len(), (id.to_owned(), title));
+            }
             self.chats.push(c);
         } else if (note
             || row.get("data").is_some()

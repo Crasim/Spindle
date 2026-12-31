@@ -64,6 +64,9 @@ fn branch_uses_selected_model_without_importing_native_permissions_or_paths() ->
     assert_eq!(state.history[2].content, "new on source");
     assert_eq!(state.history.len(), 3);
     assert_eq!(state.model, "local");
+    let origin = state.thread.imported_from.as_deref().unwrap();
+    assert!(origin.starts_with("branch-codex:"));
+    assert!(!origin.contains(&s.key) && !origin.contains(&s.sid));
     assert!(state.thread.project.is_none());
     assert_eq!(state.chats[&7].thread.title, "Previous");
     assert!(state.queue.is_empty());

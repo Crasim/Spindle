@@ -1,4 +1,4 @@
-//! Desktop migration boundary. A foreign path, model or instruction is never executable.
+//! Migration boundary. A foreign path, model or instruction is never executable.
 //! Only an in-memory, reviewed ticket can attach the imported conversations.
 use crate::{
     conversation_import,
@@ -179,29 +179,112 @@ pub fn inspect(sources: &[(String, PathBuf)], notes: bool) -> Result<Inventory> 
             .read_to_end(&mut bytes)?;
         return parse(&bytes);
     }
-    if sources.iter().any(|(kind,_)|kind=="open-webui"){
-        let other:Vec<_>=sources.iter().filter(|(kind,_)|kind!="open-webui").cloned().collect();
-        let mut book=if other.is_empty(){
-            Inventory{format:"spindle-harness".into(),version:1,groups:vec![],notes:vec![],skipped:Default::default()}
-        }else{inspect(&other,notes)?};
-        for (_,path) in sources.iter().filter(|(kind,_)|kind=="open-webui"){
-            ensure!(path.is_absolute() && files::regular(path)? && path.extension().is_some_and(|e|e.eq_ignore_ascii_case("json")), "Choose an Open WebUI JSON export");
-            let batch=conversation_import::load_batch(path)?;
-            ensure!(batch.chats.iter().all(|c|c.thread.imported_from.as_deref().is_some_and(|s|s.starts_with("open-webui:"))),"Choose an Open WebUI export");
-            if batch.skipped>0 {*book.skipped.entry("Unreadable or empty".into()).or_default()+=batch.skipped;}
-            if !batch.notes.is_empty(){*book.skipped.entry("Notes · use Import a file to add these to Spindle notes".into()).or_default()+=batch.notes.len();}
-            for chat in batch.chats {
-                let t=chat.thread;
-                let usage=t.imported_usage.clone().unwrap_or_default();
-                let row=Chat{
-                    origin:t.imported_from.clone().unwrap(),title:t.title.clone(),archived:t.archived,
-                    model:usage.model.clone(),usage,native:Some(t),
-                    messages:chat.history.iter().map(|m| Line{role:m.role.clone(),content:m.content.clone()}).collect(),
+    if sources.iter().any(|(kind, _)| kind == "open-webui") {
+        let other: Vec<_> = sources
+            .iter()
+            .filter(|(kind, _)| kind != "open-webui")
+            .cloned()
+            .collect();
+        let mut book = if other.is_empty() {
+            Inventory {
+                format: "spindle-harness".into(),
+                version: 1,
+                groups: vec![],
+                notes: vec![],
+                skipped: Default::default(),
+            }
+        } else {
+            inspect(&other, notes)?
+        };
+        for (_, path) in sources.iter().filter(|(kind, _)| kind == "open-webui") {
+            ensure!(
+                path.is_absolute()
+                    && files::regular(path)?
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json")
+                            || cfg!(target_os = "android") && e == "tmp"),
+                "Choose an Open WebUI JSON export"
+            );
+            let batch = conversation_import::load_batch(path)?;
+            ensure!(
+                batch.chats.iter().all(|c| c
+                    .thread
+                    .imported_from
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("open-webui:"))),
+                "Choose an Open WebUI export"
+            );
+            if batch.skipped > 0 {
+                *book
+                    .skipped
+                    .entry("Unreadable or empty".into())
+                    .or_default() += batch.skipped;
+            }
+            if !batch.notes.is_empty() {
+                *book
+                    .skipped
+                    .entry("Notes · use Import a file to add these to Spindle notes".into())
+                    .or_default() += batch.notes.len();
+            }
+            // Folder IDs are local to a server. Never combine separate exports by ID alone.
+            let mut groups = BTreeMap::new();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let label: String = if cfg!(target_os = "android") {
+                "Open WebUI".into()
+            } else {
+                stem.chars().filter(|c| !c.is_control()).take(80).collect()
+            };
+            for (index, chat) in batch.chats.into_iter().enumerate() {
+                let t = chat.thread;
+                let usage = t.imported_usage.clone().unwrap_or_default();
+                let row = Chat {
+                    origin: t.imported_from.clone().unwrap(),
+                    title: t.title.clone(),
+                    archived: t.archived,
+                    model: usage.model.clone(),
+                    usage,
+                    native: Some(t),
+                    messages: chat
+                        .history
+                        .iter()
+                        .map(|m| Line {
+                            role: m.role.clone(),
+                            content: m.content.clone(),
+                        })
+                        .collect(),
                 };
-                book.groups.push(Group{name:row.title.clone(),folder:String::new(),chats:vec![row]});
+                if let Some((id, name)) = batch.folders.get(&index) {
+                    let ordinal = groups.len() + 1;
+                    let target = *groups.entry(id).or_insert_with(|| {
+                        let name = name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                            if ordinal == 1 {
+                                label.clone()
+                            } else {
+                                format!("{label} · Folder {ordinal}")
+                            }
+                        });
+                        book.groups.push(Group {
+                            name,
+                            folder: String::new(),
+                            chats: vec![],
+                        });
+                        book.groups.len() - 1
+                    });
+                    book.groups[target].chats.push(row);
+                } else {
+                    book.groups.push(Group {
+                        name: row.title.clone(),
+                        folder: String::new(),
+                        chats: vec![row],
+                    });
+                }
             }
         }
-        ensure!(!book.groups.is_empty(),"No chats found. For Open WebUI notes choose Import a file.");
+        ensure!(
+            !book.groups.is_empty(),
+            "No chats found. For Open WebUI notes choose Import a file."
+        );
         return Ok(book);
     }
     let python = interpreter().context(
@@ -271,11 +354,15 @@ pub struct Ready {
 }
 
 impl Plan {
-    pub fn prepare(self) -> Result<Ready> {
+    #[cfg(test)]
+    pub fn prepare(self) -> Result<Ready> { self.prepare_new(&Default::default()) }
+
+    pub fn prepare_new(self, known: &std::collections::BTreeSet<String>) -> Result<Ready> {
         ensure!(!self.groups.is_empty(), "Choose at least one group");
         let mut chats = Vec::new();
         for i in self.groups {
             for row in &self.book.groups[i].chats {
+                if known.contains(&row.origin) {continue;}
                 let messages = row
                     .messages
                     .iter()

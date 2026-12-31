@@ -31,7 +31,6 @@ mod finance;
 mod factory;
 mod connectors;
 mod conversation_import;
-#[cfg(not(target_os = "android"))]
 mod migration;
 mod project_usage;
 mod reporting;

@@ -2,7 +2,7 @@
 # Android's NativeActivity loads. Build with android/build-apk.sh.
 [package]
 name = "spindle-android"
-version = "0.3.0-beta.170"
+version = "0.3.0-beta.171"
 edition = "2024"
 rust-version = "1.91"
 
@@ -12,6 +12,7 @@ path = "../src/main.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 base64 = "0.22"
 ring = "0.17"

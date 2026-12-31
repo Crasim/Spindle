@@ -48,6 +48,8 @@ pub(crate) struct Manifest {
     pub files: usize,
 }
 
+pub(crate) mod open_webui;
+
 /// A project's chats as they travel: nothing that only makes sense on this machine.
 pub(crate) fn chats(state: &State, project: &Path) -> Vec<Conversation> {
     let mut ids: Vec<u64> = std::iter::once(state.chat_id).chain(state.chats.keys().copied()).collect();

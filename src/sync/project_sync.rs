@@ -179,10 +179,31 @@ pub(super) fn make_project(root: &Path, id: &str, value: &Value) -> Option<proje
 }
 
 pub fn set_paused(state: &mut State, path: &Path, paused: bool) -> Result<()> {
-    let project = projects::existing(path)?.context("Choose an existing Spindle project")?;
     let sync = state.space.as_mut().context("Set up sync first")?;
-    project_id(sync, &project.path)?;
-    let p = sync.projects.get_mut(&project.path).unwrap();
+    // Forget removes the manifest and sync-id. The persisted binding remains the
+    // authority for the sharing policy. Do not initialize a new project to stop it.
+    let key = if let Some(project) = projects::existing(path)? {
+        project_id(sync, &project.path)?;
+        project.path
+    } else if sync.projects.contains_key(path) {
+        path.to_owned()
+    } else {
+        path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    };
+    let Some(p) = sync.projects.get_mut(&key) else {
+        ensure!(paused, "Open a Spindle project before resuming sync");
+        return Ok(());
+    };
+    if !projects::valid_sync_id(&p.id) {
+        ensure!(paused, "Open a Spindle project before resuming sync");
+        p.paused = true;
+        p.pending_pause = None;
+        p.conversations = Some(false);
+        return Ok(());
+    }
+    if p.paused == paused && p.pending_pause.is_none() {
+        return Ok(());
+    }
     p.paused = paused;
     p.pending_pause = Some(paused);
     sync.wanted = Some(Want::Now);

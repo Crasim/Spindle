@@ -6,6 +6,8 @@ use eframe::egui::{self, Color32 as Color, RichText as Text};
 use std::path::Path;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 mod shutdown;
+mod fonts;
+mod source_badge;
 mod factory_panel;
 mod shortcuts;
 mod archive;
@@ -63,7 +65,6 @@ mod health;
 mod thread_view;
 mod usage_page;
 mod connected;
-#[cfg(not(target_os = "android"))]
 mod migration;
 #[cfg(not(target_os = "android"))]
 mod keepass;
@@ -1388,34 +1389,7 @@ impl Desktop {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         #[cfg(windows)]
         caption(cc, false);
-        #[allow(unused_mut)]
-        let mut heading_font = egui::FontFamily::Proportional;
-        #[cfg(windows)]
-        if let Some(data) = std::env::var_os("WINDIR")
-            .and_then(|base| std::fs::read(PathBuf::from(base).join("Fonts/segoeui.ttf")).ok())
-        {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("Segoe UI".into(), egui::FontData::from_owned(data).into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "Segoe UI".into());
-            if let Some(bytes) = std::env::var_os("WINDIR")
-                .and_then(|dir| std::fs::read(PathBuf::from(dir).join("Fonts/georgia.ttf")).ok())
-            {
-                heading_font = egui::FontFamily::Name("Spindle display".into());
-                fonts
-                    .font_data
-                    .insert("Georgia".into(), egui::FontData::from_owned(bytes).into());
-                fonts
-                    .families
-                    .insert(heading_font.clone(), vec!["Georgia".into()]);
-            }
-            cc.egui_ctx.set_fonts(fonts);
-        }
+        let heading_font = fonts::install(&cc.egui_ctx);
         apply_style(&cc.egui_ctx, false, 16);
         let mut view = View::default();
         view.state.preferences.accent = initial_accent;
@@ -4109,8 +4083,9 @@ impl eframe::App for Desktop {
             self.poll_attachment_file(ctx);
             if let Some(chosen) = crate::android::take_conversation_file() {
                 match chosen {
+                    Ok(path) if self.threads.migration.picking_project => self.threads.migration.android_project(&path),
                     Ok(path) => self.send(format!("/import-chat-android {}", serde_json::json!(path))),
-                    Err(error) => self.show_import_picker_error(error),
+                    Err(error) => { self.threads.migration.picking_project = false; self.show_import_picker_error(error); }
                 }
             }
             // Opened by scanning the pairing QR code: join straight away.

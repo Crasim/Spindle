@@ -10,6 +10,9 @@ use std::{
 
 use crate::{ollama::Message, state::Conversation};
 mod open_webui;
+pub(crate) mod membership;
+pub(crate) mod titles;
+use titles::{generic_title, prompt_title, title_from_history};
 use open_webui::Batch;
 pub(crate) use open_webui::save_note;
 
@@ -134,7 +137,13 @@ impl Source {
                     .collect::<HashMap<_, _>>()
             }
             Self::ClaudeCode => {
-                session_paths(&home.join("projects"), 1, false, &mut paths);
+                if home.join("projects").is_dir() {
+                    session_paths(&home.join("projects"), 1, false, &mut paths);
+                } else if home.file_name().is_some_and(|n| n=="projects") {
+                    session_paths(home, 1, false, &mut paths);
+                } else if home.parent().and_then(Path::file_name).is_some_and(|n|n=="projects") {
+                    session_paths(home, 0, false, &mut paths);
+                }
                 HashMap::new()
             }
         };
@@ -149,8 +158,12 @@ impl Source {
                 if !seen.insert(origin.clone()) {
                     return None;
                 }
+                let named=match self {
+                    Self::Codex=>names.get(&id).cloned(),
+                    Self::ClaudeCode=>titles::claude_tail_title(&path),
+                };
                 Some(LocalSession {
-                    title: conversation_title(names.get(&id).map(String::as_str), header.prompt.as_deref()),
+                    title: conversation_title(named.as_deref(), header.prompt.as_deref()),
                     path,
                     origin,
                     modified,
@@ -193,7 +206,7 @@ impl Source {
                 }
             };
             if header.prompt.is_none() {
-                header.prompt = prompt.and_then(|m| prompt_title(&m.content).map(str::to_owned));
+                header.prompt = prompt.and_then(|m| prompt_title(&m.content));
             }
             if header.id.is_some() && header.prompt.is_some() && (header.workspace.is_some() || matches!(self, Self::Codex)) {
                 break;
@@ -248,11 +261,30 @@ pub(crate) fn load_batch(path: &Path) -> Result<Batch> {
     let mut signature = [0; 4];
     let is_zip = file.read_exact(&mut signature).is_ok() && &signature == b"PK\x03\x04";
     file.rewind()?;
-    if path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("md")) {
-        let mut text=String::new();
-        file.take(1024*1024+1).read_to_string(&mut text)?;
-        ensure!(text.len()<=1024*1024 && !text.trim().is_empty(),"Choose a non-empty Markdown note up to 1 MiB");
-        return Ok(Batch{notes:vec![(path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),text)],..Default::default()});
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 1024 * 1024,
+            "Choose a Markdown note up to 1 MiB"
+        );
+        let text = crate::documents::decode(&bytes)?;
+        ensure!(
+            text.len() <= 1024 * 1024 && !text.trim().is_empty(),
+            "Choose a non-empty Markdown note up to 1 MiB"
+        );
+        return Ok(Batch {
+            notes: vec![(
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                text,
+            )],
+            ..Default::default()
+        });
     }
     if is_zip
         || path
@@ -277,28 +309,44 @@ pub(crate) fn load_batch(path: &Path) -> Result<Batch> {
             .read_to_end(&mut bytes)?;
     } else {
         let mut reader = BufReader::new(file);
-        if reader.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
-            reader.consume(3);
-        }
-        loop {
-            let available = reader.fill_buf()?;
-            let skip = available
-                .iter()
-                .take_while(|byte| byte.is_ascii_whitespace())
-                .count();
-            if skip < available.len() {
-                if available[skip] == b'[' || (available[skip]==b'{'
-                    && path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json") || ext=="tmp")
-                    && reader.get_ref().metadata()?.len() <= MAX_BYTES) {
-                    reader.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-                    break;
+        if signature.starts_with(&[0xff, 0xfe]) || signature.starts_with(&[0xfe, 0xff]) {
+            reader.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_BYTES,
+                "Conversation export exceeds 64 MiB"
+            );
+            bytes = crate::documents::decode(&bytes)?.into_bytes();
+        } else {
+            if reader.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+                reader.consume(3);
+            }
+            loop {
+                let available = reader.fill_buf()?;
+                let skip = available
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_whitespace())
+                    .count();
+                if skip < available.len() {
+                    if available[skip] == b'['
+                        || (available[skip] == b'{'
+                            && path.extension().is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("json") || ext == "tmp"
+                            })
+                            && reader.get_ref().metadata()?.len() <= MAX_BYTES)
+                    {
+                        reader.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+                        break;
+                    }
+                    return Ok(Batch {
+                        chats: vec![load_session(reader)?],
+                        ..Default::default()
+                    });
                 }
-                return Ok(Batch{chats:vec![load_session(reader)?],..Default::default()});
+                if skip == 0 {
+                    bail!("The selected conversation file is empty");
+                }
+                reader.consume(skip);
             }
-            if skip == 0 {
-                bail!("The selected conversation file is empty");
-            }
-            reader.consume(skip);
         }
     }
     ensure!(
@@ -313,7 +361,12 @@ pub(crate) fn load_batch(path: &Path) -> Result<Batch> {
         Err(e)=>return Err(e).context("Could not read the JSON export"),
     };
     let mut batch=Batch::default();
-    if let Some(export)=value.as_array().filter(|a|a.iter().any(|v|v["chat_messages"].is_array())) {
+    let rows=value.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&value));
+    if rows.iter().any(|v| v["mapping"].is_object() && v["current_node"].is_string()) {
+        for row in rows {
+            if let Some(chat)=chatgpt_branch(row) { batch.chats.push(chat); }
+        }
+    } else if let Some(export)=value.as_array().filter(|a|a.iter().any(|v|v["chat_messages"].is_array())) {
         for chat in export {
             let messages = chat["chat_messages"]
                 .as_array()
@@ -350,10 +403,53 @@ pub(crate) fn load_batch(path: &Path) -> Result<Batch> {
     }
     if batch.chats.is_empty() && batch.notes.is_empty() {
         bail!(
-            "No readable chats or notes found. Choose an Open WebUI JSON export, Markdown note, Codex session, Claude Code session or Claude export."
+            "No readable chats or notes found. Choose an Open WebUI, ChatGPT or Claude export, Markdown note, Codex session or Claude Code session."
         );
     }
     Ok(batch)
+}
+
+// Follow the selected answer chain. Other variants and private system/tool data stay in the export.
+fn chatgpt_branch(row: &Value) -> Option<Conversation> {
+    let mapping = row["mapping"].as_object()?;
+    let mut next = row["current_node"].as_str();
+    let mut seen = std::collections::HashSet::new();
+    let mut history = vec![];
+    while let Some(id) = next {
+        if !seen.insert(id) {
+            return None;
+        }
+        let node = mapping.get(id)?;
+        next = node["parent"].as_str();
+        let m = &node["message"];
+        if m["metadata"]["is_visually_hidden_from_conversation"] == true
+            || m["channel"] == "analysis"
+            || m["recipient"].as_str().is_some_and(|name| name != "all")
+        {
+            continue;
+        }
+        if let Some(role @ ("user" | "assistant")) = m["author"]["role"].as_str()
+            && let Some(parts) = m["content"]["parts"].as_array()
+            && let Some(msg) = message(
+                role,
+                parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        {
+            history.push(msg);
+        }
+    }
+    history.reverse();
+    let mut chat = conversation(row["title"].as_str(), history)?;
+    chat.thread.imported_from = row["conversation_id"]
+        .as_str()
+        .or(row["id"].as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        .map(|id| format!("openai:{id}"));
+    Some(chat)
 }
 
 fn load_session(mut reader: impl BufRead) -> Result<Conversation> {
@@ -406,7 +502,7 @@ fn load_session(mut reader: impl BufRead) -> Result<Conversation> {
                     | "response_item"
                     | "user"
                     | "assistant"
-                    | "custom-title"
+                    | "custom-title" | "ai-title"
             )
         ) {
             continue;
@@ -465,8 +561,12 @@ fn load_session(mut reader: impl BufRead) -> Result<Conversation> {
                     &msg["content"],
                 )
             }
-            Some("custom-title") => {
-                title = row["customTitle"].as_str().map(str::to_owned);
+            Some("custom-title" | "ai-title") => {
+                if row["type"]=="custom-title" || title.is_none() {
+                    if let Some(t)=row["customTitle"].as_str().or(row["aiTitle"].as_str()).filter(|s|!generic_title(s)){
+                        title=Some(t.to_owned());
+                    }
+                }
                 continue;
             }
             _ => continue,
@@ -534,7 +634,7 @@ pub(crate) fn message(role: &str, text: String) -> Option<Message> {
 
 pub(crate) fn conversation(title: Option<&str>, history: Vec<Message>) -> Option<Conversation> {
     history.iter().find(|m| m.role == "user")?;
-    let title = conversation_title(title, title_from_history(&history));
+    let title = conversation_title(title, title_from_history(&history).as_deref());
     let mut chat = Conversation {
         history: history.into(),
         ..Default::default()
@@ -542,25 +642,6 @@ pub(crate) fn conversation(title: Option<&str>, history: Vec<Message>) -> Option
     chat.thread.title = title;
     chat.thread.started = true;
     Some(chat)
-}
-
-fn generic_title(title: &str) -> bool {
-    matches!(title.trim().to_ascii_lowercase().as_str(),
-        "" | "guardian review" | "untitled" | "untitled conversation" | "new chat" | "imported conversation")
-}
-
-fn prompt_title(prompt: &str) -> Option<&str> {
-    let lines = if let Some((_, request)) = prompt.split_once("## My request") {
-        request.trim_start_matches(" for Codex").trim_start_matches(':').trim()
-    } else { prompt };
-    lines.lines().map(str::trim).find(|line| !generic_title(line)
-        && !matches!(line.trim_end_matches(['.', '!', '?']).to_ascii_lowercase().as_str(),
-            "continue" | "resume" | "retry" | "try again")
-        && !line.starts_with("<") && !line.starts_with("# Files mentioned"))
-}
-
-fn title_from_history<'a>(history: impl IntoIterator<Item = &'a Message>) -> Option<&'a str> {
-    history.into_iter().filter(|m| m.role == "user").find_map(|m| prompt_title(&m.content))
 }
 
 fn conversation_title(title: Option<&str>, prompt: Option<&str>) -> String {
@@ -585,19 +666,6 @@ fn conversation_title(title: Option<&str>, prompt: Option<&str>) -> String {
 }
 
 impl crate::engine::Engine {
-    pub(crate) fn improve_imported_titles(&mut self) -> String {
-        let mut count = 0;
-        for (thread, history) in std::iter::once((&mut self.state.thread, &self.state.history))
-            .chain(self.state.chats.values_mut().map(|chat| (&mut chat.thread, &chat.history)))
-        {
-            if thread.imported_from.is_some() && generic_title(&thread.title) && let Some(prompt) = title_from_history(history) {
-                thread.title = conversation_title(None, Some(prompt));
-                count += 1;
-            }
-        }
-        format!("Updated {count} imported conversation title{}", if count == 1 { "" } else { "s" })
-    }
-
     pub(crate) fn complete_import(&mut self, status: &str, imported: bool) {
         if let Some(pending) = self.jobs.import_request.take() {
             crate::engine::record_outcome(&mut self.state, pending.id, status, imported);
@@ -730,6 +798,54 @@ impl crate::engine::Engine {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn chatgpt_file_keeps_selected_visible_branch_and_recovers_title() {
+        let value=serde_json::json!({
+            "id":"sample","title":"{\"noise\":true}","current_node":"answer",
+            "mapping":{
+                "root":{"message":{"author":{"role":"user"},"content":{"parts":["## My request for Codex:\nPlan the garden 🌿"]}}},
+                "old":{"parent":"root","message":{"author":{"role":"assistant"},"content":{"parts":["discarded"]}}},
+                "tool":{"parent":"root","message":{"author":{"role":"assistant"},"recipient":"browser","content":{"parts":["private"]}}},
+                "answer":{"parent":"tool","message":{"author":{"role":"assistant"},"content":{"parts":["Plant mint"]}}}
+            }
+        });
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("conversations.json");
+        fs::write(&path,serde_json::to_vec(&[&value]).unwrap()).unwrap();
+        let mut chats=load(&path).unwrap();
+        assert_eq!(chats.len(),1);
+        let chat=chats.pop().unwrap();
+        assert_eq!(chat.thread.title,"Plan the garden 🌿");
+        assert_eq!(chat.thread.imported_from.as_deref(),Some("openai:sample"));
+        assert_eq!(chat.history.len(),2);
+        assert_eq!(chat.history[1].content,"Plant mint");
+        let mut cycle=value;
+        cycle["mapping"]["root"]["parent"]=serde_json::json!("answer");
+        assert!(chatgpt_branch(&cycle).is_none());
+    }
+
+    #[test]
+    fn claude_project_identity_and_explicit_name_survive_folder_and_file_import() {
+        let dir=tempfile::tempdir().unwrap();
+        let slug=dir.path().join("projects/encoded-location");
+        let project=dir.path().join("GDOT");
+        fs::create_dir_all(&slug).unwrap();
+        let path=slug.join("abc.jsonl");
+        let rows=[
+            serde_json::json!({"type":"user","sessionId":"abc","cwd":project,"message":{"role":"user","content":"<wake><project><message from=\"human\">Hello</message></project></wake>"}}),
+            serde_json::json!({"type":"assistant","sessionId":"abc","cwd":project.join("sub"),"message":{"role":"assistant","content":"OK"}}),
+            serde_json::json!({"type":"custom-title","customTitle":"Welcome 🦊"})
+        ];
+        fs::write(&path,rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        for base in [dir.path(),slug.parent().unwrap(),&slug] {
+            let found=Source::ClaudeCode.discover_in(base);
+            assert_eq!(found.len(),1);
+            assert_eq!(found[0].workspace.as_ref(),Some(&project));
+            assert_eq!(found[0].title,"Welcome 🦊");
+            assert_eq!(found[0].title,load(&path).unwrap()[0].thread.title);
+        }
+    }
 
     #[test]
     fn discovers_native_codex_and_claude_code_sessions() {

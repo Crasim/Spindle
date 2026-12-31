@@ -1260,6 +1260,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             "dropped": dropped,
             "turns": turns,
         });
+        if thread.title_edited { value["title_edited"]=json!(true); }
         if let Some(origin) = &thread.imported_from {
             value["imported_from"] = json!(origin);
             if let Some(usage) = &thread.imported_usage {
@@ -2062,7 +2063,7 @@ fn import_with(
             "summary": summary,
             "branch_summaries": branch_summaries,
             "helper_runs": transcript.helper_runs,
-            "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"], &v["imported_usage"]],
+            "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"], &v["imported_usage"], &v["title_edited"]],
         }));
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
             if let (Some(id),Some(t))=(local,view.main.last()) && id==state.chat_id &&
@@ -2169,6 +2170,7 @@ fn import_with(
         }
         if let Some(t) = v["title"].as_str() {
             thread.title = t.to_owned();
+            thread.title_edited = v["title_edited"].as_bool().unwrap_or(false);
         }
         if let Some(origin) = v["imported_from"].as_str().filter(|id| id.len() <= 150) {
             thread.imported_from = Some(origin.to_owned());
@@ -2359,6 +2361,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     let mut incoming = next.local.unwrap_or_default();
     let mut thread = incoming.thread;
     thread.title = previous.thread.title;
+    thread.title_edited = previous.thread.title_edited;
     thread.started = previous.thread.started;
     thread.pinned = previous.thread.pinned;
     thread.archived = previous.thread.archived;
@@ -3628,6 +3631,7 @@ mod tests {
         say(&mut a, "user", "summarize route 9");
         say(&mut a, "assistant", "The route 9 pilot starts on April 17.");
         a.thread.imported_from = Some("hermes:test".into());
+        a.thread.title_edited = true;
         a.thread.imported_usage = Some(crate::project_usage::Imported { input: Some(89), ..Default::default() });
         a.development_only = true;
         a.household_reserve = 20;
@@ -3651,6 +3655,8 @@ mod tests {
         round(&mut b, &mut sb, &ts, false).await.unwrap();
         let chat = b.chats.values().next().expect("the chat arrived");
         assert_eq!(chat.thread.imported_usage.as_ref().unwrap().input, Some(89));
+        assert_eq!(chat.thread.imported_from.as_deref(),Some("hermes:test"));
+        assert!(chat.thread.title_edited);
         assert!(!b.development_only);
         assert_eq!(b.household_reserve,0);
         let here = chat
@@ -3948,6 +3954,45 @@ mod tests {
         assert_eq!(b.chats.values().next().unwrap().thread.project.as_ref(), Some(&copy));
         assert_eq!(std::fs::read_dir(imports).unwrap().count(), 1);
         assert!(copy.join("keep.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn stop_sync_after_forget_uses_the_saved_binding_without_recreating_files() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().canonicalize()?;
+        let path=crate::projects::create_described(&root.join("local"),"Local","")?.path;
+        let other=crate::projects::create_described(&root.join("other"),"Other","")?.path;
+        let imports=root.join("phone");
+        std::fs::create_dir(&imports)?;
+        let mut left=Space::create("Desktop",None)?;
+        let mut right=joined(&mut left,"Phone");
+        let mut a=device_state(&left);
+        let mut b=device_state(&right);
+        b.preferences.projects_dir=imports.display().to_string();
+        a.thread.project=Some(path.clone());
+        say(&mut a,"user","Keep me on the phone");
+        project_id(a.space.as_mut().unwrap(),&other)?;
+        let transport=[(0,Transport::Memory(Hub::default()))];
+        round(&mut a,&mut left,&transport,false).await?;
+        round(&mut b,&mut right,&transport,false).await?;
+        let remote=b.chats.values().next().unwrap().thread.project.clone().unwrap();
+        std::fs::write(remote.join("keep.txt"),"remote")?;
+        crate::projects::forget(&path)?;
+        a.thread.project=None;
+        project_sync::set_paused(&mut a,&path,true)?;
+        a.space=serde_json::from_slice(&serde_json::to_vec(&a.space)?)?;
+        std::fs::rename(&path,root.join("moved"))?;
+        project_sync::set_paused(&mut a,&path,true)?;
+        round(&mut a,&mut left,&transport,false).await?;
+        round(&mut b,&mut right,&transport,false).await?;
+        assert!(!path.exists());
+        assert!(b.space.as_ref().unwrap().projects[&remote].paused);
+        assert!(!a.space.as_ref().unwrap().projects[&other].paused);
+        assert_eq!(std::fs::read_to_string(remote.join("keep.txt"))?,"remote");
+        assert_eq!(b.chats.values().next().unwrap().history[0].content,"Keep me on the phone");
+        project_sync::set_paused(&mut a,&path,true)?;
+        assert!(a.space.as_ref().unwrap().projects[&path].pending_pause.is_none());
+        Ok(())
     }
 
     #[tokio::test]

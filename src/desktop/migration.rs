@@ -1,5 +1,7 @@
+#[cfg(not(target_os = "android"))]
+use crate::migration::SOURCES;
 use crate::{
-    migration::{self, Files, Inventory, Plan, SOURCES},
+    migration::{self, Files, Inventory, Plan},
     state::State,
 };
 use anyhow::Result;
@@ -18,6 +20,8 @@ enum Event {
 
 #[derive(Default)]
 pub(super) struct Import {
+    #[cfg(target_os = "android")]
+    pub(super) picking_project: bool,
     kind: usize,
     path: String,
     sources: Vec<(String, PathBuf)>,
@@ -38,6 +42,36 @@ pub(super) struct Import {
 }
 
 impl Import {
+    pub(super) fn preview_webui(&mut self, path: PathBuf) {
+        if self.pending.is_some() {
+            self.error = "Finish the current import first.".into();
+            return;
+        }
+        self.clear_selection();
+        self.filter.clear();
+        self.book = None;
+        self.start(move || {
+            let result = migration::inspect(&[("open-webui".into(), path.clone())], false);
+            #[cfg(target_os = "android")]
+            let _ = std::fs::remove_file(&path);
+            result.map(Event::Preview)
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn android_project(&mut self, value: &str) {
+        self.picking_project = false;
+        if let Ok((name, _)) = crate::conversation_import::android_file(value)
+            && let Some(dir) = crate::android::APP
+                .get()
+                .and_then(|app| app.internal_data_path())
+        {
+            self.preview_webui(dir.join(name));
+        } else {
+            self.error = "Could not open the selected document.".into();
+        }
+    }
+
     fn start(&mut self, run: impl FnOnce() -> Result<Event> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -57,8 +91,15 @@ impl Import {
         self.files = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, state: &State, busy: bool) -> Option<String> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &State,
+        busy: bool,
+        ime: &mut super::android_ime::ComposerIme,
+    ) -> Option<String> {
         ui.heading("Bring projects into Spindle");
+        #[cfg(not(target_os="android"))]
         ui.weak("Preview offline harnesses or exports. Group chats first, then decide which work folders to copy. Your originals stay in place.");
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -103,9 +144,39 @@ impl Import {
         }
         ui.strong("1   Select groups for one project");
         ui.weak("Combine groups from different devices here. For separate projects, import one group at a time.");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("Find a project, harness or chat title"),
+        if book
+            .groups
+            .iter()
+            .any(|g| g.chats.len() > 1 && g.chats[0].origin.starts_with("open-webui:"))
+            && ui
+                .small_button("Split Open WebUI folders to select individual chats")
+                .clicked()
+        {
+            drop(book);
+            if let Some(inventory) = self.book.as_mut().and_then(Arc::get_mut) {
+                for group in std::mem::take(&mut inventory.groups) {
+                    if group.chats[0].origin.starts_with("open-webui:") {
+                        for row in group.chats {
+                            inventory.groups.push(migration::Group {
+                                name: row.title.clone(),
+                                folder: String::new(),
+                                chats: vec![row],
+                            });
+                        }
+                    } else {
+                        inventory.groups.push(group);
+                    }
+                }
+                self.clear_selection();
+            }
+            return None;
+        }
+        ime.field(
+            ui,
+            "project-import-filter",
+            &mut self.filter,
+            Default::default(),
+            |field| field.hint_text("Find a project, harness or chat title"),
         );
         let filter = self.filter.trim().to_lowercase();
         if !self.groups.is_empty() {
@@ -121,10 +192,7 @@ impl Import {
         for (reason, n) in &book.skipped {
             ui.weak(format!("Skipped {n} · {reason}"));
         }
-        let known: BTreeSet<_> = std::iter::once(&state.thread)
-            .chain(state.chats.values().map(|c| &c.thread))
-            .filter_map(|t| t.imported_from.as_deref())
-            .collect();
+        let index=crate::conversation_import::membership::Membership::new(state);
         egui::ScrollArea::vertical()
             .max_height(260.)
             .id_salt("harness-preview")
@@ -143,22 +211,21 @@ impl Import {
                     }
                     ui.push_id(i, |ui| {
                         let mut picked = self.groups.contains(&i);
-                        let old = g
-                            .chats
-                            .iter()
-                            .filter(|c| known.contains(c.origin.as_str()))
-                            .count();
-                        let label = format!(
-                            "{}   ·   {} chats   ·   {old} already imported",
-                            g.name,
-                            g.chats.len()
-                        );
+                        let status=index.status(g.chats.iter().map(|c|c.origin.as_str()));
+                        let label=format!("{}   ·   {}",g.name,status.label());
+                        for dest in &status.destinations {
+                            ui.weak(format!("Imported into {}",crate::projects::display_path(dest)));
+                        }
+                        if status.loose>0 {ui.weak(format!("{} imported without a project",status.loose));}
                         if ui.checkbox(&mut picked, label).changed() {
                             if picked {
                                 self.groups.insert(i);
                                 if self.groups.len() == 1 {
                                     self.title = g.name.clone();
-                                    self.folder = suggestion(state, &self.title);
+                                    self.merge=status.destinations.len()==1;
+                                    self.folder=if self.merge {
+                                        crate::projects::display_path(status.destinations.first().unwrap())
+                                    }else{suggestion(state,&self.title)};
                                 }
                             } else {
                                 self.groups.remove(&i);
@@ -179,9 +246,9 @@ impl Import {
                                         let source = c.origin.split(':').next().unwrap_or_default();
                                         ui.collapsing(
                                             format!(
-                                                "{source} · {} · {} messages",
+                                                "{source} · {} · {} messages{}",
                                                 c.title,
-                                                c.messages.len()
+                                                c.messages.len(), if index.known(&c.origin) {" · Imported"}else{""}
                                             ),
                                             |ui| {
                                                 if !c.model.is_empty() {
@@ -220,12 +287,31 @@ impl Import {
         if !self.merge {
             ui.label("Project name");
             let suggested = suggestion(state, &self.title);
-            if ui.text_edit_singleline(&mut self.title).changed() && self.folder == suggested {
+            if ime
+                .field(
+                    ui,
+                    "project-import-title",
+                    &mut self.title,
+                    super::android_ime::Field {
+                        limit: 100,
+                        ..Default::default()
+                    },
+                    |field| field,
+                )
+                .changed()
+                && self.folder == suggested
+            {
                 self.folder = suggestion(state, &self.title);
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.text_edit_singleline(&mut self.folder);
+            ime.field(
+                ui,
+                "project-import-folder",
+                &mut self.folder,
+                Default::default(),
+                |field| field,
+            );
             #[cfg(windows)]
             if ui
                 .button(if self.merge {
@@ -246,50 +332,53 @@ impl Import {
                 };
             }
         });
-        ui.strong("3   Collect files (optional)");
-        ui.weak("Leave this empty for chats only. Add project folders from this computer or a mounted share. Subfolders are preserved. Different versions get numbered copies.");
-        let mut remove = None;
-        for (i, path) in self.roots.iter().enumerate() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(crate::projects::display_path(path));
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(i);
+        #[cfg(not(target_os = "android"))]
+        {
+            ui.strong("3   Collect files (optional)");
+            ui.weak("Leave this empty for chats only. Add project folders from this computer or a mounted share. Subfolders are preserved. Different versions get numbered copies.");
+            let mut remove = None;
+            for (i, path) in self.roots.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(crate::projects::display_path(path));
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.roots.remove(i);
+                self.files = None;
+            }
+            if pick(ui, &mut self.path_to_add, true) {
+                self.roots.push(PathBuf::from(self.path_to_add.trim()));
+                self.path_to_add.clear();
+                self.files = None;
+            }
+            if !self.roots.is_empty() {
+                if let Some(files) = &self.files {
+                    ui.collapsing(
+                        format!(
+                            "{} files · {:.1} MiB · {} excluded",
+                            files.entries.len(),
+                            files.total as f64 / 1048576.,
+                            files.skipped
+                        ),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("import-files")
+                                .max_height(170.)
+                                .show_rows(ui, 18., files.entries.len(), |ui, range| {
+                                    for i in range {
+                                        ui.label(files.entries[i].relative.display().to_string());
+                                    }
+                                });
+                        },
+                    );
+                } else if ui.button("Preview project files").clicked() {
+                    let roots = self.roots.clone();
+                    self.start(move || Files::inspect(&roots).map(Event::Files));
+                    return None;
                 }
-            });
-        }
-        if let Some(i) = remove {
-            self.roots.remove(i);
-            self.files = None;
-        }
-        if pick(ui, &mut self.path_to_add, true) {
-            self.roots.push(PathBuf::from(self.path_to_add.trim()));
-            self.path_to_add.clear();
-            self.files = None;
-        }
-        if !self.roots.is_empty() {
-            if let Some(files) = &self.files {
-                ui.collapsing(
-                    format!(
-                        "{} files · {:.1} MiB · {} excluded",
-                        files.entries.len(),
-                        files.total as f64 / 1048576.,
-                        files.skipped
-                    ),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("import-files")
-                            .max_height(170.)
-                            .show_rows(ui, 18., files.entries.len(), |ui, range| {
-                                for i in range {
-                                    ui.label(files.entries[i].relative.display().to_string());
-                                }
-                            });
-                    },
-                );
-            } else if ui.button("Preview project files").clicked() {
-                let roots = self.roots.clone();
-                self.start(move || Files::inspect(&roots).map(Event::Files));
-                return None;
             }
         }
         if !book.notes.is_empty() {
@@ -308,20 +397,20 @@ impl Import {
         let can_apply = (!self.title.trim().is_empty() || self.merge)
             && !self.folder.trim().is_empty()
             && (self.roots.is_empty() || self.files.is_some());
-        let n = self
-            .groups
-            .iter()
-            .map(|i| book.groups[*i].chats.len())
-            .sum::<usize>();
+        let selected=|| self.groups.iter().flat_map(|i| book.groups[*i].chats.iter());
+        let n=selected().filter(|c|!index.known(&c.origin)).count();
+        let can_apply=can_apply && (n>0 || !self.roots.is_empty() || !self.notes.is_empty());
+        if n==0 {ui.weak("All chats are already imported. Only selected files or notes can be added.");}
         let label = if self.roots.is_empty() && self.notes.is_empty() {
-            format!("Import project · {n} chats only")
+            format!("Import {n} new chats")
         } else {
-            format!("Import project · {n} chats and selected files")
+            format!("Import {n} new chats and selected files")
         };
         if ui
             .add_enabled(can_apply, egui::Button::new(label))
             .clicked()
         {
+            let skip=selected().filter(|c|index.known(&c.origin)).map(|c|c.origin.clone()).collect();
             let plan = Plan {
                 book,
                 groups: self.groups.iter().copied().collect(),
@@ -331,11 +420,24 @@ impl Import {
                 existing: self.merge,
                 files: self.files.take().unwrap_or_default(),
             };
-            self.start(move || plan.prepare().map(Event::Ready));
+            self.start(move || plan.prepare_new(&skip).map(Event::Ready));
         }
         None
     }
 
+    #[cfg(target_os = "android")]
+    fn pick_sources(&mut self, ui: &mut egui::Ui, _: bool) -> Option<String> {
+        ui.weak(WEBUI_HELP);
+        if ui.button("Preview Open WebUI project…").clicked() {
+            match crate::android::choose_conversation_file() {
+                Ok(()) => self.picking_project = true,
+                Err(error) => self.error = format!("Could not open the file picker: {error}"),
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn pick_sources(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<String> {
         ui.horizontal_wrapped(|ui| {
             for (i, (_, kind)) in SOURCES.iter().enumerate() {
@@ -344,10 +446,10 @@ impl Import {
         });
         ui.weak(match SOURCES[self.kind].0 {
             "codex" => "Select a .codex folder or session JSONL.",
-            "claude-code" => "Select a .claude folder or session JSONL.",
+            "claude-code" => "Select .claude, its projects folder, a session directory or a JSONL file.",
             "openclaw" => "Select an OpenClaw home with agents/*/sessions or a session JSONL.",
             "opencode" => "Select an OpenCode session export or an offline opencode.db.",
-            "open-webui" => "Choose the Open WebUI chat export JSON. Select individual chats to group into a project. For notes or a direct import use Import a file below.",
+            "open-webui" => WEBUI_HELP,
             "hermes" => "Select a Hermes profile snapshot, offline state.db or session export.",
             "transfer" => {
                 "Select a JSON transfer created with spindle_migrate.py. Open it on its own."
@@ -375,15 +477,22 @@ impl Import {
             &mut self.include_notes,
             "Also preview Markdown skills, instructions and memory notes",
         );
-        let needs_python=|kind:&str|!matches!(kind,"transfer"|"open-webui");
+        let needs_python = |kind: &str| !matches!(kind, "transfer" | "open-webui");
         if self.sources.iter().any(|(kind, _)| needs_python(kind))
             || (self.sources.is_empty() && needs_python(SOURCES[self.kind].0))
         {
-            if self.python.is_none_or(|(time, _)| time.elapsed().as_secs() >= 2) {
-                self.python = Some((std::time::Instant::now(), migration::interpreter().is_some()));
+            if self
+                .python
+                .is_none_or(|(time, _)| time.elapsed().as_secs() >= 2)
+            {
+                self.python = Some((
+                    std::time::Instant::now(),
+                    migration::interpreter().is_some(),
+                ));
             }
             if matches!(self.python, Some((_, false))) {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(2));
                 return super::optional_tools::python_setup(ui, busy);
             }
         }
@@ -401,6 +510,7 @@ impl Import {
         None
     }
 }
+const WEBUI_HELP: &str = "In Open WebUI use a folder’s ⋯ → Export or Settings → Data Controls → Export Chats. Spindle groups chats by folder ID. Review the titles and name each project here. Folder settings, knowledge files and prompts aren't part of the chat export.";
 fn suggestion(state: &State, name: &str) -> String {
     crate::projects::display_path(&super::project_view::default_folder(
         &state.preferences.projects_dir,

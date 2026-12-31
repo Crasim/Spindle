@@ -1060,6 +1060,8 @@ impl Desktop {
                     ui.add_space(14.);
                     egui::CollapsingHeader::new("Credits and licenses").show(ui, |ui| {
                         reader::markdown(ui, include_str!("../../docs/credits.md"), false);
+                        ui.collapsing("Unicode font licenses", super::fonts::licenses);
+                        ui.collapsing("Source icon license", |ui|{ui.label(include_str!("../../assets/sources/LICENSE.txt"));});
                         ui.hyperlink_to(
                             "Third-party notices and dependency licenses",
                             "https://github.com/Crasim/Spindle/blob/main/THIRD-PARTY-NOTICES.md",

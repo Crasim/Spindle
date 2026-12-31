@@ -7,6 +7,7 @@ import argparse
 import collections
 import contextlib
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,55 @@ def clean(value):
 
 def label(value):
     return " ".join(clean(value).split())[:240]
+
+
+def readable_title(value):
+    text = label(value)
+    if (not text or text.casefold().rstrip("!.?") in {
+            "guardian review", "untitled", "untitled conversation", "new chat", "new conversation",
+            "imported conversation", "continue", "resume", "retry", "try again"}
+            or text.startswith(("<", "{", "[{", '["', "\x60\x60\x60", "# Files mentioned", "# AGENTS.md", "## My request", "eyJ"))
+            or "\ufffd" in text or any(s in text for s in ("â€", "ðŸ", "Ã©", "Ã¼"))
+            or re.fullmatch(r"(?i)(?:[a-z]+[_:-])?[a-z0-9_-]{24,}", text) and any(c.isdigit() for c in text)):
+        return ""
+    return text
+
+
+def request_title(value):
+    if not isinstance(value, str):
+        return ""
+    text = value[:65536].strip()
+    if text.startswith(("<wake ", "<wake>", "<relay ")):
+        if text.startswith("<wake"):
+            parts = re.findall(r"<message\b([^>]*)>(.*?)</message>", text, re.S)
+            humans = [(attrs, body) for attrs, body in parts if 'from="human"' in attrs]
+            text = next((v for a,v in humans if 'trigger="true"' in a), humans[0][1] if humans else "")
+        else:
+            text = text.partition(">")[2].partition("</relay>")[0]
+        text = html.unescape(text.strip())
+    if "## My request" in text:
+        text = text.split("## My request",1)[1].lstrip().removeprefix("for Codex").lstrip(": ")
+    if text.startswith(CONTROL):
+        return ""
+    for line in text.splitlines():
+        title = readable_title(line)
+        if title:
+            return title
+    return ""
+
+
+def session_paths_for(kind, root):
+    # Claude home, projects directory or one selected session folder.
+    # Never recursively harvest tool output or subagent transcripts.
+    patterns = PATTERNS[kind]
+    if kind == "claude-code" and not regular(root/"projects", True):
+        if root.name.casefold() == "projects":
+            patterns = ["*/*.jsonl"]
+        elif root.name.casefold() not in ("subagents", ".claude"):
+            patterns = ["*.jsonl"]
+        else:
+            patterns = []
+    return (p for pat in patterns for p in children(root, pat))
 
 
 def regular(path, directory=False):
@@ -183,8 +233,10 @@ def transcript(kind, path, names, *, records=None):
         elif kind == "claude-code":
             if row.get("isSidechain") or row.get("isMeta"):
                 continue
-            if tag == "custom-title":
-                meta["title"] = row.get("customTitle")
+            if tag in ("custom-title", "ai-title"):
+                candidate = readable_title(row.get("customTitle") or row.get("aiTitle"))
+                if candidate and (tag == "custom-title" or not meta.get("title")):
+                    meta["title"] = candidate
             if tag in ("user", "assistant"):
                 meta["id"] = meta.get("id") or row.get("sessionId")
                 meta["cwd"] = meta.get("cwd") or row.get("cwd")
@@ -205,7 +257,7 @@ def transcript(kind, path, names, *, records=None):
     if kind == "codex":
         previous.extend(codex_turn_messages(messages, events))
         messages = previous
-    return dict(meta, messages=messages, title=names.get(meta.get("id")) or meta.get("title"))
+    return dict(meta, messages=messages, title=readable_title(names.get(meta.get("id"))) or readable_title(meta.get("title")))
 
 
 def exports(path):
@@ -385,7 +437,10 @@ class Inventory:
         model = meta.get("model") or meta.get("default_model_slug") or next(
             ((r.get("info") or r).get("model") or (r.get("info") or r).get("modelID")
              for r in reversed(messages) if (r.get("info") or r).get("role") == "assistant"), None)
-        item = dict(origin=origin, title=label(meta.get("title") or meta.get("name") or prompt)[:100],
+        title = readable_title(meta.get("title")) or readable_title(meta.get("name"))
+        if not title:
+            title = next((t for m in visible_messages if m["role"]=="user" and (t:=request_title(m["content"]))), "Untitled conversation")
+        item = dict(origin=origin, title=title[:96],
                     archived=bool(archived or meta.get("is_archived") or meta.get("archived")),
                     messages=visible_messages, usage=history_stats(meta, messages),
                     model=label(model))
@@ -402,7 +457,7 @@ class Inventory:
     def scan(self, kind, root, notes=False):
         names = {}
         if regular(root, True):
-            paths = (p for pat in PATTERNS[kind] for p in children(root, pat))
+            paths = session_paths_for(kind, root)
             if kind == "codex" and regular(root / "session_index.jsonl"):
                 names = {x.get("id"): x.get("thread_name") for x in rows(root / "session_index.jsonl")}
             if notes and kind in NOTES:

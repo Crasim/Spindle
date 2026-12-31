@@ -18,10 +18,10 @@ pub(super) struct Threads {
     #[cfg(not(any(windows, target_os = "android")))]
     import_path: String,
     import_feedback: String,
+    title_review: Option<Vec<(bool,crate::conversation_import::titles::Repair)>>,
     #[cfg(not(target_os = "android"))]
     local_import: LocalImport,
-    #[cfg(not(target_os = "android"))]
-    migration: super::migration::Import,
+    pub(super) migration: super::migration::Import,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -85,7 +85,7 @@ impl LocalImport {
             ui.selectable_value(&mut self.projects, true, "Projects");
         });
         if self.projects {
-            return self.show_projects(ui);
+            return self.show_projects(ui,state);
         }
         let imported: BTreeSet<&str> = std::iter::once(&state.thread)
             .chain(state.chats.values().map(|chat| &chat.thread))
@@ -127,7 +127,8 @@ impl LocalImport {
         None
     }
 
-    fn show_projects(&self, ui: &mut egui::Ui) -> Option<String> {
+    fn show_projects(&mut self, ui: &mut egui::Ui, state:&crate::state::State) -> Option<String> {
+        let index=crate::conversation_import::membership::Membership::new(state);
         let mut groups = BTreeMap::<&Path, Vec<&crate::conversation_import::LocalSession>>::new();
         for session in &self.sessions {
             if let Some(folder) = &session.workspace {
@@ -138,22 +139,34 @@ impl LocalImport {
         if groups.is_empty() {
             ui.weak("No workspace folders were recorded in these sessions.");
         }
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Find a workspace or conversation"));
+        let filter=self.filter.trim().to_lowercase();
         let mut selected = None;
         egui::ScrollArea::vertical().id_salt("local-import-projects").max_height(350.).show(ui, |ui| {
             for (folder, sessions) in groups {
+                if !filter.is_empty() && !folder.to_string_lossy().to_lowercase().contains(&filter)
+                    && !sessions.iter().any(|s|s.title.to_lowercase().contains(&filter)) {continue;}
                 ui.push_id(folder, |ui| {
                     ui.group(|ui| {
+                        let status=index.status(sessions.iter().map(|s|s.origin.as_str()));
                         let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(name);
-                            ui.weak(format!("{} chats", sessions.len()));
-                            if ui.button("Import project").clicked() {
+                            ui.weak(status.label());
+                            let action=if status.imported==0 {"Import project"}
+                                else if status.loose>0 {"Add remaining chats"}
+                                else {"Import new chats"};
+                            if status.new+status.loose>0 && ui.button(action).clicked() {
                                 selected = Some(crate::conversation_import::ProjectSelection {
                                     workspace: folder.to_owned(),
-                                    sessions: sessions.iter().map(|session| (*session).into()).collect(),
+                                    sessions: sessions.iter().filter(|s|!index.assigned(&s.origin)).map(|session| (*session).into()).collect(),
                                 });
                             }
                         });
+                        if status.loose>0 {ui.weak(format!("{} already imported without a project. Unedited chats can join this folder.",status.loose));}
+                        for dest in status.destinations {
+                            ui.weak(format!("Imported into {}",projects::display_path(dest)));
+                        }
                         let path = projects::display_path(folder);
                         ui.add(egui::Label::new(Text::new(&path).color(muted())).truncate()).on_hover_text(path);
                     });
@@ -840,8 +853,10 @@ impl Desktop {
                             } else {
                                 label
                             };
+                            let badge=super::source_badge::Badge::for_chat(state,id);
+                            let extra=if badge.is_some(){16.+ui.spacing().item_spacing.x}else{0.};
                             let width =
-                                (ui.available_width() - 32. - ui.spacing().item_spacing.x)
+                                (ui.available_width() - 32. - ui.spacing().item_spacing.x - extra)
                                     .max(30.);
                             let r = thread_button(
                                 ui,
@@ -853,6 +868,7 @@ impl Desktop {
                             if r.clicked() {
                                 open_chat = Some(id);
                             }
+                            if let Some(badge)=badge {badge.show(ui);}
                             let dots = ui
                                 .add(
                                     egui::Button::new("")
@@ -1059,7 +1075,13 @@ impl Desktop {
                         .and_then(|p| editor.projects.iter().find(|q| q.path == p))
                         .map(|p| format!(" · in {}", p.name))
                         .unwrap_or_default();
-                    ui.weak(format!("{} messages{place}", history.len()));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(format!("{} messages{place}", history.len()));
+                        if let Some(badge) = super::source_badge::Badge::for_chat(state, id) {
+                            badge.show(ui);
+                            ui.label(badge.description());
+                        }
+                    });
                     ui.add_space(10.);
                     egui::ScrollArea::vertical()
                         .max_height((ui.available_height() - 78.).max(90.))
@@ -1333,21 +1355,25 @@ impl Desktop {
     }
 
     pub(super) fn conversation_import_panel(&mut self, ui: &mut egui::Ui) {
-        #[cfg(not(target_os = "android"))]
         let command = {
-            let project = self.threads.migration.show(ui, &self.view.state, self.view.job.is_some());
+            let project = self.threads.migration.show(ui, &self.view.state, self.view.job.is_some(), &mut self.android_ime);
             if !self.threads.import_feedback.is_empty() { ui.label(&self.threads.import_feedback); }
             ui.separator();
+            #[cfg(not(target_os = "android"))]
             let local = ui.collapsing("Scan this computer for Codex and Claude Code chats", |ui| {
                 self.threads.local_import.show(ui, &self.view.state)
             });
-            project.or(local.body_returned.flatten())
+            #[cfg(not(target_os = "android"))]
+            let project = project.or(local.body_returned.flatten());
+            project
         };
-        #[cfg(not(target_os = "android"))]
-        ui.separator();
+        if let Some(command) = command {
+            self.threads.import_feedback = "Importing selected conversations…".into();
+            self.send(command);
+        }
         ui.strong("Import a file");
-        ui.weak("Open WebUI chats and notes (.json), Markdown notes (.md), Spindle exports (.json or notes .zip), Codex or Claude Code sessions (.jsonl), and Claude account exports (.json, .zip).");
-        ui.weak("In Open WebUI, use Settings → Data Controls → Export Chats. Choose the JSON here to import the selected branch of each chat. Notes go to Spindle notes. Existing items are kept. Normal sync rules apply.");
+        ui.weak("Open WebUI chats and notes (.json), Markdown notes (.md), Spindle exports (.json or notes .zip), Codex or Claude Code sessions (.jsonl), and Claude or ChatGPT account exports (.json, .zip).");
+        ui.weak("For Open WebUI projects, use the project preview above. A direct file import brings in the selected branch of each chat without folders. Notes go to Spindle notes. Existing items are kept. Normal sync rules apply.");
         ui.weak("For Open WebUI notes, open a note and choose ⋯ → Download → Plain text (.md).");
         ui.add_space(8.);
         #[cfg(not(target_os = "android"))]
@@ -1360,6 +1386,7 @@ impl Desktop {
         }
         #[cfg(target_os = "android")]
         if ui.button("Choose file…").clicked() {
+            self.threads.migration.picking_project = false;
             if let Err(error) = crate::android::choose_conversation_file() {
                 self.threads.import_feedback = format!("Could not open the file picker: {error}");
             } else {
@@ -1376,16 +1403,36 @@ impl Desktop {
             }
         }
         ui.separator();
-        if ui.button("Improve existing imported titles").clicked() {
-            self.send("/import-improve-titles");
+        if ui.button("Review imported titles").clicked() {
+            self.threads.title_review=Some(crate::conversation_import::titles::repairs(&self.view.state)
+                .into_iter().map(|r|(false,r)).collect());
         }
-        #[cfg(target_os = "android")]
-        if !self.threads.import_feedback.is_empty() { ui.label(&self.threads.import_feedback); }
+        if let Some(rows)=&mut self.threads.title_review {
+            if rows.is_empty() {
+                ui.weak("No imported titles need repair.");
+            } else {
+                ui.weak("Choose title changes. Original messages are preserved.");
+                if ui.small_button("Select all suggestions").clicked() {
+                    for (checked,_) in rows.iter_mut(){*checked=true;}
+                }
+                egui::ScrollArea::vertical().id_salt("repair-titles").max_height(220.).show(ui,|ui|{
+                    for (checked,r) in rows.iter_mut(){
+                        ui.push_id(r.id,|ui|{
+                            ui.checkbox(checked,&r.after);
+                            ui.add(egui::Label::new(format!("Was · {}",r.before)).truncate()).on_hover_text(&r.before);
+                        });
+                    }
+                });
+            }
+            let picks=rows.iter().filter(|(checked,_)|*checked).map(|(_,r)|r).collect::<Vec<_>>();
+            let apply=ui.add_enabled(!picks.is_empty(),egui::Button::new(format!("Apply {} titles",picks.len()))).clicked();
+            if apply || ui.button("Close review").clicked() {
+                if apply { let cmd=format!("/import-improve-titles {}",serde_json::json!(picks)); self.send(cmd); }
+                self.threads.title_review=None;
+            }
+        }
         #[cfg(not(target_os = "android"))]
-        if let Some(command) = command {
-            self.threads.import_feedback = "Importing selected conversations…".into();
-            self.send(command);
-        } else if let Some(path) = selected {
+        if let Some(path) = selected {
             self.threads.import_feedback = "Importing a conversation file…".into();
             self.send(format!("/import-chat {}", serde_json::json!(path)));
         }

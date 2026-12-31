@@ -221,6 +221,11 @@ fn branch(state: &mut State, key: &str, model: String) -> Result<()> {
         .context("No visible user messages")?;
     // Never inherit project paths, native permissions, tool events or file references.
     chat.thread.title = format!("{} · branch", chat.thread.title);
+    // Independent working copies must not be collapsed as duplicate imports.
+    // Keep the source kind, never the session ID or the remote lookup key.
+    chat.thread.imported_from = Some(format!(
+        "branch-{}:{}", item.kind, crate::providers::Provider::new_id()?
+    ));
     chat.thread.model = model;
     let id = state
         .serial

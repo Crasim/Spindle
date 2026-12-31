@@ -67,13 +67,14 @@ pub fn file_text(path: &Path) -> Result<String> {
         path.display(),
         MAX_BYTES >> 20
     );
-    let text = String::from_utf8(bytes).map_err(|_| {
+    let text = crate::documents::decode(&bytes).map_err(|_| {
         anyhow::anyhow!(
             "{} isn't a text file. Attach text, code, logs, HAR/JSON, CSV, Word, PDF or Excel files.",
             path.display()
         )
     })?;
     ensure!(!text.contains('\0'), "{} isn't a text file", path.display());
+    ensure!(text.len() <= MAX_BYTES, "Decoded text exceeds {} MiB", MAX_BYTES >> 20);
     Ok(text)
 }
 

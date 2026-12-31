@@ -394,6 +394,7 @@ impl Engine {
                 let previous = model.as_ref().map(|_| self.state.thread_model(id).to_owned());
                 let info = self.state.thread_mut(id)?;
                 if let Some(t) = title {
+                    info.title_edited |= info.title != t;
                     info.title = t;
                 }
                 if let Some(s) = section {

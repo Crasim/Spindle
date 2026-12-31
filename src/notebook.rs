@@ -8,6 +8,7 @@ use std::{
 };
 
 const MAX_NOTE: usize = 1024 * 1024;
+pub(crate) mod trash;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Link {
@@ -138,18 +139,47 @@ pub fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn bounded_read(path: &Path) -> Result<String> {
-    let mut body = String::new();
+fn note_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
     let file = fs::File::open(path).context("Open the note")?;
     ensure!(file.metadata()?.is_file(), "Choose a Markdown file");
     file.take((MAX_NOTE + 1) as u64)
-        .read_to_string(&mut body)
-        .context("Read UTF-8 Markdown")?;
+        .read_to_end(&mut body)
+        .context("Read Markdown")?;
     ensure!(
         body.len() <= MAX_NOTE,
         "This editor supports Markdown notes up to 1 MiB"
     );
     Ok(body)
+}
+
+fn bounded_read(path: &Path) -> Result<String> {
+    let text = crate::documents::decode(&note_bytes(path)?)?;
+    ensure!(text.len() <= MAX_NOTE, "Decoded Markdown exceeds 1 MiB");
+    Ok(text)
+}
+
+fn update_text(path: &Path, original: &str, text: &str) -> Result<()> {
+    let bytes = note_bytes(path)?;
+    ensure!(
+        crate::documents::decode(&bytes)? == original,
+        "The note changed on disk. Copy your draft before reloading the saved version."
+    );
+    let encoded = match bytes.as_slice() {
+        [0xff, 0xfe, ..] => std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+        [0xfe, 0xff, ..] => std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_be_bytes)
+            .collect(),
+        [0xef, 0xbb, 0xbf, ..] => format!("\u{feff}{text}").into_bytes(),
+        _ => text.as_bytes().to_owned(),
+    };
+    ensure!(encoded.len() <= MAX_NOTE, "Encoded Markdown exceeds 1 MiB");
+    crate::file_history::write_patch(path, &bytes, &encoded, None).context("Save the note")?;
+    Ok(())
 }
 
 pub fn read(root: &Path, relative: &Path) -> Result<String> {
@@ -191,13 +221,7 @@ pub fn save(root: &Path, relative: &Path, original: &str, text: &str) -> Result<
     );
     let path = resolve(root, relative)?;
     ensure!(markdown(&path), "Choose a Markdown file");
-    ensure!(
-        bounded_read(&path)? == original,
-        "The note changed on disk. Copy your draft before reloading the saved version."
-    );
-    crate::file_history::write_patch(&path, original.as_bytes(), text.as_bytes(), None)
-        .context("Save the note")?;
-    Ok(())
+    update_text(&path, original, text)
 }
 
 pub(crate) fn tool_path(root: &Path, path: &Path) -> Result<PathBuf> {
@@ -246,7 +270,7 @@ pub(crate) fn run_file_tool(library: Library, call: &crate::tools::Call, approve
                 "Provide one exact, unique passage and its replacement");
             let after = before.replacen(find, replace, 1);
             ensure!(after.len() <= MAX_NOTE, "The edited note would exceed 1 MiB");
-            crate::file_history::write_patch(approved, before.as_bytes(), after.as_bytes(), None)?;
+            update_text(approved, &before, &after)?;
             Ok(format!("Updated {path}. The previous version is in File History."))
         }
         _ => anyhow::bail!("Not a note file action"),

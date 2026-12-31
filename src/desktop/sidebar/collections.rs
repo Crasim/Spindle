@@ -292,7 +292,11 @@ impl Desktop {
                         if icon_button.clicked() {
                             clicked = Some((row, Some(Action::Unread(!row.unread))));
                         }
-                        let width = (ui.available_width() - side - 1.).max(1.);
+                        let badge=match row.source{
+                            Source::Chat(id)=>super::super::source_badge::Badge::for_chat(state,id),
+                            _=>None
+                        };
+                        let width = (ui.available_width() - side - 1. - if badge.is_some(){17.}else{0.}).max(1.);
                         let label = Text::new(title).size(14.);
                         let label = if row.unread {
                             label.strong().color(accent())
@@ -309,6 +313,7 @@ impl Desktop {
                         if response.clicked() {
                             clicked = Some((row, None));
                         }
+                        if let Some(badge)=badge {badge.show(ui);}
                         let pin = if row.pinned { "Unpin" } else { "Pin" };
                         if small_control_sized(ui, Icon::Pin, pin, row.pinned, size).clicked() {
                             clicked = Some((row, Some(Action::Pin(!row.pinned))));

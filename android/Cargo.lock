@@ -3297,8 +3297,9 @@ dependencies = [
 
 [[package]]
 name = "spindle-android"
-version = "0.3.0-beta.170"
+version = "0.3.0-beta.171"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "axum",
  "base64 0.22.1",

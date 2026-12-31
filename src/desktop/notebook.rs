@@ -1,4 +1,5 @@
 mod activity;
+mod bulk;
 pub(super) use activity::Item as NoteItem;
 use super::{Page, android_ime::ComposerIme, audio::Voice, reader};
 use crate::{notebook::{self, Library, Link}, widgets::{Icon, small}};
@@ -16,6 +17,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Notebook {
+    bulk: bulk::Selection,
     pub(super) activity: activity::Activity,
     library: Library,
     root: Option<PathBuf>,
@@ -51,6 +53,7 @@ struct Note {
 struct NoteCard {
     path: PathBuf,
     excerpt: String,
+    stamp: Option<notebook::trash::Stamp>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -58,6 +61,8 @@ enum AttachmentTab { #[default] Sources, Notes, Conversations }
 
 #[derive(Default)]
 pub(super) struct AttachmentPicker {
+    picked: Option<std::collections::BTreeSet<PathBuf>>,
+    attach_many: bool,
     tab: AttachmentTab,
     library: Library,
     filter: String,
@@ -105,31 +110,104 @@ impl AttachmentPicker {
             .filter(move |path| path.to_string_lossy().to_lowercase().contains(&query))
     }
 
-    fn notes(&mut self, ui: &mut egui::Ui, ime: &mut ComposerIme, height: f32) -> Option<Link> {
+    fn notes(
+        &mut self,
+        ui: &mut egui::Ui,
+        ime: &mut ComposerIme,
+        height: f32,
+        multiple: bool,
+    ) -> Option<Link> {
         ui.horizontal_wrapped(|ui| {
             for library in [Library::Spindle, Library::Obsidian] {
-                if ui.selectable_label(self.library == library, library.label()).clicked() {
+                if ui
+                    .selectable_label(self.library == library, library.label())
+                    .clicked()
+                {
+                    self.picked = None;
                     self.library = library;
                     self.error.clear();
                 }
             }
-            if small(ui, Icon::Cycle, "Refresh note names") { self.loaded = None; }
-        });
-        ime.field(ui, "attachment-note-filter", &mut self.filter, Default::default(), |field| {
-            field.hint_text("Find a note").desired_width(f32::INFINITY)
-        });
-        self.update(ui.ctx());
-        if !self.error.is_empty() { ui.weak(&self.error); }
-        let mut chosen = None;
-        egui::ScrollArea::vertical().max_height(height.max(32.)).show(ui, |ui| {
-            for path in self.rows(&self.filter) {
-                if super::thread_view::menu_item(ui, Icon::Memory, &path.to_string_lossy()) {
-                    chosen = Some(Link { library: self.library, path: path.clone() });
-                }
+            if small(ui, Icon::Cycle, "Refresh note names") {
+                self.loaded = None;
             }
-            if self.pending.is_some() { ui.spinner(); }
-            else if self.rows(&self.filter).next().is_none() { ui.weak("No matching notes"); }
         });
+        let before = self.filter.clone();
+        ime.field(
+            ui,
+            "attachment-note-filter",
+            &mut self.filter,
+            Default::default(),
+            |field| field.hint_text("Find a note").desired_width(f32::INFINITY),
+        );
+        self.update(ui.ctx());
+        if !self.error.is_empty() {
+            ui.weak(&self.error);
+        }
+        let mut chosen = None;
+        let mut batch = if multiple { self.picked.take() } else { None };
+        if multiple {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(paths) = &mut batch {
+                    if self.filter != before {
+                        paths.clear();
+                    }
+                    if ui.small_button("Select all").clicked() {
+                        *paths = self.rows(&self.filter).cloned().collect();
+                    }
+                    if ui
+                        .add_enabled(
+                            !paths.is_empty(),
+                            egui::Button::new(format!("Attach {}", paths.len())),
+                        )
+                        .clicked()
+                    {
+                        self.attach_many = true;
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        batch = None;
+                    }
+                } else if ui.small_button("Select multiple").clicked() {
+                    batch = Some(Default::default());
+                }
+            });
+        }
+        egui::ScrollArea::vertical()
+            .max_height((height - if multiple { 34. } else { 0. }).max(32.))
+            .show(ui, |ui| {
+                for path in self.rows(&self.filter) {
+                    if let Some(paths) = &mut batch {
+                        let mut checked = paths.contains(path);
+                        if ui
+                            .checkbox(&mut checked, path.to_string_lossy().as_ref())
+                            .changed()
+                        {
+                            if checked {
+                                paths.insert(path.clone());
+                            } else {
+                                paths.remove(path);
+                            }
+                        }
+                    } else if super::thread_view::menu_item(
+                        ui,
+                        Icon::Memory,
+                        &path.to_string_lossy(),
+                    ) {
+                        chosen = Some(Link {
+                            library: self.library,
+                            path: path.clone(),
+                        });
+                    }
+                }
+                if self.pending.is_some() {
+                    ui.spinner();
+                } else if self.rows(&self.filter).next().is_none() {
+                    ui.weak("No matching notes");
+                }
+            });
+        if multiple {
+            self.picked = batch;
+        }
         chosen
     }
 }
@@ -188,6 +266,7 @@ impl Note {
 
 impl Notebook {
     pub(super) fn open_item(&mut self, ctx: &egui::Context, item: &NoteItem) {
+        if self.bulk.moving() {return;}
         self.chat_focus = false;
         if self.has_unsaved_work() {
             self.status = "Finish dictation and save the open note before switching notes.".into();
@@ -200,7 +279,8 @@ impl Notebook {
         };
         match open() {
             Ok(note) => {
-                let switched = self.library != item.library || self.root.as_ref() != Some(&item.root);
+                let switched = self.bulk.trash || self.library != item.library || self.root.as_ref() != Some(&item.root);
+                self.bulk=Default::default();
                 self.library = item.library;
                 self.root = Some(item.root.as_ref().clone());
                 self.note = Some(note);
@@ -228,7 +308,8 @@ impl Notebook {
     }
 
     pub(super) fn new_draft(&mut self) {
-        if self.has_unsaved_work() { return; }
+        if self.has_unsaved_work() || self.bulk.moving() { return; }
+        self.bulk.reset();
         self.note = Some(Note::draft());
         self.chat_focus = false;
         self.focus_editor = true;
@@ -326,6 +407,8 @@ impl Notebook {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
+        self.bulk.reset();
+        let trash = self.bulk.trash;
         self.listing = None;
         self.files.clear();
         match self.library.open_editor() {
@@ -341,8 +424,11 @@ impl Notebook {
                 let (tx, rx) = mpsc::channel();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send(notebook::list(&root).map(|paths| {
-                        paths
+                    let _ = tx.send(notebook::trash::list_root(&root, trash).and_then(|folder| {
+                        let Some(root) = folder else {
+                            return Ok(Vec::new());
+                        };
+                        Ok(notebook::list(&root)?
                             .into_iter()
                             .enumerate()
                             .map(|(i, path)| {
@@ -351,9 +437,13 @@ impl Notebook {
                                 } else {
                                     String::new()
                                 };
-                                NoteCard { path, excerpt }
+                                NoteCard {
+                                    stamp: notebook::trash::stamp(&root.join(&path)),
+                                    path,
+                                    excerpt,
+                                }
                             })
-                            .collect()
+                            .collect())
                     }));
                     ctx.request_repaint();
                 });
@@ -441,9 +531,11 @@ impl Notebook {
         ui: &mut egui::Ui,
         ime: &mut ComposerIme,
         speech: &crate::speech::Settings,
-        prefs: &crate::state::Preferences,
+        state: &crate::state::State,
     ) -> Option<(String, String)> {
         use super::Hotkey;
+        if self.poll_moves(ui) {return None;}
+        let prefs=&state.preferences;
         let live = prefs.live_dictation;
         self.activity.update(ui.ctx());
         if !self.activity.error.is_empty() { ui.weak(&self.activity.error); }
@@ -486,6 +578,7 @@ impl Notebook {
                     && self.library != library
                 {
                     self.library = library;
+                    self.bulk=Default::default();
                     self.note = None;
                     self.chat = false;
                     self.selection = None;
@@ -522,7 +615,7 @@ impl Notebook {
             }
             return None;
         };
-        self.capture_panel(ui, &root);
+        if !self.bulk.trash {self.capture_panel(ui, &root);}
         if self.next_check.is_none_or(|at| Instant::now() >= at) {
             self.next_check = Some(Instant::now() + Duration::from_secs(1));
             if let Some(note) = &mut self.note
@@ -546,7 +639,7 @@ impl Notebook {
         }
         let mut attachment = None;
         let mut refresh = false;
-        if self.note.is_none() && super::thread_view::menu_item(ui, Icon::New, &Hotkey::NewNote.hint(prefs, "New note")) {
+        if self.note.is_none() && !self.bulk.active && !self.bulk.trash && super::thread_view::menu_item(ui, Icon::New, &Hotkey::NewNote.hint(prefs, "New note")) {
             self.new_draft();
         }
         if let Some(note) = &mut self.note {
@@ -779,6 +872,9 @@ impl Notebook {
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
+            if self.bulk.trash {ui.strong("Trash");}
+            if self.bulk_controls(ui,&root,ime,state) {return None;}
+            let before=self.filter.clone();
             ime.field(
                 ui,
                 "notes-filter",
@@ -791,6 +887,11 @@ impl Notebook {
                         .margin(egui::Margin::symmetric(12, 8))
                 },
             );
+            if before!=self.filter {
+                let active=self.bulk.active;
+                self.bulk.reset();
+                self.bulk.active=active;
+            }
             let filter = self.filter.to_lowercase();
             let mut open = None;
             ui.scope(|ui| {
@@ -798,7 +899,7 @@ impl Notebook {
                     ui.spinner();
                 }
                 if self.files.is_empty() && self.listing.is_none() {
-                    ui.weak("No notes in this folder.");
+                    ui.weak(if self.bulk.trash { "Trash is empty." } else { "No notes in this folder." });
                 }
                 let columns = ((ui.available_width() + 10.) / 180.).floor().clamp(1., 5.) as usize;
                 let width = ((ui.available_width() - (columns - 1) as f32 * 10.) / columns as f32)
@@ -832,10 +933,15 @@ impl Notebook {
                                             let pinned = item.is_some_and(|i| i.pinned);
                                             let unread = item.is_some_and(|i| i.unread);
                                             let stamp = item.map(|i| i.stamp);
-                                            let response = sticky_card(ui, card, egui::vec2(width, height), pinned, unread);
+                                            let picked=self.bulk.paths.contains(&card.path);
+                                            let response = sticky_card(ui, card, egui::vec2(width, height), pinned, unread, self.bulk.active.then_some(picked));
                                             if response.clicked() {
-                                                open = Some(card.path.clone());
+                                                let modifiers=ui.input(|i|i.modifiers);
+                                                if self.bulk.active || self.bulk.trash || modifiers.command || modifiers.shift {
+                                                    self.bulk.toggle(&card.path,modifiers.shift,&cards);
+                                                } else { open = Some(card.path.clone()); }
                                             }
+                                            if self.bulk.trash || self.bulk.active {continue;}
                                             response.context_menu(|ui| {
                                                 if ui.button(if pinned { "Unpin note" } else { "Pin note" }).clicked() {
                                                     self.activity.pin(self.library, &root, &card.path, !pinned);
@@ -918,10 +1024,14 @@ fn card_excerpt(root: &Path, path: &Path) -> String {
         return String::new();
     };
     let mut bytes = vec![];
-    if file.take(800).read_to_end(&mut bytes).is_err() {
+    if file.take(801).read_to_end(&mut bytes).is_err() {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let Ok(text) =
+        crate::documents::decode_prefix(&bytes[..bytes.len().min(800)], bytes.len() > 800)
+    else {
+        return String::new();
+    };
     let mut lines = text.lines().peekable();
     if lines.peek().is_some_and(|line| line.trim() == "---") {
         lines.next();
@@ -942,7 +1052,14 @@ fn card_excerpt(root: &Path, path: &Path) -> String {
         .collect()
 }
 
-fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2, pinned: bool, unread: bool) -> egui::Response {
+fn sticky_card(
+    ui: &mut egui::Ui,
+    card: &NoteCard,
+    size: egui::Vec2,
+    pinned: bool,
+    unread: bool,
+    selected: Option<bool>,
+) -> egui::Response {
     let size = egui::vec2(size.x.max(1.), size.y);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let dark = ui.visuals().dark_mode;
@@ -969,7 +1086,11 @@ fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2, pinned: boo
         } else {
             paper
         },
-        egui::Stroke::new(1_f32, edge),
+        if selected == Some(true) {
+            egui::Stroke::new(3_f32, ui.visuals().selection.stroke.color)
+        } else {
+            egui::Stroke::new(1_f32, edge)
+        },
         egui::StrokeKind::Inside,
     );
     let fold = rect.right_bottom() - egui::vec2(2., 2.);
@@ -985,10 +1106,21 @@ fn sticky_card(ui: &mut egui::Ui, card: &NoteCard, size: egui::Vec2, pinned: boo
     );
     content.set_clip_rect(content.clip_rect().intersect(rect.shrink(10.)));
     let title = card.path.file_stem().unwrap_or_default().to_string_lossy();
-    if pinned || unread {
+    if pinned || unread || selected.is_some() {
         content.horizontal(|ui| {
-            if pinned { crate::widgets::symbol(ui, Icon::Pin, color); }
-            if unread { ui.label(RichText::new("● Unread").strong().color(color)); }
+            if let Some(on) = selected {
+                ui.label(
+                    RichText::new(if on { "☑" } else { "☐" })
+                        .strong()
+                        .color(color),
+                );
+            }
+            if pinned {
+                crate::widgets::symbol(ui, Icon::Pin, color);
+            }
+            if unread {
+                ui.label(RichText::new("● Unread").strong().color(color));
+            }
         });
     }
     content.add(
@@ -1030,12 +1162,45 @@ impl super::Desktop {
 
     fn note_editor(&mut self, ui: &mut egui::Ui) {
         let settings = self.speech_settings();
-        if let Some((name, text)) = self.notebook.show(ui, &mut self.android_ime, &settings, &self.view.state.preferences) {
+        let moving = self.notebook.bulk.moving();
+        if let Some((name, text)) =
+            self.notebook
+                .show(ui, &mut self.android_ime, &settings, &self.view.state)
+        {
             self.attach_text(name, text);
             self.page = Page::Chat;
         }
+        if moving && !self.notebook.bulk.moving() {
+            self.attachment_picker.loaded = None;
+            self.attachment_picker.pending = None;
+            self.attachment_picker.list.clear();
+            self.attachment_picker.picked = None;
+        }
+        if let Some(chat) = self.notebook.bulk.attach_to.take() {
+            let result = self.notebook.library.root().and_then(|root| {
+                anyhow::ensure!(
+                    self.notebook.root.as_ref() == Some(&root),
+                    "The notes folder changed. Refresh notes first."
+                );
+                self.attach_notes(chat, &root, &self.notebook.bulk.paths.clone())
+            });
+            match result {
+                Ok(()) => {
+                    self.notebook.bulk.reset();
+                    if chat == self.view.state.chat_id {
+                        self.navigate_to(Page::Chat);
+                    } else {
+                        self.open_conversation(chat);
+                    }
+                }
+                Err(error) => self.notebook.status = format!("No notes attached. {error:#}"),
+            }
+        }
         if let Some(note) = self.notebook.chat_request.take() {
-            self.send(format!("/note-chat {}", serde_json::to_string(&note).expect("Serializable note link")));
+            self.send(format!(
+                "/note-chat {}",
+                serde_json::to_string(&note).expect("Serializable note link")
+            ));
         }
         if let Some(path) = self.notebook.history_request.take() {
             self.open_file_history(path);
@@ -1128,7 +1293,7 @@ impl super::Desktop {
         } else {
             crate::widgets::small_control(ui, Icon::Attach, "Attach files, notes, or a conversation", open == Some(menu))
         };
-        if button.clicked() { self.attachment_picker.tab = AttachmentTab::Sources; self.attachment_picker.filter.clear(); }
+        if button.clicked() { self.attachment_picker.tab = AttachmentTab::Sources; self.attachment_picker.filter.clear(); self.attachment_picker.picked=None; }
         let mut files = false;
         let mut note = None;
         let mut chat = None;
@@ -1160,7 +1325,7 @@ impl super::Desktop {
                         if compact { self.more_message_tools(ui); }
                     });
                 }
-                AttachmentTab::Notes => note = self.attachment_picker.notes(ui, &mut self.android_ime, height - 70.),
+                AttachmentTab::Notes => note = self.attachment_picker.notes(ui, &mut self.android_ime, height - 70.,true),
                 AttachmentTab::Conversations => {
                     self.android_ime.field(ui, "attach-chat-filter", &mut self.attachment_picker.filter, Default::default(),
                         |field| field.hint_text("Find a conversation").desired_width(f32::INFINITY));
@@ -1175,6 +1340,16 @@ impl super::Desktop {
                 }
             }
         });
+        if std::mem::take(&mut self.attachment_picker.attach_many)
+            && let Some(paths)=self.attachment_picker.picked.take() {
+            match self.attachment_picker.library.root().and_then(|root|self.attach_notes(self.view.state.chat_id,&root,&paths)) {
+                Ok(())=>{ComposerMenu::dismiss(ui.ctx());}
+                Err(error)=>{
+                    self.attachment_picker.picked=Some(paths);
+                    self.attachment_picker.error=format!("No notes attached. {error:#}");
+                }
+            }
+        }
         if files || note.is_some() || chat.is_some() { ComposerMenu::dismiss(ui.ctx()); }
         if files {
             #[cfg(windows)]
@@ -1250,7 +1425,7 @@ impl super::Desktop {
             }
         });
         if self.attachment_picker.project.as_deref() == Some(project)
-            && let Some(note) = self.attachment_picker.notes(ui, &mut self.android_ime, 160.)
+            && let Some(note) = self.attachment_picker.notes(ui, &mut self.android_ime, 160.,false)
         {
             self.attachment_picker.project = None;
             self.send(format!("/project-note attach {}", serde_json::json!([project, note])));

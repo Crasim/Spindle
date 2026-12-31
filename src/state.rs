@@ -1194,6 +1194,9 @@ pub struct ThreadInfo {
     /// Stable identity of a conversation copied from another local application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Manual titles always take precedence over import repair suggestions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_edited: bool,
     /// Prompt position → shared identifier for independently saved versions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_versions: BTreeMap<usize, PromptVersion>,

@@ -84,6 +84,19 @@ class Connected(unittest.TestCase):
         self.assertNotIn(b"private thinking",data)
         return json.loads(data)
 
+    def test_claude_project_wake_and_late_title(self):
+        self.cl.write_bytes(b"")
+        text = '<wake><project><message trigger="true" from="human">Let&#39;s try 🌊</message></project></wake>'
+        append(self.cl,dict(type="user",sessionId=SID,cwd="C:/work/GDOT",message=dict(role="user",content=text)),
+               dict(type="assistant",sessionId=SID,cwd="C:/work/GDOT/temp",message=dict(role="assistant",content="Ok")))
+        book=self.scan(sources=["claude-code"])
+        key,entry=next(iter(book["entries"].items()))
+        self.assertEqual((entry["project"],entry["title"]),("GDOT","Let's try 🌊"))
+        entry["title"]="<wake>old"
+        self.assertEqual(self.scan(book,sources=["claude-code"])["entries"][key]["title"],"Let's try 🌊")
+        append(self.cl,dict(type="custom-title",customTitle="氷の森 🧊"))
+        self.assertEqual(self.scan(book,sources=["claude-code"])["entries"][key]["title"],"氷の森 🧊")
+
     def test_codex_mixed_history_and_local_delegates(self):
         item=dict(type="McpToolCall",id="job",server="spindle_session",tool="spindle_delegate",
                   arguments=dict(model="worker",task="count"),status="completed",

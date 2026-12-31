@@ -231,6 +231,43 @@ impl Activity {
         self.items.get(index).filter(|i| i.root.as_path() == root)
     }
 
+    pub(super) fn mark_many(
+        &mut self,
+        library: Library,
+        root: &Path,
+        paths: &BTreeMap<PathBuf, Option<Stamp>>,
+        pin: bool,
+        value: bool,
+    ) {
+        for (path, stamp) in paths {
+            let mark = self
+                .ledger
+                .marks
+                .entry(key(library, root, path))
+                .or_default();
+            if pin {
+                mark.pinned = value;
+            } else {
+                mark.unread = value;
+                mark.seen = *stamp;
+            }
+        }
+        for item in &mut self.items {
+            if item.library == library
+                && item.root.as_path() == root
+                && paths.contains_key(&item.path)
+            {
+                if pin {
+                    item.pinned = value;
+                } else {
+                    item.unread = value || paths[&item.path] != Some(item.stamp);
+                }
+            }
+        }
+        self.revision += 1;
+        self.save();
+    }
+
     pub(in crate::desktop) fn pin(
         &mut self,
         library: Library,
@@ -291,6 +328,35 @@ mod tests {
         let mut scan = Scan::default();
         scan.folder(library, root.to_owned()).unwrap();
         scan
+    }
+
+    #[test]
+    fn batch_marks_apply_to_selected_notes_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let library = Library::Spindle;
+        let file = root.join("ledger.json");
+        for name in ["a.md", "b.md", "untouched.md"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let mut tracker = Activity::load(file.clone());
+        tracker.accept(scan(&root, library));
+        let paths = tracker
+            .items
+            .iter()
+            .take(2)
+            .map(|i| (i.path.clone(), Some(i.stamp)))
+            .collect();
+        for value in [true, false] {
+            tracker.mark_many(library, &root, &paths, true, value);
+            tracker.mark_many(library, &root, &paths, false, value);
+            tracker = Activity::load(file.clone());
+            tracker.accept(scan(&root, library));
+            for item in &tracker.items {
+                assert_eq!(item.pinned, value && paths.contains_key(&item.path));
+                assert_eq!(item.unread, item.pinned);
+            }
+        }
     }
 
     #[test]

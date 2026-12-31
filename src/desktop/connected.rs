@@ -100,12 +100,14 @@ impl Panel {
                         .show(ui,|ui|{
                             if id!="side" && !folder.is_empty(){ui.small(folder);}
                             for row in rows{
-                                let text=format!("{}   {}",label(&row.kind),row.title);
-                                let btn=egui::Button::new(text).frame(false).selected(row.key==self.selected).truncate();
-                                if ui.add_sized([ui.available_width(),27.],btn)
-                                    .on_hover_text(format!("{}\n{}\n{}  {}",row.title,row.folder,source(row),when(row.updated))).clicked(){
-                                    self.select(row.key.clone(),tx);
-                                }
+                                ui.horizontal(|ui|{
+                                    super::source_badge::Badge::connected(row,lib.permits_send(&row.key)).show(ui);
+                                    let btn=egui::Button::new(&row.title).frame(false).selected(row.key==self.selected).truncate();
+                                    if ui.add_sized([ui.available_width(),27.],btn)
+                                        .on_hover_text(format!("{}\n{}\n{}  {}",row.title,row.folder,source(row),when(row.updated))).clicked(){
+                                        self.select(row.key.clone(),tx);
+                                    }
+                                });
                             }
                         }).header_response.on_hover_text(folder);
                 }
@@ -423,6 +425,7 @@ impl Panel {
         };
         ui.strong(&row.title);
         ui.horizontal_wrapped(|ui| {
+            super::source_badge::Badge::connected(row,lib.permits_send(&row.key)).show(ui);
             ui.colored_label(
                 crate::widgets::accent(),
                 if lib.permits_send(&row.key) {

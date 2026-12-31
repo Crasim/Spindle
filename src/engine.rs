@@ -2099,7 +2099,6 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 self.state.switch_chat(None)?;
                 Ok("New conversation".into())
             }
-            #[cfg(not(target_os = "android"))]
             "/import-harness" => {
                 let status = crate::migration::receive(&mut self.state, args)?;
                 self.complete_import(&status, true);
@@ -2117,7 +2116,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 self.complete_import(&status, true);
                 Ok(status)
             }
-            "/import-improve-titles" => Ok(self.improve_imported_titles()),
+            "/import-improve-titles" => Ok(crate::conversation_import::titles::apply(&mut self.state, serde_json::from_str(args)?)),
             "/cancel-import" => {
                 self.complete_import("The user closed the import picker.", false);
                 Ok("Import closed".into())

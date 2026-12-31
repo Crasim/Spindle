@@ -36,6 +36,7 @@ pub(super) struct ProjectScreen {
 struct ExportProject {
     project: Project,
     files: bool,
+    webui: bool,
 }
 
 /// An export picked for import, waiting for a folder.
@@ -200,7 +201,10 @@ impl Desktop {
         screen.pending = None;
         let mut start_in = None;
         match result {
-            Err(e) => screen.notice = format!("{e:#}"),
+            Err(e) => {
+                screen.notice = format!("{e:#}");
+                self.notice = screen.notice.clone();
+            }
             Ok(Event::Loaded(p, recent, shares)) => {
                 screen.current = p;
                 screen.recent = recent;
@@ -310,9 +314,10 @@ impl Desktop {
                 }
             }
             #[cfg(windows)]
-            if ui.button("Import project…").on_hover_text("Open a project exported from another Spindle").clicked()
+            if ui.button("Import project…").on_hover_text("Open a Spindle project or an Open WebUI folder export").clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import a Spindle project")
+                    .set_title("Import a project")
+                    .add_filter("Spindle or Open WebUI", &["zip","json"])
                     .add_filter("Spindle project export", &["zip"])
                     .pick_file()
             {
@@ -324,7 +329,7 @@ impl Desktop {
         });
         #[cfg(not(any(windows, target_os = "android")))]
         ui.horizontal(|ui| {
-            ui.label("Import a project export");
+            ui.label("Spindle ZIP or Open WebUI JSON");
             ui.text_edit_singleline(&mut screen.import_path);
             let path = screen.import_path.trim();
             if ui.add_enabled(!path.is_empty(), egui::Button::new("Open")).clicked() {
@@ -332,6 +337,12 @@ impl Desktop {
             }
         });
         if let Some(archive) = import_pick {
+            #[cfg(not(target_os="android"))]
+            if archive.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json")) {
+                self.open_import_settings();
+                self.threads.migration.preview_webui(archive);
+                return;
+            }
             match crate::project_bundle::manifest(&archive) {
                 Ok(manifest) => {
                     let folder = default_folder(&self.view.state.preferences.projects_dir, &manifest.name);
@@ -767,9 +778,8 @@ impl Desktop {
             if row(ui, Icon::Folder, "Files", "Open folder") {
                 action = Some("files");
             }
-            #[cfg(not(target_os = "android"))]
             if row(ui, Icon::Archive, "Export project", "Export…") {
-                screen.exporting = Some(ExportProject { project: project.clone(), files: false });
+                screen.exporting = Some(ExportProject { project: project.clone(), files: false, webui: cfg!(target_os="android") });
             }
             if row(ui, Icon::Copy, "Folder path", "Copy") {
                 ui.ctx().copy_text(projects::display_path(&project.path));
@@ -1181,17 +1191,37 @@ impl Desktop {
 impl Desktop {
     /// The export and import dialogs for moving a project to another Spindle install.
     fn bundle_dialogs(&mut self, ui: &mut egui::Ui) {
-        let chats = self.projects.exporting.as_ref().map(|e| crate::project_bundle::chats(&self.view.state, &e.project.path));
+        let state = &self.view.state;
         let screen = &mut self.projects;
-        if let (Some(export), Some(chats)) = (&mut screen.exporting, chats) {
+        if let Some(export) = &mut screen.exporting {
+            let count = std::iter::once(&state.thread)
+                .chain(state.chats.values().map(|c| &c.thread))
+                .filter(|t| t.project.as_deref() == Some(&export.project.path))
+                .count();
             let mut open = true;
             let mut go = false;
             super::detail_panel(ui, "Export project", "Back", &mut open, |ui| {
                 ui.label(Text::new(&export.project.name).size(22.));
+                #[cfg(not(target_os = "android"))]
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut export.webui, false, "Spindle ZIP");
+                    ui.selectable_value(&mut export.webui, true, "Open WebUI JSON");
+                });
+                if export.webui {
+                    ui.label(format!(
+                        "{count} project chats · text only · 64 MiB maximum"
+                    ));
+                    ui.weak("Includes visible messages, model names and titles. Leaves out project instructions, tools, files and empty chats. Review the text before sharing.");
+                    ui.weak("Use Settings → Data Controls → Import Chats in Open WebUI, then move the chats into a folder. Open WebUI does not create the folder.");
+                    go = ui
+                        .add_enabled(count > 0, egui::Button::new("Export Open WebUI JSON…"))
+                        .clicked();
+                    return;
+                }
                 ui.label(format!(
                     "Saves the project's name, goal, instructions and its {} chat{} to one .zip file. Open it in another Spindle with Projects › Import project.",
-                    chats.len(),
-                    if chats.len() == 1 { "" } else { "s" }
+                    count,
+                    if count == 1 { "" } else { "s" }
                 ));
                 ui.add_space(6.);
                 ui.checkbox(&mut export.files, "Include the project's files");
@@ -1204,14 +1234,30 @@ impl Desktop {
                 go = ui.button("Export…").clicked();
             });
             if go {
-                let name = crate::project_bundle::file_name(&export.project.name);
+                let webui = export.webui;
+                let mut name = crate::project_bundle::file_name(&export.project.name);
+                if webui {
+                    name = format!(
+                        "{} - Open WebUI.json",
+                        name.trim_end_matches(" - Spindle project.zip")
+                    );
+                }
                 #[cfg(windows)]
                 let path = rfd::FileDialog::new()
-                    .set_title("Export a Spindle project")
+                    .set_title("Export project")
                     .set_file_name(name)
-                    .add_filter("Spindle project export", &["zip"])
+                    .add_filter(
+                        if webui {
+                            "Open WebUI"
+                        } else {
+                            "Spindle project export"
+                        },
+                        &[if webui { "json" } else { "zip" }],
+                    )
                     .save_file();
-                #[cfg(not(windows))]
+                #[cfg(target_os = "android")]
+                let path = Some(PathBuf::from(name));
+                #[cfg(not(any(windows, target_os = "android")))]
                 let path = std::env::var_os("HOME").map(|home| {
                     let folder = PathBuf::from(home).join("Downloads");
                     let _ = std::fs::create_dir_all(&folder);
@@ -1219,17 +1265,44 @@ impl Desktop {
                 });
                 if let Some(path) = path {
                     let (project, files) = (export.project.clone(), export.files);
+                    let chats = crate::project_bundle::chats(state, &project.path);
                     screen.start(move || {
+                        if webui {
+                            let (bytes, count) =
+                                crate::project_bundle::open_webui::encode(&project.name, &chats)?;
+                            #[cfg(target_os = "android")]
+                            let location =
+                                crate::android::download_file(&path.to_string_lossy(), &bytes)?;
+                            #[cfg(not(target_os = "android"))]
+                            let location = {
+                                crate::tools::write_generated(&path, &bytes, false)?;
+                                display_path(&path)
+                            };
+                            return Ok(Event::Exported(format!(
+                                "Exported {count} Open WebUI chats to {location}"
+                            )));
+                        }
                         // Report failures the same way, so they show wherever the export started.
-                        let (chats, files) = match crate::project_bundle::export_to(&project, &chats, files, &path) {
+                        let (chats, files) = match crate::project_bundle::export_to(
+                            &project, &chats, files, &path,
+                        ) {
                             Ok(counts) => counts,
-                            Err(e) => return Ok(Event::Exported(format!("Could not export {}: {e:#}", project.name))),
+                            Err(e) => {
+                                return Ok(Event::Exported(format!(
+                                    "Could not export {}: {e:#}",
+                                    project.name
+                                )));
+                            }
                         };
                         Ok(Event::Exported(format!(
                             "Exported {} ({chats} chat{}{}) to {}",
                             project.name,
                             if chats == 1 { "" } else { "s" },
-                            if files > 0 { format!(", {files} file{}", if files == 1 { "" } else { "s" }) } else { String::new() },
+                            if files > 0 {
+                                format!(", {files} file{}", if files == 1 { "" } else { "s" })
+                            } else {
+                                String::new()
+                            },
                             display_path(&path)
                         )))
                     });
@@ -1338,7 +1411,7 @@ impl Desktop {
             ProjectMenu::Export => match projects::existing(path) {
                 Ok(Some(project)) => {
                     self.dismiss_details();
-                    self.projects.exporting = Some(ExportProject { project, files: false });
+                    self.projects.exporting = Some(ExportProject { project, files: false, webui: cfg!(target_os="android") });
                 }
                 Ok(None) => self.notice = "This folder is no longer a Spindle project".into(),
                 Err(e) => self.notice = format!("{e:#}"),

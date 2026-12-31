@@ -416,6 +416,33 @@ pub(crate) fn rtf_text(src: &str) -> Result<String> {
     Ok(out.trim_end().to_owned())
 }
 
+/// For bounded previews, omit only the incomplete final code point.
+pub(crate) fn decode_prefix(bytes: &[u8], truncated: bool) -> Result<String> {
+    if !truncated {
+        return decode(bytes);
+    }
+    let little = bytes.starts_with(&[0xff, 0xfe]);
+    if little || bytes.starts_with(&[0xfe, 0xff]) {
+        let even = &bytes[..bytes.len() & !1];
+        let pair = [even[even.len() - 2], even[even.len() - 1]];
+        let last = if little {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        };
+        if (0xd800..=0xdbff).contains(&last) {
+            return decode(&even[..even.len() - 2]);
+        }
+        return decode(even);
+    }
+    if let Err(err) = std::str::from_utf8(bytes)
+        && err.error_len().is_none()
+    {
+        return decode(&bytes[..err.valid_up_to()]);
+    }
+    decode(bytes)
+}
+
 pub(crate) fn decode(bytes: &[u8]) -> Result<String> {
     for (bom, little) in [(&[0xff, 0xfe][..], true), (&[0xfe, 0xff][..], false)] {
         if let Some(data) = bytes.strip_prefix(bom) {

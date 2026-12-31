@@ -35,6 +35,27 @@ def json_rows(path, preview=False, end=None):
                 return
 
 
+def claude_name(path):
+    # The rename event is usually the last record, even on very large chats.
+    with path.open("rb") as f:
+        start = max(0, f.seek(0,2) - 65536)
+        f.seek(start)
+        lines = f.read(65536).splitlines()
+    fallback = ""
+    for line in reversed(lines[int(start > 0):]):
+        if b'"custom-title"' not in line and b'"ai-title"' not in line:
+            continue
+        with contextlib.suppress(ValueError, UnicodeError):
+            row = json.loads(line)
+            if not isinstance(row,dict):
+                continue
+            if row.get("type") == "custom-title" and (title := readable_title(row.get("customTitle"))):
+                return title
+            if row.get("type") == "ai-title":
+                fallback = fallback or readable_title(row.get("aiTitle"))
+    return fallback
+
+
 def header(kind, path, names):
     folder, sid, title, first, model = "", "", "", "", ""
     for row in json_rows(path, True):
@@ -48,27 +69,29 @@ def header(kind, path, names):
                     return
                 sid = data.get("id")
                 folder = data.get("cwd") or ""
-                title = names.get(sid) or data.get("title") or ""
+                title = readable_title(names.get(sid)) or readable_title(data.get("title"))
             elif tag == "turn_context":
                 model = data.get("model") or model
             elif data.get("type") == "user_message":
-                first = label(data.get("message"))
+                first = first or request_title(data.get("message"))
             elif data.get("role") == "user":
-                first = label(body(data.get("content")))
+                first = first or request_title(body(data.get("content")))
         else:
             if row.get("isSidechain") or row.get("isMeta"):
                 continue
-            sid = row.get("sessionId") or sid
-            folder = row.get("cwd") or folder
-            if tag == "custom-title":
-                title = row.get("customTitle")
+            sid = sid or row.get("sessionId")
+            folder = folder or row.get("cwd")
+            if tag in ("custom-title","ai-title"):
+                title = readable_title(row.get("customTitle") or row.get("aiTitle")) or title
             if tag == "user":
-                first = label(body((row.get("message") or {}).get("content")))
+                first = first or request_title(body((row.get("message") or {}).get("content")))
         if first and first.startswith(CONTROL):
             first = ""
-        if sid and (first or title):
+        if sid and (first or title) and (folder or kind=="codex"):
             break
     if sid:
+        if kind == "claude-code":
+            title = claude_name(path) or title
         return dict(id=sid, title=title or first, cwd=folder, model=model)
 
 
@@ -244,32 +267,31 @@ def file_sessions(kind,root,book):
                     names[row["id"]] = label(row["thread_name"])
     listing = book["entries"]
     paths = {}
-    for pattern in PATTERNS[kind]:
-        for path in children(root,pattern):
-            try:
-                fid = digest(str(path))
-                stamp = version_of(path)
-                entry = request["index"].get(fid)
-                if not entry or entry["stamp"] != stamp:
-                    meta = header(kind,path,names)
-                    if not meta:
-                        continue
-                    entry = metadata(kind,root,meta,stamp,int(path.stat().st_mtime),
-                                     path.parent.name=="archived_sessions")
-                    if not entry:
-                        continue
-                    entry["fid"] = fid
-                if entry["sid"] in names:
-                    entry["title"] = names[entry["sid"]][:110]
-                key = entry["key"]
-                before = listing.get(key)
-                if before and (not before["archived"],before["updated"]) >= (
-                        not entry["archived"],entry["updated"]):
+    for path in session_paths_for(kind,root):
+        try:
+            fid = digest(str(path))
+            stamp = version_of(path)
+            entry = request["index"].get(fid)
+            if not entry or entry["stamp"] != stamp or not readable_title(entry.get("title")):
+                meta = header(kind,path,names)
+                if not meta:
                     continue
-                listing[key] = entry
-                paths[key] = path
-            except (ValueError, OSError, TypeError, AttributeError, RecursionError):
-                book["skipped"] += 1
+                entry = metadata(kind,root,meta,stamp,int(path.stat().st_mtime),
+                                 path.parent.name=="archived_sessions")
+                if not entry:
+                    continue
+                entry["fid"] = fid
+            if readable_title(names.get(entry["sid"])):
+                entry["title"] = names[entry["sid"]][:110]
+            key = entry["key"]
+            before = listing.get(key)
+            if before and (not before["archived"],before["updated"]) >= (
+                    not entry["archived"],entry["updated"]):
+                continue
+            listing[key] = entry
+            paths[key] = path
+        except (ValueError, OSError, TypeError, AttributeError, RecursionError):
+            book["skipped"] += 1
     # Keep the foreground thread responsive. A bulk scan adds a bounded batch
     # of new or changed transcripts across both providers, newest first.
     bulk = kind in request.get("bulk", ())
@@ -294,8 +316,8 @@ def file_sessions(kind,root,book):
             if not chat or chat.get("id") != entry["sid"] or entry["stamp"] != version_of(path):
                 raise ValueError("session changed")
             entry["model"] = label(chat.get("model")) or entry["model"]
-            if chat.get("title"):
-                entry["title"] = label(chat["title"])[:110]
+            if readable_title(chat.get("title")):
+                entry["title"] = readable_title(chat["title"])[:110]
             if not entry.get("inherited") or any(m.get("role") == "user" for m in chat["messages"]):
                 materialize(entry,chat["messages"])
             if background and "lines" in entry:

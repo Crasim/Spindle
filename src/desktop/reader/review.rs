@@ -74,19 +74,10 @@ enum Preview {
 const MAX_TEXT: usize = 64 * 1024;
 
 fn short_text(raw: &[u8], json: bool) -> Result<Content, String> {
-    let mut bytes = &raw[..raw.len().min(MAX_TEXT)];
-    if bytes.contains(&0) {
-        return Err("No text preview for this file.".into());
-    }
-    if raw.len() > MAX_TEXT
-        && let Err(e) = std::str::from_utf8(bytes)
-        && e.error_len().is_none()
-    {
-        bytes = &bytes[..e.valid_up_to()];
-    }
-    let mut text = std::str::from_utf8(bytes)
-        .map_err(|_| "No text preview for this file.")?
-        .to_owned();
+    let bytes = &raw[..raw.len().min(MAX_TEXT)];
+    let mut text = crate::documents::decode_prefix(bytes, raw.len() > MAX_TEXT)
+        .map_err(|_| "No text preview for this file.")?;
+    if text.contains('\0') { return Err("No text preview for this file.".into()); }
     if raw.len() > MAX_TEXT {
         text.push_str("\n\n… Showing the first 64 KB.");
     } else if json

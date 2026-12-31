@@ -31,6 +31,31 @@ class ImportTest(unittest.TestCase):
     def session(self, path, *rows):
         return self.write(path, "\n".join(map(json.dumps, rows)))
 
+    def test_claude_folder_levels_and_session_consistent(self):
+        path="d/projects/c--work-GDOT/main.jsonl"
+        msg=dict(type="user",sessionId="one",cwd="C:/work/GDOT",message=dict(role="user",
+            content='<wake reason="mention"><project><message from="human">Hello &amp; 你好</message></project></wake>'))
+        self.session(path,msg,dict(msg,cwd="C:/work/GDOT/temp"))
+        self.session("d/projects/c--work-GDOT/main/subagents/agent.jsonl",dict(msg,sessionId="helper"))
+        for folder in ("d","d/projects","d/projects/c--work-GDOT",path):
+            book=m.Inventory()
+            book.scan("claude-code",self.root/folder)
+            group,=book.groups.values()
+            self.assertEqual(group["name"],"GDOT")
+            chat,=group["chats"]
+            self.assertEqual((chat["origin"],chat["title"]),("claude-code:one","Hello & 你好"))
+        self.session("d/projects/other/main.jsonl",dict(msg,sessionId="two",cwd="D:/elsewhere/GDOT"))
+        self.book.scan("claude-code",self.root/"d")
+        self.assertEqual(len(self.book.groups),2)
+
+    def test_chatgpt_export_title_recovery(self):
+        for raw in ('{"key":"value"}',"9cd10eac-203d-4257-975b-28830cf45b1d","ðŸ broken","作品 🦉"):
+            book=m.Inventory()
+            book.add("openai",dict(title=raw,conversation_id="a",current_node="x",mapping={
+                "x":dict(message=dict(author=dict(role="user"),content=dict(parts=["## My request for Codex:\n你好 🦊"])))}))
+            self.assertEqual(next(iter(book.groups.values()))["chats"][0]["title"],
+                raw if raw.startswith("作品") else "你好 🦊")
+
     def test_folder_group_titles_redaction_and_references(self):
         self.session("c/session_index.jsonl", dict(id="a", thread_name="Review"))
         self.session("c/sessions/2026/12/18/one.jsonl",

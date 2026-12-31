@@ -187,7 +187,7 @@ impl Desktop {
             ui.label("Note → Export Markdown");
             ui.label("Chat menu → Export conversation");
             #[cfg(not(target_os = "android"))]
-            ui.label("Projects → Export project to include chats and optional files");
+            ui.label("Projects → Export project for a Spindle ZIP or Open WebUI chat JSON");
             ui.label("Bobbins → Export to share a template");
         });
         if let Some(pending) = &self.factory.pending {
