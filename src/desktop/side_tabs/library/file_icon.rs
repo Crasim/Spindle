@@ -22,6 +22,11 @@ impl FileIcon {
             "rs" => ("Rs", "Rust", Orange),
             "json" | "jsonc" | "jsonl" => ("{}", "JSON", Yellow),
             "toml" | "yaml" | "yml" | "ini" | "cfg" => ("≡", "Configuration", Indigo),
+            "log" | "err" | "out" => ("LOG", "Log", Yellow),
+            "glb" | "gltf" | "obj" | "fbx" | "stl" | "3mf" | "ply" | "scn" | "res" => ("3D", "3D asset", Violet),
+            "gd" | "gdshader" | "gdshaderinc" => ("GD", "Godot source", Blue),
+            "tscn" => ("SCN", "Godot scene", Green),
+            "godot" | "import" | "tres" | "ctex" => ("GD", "Godot resource", Indigo),
             "c" | "h" | "cpp" | "hpp" | "cs" | "go" | "java" | "kt" | "swift" => {
                 ("</>", "Source code", Blue)
             }

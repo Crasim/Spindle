@@ -48,6 +48,11 @@ fn chats(state: &State) -> impl Iterator<Item = u64> + '_ {
     )
 }
 
+fn source_label(kind:&str)->String{
+    let name=super::source_badge::source_name(kind);
+    if kind.starts_with("branch-"){format!("{name} · branch")}else{name.into()}
+}
+
 fn source(t: &ThreadInfo) -> &str {
     t.imported_from
         .as_deref()
@@ -97,7 +102,7 @@ impl ChatSearch {
     }
     fn search(&self, state: &State, since: Option<chrono::NaiveDate>) -> Vec<SearchResult> {
         let q = Needle::new(&self.query);
-        if q.text.is_empty() {
+        if q.text.is_empty() && self.filters.source.is_none() {
             return vec![];
         }
         let mut skip = self.page * PAGE;
@@ -129,9 +134,6 @@ impl ChatSearch {
             {
                 continue;
             }
-            let Some(index) = self.index.ready.get(&id) else {
-                continue;
-            };
             let title = thread.label(history);
             let mut matched = false;
             let make = |row: Option<usize>, excerpt: Option<String>, when: Option<i64>| {
@@ -154,9 +156,32 @@ impl ChatSearch {
                     row,
                     title: title.to_owned(),
                     location,
-                    source: source(thread).into(),
+                    source: source_label(source(thread)),
                     excerpt,
                 }
+            };
+            // A source-only search is a list of conversations, not a full-text scan.
+            if q.text.is_empty() {
+                if history.is_empty() && thread.title.is_empty() {
+                    continue;
+                }
+                if let Some(date) = since
+                    && !(0..history.len()).rev().any(|i| message_time(thread, i)
+                        .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+                        .is_some_and(|v| v.with_timezone(&chrono::Local).date_naive() >= date))
+                {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    rows.push(make(None, None, None));
+                    if rows.len() > PAGE { return rows; }
+                }
+                continue;
+            }
+            let Some(index) = self.index.ready.get(&id) else {
+                continue;
             };
             for (i, text) in index.rows(&q) {
                 let when = message_time(thread, i);
@@ -181,6 +206,8 @@ impl ChatSearch {
                 && since.is_none()
                 && (!history.is_empty() || !thread.title.is_empty())
                 && (title.to_lowercase().contains(&q.text)
+                    || (thread.imported_from.is_some() && source_label(source(thread)).to_lowercase().contains(&q.text))
+                    || (source(thread)=="open-webui" && q.text=="openwebui")
                     || thread
                         .imported_from
                         .as_deref()
@@ -232,7 +259,7 @@ impl Desktop {
             Default::default(),
             |field| {
                 field
-                    .hint_text("Find a title, message or original chat ID")
+                    .hint_text("Find a title, message, source or original chat ID")
                     .desired_width(width)
                     .margin(egui::Margin::symmetric(12, 8))
             },
@@ -276,12 +303,12 @@ impl Desktop {
                     }
                 });
             crate::widgets::InlineChoice::from_id_salt("find-source")
-                .selected_text(search.filters.source.as_deref().unwrap_or("All sources"))
+                .selected_text(search.filters.source.as_deref().map(source_label).unwrap_or_else(||"All sources".into()))
                 .width(144.)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut search.filters.source, None, "All sources");
                     for kind in sources {
-                        ui.selectable_value(&mut search.filters.source, Some(kind.into()), kind);
+                        ui.selectable_value(&mut search.filters.source, Some(kind.into()), source_label(kind));
                     }
                 });
             if devices.len() > 1 || search.filters.device.is_some() {
@@ -345,7 +372,7 @@ impl Desktop {
         };
         ui.add_space(7.);
         if search.dirty {
-            if !search.index.update(state, ui.ctx()) {
+            if !search.query.trim().is_empty() && !search.index.update(state, ui.ctx()) {
                 if search.index.failed {
                     ui.label("Could not finish indexing. Check the workspace and try again.");
                     if ui.button("Retry").clicked() {
@@ -369,7 +396,7 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             if search.results.is_empty() {
                 ui.weak(if search.query.trim().is_empty() {
-                    "Search project chats and archived conversations. Tool output is excluded."
+                    if search.filters.source.is_some() {"No conversations match these filters."} else {"Search messages or choose a source to list its chats."}
                 } else {
                     "No matches for these filters."
                 });
@@ -461,6 +488,25 @@ impl Desktop {
 mod tests {
     use super::*;
     use crate::ollama::Message;
+
+    #[test]
+    fn browse_import_source_without_text_or_model_match(){
+        let mut state=State::default();
+        state.thread.imported_from=Some("open-webui:saved".into());
+        state.thread.title="A renamed chat".into();
+        state.thread.model="different".into();
+        state.history.push(Message::new("user","Hello"));
+        let mut s = ChatSearch::default();
+        s.filters.source = Some("open-webui".into());
+        let rows = s.search(&state, None);
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].source,"Open WebUI");
+        let mut s=indexed(&state,"");
+        for q in ["Open WebUI","open-webui","openwebui"]{
+            s.query=q.into();
+            assert_eq!(s.search(&state,None).len(),1);
+        }
+    }
 
     #[test]
     fn search_scopes_imports_dates_branches_and_deletions() {

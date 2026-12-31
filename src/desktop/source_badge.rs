@@ -7,12 +7,29 @@ pub(super) struct Badge<'a> {
     mode: &'static str,
 }
 
+pub(super) fn source_name(kind: &str) -> &'static str {
+    match kind.strip_prefix("branch-").unwrap_or(kind) {
+        "Spindle" => "Spindle",
+        "spindle-export" => "Spindle export",
+        "openai" => "ChatGPT",
+        "claude" => "Claude",
+        "open-webui" => "Open WebUI",
+        "openclaw" => "OpenClaw",
+        "Imported" => "Imported",
+        other => crate::libraries::label(other),
+    }
+}
+
 impl<'a> Badge<'a> {
     pub(super) fn for_chat(state: &'a crate::state::State, id: u64) -> Option<Self> {
         let (thread, _) = state.thread_data(id)?;
         Self::copy(thread).or_else(|| {
             // Older releases kept the last branch link only on the source device.
-            let (key, _) = state.libraries.branches.iter().find(|(_, (chat, _))| *chat == id)?;
+            let (key, _) = state
+                .libraries
+                .branches
+                .iter()
+                .find(|(_, (chat, _))| *chat == id)?;
             Some(Self {
                 kind: state.libraries.session(key).map_or("", |row| &row.kind),
                 mode: "Detached branch",
@@ -49,13 +66,7 @@ impl<'a> Badge<'a> {
         }
     }
     pub(super) fn description(self) -> String {
-        let name = match self.kind {
-            "openai" => "ChatGPT",
-            "claude" => "Claude",
-            "open-webui" => "Open WebUI",
-            "openclaw" => "OpenClaw",
-            kind => crate::libraries::label(kind),
-        };
+        let name = source_name(self.kind);
         format!("{name} · {}", self.mode)
     }
     fn logo(self, ctx: &egui::Context) -> Option<(egui::TextureHandle, bool)> {
@@ -99,10 +110,34 @@ impl<'a> Badge<'a> {
         ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
         Some((tex, tint))
     }
+    fn tag(self) -> Option<&'static str> {
+        match self.kind {
+            "open-webui" => Some("WebUI"),
+            "spindle-export" => Some("Export"),
+            "openclaw" => Some("Claw"),
+            "hermes" => Some("Hermes"),
+            _ => None,
+        }
+    }
+    pub(super) fn width(self) -> f32 {
+        if self.tag().is_some() { 46. } else { 16. }
+    }
     pub(super) fn show(self, ui: &mut egui::Ui) {
-        let size = egui::vec2(16., 16.);
+        let size = egui::vec2(self.width(), 16.);
         let description = self.description();
-        let r = if let Some((tex, tint)) = self.logo(ui.ctx()) {
+        let r = if let Some(tag) = self.tag() {
+            let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 4., ui.visuals().faint_bg_color);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                tag,
+                egui::FontId::proportional(11.),
+                ui.visuals().text_color(),
+            );
+            r
+        } else if let Some((tex, tint)) = self.logo(ui.ctx()) {
             let image = egui::Image::new((tex.id(), size));
             ui.add(if tint {
                 image.tint(ui.visuals().text_color())

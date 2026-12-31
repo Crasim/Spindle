@@ -41,6 +41,7 @@ mod compaction;
 mod control;
 mod desktop;
 mod device_status;
+mod model_preview;
 mod diff;
 mod diagnostics;
 mod documents;

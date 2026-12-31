@@ -9,11 +9,13 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 pub(crate) mod native;
 #[cfg(not(target_os = "android"))]
 mod reader;
 mod sharing;
+pub(crate) mod handoff;
 pub use sharing::{publish, receive};
 #[cfg(test)]
 mod tests;
@@ -24,7 +26,7 @@ pub const SOURCES: [(&str, &str); 4] = [
     ("opencode", "OpenCode"),
     ("hermes", "Hermes"),
 ];
-pub const SYNC_ALL_SOURCES: [&str; 2] = ["codex", "claude-code"];
+pub const SYNC_ALL_SOURCES: [&str; 3] = ["codex", "claude-code", "opencode"];
 
 /// Bind consent to the pool and device shown when the user made the choice.
 pub fn sync_scope(sync: &crate::sync::adapter::SyncState) -> String {
@@ -42,7 +44,7 @@ pub struct Line {
     pub role: String,
     pub content: String,
 }
-/// Display-only results of Spindle's narrowly scoped native MCP worker.
+/// Display-only results from Spindle MCP workers and Claude Agent/Task calls.
 /// Excluded from branches, prompts, revision hashes and shared histories.
 #[derive(Clone, Deserialize)]
 pub struct Delegate {
@@ -50,7 +52,19 @@ pub struct Delegate {
     pub task: String,
     pub answer: String,
     pub failed: bool,
+    #[serde(default)]
+    pub at: usize,
+    #[serde(default)]
+    pub native_agent: bool,
 }
+
+#[derive(Clone, Deserialize)]
+pub struct ClaudeActivity {
+    pub at: usize,
+    pub tools: usize,
+    pub posts: Vec<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -63,6 +77,8 @@ pub struct Session {
     pub updated: i64,
     pub model: String,
     pub archived: bool,
+    /// Non-reversible grouping key for multiple sessions of a single request.
+    pub family: String,
     pub fid: String,
     pub stamp: String,
     pub revision: String,
@@ -70,6 +86,8 @@ pub struct Session {
     pub lines: Arc<Vec<Line>>,
     #[serde(skip_serializing)]
     pub delegates: Option<Arc<Vec<Delegate>>>,
+    #[serde(skip_serializing)]
+    pub activity: Arc<Vec<ClaudeActivity>>,
     /// Local Codex fork prefix. Never include parent contents in a child share.
     #[serde(skip_serializing)]
     pub inherited: Arc<Vec<Line>>,
@@ -94,6 +112,13 @@ pub struct Index {
 #[serde(default)]
 pub struct Library {
     pub enabled: BTreeSet<String>,
+    /// Local navigation only. Source labels are never opened as filesystem paths.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_links: BTreeMap<String, ProjectLink>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    handoffs: BTreeMap<String, handoff::Receipt>,
+    #[serde(skip)]
+    pub inspecting: Option<String>,
     /// Local opt-ins only. Absent on upgrade, never published to the pool.
     pub connected_send: BTreeSet<String>,
     /// Each explicit share belongs only to the original device in that pool.
@@ -126,7 +151,53 @@ pub struct Library {
     #[serde(skip)]
     pub branched: Option<(String, u64)>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProjectLink {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl Session {
+    pub fn folder_key(&self) -> Option<String> {
+        if !self.host.is_empty() || self.folder.trim().is_empty() {
+            return None;
+        }
+        let mut folder = self.folder.clone();
+        if cfg!(windows) && folder.as_bytes().get(1) == Some(&b':') {
+            folder = folder.replace('\\', "/");
+            folder.make_ascii_lowercase();
+        }
+        while folder.len() > 1 && folder.ends_with('/') && !folder.ends_with(":/") {
+            folder.pop();
+        }
+        Some(folder)
+    }
+}
+
 impl Library {
+    pub fn linked_project(&self, row: &Session) -> Option<&ProjectLink> {
+        if self.project_links.is_empty() { return None; }
+        self.project_links.get(&row.folder_key()?)
+    }
+
+    pub fn forget_project(&mut self, path: &Path) {
+        self.project_links.retain(|_, target| target.path != path);
+    }
+
+    fn link_project(&mut self, folder: String, path: Option<PathBuf>) -> Result<()> {
+        if let Some(path) = path {
+            ensure!(
+                self.index.entries.values().any(|s| s.folder_key().as_ref() == Some(&folder)),
+                "This local folder is no longer in Connected chats. Refresh and try again."
+            );
+            let project = crate::projects::existing(&path)?.context("Open a Spindle project first.")?;
+            ensure!(project.path == path, "The project location changed. Reopen it first.");
+            self.project_links.insert(folder, ProjectLink { name: project.name, path });
+        } else {
+            self.project_links.remove(&folder);
+        }
+        Ok(())
+    }
     pub fn syncs_all(&self, kind: &str, scope: &str) -> bool {
         SYNC_ALL_SOURCES.contains(&kind)
             && self.enabled.contains(kind)
@@ -169,6 +240,9 @@ impl Library {
 // Commands carry only an unguessable one-use ticket through the UI channel.
 // Local reads and sharing choices come from the desktop UI.
 pub enum Action {
+    Inspect(Option<String>),
+    Handoff(handoff::Preview, String),
+    LinkProject(String, Option<PathBuf>),
     Source(String, bool),
     ConnectedSend(String, bool),
     Send(String, String, String),
@@ -249,6 +323,7 @@ struct PendingBranch {
 
 pub struct Controller {
     selected: String,
+    delivery: Option<handoff::Delivery>,
     pending: Option<PendingBranch>,
     next: Instant,
     job: Option<tokio::task::JoinHandle<Result<Index>>>,
@@ -258,6 +333,7 @@ impl Default for Controller {
     fn default() -> Self {
         Self {
             selected: String::new(),
+            delivery: None,
             pending: None,
             next: Instant::now(),
             job: None,
@@ -274,6 +350,7 @@ impl Drop for Controller {
 }
 impl Controller {
     fn cancel(&mut self, lib: &mut Library) {
+        self.delivery = None;
         if let Some(job) = self.job.take() {
             job.abort();
         }
@@ -304,8 +381,27 @@ impl Controller {
         result.map(|()| String::new())
     }
     fn apply(&mut self, state: &mut State, action: Action, models: &[String]) -> Result<()> {
+        let (action,delivery)=match action {
+            Action::Handoff(preview,prompt)=>{
+                let (action,receipt)=preview.validate(state,&prompt)?;
+                (action,Some(receipt))
+            }
+            other=>(other,None),
+        };
         let lib = &mut state.libraries;
         match action {
+            Action::Handoff(..)=>unreachable!(),
+            Action::Inspect(key)=>{
+                ensure!(lib.sending.is_none() && !lib.branching,"Another connected action is in progress.");
+                if let Some(k)=&key {
+                    let s=lib.index.entries.get(k).context("Choose a local session.")?;
+                    ensure!(lib.connected_send.contains(&s.kind) && lib.enabled.contains(&s.kind)
+                        && s.host.is_empty() && !s.archived,"Enable connected send for the destination.");
+                }
+                self.cancel(lib);
+                lib.inspecting=key;
+            }
+            Action::LinkProject(folder, path) => lib.link_project(folder, path)?,
             Action::ConnectedSend(kind, on) => {
                 ensure!(
                     !cfg!(target_os = "android")
@@ -335,7 +431,7 @@ impl Controller {
             Action::Send(key, rev, text) => {
                 #[cfg(target_os = "android")]
                 {
-                    let _ = (key, rev, text);
+                    let _ = (key, rev, text,delivery);
                     anyhow::bail!("Send from the source computer.");
                 }
                 #[cfg(not(target_os = "android"))]
@@ -362,8 +458,16 @@ impl Controller {
                     self.selected = key.clone();
                     lib.sending = Some(key);
                     lib.feedback = None;
+                    lib.inspecting=None;
+                    self.delivery=delivery;
+                    let check=self.delivery.as_ref().and_then(|d|d.check.clone());
                     let config = lib.scan_config(state.space.as_ref());
                     self.job = Some(tokio::spawn(async move {
+                        if let Some((key,rev))=check {
+                            let fresh=reader::scan(&config,&key,true).await?;
+                            ensure!(fresh.entries.get(&key).is_some_and(|s|!s.unavailable && s.revision==rev),
+                                "The handoff source changed. Review the latest messages first.");
+                        }
                         native::resume(config, s, text).await
                     }));
                 }
@@ -404,7 +508,7 @@ impl Controller {
                     !cfg!(target_os = "android")
                         && SYNC_ALL_SOURCES.contains(&kind.as_str())
                         && lib.enabled.contains(&kind),
-                    "Connect Codex or Claude Code on this computer first."
+                    "Connect Codex, Claude Code or OpenCode on this computer first."
                 );
                 let sync = state.space.as_ref().context("Set up a sync pool first.")?;
                 ensure!(
@@ -476,6 +580,7 @@ impl Controller {
                 lib.branching = true;
             }
             Action::Open(key) => {
+                lib.inspecting=None;
                 if key != self.selected && lib.sending.is_none() {
                     self.cancel(lib);
                 }
@@ -525,6 +630,7 @@ impl Controller {
         let pending = self.pending.take();
         let lib = &mut state.libraries;
         let sending = lib.sending.take();
+        let delivery=self.delivery.take();
         if sending.is_some() {
             lib.completed = lib.completed.wrapping_add(1);
         }
@@ -566,6 +672,9 @@ impl Controller {
                 lib.checked = now();
                 lib.error = None;
                 if let Some(key) = sending {
+                    if let Some(delivery)=delivery && let Some(target)=lib.index.entries.get(&key).cloned(){
+                        delivery.confirm(lib,&target);
+                    }
                     lib.feedback =
                         Some((key, true, "Reply verified in the original session.".into()));
                 } else if let Some(pending) = pending

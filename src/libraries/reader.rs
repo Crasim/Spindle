@@ -27,6 +27,9 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
     if !selected.is_empty() {
         wanted.insert(selected);
     }
+    if let Some(key)=lib.inspecting.as_deref(){
+        wanted.insert(key);
+    }
     let mut index = BTreeMap::new();
     let mut loaded = BTreeMap::new();
     let mut stamps = BTreeMap::new();
@@ -115,6 +118,7 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
             s.lines = old.lines.clone();
             if key == selected && old.stamp == s.stamp && s.delegates.is_none() {
                 s.delegates = old.delegates.clone();
+                s.activity = old.activity.clone();
                 s.inherited = old.inherited.clone();
                 s.inherited_jobs = old.inherited_jobs;
                 s.history_gap = old.history_gap;

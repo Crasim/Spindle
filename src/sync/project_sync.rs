@@ -452,6 +452,7 @@ fn remove_local_project(state: &mut State, sync: &mut SyncState, path: &Path, id
         .memories
         .retain(|m| m.project.as_deref() != Some(path));
     state.project_notes.remove(path);
+    state.libraries.forget_project(path);
     state.archived_projects.remove(path);
     sync.projects.remove(path);
     sync.base.remove(&format!("project:{id}"));

@@ -83,6 +83,9 @@ pub fn publish(lib: &Library, sync: &SyncState, space: &mut Space) -> Result<usi
         };
         let mut header = json!({"kind":kind,"project":row.project,"title":row.title,"updated":row.updated,
             "model":row.model,"revision":row.revision,"archived":row.archived});
+        if kind=="claude-code" && valid(&row.family) {
+            header["family"]=json!(row.family);
+        }
         if let Some(previous) = old.filter(|v| v["revision"] == row.revision) {
             header["pages"] = previous["pages"].clone();
         } else {
@@ -219,6 +222,9 @@ pub fn receive(
                     kind: kind.into(),
                     title: field("title"),
                     project: field("project"),
+                    family: if kind=="claude-code" && header["family"].as_str().is_some_and(valid) {
+                        field("family")
+                    } else {String::new()},
                     model: field("model"),
                     revision: rev.into(),
                     host: if name.is_empty() {

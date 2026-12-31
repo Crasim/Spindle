@@ -142,6 +142,10 @@ Spindle reads UTF-8 and byte-order-marked UTF-16 Markdown, plain text attachment
 
 ## Recognize and update imported conversations
 
+Open **Search** and choose a source such as **Open WebUI** in **All sources**. Leave the search field empty to browse that source, or enter text to narrow the results. The **WebUI** tag in chat and project lists identifies imported Open WebUI conversations. The source comes from the import record and stays with the chat after a rename or model change. Older chats without a recorded source cannot be identified from the model alone.
+
+In **Connected chats**, Claude's **Conversation** view groups messages by request. Expand **Work** for updates and **Subagents** for saved worker replies on the source computer. Choose **Transcript** to review the original visible sequence. See [Connected chats](connected-chats.md) to sync an OpenCode library with your paired devices.
+
 On desktop, go to **Settings → Imports**. For Claude Code, select the home folder, its **projects** directory, one session directory inside it or a session JSONL file. The first recorded working directory determines the project. Check the full path when projects have the same name. A session in a subfolder can appear under the subfolder name. The source folder names can be encoded.
 
 **Preview projects** shows previous destinations and counts new chats by source ID. Reimporting a group skips known chats, including ones you renamed. Check the suggested destination before accepting. The local Codex and Claude Code scanner also lets you search **Projects** by folder path or chat title. It uses the original workspace. See the [import guide](harness-import.md) to copy into a different folder.
@@ -224,6 +228,20 @@ Use the pencil beside one of your prompts to edit it. **Send** creates another v
 Open **Settings → Imports**, or type `/import-chat`. On desktop, **Bring projects into Spindle** previews groups of chats from Codex, Claude Code, Claude, OpenAI, OpenClaw, Hermes and OpenCode. Combine the groups for one project and optionally collect related files into a standard folder. See [Moving development projects into Spindle](harness-import.md) for portable transfers, KeePass provisioning, the household usage guard and project analytics.
 
 For the original local workflow, expand **Scan this computer for Codex and Claude Code chats**. Choose **Conversations** for individual chats or **Projects** to use an existing workspace in place. The latter adds Spindle metadata to that original folder.
+
+### Group the same project across coding apps
+
+Connect your local libraries in **Misc → Connected chats**. Open a Spindle project and choose **Link folders…** under **Connected chats**. A single folder link covers every connected app using that directory. You can link multiple checkouts. Select a chat to read it in Connected chats. Links only organize this device. [Linking and branching](connected-chats.md#link-a-project-across-apps) explains what stays separate.
+
+### Rebuild context with the selected model
+
+After changing models, type `/summary` in a Spindle chat or use **Conversation settings → Context compaction → Rebuild with model**. For a read-only connected chat, branch into Spindle first. This sends the full saved text, including earlier messages and text from tool results, to the selected model. It uses model quota and can take multiple calls. It excludes separate files, images and hidden reasoning. Choose a model you trust with the entire transcript.
+
+Spindle starts at the first message, carries a working summary through successive parts, then replaces the compaction summary. **View summary** shows what the next turn can use. No extra turn is inserted. Cancellation, errors or a changed conversation leave the previous summary in place. If interrupted by a restart, run the command again. For local compaction without model usage, use `/compact`.
+
+### Hand off work to another app
+
+On desktop, choose **Hand off…** in the active conversation's **Context compaction** settings or open a local chat in **Connected chats** and choose **Hand off…**. Pick an existing destination with **Connected send** enabled. Check the outgoing text, enter the next task and send it. After a verified handoff Spindle remembers what each side has received on this device. See [Hand off work to another app](connected-chats.md#hand-off-work-to-another-app) for limits and privacy.
 
 ### Keep working in the original session
 
@@ -445,6 +463,10 @@ These settings apply to this workspace on this device. A request already sent ca
 Spindle counts dispatches made in this workspace. It displays token counts returned by providers and acts on supported quota headers and HTTP 429 responses. Other apps can consume the same account allowance. Ollama Cloud may return token counts without reporting a remaining account percentage or reset.
 
 ## Document reader
+
+Use **Library → 3D models** to browse mixed game assets and 3D prints. You can also ask a model to present a saved file or folder in its reply. Select **View 3D** and use the arrows to step through that set. See [3D viewer](review-files.md#3d-viewer) for supported formats and limitations.
+
+In **Panel → Files** or **Library**, click a file and use the arrow buttons to step through others of its type. Turn on **Subfolders** to include nested folders. Drag the divider to give the preview more space or choose **Expand**. See [Reviewing a folder](review-files.md) for game assets, log highlighting, filters and keyboard controls.
 
 Select an excerpt directly in the conversation by dragging across messages, then press **Ctrl+C**. On a touch screen, hold a word, drag to the end of the passage, and tap **Copy selection**. Hold near the top or bottom edge to keep scrolling.
 

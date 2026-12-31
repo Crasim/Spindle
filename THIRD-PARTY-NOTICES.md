@@ -415,6 +415,7 @@ Each entry links to the exact upstream release and records its manifest license 
 | [rustls-pki-types 1.16.0](https://crates.io/crates/rustls-pki-types/1.16.0) | MIT OR Apache-2.0 |
 | [rustls-webpki 0.103.17](https://crates.io/crates/rustls-webpki/0.103.17) | ISC |
 | [rustversion 1.0.23](https://crates.io/crates/rustversion/1.0.23) | MIT OR Apache-2.0 |
+| [ruzstd 0.8.3](https://crates.io/crates/ruzstd/0.8.3) | MIT |
 | [ryu 1.0.23](https://crates.io/crates/ryu/1.0.23) | Apache-2.0 OR BSL-1.0 |
 | [same-file 1.0.6](https://crates.io/crates/same-file/1.0.6) | Unlicense/MIT |
 | [scoped-tls 1.0.1](https://crates.io/crates/scoped-tls/1.0.1) | MIT/Apache-2.0 |
@@ -511,6 +512,7 @@ Each entry links to the exact upstream release and records its manifest license 
 | [type-map 0.5.1](https://crates.io/crates/type-map/0.5.1) | MIT/Apache-2.0 |
 | [typenum 1.20.1](https://crates.io/crates/typenum/1.20.1) | MIT OR Apache-2.0 |
 | [uds_windows 1.2.1](https://crates.io/crates/uds_windows/1.2.1) | MIT |
+| [ufbx 0.11.8](https://crates.io/crates/ufbx/0.11.8) | MIT OR Unlicense |
 | [unicase 2.10.0](https://crates.io/crates/unicase/2.10.0) | MIT OR Apache-2.0 |
 | [unicode-ident 1.0.27](https://crates.io/crates/unicode-ident/1.0.27) | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | [unicode-segmentation 1.13.3](https://crates.io/crates/unicode-segmentation/1.13.3) | MIT OR Apache-2.0 |

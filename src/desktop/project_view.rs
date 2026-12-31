@@ -542,6 +542,7 @@ impl Desktop {
         let mut helper = None;
         let mut destination = None;
         let mut bobbin_prompt = None;
+        let mut connected_chat = None;
         let sending = self.awaiting_submission();
         #[cfg(target_os = "android")]
         let ime = &mut self.android_ime;
@@ -627,6 +628,7 @@ impl Desktop {
                 });
             ui.add_space(18.);
             self.analytics.project(ui, &self.view.state, &project.path);
+            connected_chat = super::connected::project_links(ui, &self.view.state.libraries, &project, &self.tx);
             ui.separator();
             ui.label(Text::new("Chats").strong().color(muted()));
             if chats.is_empty() {
@@ -643,13 +645,16 @@ impl Desktop {
                         ui.add(egui::Spinner::new().size(12.).color(accent()))
                             .on_hover_text("Working");
                     }
-                    let width = (ui.available_width() - 42.).max(30.);
+                        let source = super::source_badge::Badge::for_chat(&self.view.state, *id);
+                        let extra = source.map_or(0., |badge| badge.width() + ui.spacing().item_spacing.x);
+                        let width = (ui.available_width() - 42. - extra).max(30.);
                     if super::thread_view::thread_button(
                         ui, Text::new(title).size(15.), egui::vec2(width, 32.), false,
                     ).clicked() {
                         open = Some(*id);
                     }
-                    if !self.view.working_in(*id) && small(ui, Icon::Archive, "Archive conversation") {
+                        if let Some(badge) = source { badge.show(ui); }
+                        if !self.view.working_in(*id) && small(ui, Icon::Archive, "Archive conversation") {
                         super::thread_view::action(&self.tx, *id, crate::threads::Action::Archive(true));
                     }
                 });
@@ -664,6 +669,9 @@ impl Desktop {
                 for (id, title) in &archived {
                     ui.horizontal_wrapped(|ui| {
                         if ui.link(format!("#{id}   {title}")).clicked() { open = Some(*id); }
+                            if let Some(badge) = super::source_badge::Badge::for_chat(&self.view.state, *id) {
+                                badge.show(ui);
+                            }
                         if ui.small_button("Restore").clicked() {
                             super::thread_view::action(&self.tx, *id, crate::threads::Action::Archive(false));
                         }
@@ -832,6 +840,10 @@ impl Desktop {
         {
             if let Some(command)=setup {self.send(command);}
             if requirements!=project.requirements {action=Some("requirements");}
+        }
+        if let Some(key) = connected_chat {
+            self.navigate_to(Page::Connected);
+            self.connected.select(key, &self.tx);
         }
         if let Some(prompt) = bobbin_prompt {
             self.bobbins.for_project(project.path.clone(), prompt);

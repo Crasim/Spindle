@@ -33,7 +33,7 @@ pub(super) fn project(
     let covered = thread
         .summary
         .as_ref()
-        .filter(|s| s.covered <= end && s.covered % 2 == 0)
+        .filter(|s| s.covered <= end)
         .map_or(0, |s| s.covered);
     let mut latest = HashMap::new();
     // Bound the scan, even for old imports with millions of rows. Don't pull

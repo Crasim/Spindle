@@ -1382,7 +1382,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
 }
 
 fn prefix_turn(covered: usize, turns: &[Turn]) -> Option<&Turn> {
-    if covered == 0 || covered % 2 != 0 {
+    if covered == 0 {
         return None;
     }
     turns.get(covered - 1)
@@ -1406,7 +1406,6 @@ fn synced_summary(
                 serde_json::from_value::<crate::compaction::Summary>(wire["summary"].clone())
                     .ok()?;
             let same_prefix = summary.covered > 0
-                && summary.covered % 2 == 0
                 && line
                     .get(summary.covered - 1)
                     .is_some_and(|t| wire["through"] == t.turn.h);

@@ -9,9 +9,33 @@ pub(super) enum Syntax {
     Cmd,
     Python,
     JavaScript,
+    Log,
+    Config,
+    Godot,
+    Shader,
+    Code,
 }
 
 impl Syntax {
+    pub(super) fn for_file(path: &std::path::Path) -> Self {
+        match crate::documents::extension(path).as_str() {
+            "log" | "out" | "err" => Self::Log,
+            "cfg" | "godot" | "tscn" | "tres" | "ini" | "import" | "toml" | "yaml" | "yml" => {
+                Self::Config
+            }
+            "gd" => Self::Godot,
+            "gdshader" | "gdshaderinc" | "glsl" | "frag" | "vert" | "hlsl" => Self::Shader,
+            "rs" | "cs" | "c" | "cpp" | "h" | "hpp" | "java" | "go" | "kt" | "swift" => Self::Code,
+            "json" | "jsonl" | "gltf" => Self::Json,
+            "js" | "ts" | "jsx" | "tsx" | "cjs" | "mjs" => Self::JavaScript,
+            "ps1" => Self::PowerShell,
+            "sh" | "bash" => Self::Shell,
+            "bat" | "cmd" => Self::Cmd,
+            "py" => Self::Python,
+            _ => Self::Plain,
+        }
+    }
+
     pub(super) fn label(self) -> Option<&'static str> {
         match self {
             Self::Plain => None,
@@ -21,6 +45,11 @@ impl Syntax {
             Self::Cmd => Some("Command Prompt"),
             Self::Python => Some("Python"),
             Self::JavaScript => Some("JavaScript"),
+            Self::Log => Some("Log"),
+            Self::Config => Some("Configuration"),
+            Self::Godot => Some("GDScript"),
+            Self::Shader => Some("Shader"),
+            Self::Code => Some("Source"),
         }
     }
 
@@ -56,14 +85,28 @@ impl Syntax {
 
     fn token(self, text: &str) -> (usize, Tone) {
         let first = text.chars().next().unwrap();
-        let hash_comment = matches!(self, Self::Shell | Self::PowerShell | Self::Python);
+        let hash_comment = matches!(
+            self,
+            Self::Shell | Self::PowerShell | Self::Python | Self::Godot | Self::Config
+        );
+        if self == Self::Config
+            && first == '['
+            && let Some(end) = text[1..]
+                .find([']', '\n', '['])
+                .map(|i| i + 1)
+                .filter(|i| text.as_bytes()[*i] == b']')
+        {
+            return (end + 1, Tone::Key);
+        }
         if (hash_comment && first == '#')
-            || (self == Self::JavaScript && text.starts_with("//"))
+            || (self == Self::Config && first == ';')
+            || (matches!(self, Self::JavaScript | Self::Shader | Self::Code)
+                && text.starts_with("//"))
             || (self == Self::Cmd && text.starts_with("::"))
         {
             return (text.find('\n').unwrap_or(text.len()), Tone::Comment);
         }
-        if first == '"' || (self != Self::Json && first == '\'') {
+        if self != Self::Log && (first == '"' || (self != Self::Json && first == '\'')) {
             let escape = match self {
                 Self::PowerShell if first == '"' => Some('`'),
                 Self::PowerShell | Self::Shell if first == '\'' => None,
@@ -76,7 +119,8 @@ impl Syntax {
                 escape,
                 self == Self::PowerShell && first == '\'',
             );
-            let key = self == Self::Json && text[end..].trim_start().starts_with(':');
+            let key = matches!(self, Self::Json | Self::Config)
+                && text[end..].trim_start().starts_with([':', '=']);
             return (end, if key { Tone::Key } else { Tone::String });
         }
         let bytes = text.as_bytes();
@@ -121,6 +165,21 @@ impl Syntax {
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 .count();
             let word = &text[..end];
+            if self == Self::Config && text[end..].trim_start().starts_with(['=', ':']) {
+                return (end, Tone::Key);
+            }
+            if self == Self::Log {
+                let tone = match word.to_ascii_lowercase().as_str() {
+                    "error" | "err" | "fatal" | "panic" | "failed" | "exception" | "critical" => {
+                        Tone::Error
+                    }
+                    "warn" | "warning" | "deprecated" => Tone::Warning,
+                    "ok" | "pass" | "passed" | "success" => Tone::String,
+                    "info" | "debug" | "trace" | "notice" => Tone::Key,
+                    _ => Tone::Text,
+                };
+                return (end, tone);
+            }
             if self == Self::Cmd && word.eq_ignore_ascii_case("rem") {
                 return (text.find('\n').unwrap_or(text.len()), Tone::Comment);
             }
@@ -163,7 +222,77 @@ fn quoted_end(text: &str, quote: char, escape: Option<char>, doubled_quote: bool
 
 fn keyword(syntax: Syntax, word: &str) -> bool {
     match syntax {
-        Syntax::Plain => false,
+        Syntax::Plain | Syntax::Log => false,
+        Syntax::Config => matches!(
+            word,
+            "true" | "false" | "null" | "ExtResource" | "SubResource"
+        ),
+        Syntax::Godot | Syntax::Shader | Syntax::Code => matches!(
+            word,
+            "extends"
+                | "class_name"
+                | "class"
+                | "func"
+                | "fn"
+                | "let"
+                | "pub"
+                | "use"
+                | "mod"
+                | "static"
+                | "var"
+                | "const"
+                | "mut"
+                | "signal"
+                | "await"
+                | "onready"
+                | "export"
+                | "return"
+                | "match"
+                | "enum"
+                | "for"
+                | "in"
+                | "if"
+                | "elif"
+                | "else"
+                | "while"
+                | "pass"
+                | "break"
+                | "continue"
+                | "null"
+                | "true"
+                | "false"
+                | "and"
+                | "or"
+                | "not"
+                | "as"
+                | "is"
+                | "self"
+                | "void"
+                | "int"
+                | "float"
+                | "bool"
+                | "String"
+                | "Array"
+                | "Vector2"
+                | "Vector3"
+                | "struct"
+                | "uniform"
+                | "shader_type"
+                | "render_mode"
+                | "varying"
+                | "fragment"
+                | "vertex"
+                | "discard"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "mat3"
+                | "mat4"
+                | "sampler2D"
+                | "public"
+                | "private"
+                | "new"
+        ),
         Syntax::Json => matches!(word, "true" | "false" | "null"),
         Syntax::Python => matches!(
             word,
@@ -223,6 +352,8 @@ fn keyword(syntax: Syntax, word: &str) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
+    Error,
+    Warning,
     Text,
     Key,
     String,
@@ -235,6 +366,8 @@ enum Tone {
 impl Tone {
     fn color(self, dark: bool) -> Color {
         let (dark_rgb, light_rgb) = match self {
+            Self::Error => ([255, 124, 124], [180, 23, 38]),
+            Self::Warning => ([255, 212, 93], [147, 87, 0]),
             Self::Text => return ink(),
             Self::Punctuation => return muted(),
             Self::Key => ([137, 200, 246], [16, 83, 137]),

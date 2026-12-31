@@ -228,6 +228,8 @@ pub enum Call {
     },
     #[serde(rename = "preview_html")]
     PreviewHtml { path: String },
+    #[serde(rename = "present_3d")]
+    Present3d { path: String },
     /// Read text aloud into a WAV file in the working folder.
     Speak {
         text: String,
@@ -299,6 +301,7 @@ impl Call {
             Call::Install { .. } => "install",
             Call::Browser { .. } => "browser",
             Call::PreviewHtml { .. } => "preview_html",
+            Call::Present3d { .. } => "present_3d",
             Call::Image { .. } => "image",
             Call::ImageModels {} => "image_models",
             Call::HttpRequest(_) => "http_request",
@@ -326,7 +329,7 @@ impl Call {
             Call::DeviceStatus {} | Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
             Call::HostShell { .. } | Call::DesktopControl(_) | Call::CallModel { .. }
             | Call::AskUser { .. } | Call::RequestPermission { .. } => ".",
-            Call::Browser { path, .. } | Call::PreviewHtml { path } => path,
+            Call::Browser { path, .. } | Call::PreviewHtml { path } | Call::Present3d { path } => path,
             Call::Image { path, .. } => path.as_deref().unwrap_or("image.png"),
             Call::Speak { path, .. } => path.as_deref().unwrap_or("speech.wav"),
             Call::Transcribe { path } => path,
@@ -434,6 +437,7 @@ impl Call {
             }
             Call::Browser { .. } => format!("Check {p} in a browser"),
             Call::PreviewHtml { .. } => format!("Present HTML preview of {p}"),
+            Call::Present3d { .. } => format!("Show 3D models from {p}"),
             Call::Image { options, source, .. } if options.task.is_some_and(|t| !t.prompt()) => format!(
                 "{} {}",
                 options.task.unwrap().label(),
@@ -765,6 +769,12 @@ pub fn definitions() -> serde_json::Value {
             "browser",
             "Open an HTML page from the working folder in a headless browser. Returns console messages, errors with file:line, network requests and a screenshot.",
             serde_json::json!({"path": s("Page, e.g. snake.html"), "script": s("Optional JavaScript to run after it loads, e.g. to press keys or click, returning a value"), "wait_ms": {"type": "integer", "description": "How long to watch after loading, default 1500"}}),
+            &["path"]
+        ),
+        f(
+            "present_3d",
+            "Give the user an interactive, read-only 3D viewer for a saved model or a folder of up to 128 models. GLB, glTF, FBX, OBJ, PLY, 3MF, STL and Godot binary ArrayMesh or PackedScene. Does not run scripts or send geometry to the model.",
+            serde_json::json!({"path": s("Workspace-relative model file or folder. Direct children only.")}),
             &["path"]
         ),
         f(
@@ -1321,6 +1331,7 @@ fn normalize(value: &mut serde_json::Value) {
                     args.insert("path".into(), serde_json::json!(p));
                 }
             }
+            "present_3d" => rename(&["file","filename","folder","model"], "path"),
             "preview_html" => rename(&["file", "filename", "page"], "path"),
             "web_open" => rename(&["address", "link"], "url"),
             "speak" => {
@@ -1464,7 +1475,7 @@ fn normalize(value: &mut serde_json::Value) {
             "test" => &["path"],
             "python" => &["file", "args", "code"],
             "browser" => &["path", "script", "wait_ms"],
-            "preview_html" => &["path"],
+            "present_3d" | "preview_html" => &["path"],
             "web_open" => &["url", "start", "diagnostics"],
             "browser_tab" => &["action", "url", "target", "text", "expect"],
             "desktop_control" => &["action", "window", "x", "y", "text","view","steps"],
@@ -1788,6 +1799,10 @@ pub(crate) fn classify_resolved(root: &Path, call: &Call, sandboxed: bool, path:
         "That file is reserved for Spindle's sandbox bookkeeping");
     if matches!(call, Call::FileHistory { .. }) {
         ensure!(inside && !crate::policy::protected(&path), "Choose a file inside this working folder");
+        return Ok((Risk::Read, path));
+    }
+    if let Call::Present3d {path:raw}=call {
+        ensure!(inside && crate::model_preview::validate(root,raw)? == path, "Choose a model in this working folder");
         return Ok((Risk::Read, path));
     }
     if matches!(call, Call::PreviewHtml { .. }) {
@@ -2341,7 +2356,7 @@ pub(crate) fn run_scoped(
         | Call::Setup {}
         | Call::Install { .. }
         | Call::Browser { .. }
-        | Call::PreviewHtml { .. }
+        | Call::PreviewHtml { .. } | Call::Present3d { .. }
         | Call::DeviceStatus {} | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_)
         | Call::Speak { .. }
         | Call::Transcribe { .. } => {

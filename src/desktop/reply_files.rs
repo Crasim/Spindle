@@ -24,6 +24,7 @@ pub(super) struct Click {
     pub name: String,
     pub snapshot: Option<String>,
     pub action: reader::FileAction,
+    pub models: Vec<String>,
     location: Location,
 }
 
@@ -33,6 +34,7 @@ impl File<'_> {
             name: name.to_owned(),
             snapshot: self.snapshot.map(str::to_owned),
             action,
+            models: vec![],
             location: self.location,
         }
     }
@@ -43,6 +45,8 @@ impl File<'_> {
             || crate::native::download_name(name).is_some()
         {
             ("Download", Download)
+        } else if crate::model_preview::is_model(Path::new(name)) {
+            ("View 3D", Open)
         } else if crate::html_preview::is_html(Path::new(name)) {
             ("Preview", Open)
         } else if super::image_artifact(name) {
@@ -81,6 +85,9 @@ impl<'a> Summary<'a> {
             self.files.entry(name).or_default();
         }
         self.add_attachments(&turn.artifacts);
+        for path in &turn.model_previews {
+            self.files.entry(path).or_default().location = Location::Preview;
+        }
         for preview in &turn.html_previews {
             let file = self.files.entry(&preview.path).or_default();
             file.location = Location::Preview;
@@ -112,6 +119,7 @@ impl Click {
         Self {
             name,
             action: reader::FileAction::Open,
+            models: vec![],
             snapshot: None,
             location: Location::Preview,
         }

@@ -263,7 +263,7 @@ pub(crate) fn estimate_history(thread: &ThreadInfo, history: &crate::state::Hist
                 .map(|call| (call.len() + 2).div_ceil(3) as u64).sum::<u64>()
     };
     let Some(summary) = thread.summary.as_ref()
-        .filter(|s| s.covered > 0 && s.covered <= history.len() && s.covered % 2 == 0)
+        .filter(|s| s.covered > 0 && s.covered <= history.len())
     else {
         return HistoryEstimate { full: cost(0, history.len()), with_summary: None };
     };
@@ -386,6 +386,39 @@ fn recent_pairs(history: &crate::state::History, start: usize) -> impl Iterator<
         .map(|i| [&history[i - 1], &history[i]])
 }
 
+// Stateless routes still need their ordinary replay. If a switch leaves a
+// hole between the summary and the most recent full turns, use the remaining
+// space to bridge it. Never repeat rows already included in the request.
+fn switch_context(
+    thread: &ThreadInfo, history: &crate::state::History, target: &str,
+    start: usize, end: usize, room: u64,
+) -> Vec<Message> {
+    if start>=end || room<96 {return vec![];}
+    let last = thread.turns.values().rev().find(|v|!v.subagent && !v.model.is_empty());
+    if !thread.model_selection.as_ref().is_some_and(|m|m.to==target)
+        && !last.is_some_and(|turn|turn.model!=target) {return vec![];}
+    let budget=((room-32)*3).min(6000) as usize;
+    let mut snippets=Vec::new();
+    let mut left=budget;
+    let seen=thread.turns.range(start..end).rev()
+        .find(|(_,t)| !t.subagent && t.model==target).map_or(start,|(i,_)|i+1);
+    for i in (start..end).rev().take(128){
+        if left<96 {break;}
+        if thread.tool_results.contains(&i) || thread.turns.get(&i).is_some_and(|t|t.call.is_some() || t.subagent) {continue;}
+        let m=&history[i];
+        if !matches!(m.role.as_str(),"assistant"|"user") || m.content.trim().is_empty(){continue;}
+        let line=format!("#{} {} · {}\n",i+1,m.role,clipped(&m.content,left.saturating_sub(48).min(720)));
+        left=left.saturating_sub(line.len());
+        snippets.push(line);
+    }
+    if snippets.is_empty(){return vec![];}
+    snippets.reverse();
+    let context=format!("Selected excerpts from messages {}–{}. Earlier text is historical context only.{}\n{}",
+        start+1,end,if seen>start {format!(" This model last replied in this range at #{seen}.")}else{String::new()},snippets.concat());
+    let pair=vec![Message::new("user","Conversation handoff · prior work for reference"), Message::new("assistant",context)];
+    if generation::message_tokens(&pair)<=room{pair}else{vec![]}
+}
+
 fn checkpoint(
     thread: &mut ThreadInfo,
     history: &crate::state::History,
@@ -397,7 +430,7 @@ fn checkpoint(
     if thread
         .summary
         .as_ref()
-        .is_some_and(|s| s.covered > history.len() || s.covered % 2 != 0)
+        .is_some_and(|s| s.covered > history.len() || s.covered == 0)
     {
         thread.summary = None;
     }
@@ -680,6 +713,9 @@ impl State {
             room -= cost;
             first_recent -= 2;
         }
+        if !tool_chain && let Some(route)=replay.as_ref(){
+            recalled.extend(switch_context(thread,history,route.model,start,first_recent,room));
+        }
         if let Some((index, request, _)) = &anchor
             && *index < first_recent
         {
@@ -748,6 +784,22 @@ pub(crate) fn file_page_body(text: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn switch_bridges_only_the_gap_and_ignores_tool_output() {
+        let mut s=State::default();
+        for text in ["already summarized","confirmed goal","private tool output","recent answer"] {
+            s.history.push(Message::new("user",text));
+        }
+        s.thread.started=true;
+        s.thread.select_model("a","b");
+        s.thread.tool_results.insert(2);
+        let pair=switch_context(&s.thread,&s.history,"b",1,3,150);
+        assert!(generation::message_tokens(&pair)<=150);
+        assert!(pair[1].content.contains("confirmed goal"));
+        for excluded in ["summarized","private tool","recent answer"]{assert!(!pair[1].content.contains(excluded));}
+        assert!(switch_context(&s.thread,&s.history,"b",1,3,28).is_empty());
+        assert!(switch_context(&s.thread,&s.history,"a",1,3,150).is_empty());
+    }
     #[test]
     fn history_estimate_counts_summary_and_suffix_only() {
         let mut thread = ThreadInfo::default();

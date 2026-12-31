@@ -296,7 +296,7 @@ impl Desktop {
                             Source::Chat(id)=>super::super::source_badge::Badge::for_chat(state,id),
                             _=>None
                         };
-                        let width = (ui.available_width() - side - 1. - if badge.is_some(){17.}else{0.}).max(1.);
+                        let width = (ui.available_width() - side - 1. - badge.map_or(0.,|b|b.width()+1.)).max(1.);
                         let label = Text::new(title).size(14.);
                         let label = if row.unread {
                             label.strong().color(accent())

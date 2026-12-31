@@ -31,6 +31,39 @@ fn set(lib: &mut Library, s: Session) {
 }
 
 #[test]
+fn links_group_full_local_folders_across_sources_without_branching_or_sharing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project = crate::projects::create(temp.path(), "Garden")?;
+    let mut lib = Library::default();
+    let mut a = example();
+    a.folder = "/home/work/Garden/".into();
+    set(&mut lib, a.clone());
+    lib.link_project(a.folder_key().unwrap(), Some(project.path.clone()))?;
+    for kind in ["claude-code", "opencode", "codex"] {
+        a.kind = kind.into();
+        a.folder = "/home/work/Garden".into();
+        assert_eq!(lib.linked_project(&a).unwrap().path, project.path);
+    }
+    let mut restored: Library = serde_json::from_slice(&serde_json::to_vec(&lib)?)?;
+    assert_eq!(restored.linked_project(&a).unwrap().name, "Garden");
+    assert!(restored.shares.is_empty() && restored.connected_send.is_empty() && restored.branches.is_empty());
+    a.host = "remote".into();
+    assert!(lib.linked_project(&a).is_none());
+    a.host.clear();
+    restored.link_project(a.folder_key().unwrap(), None)?;
+    assert!(restored.linked_project(&a).is_none());
+    a.folder = "/other/Garden".into();
+    assert!(lib.linked_project(&a).is_none());
+    assert!(lib.link_project(a.folder_key().unwrap(), Some(project.path.clone())).is_err());
+    set(&mut lib, a.clone());
+    lib.link_project(a.folder_key().unwrap(), Some(project.path.clone()))?;
+    assert_eq!(lib.project_links.len(), 2);
+    lib.forget_project(&project.path);
+    assert!(lib.project_links.is_empty());
+    Ok(())
+}
+
+#[test]
 fn branch_uses_selected_model_without_importing_native_permissions_or_paths() -> Result<()> {
     let mut state = State::default();
     state.chat_id = 7;
@@ -185,7 +218,11 @@ fn sync_all_is_scoped_read_only_and_preserves_individual_choices() -> Result<()>
         archived: true,
         ..session("codex", 2)
     };
-    let claude = session("claude-code", 3);
+    let claude = Session {
+        family: "d".repeat(32),
+        activity: Arc::new(vec![ClaudeActivity {at:1,tools:2,posts:vec!["source only".into()]}]),
+        ..session("claude-code", 3)
+    };
     for row in [
         explicit.clone(),
         archived.clone(),
@@ -199,7 +236,7 @@ fn sync_all_is_scoped_read_only_and_preserves_individual_choices() -> Result<()>
     let toggle = |kind: &str, on| Action::SyncAll(kind.into(), scope.clone(), on);
     assert!(c.apply(&mut source, toggle("codex", true), &[]).is_err());
     source.space = Some(sync.clone());
-    assert!(c.apply(&mut source, toggle("opencode", true), &[]).is_err());
+    assert!(c.apply(&mut source, toggle("hermes", true), &[]).is_err());
     assert!(
         c.apply(
             &mut source,
@@ -248,6 +285,20 @@ fn sync_all_is_scoped_read_only_and_preserves_individual_choices() -> Result<()>
     c.finish(&mut source, Ok(later));
     assert_eq!(exchange(&source.libraries, &mut desktop, &mut peer)?, 3);
     assert_eq!(peer.peers.len(), 4);
+    let mirrored = &peer.peers[&format!("{owner}/{}",claude.key)];
+    assert!(mirrored.activity.is_empty());
+    assert_eq!(mirrored.family,claude.family);
+    c.apply(&mut source,toggle("opencode",true),&[])?;
+    assert_eq!(exchange(&source.libraries,&mut desktop,&mut peer)?,2);
+    let oc = &peer.peers[&format!("{owner}/{:032x}",4)];
+    assert_eq!(oc.kind,"opencode");
+    assert_eq!(oc.lines.len(),2);
+    assert!(!peer.permits_send(&oc.key));
+    assert!(source.libraries.scan_config(Some(&remote)).sync_all.is_empty());
+    assert_eq!(exchange(&source.libraries,&mut desktop,&mut peer)?,0);
+    c.apply(&mut source,toggle("opencode",false),&[])?;
+    assert_eq!(exchange(&source.libraries,&mut desktop,&mut peer)?,1);
+    assert_eq!(peer.peers.len(),4);
     assert!(peer.peers.contains_key(&format!("{owner}/{}", future.key)));
     assert_eq!(exchange(&source.libraries, &mut desktop, &mut peer)?, 0);
     c.apply(&mut source, toggle("codex", false), &[])?;
@@ -338,6 +389,7 @@ async fn isolated_read_only_branches() -> Result<()> {
     let mut config = state.libraries.clone();
     config.sync_all.insert("codex".into(), "test".into());
     config.sync_all.insert("claude-code".into(), "test".into());
+    config.sync_all.insert("opencode".into(), "test".into());
     let batch = reader::scan(&config, "", false).await?;
     assert_eq!(
         batch
@@ -345,7 +397,7 @@ async fn isolated_read_only_branches() -> Result<()> {
             .values()
             .filter(|s| !s.lines.is_empty())
             .count(),
-        2
+        4
     );
     let mut published = BTreeMap::new();
     for (key, s) in &batch.entries {

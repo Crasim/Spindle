@@ -784,6 +784,7 @@ pub(super) fn file_summary(
         .map(|(name, file)| (*name, file))
         .collect();
     if files.is_empty() { return (None, undo); }
+    let models: Vec<_> = files.keys().copied().filter(|name| crate::model_preview::is_model(std::path::Path::new(name))).collect();
     let edits: Vec<_> = files.values().flat_map(|file| file.edits.iter().copied()).collect();
     let id = ui.id().with("file-summary");
     let (mut show_all, mut selected, mut confirming) = ui.data(|data| (
@@ -802,7 +803,9 @@ pub(super) fn file_summary(
         ui.horizontal_wrapped(|ui| {
             if edits.is_empty() {
                 symbol(ui, Icon::Reader, accent());
-                ui.strong("Files");
+                if models.len()==files.len() {
+                    ui.strong(if models.len()>1 {format!("3D models · {}",models.len())} else {"3D model".to_owned()});
+                }else{ui.strong("Files");}
                 return;
             }
             symbol(ui, Icon::Rename, accent());
@@ -836,6 +839,10 @@ pub(super) fn file_summary(
             if let Some(action) = ui.scope_builder(egui::UiBuilder::new().id_salt(name).max_rect(row), |ui| {
                 super::reply_files::rows(ui, name, file, &mut selected, edit_counts(&file.edits))
             }).inner {
+                let mut action=action;
+                if models.len()>1 && models.contains(name) {
+                    action.models=models.iter().map(|s|s.to_string()).collect();
+                }
                 click = Some(action);
             }
         }

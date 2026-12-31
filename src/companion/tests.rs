@@ -8,11 +8,19 @@ fn saved_jobs_are_excluded_from_serialized_library_state() {
             task: "local-private".into(),
             answer: "test".into(),
             failed: false,
+            at: 1,
+            native_agent: true,
         }])),
+        activity: Arc::new(vec![crate::libraries::ClaudeActivity {
+            at: 1,
+            tools: 2,
+            posts: vec!["local-private-post".into()],
+        }]),
         ..Default::default()
     };
     let saved = serde_json::to_string(&session).unwrap();
     assert!(!saved.contains("delegates"));
+    assert!(!saved.contains("activity"));
     assert!(!saved.contains("local-private"));
 }
 

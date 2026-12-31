@@ -224,6 +224,8 @@ pub(in crate::desktop) struct Library {
     recorded: HashSet<PathBuf>,
     records_dirty: bool,
     pub(in crate::desktop) revision: u64,
+    pub(in crate::desktop) scan_revision: u64,
+    pub(in crate::desktop) model_count: usize,
     disk_epoch: u64,
 }
 
@@ -234,6 +236,14 @@ impl Drop for Library {
 }
 
 impl Library {
+    #[cfg(test)]
+    pub(in crate::desktop) fn fixture(root:&Path)->io::Result<Self>{
+        let mut lib=Self::default();
+        lib.root=root.to_owned();
+        lib.tree=Tree::scan(root,&lib.cancelled)?;
+        lib.update_rows();
+        Ok(lib)
+    }
     fn refresh(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.cancelled = Arc::default();
@@ -254,6 +264,10 @@ impl Library {
 
     fn update_rows(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        let query=self.filter.trim().replace(std::path::MAIN_SEPARATOR, "/").to_lowercase();
+        self.model_count = self.tree.entries.iter().filter(|entry|
+            !entry.is_folder() && (!self.changed_only || entry.changed)
+            && entry.search_path.contains(&query) && crate::model_preview::is_model(&entry.relative)).count();
         let collapsed = &self.collapsed[self.folder_view() as usize];
         (self.visible, self.file_count) = self.tree.rows(&self.filter, self.changed_only, collapsed);
         self.deepest_row = self
@@ -281,6 +295,20 @@ impl Library {
         let Some(dir) = path.strip_prefix(&self.root).ok().and_then(Path::parent) else { return Vec::new() };
         self.visible.iter().map(|&i| &self.tree.entries[i])
             .filter(|e| !e.is_folder() && e.relative.parent() == Some(dir))
+            .map(|e| self.root.join(&e.relative)).collect()
+    }
+
+    /// Traverse collapsed folders too, while retaining search and changed-only filters.
+    pub(in crate::desktop) fn review_paths(&self, path: &Path, recursive: bool) -> Vec<PathBuf> {
+        if !recursive {
+            let siblings=self.siblings(path);
+            if siblings.iter().any(|p|p==path){return siblings;}
+        }
+        let folder=path.strip_prefix(&self.root).ok().and_then(Path::parent);
+        let query = self.filter.trim().replace(std::path::MAIN_SEPARATOR, "/").to_lowercase();
+        self.tree.entries.iter()
+            .filter(|entry| !entry.is_folder() && (recursive || entry.relative.parent()==folder)
+                && (!self.changed_only || entry.changed) && entry.search_path.contains(&query))
             .map(|e| self.root.join(&e.relative)).collect()
     }
 
@@ -324,6 +352,7 @@ impl Library {
                 Ok(mut tree) => {
                     tree.mark_changes(&self.recorded);
                     self.tree = tree;
+                    self.scan_revision = self.scan_revision.wrapping_add(1);
                 }
                 Err(error) => {
                     self.tree = Tree::default();

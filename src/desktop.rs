@@ -2720,7 +2720,7 @@ impl Desktop {
                         } else {
                             expanded_step = action_row;
                             if let Some(turn) = expanded_step && !has_progress && message.images.is_empty()
-                                && turn.files.is_empty() && turn.artifacts.is_empty() && turn.html_previews.is_empty()
+                                && turn.files.is_empty() && turn.artifacts.is_empty() && turn.html_previews.is_empty() && turn.model_previews.is_empty()
                                 && turn.plan.is_none() && turn.remembered.is_empty()
                             {
                                 note = tool_activity::step(ui, state, index, turn, pending_result).or(note);
@@ -2750,6 +2750,19 @@ impl Desktop {
                     if user { ui.add_space(12.); }
                     let inset = if group_box.is_some() { 11 } else { 0 };
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(inset,0)).show(ui,|ui| {
+                    let imported_claude=state.thread.imported_from.as_deref()
+                        .and_then(|v|v.split_once(':')).is_some_and(|(source,_)|
+                            matches!(source,"claude"|"claude-code"|"branch-claude-code"));
+                    let display=if imported_claude && user && !result
+                        && self.message_editors.editing_row(state.chat_id)!=Some(index){
+                        connected::claude::classify(&message.content)
+                    }else{connected::claude::Content::Plain};
+                    if let connected::claude::Content::Notice(name)=&display {
+                        egui::CollapsingHeader::new(*name).id_salt(("import-notice",index)).show(ui,|ui|{
+                            ui.add(egui::Label::new(&message.content).wrap().selectable(true));
+                        });
+                        return;
+                    }
                     message_row(ui,user,|ui|{
                     let failed=turn.is_some_and(|turn|turn.failed);
                     let previous = index.checked_sub(1).and_then(|i| groups[i])
@@ -2789,6 +2802,12 @@ impl Desktop {
                     let names: Vec<_> = files.files.keys().map(|name| (*name).to_owned()).collect();
                     let clicked = ui.push_id((state.chat_id, index), |ui| {
                         if self.message_editors.field(ui, state.chat_id, index, &message.content, &self.tx, &mut self.android_ime) {
+                            None
+                        } else if let connected::claude::Content::Request(request)=&display {
+                            ui.add(egui::Label::new(request).wrap().selectable(true));
+                            ui.collapsing("Original message",|ui|{
+                                ui.add(egui::Label::new(&message.content).wrap().selectable(true));
+                            });
                             None
                         } else if !failed && self.transcript.repeated[index] {
                             ui.label(Text::new("Repeated an earlier reply word for word").size(13.).italics().color(muted()));
@@ -4164,7 +4183,7 @@ impl eframe::App for Desktop {
         if self.reader.open && !detail {
             let state = &self.view.state;
             if let Some(files) = self.reader_scan.poll(ctx, || Self::chat_file_scan(state, &self.root)) {
-                self.reader.chat_files = files;
+                self.reader.replace_chat_files(files);
             }
             self.reader.library_root = state.thread.project.clone().map(|p| {
                 let name = p
@@ -4315,7 +4334,7 @@ impl eframe::App for Desktop {
                     Page::Connected => {
                         #[cfg(not(target_os = "android"))]
                         self.connected.companion.set_root(&self.root);
-                        self.connected.show(ui,&self.view,&self.tx);
+                        self.connected.show(ui,&self.view,&self.tx,&self.projects.recent);
                         if let Some(id)=self.connected.reopen.take() {
                             self.open_conversation(id);
                             self.focus=true;
@@ -4455,7 +4474,7 @@ impl Desktop {
             return;
         }
         let disk = click.disk(&self.view.state, &self.root);
-        let reply_files::Click { name, snapshot, action, .. } = click;
+        let reply_files::Click { name, snapshot, action, models, .. } = click;
         if disk.is_none() && snapshot.is_none() {
             if action == Download && let Some(build) = crate::native::download_name(&name) {
                 let state = &self.view.state;
@@ -4469,6 +4488,13 @@ impl Desktop {
         }
         let basename = name.rsplit(['/', '\\']).next().unwrap_or(&name);
         match action {
+            Open if crate::model_preview::is_model(Path::new(&name))
+                || crate::model_preview::source_hint(&crate::documents::extension(Path::new(&name))).is_some()
+                || matches!(crate::documents::extension(Path::new(&name)).as_str(),
+                "log" | "cfg" | "ini" | "gd" | "gdshader" | "gdshaderinc"
+                | "godot" | "tscn" | "scn" | "ctex" | "res" | "tres" | "import") => {
+                self.reader.review_output(name, disk, snapshot.unwrap_or_default(),models);
+            }
             Open if image_artifact(&name) => {
                 let image = self.transcript.file_images.get(&name).cloned().flatten().or_else(|| {
                     let path = disk.as_ref()?;
@@ -4653,6 +4679,9 @@ impl Desktop {
                 for a in &t.artifacts {
                     add(&a.path, false, &a.text, false);
                 }
+                for name in &t.model_previews {
+                    add(name,false,"",true);
+                }
                 for a in &t.html_previews {
                     add(&a.path, false, &a.text, true);
                 }
@@ -4694,6 +4723,10 @@ fn preview_disk(state: &crate::state::State, workspace: &Path, name: &str) -> Op
 }
 
 fn resolve_preview(root: &Path, name: &str) -> Option<PathBuf> {
+    if crate::model_preview::is_model(Path::new(name)){
+        let path=crate::model_preview::validate(root,name).ok()?;
+        return (crate::model_preview::is_model(&path) && path.is_file()).then_some(path);
+    }
     let (path, inside) = crate::tools::resolve(root, name).ok()?;
     (inside && path.is_file() && crate::html_preview::is_html(&path)).then_some(path)
 }
@@ -5192,6 +5225,29 @@ mod transcript_tests {
         click(&mut app, 5);
         let out = draw(&ctx, &mut app, 7, vec![]);
         assert!(visible_text(&out, &patch).is_none());
+    }
+
+    #[test]
+    fn model_tool_card_opens_in_the_reader() {
+        use egui::{Event,Modifiers,PointerButton};
+        let tmp=tempfile::tempdir().unwrap();
+        let project=tmp.path().canonicalize().unwrap();
+        let (ctx, mut app)=fixture(&project,0);
+        app.view.state.thread.project=Some(project.clone());
+        std::fs::write(project.join("wheel.obj"),"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3").unwrap();
+        for (role,text) in [("user","Show me the model"),("assistant","Here it is.")] {
+            app.view.state.history.push(crate::ollama::Message::new(role,text));
+        }
+        app.view.state.thread.turns.entry(1).or_default().model_previews.push("wheel.obj".into());
+        draw_at_width(&ctx,&mut app,0,vec![],420.);
+        let out=draw_at_width(&ctx,&mut app,1,vec![],420.);
+        let pos=visible_text_rect(&out,"View 3D").unwrap().center();
+        for (frame,pressed) in [(2,true),(3,false)]{
+            draw_at_width(&ctx,&mut app,frame,vec![Event::PointerMoved(pos),Event::PointerButton{
+                pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE,
+            }],420.);
+        }
+        assert!(app.reader.reviewing());
     }
 
     #[test]
@@ -6159,6 +6215,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new chat"),
     ("/import-chat", "Import Codex or Claude conversations"),
     ("/model", "Choose a different model"),
+    ("/summary", "Rebuild the summary from all chat text with the current model (uses tokens)"),
     ("/compact", "Summarize older messages now to free context"),
     ("/undo", "Remove your last message and edit it"),
     ("/fork", "Branch this conversation into a new chat"),

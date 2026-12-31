@@ -6,6 +6,10 @@ type Tx = UnboundedSender<String>;
 
 #[cfg(not(target_os = "android"))]
 mod companion_ui;
+mod links;
+mod handoff;
+pub(super) use links::project_links;
+pub(super) mod claude;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -18,11 +22,14 @@ pub(super) struct Panel {
     model: String,
     pub(super) reopen: Option<u64>,
     older: usize,
+    transcript: bool,
+    reading: claude::Reading,
     sharing: bool,
     confirm_all: Option<(String, String)>,
     compose: bool,
     drafts: BTreeMap<String, (String, String)>,
     pending: Option<(String, u64)>,
+    handoff: Option<handoff::Form>,
 }
 fn when(time: i64) -> String {
     if time <= 0 {
@@ -52,18 +59,32 @@ impl Panel {
         issue(tx, Action::Open(self.selected.clone()));
     }
     pub(super) fn back(&mut self, tx: &Tx) -> bool {
+        if let Some(form) = &self.handoff {
+            if !form.pending() {
+                self.handoff = None;
+                issue(tx, Action::Inspect(None));
+            }
+            return true;
+        }
         if self.selected.is_empty() {
             return false;
         }
         self.select(String::new(), tx);
         true
     }
-    fn select(&mut self, key: String, tx: &Tx) {
+    pub(super) fn begin_handoff(&mut self, tx: &Tx, id: u64) {
+        self.select(String::new(), tx);
+        self.handoff = Some(handoff::Form::new(libraries::handoff::Origin::Chat(id)));
+    }
+    pub(super) fn select(&mut self, key: String, tx: &Tx) {
+        self.handoff=None;
         #[cfg(not(target_os = "android"))]
         self.companion.show_history();
         self.selected = key;
         self.confirm_all = None;
         self.older = 0;
+        self.reading=Default::default();
+        self.transcript=false;
         self.sharing = false;
         self.compose = false;
         self.activate(tx);
@@ -84,8 +105,13 @@ impl Panel {
             let mut projects=BTreeMap::<_,Vec<&Session>>::new();
             for s in lib.index.entries.values().chain(lib.peers.values()){
                 if (!self.archive && s.archived) || (!self.provider.is_empty() && self.provider!=s.kind){continue}
-                if !q.is_empty() && ![&s.title,&s.project,&s.folder,&s.host,&s.model].iter().any(|t|t.to_lowercase().contains(&q)) {continue}
-                projects.entry((&s.project,&s.folder,&s.host)).or_default().push(s);
+                let linked=lib.linked_project(s);
+                if !q.is_empty() && !linked.is_some_and(|p|p.name.to_lowercase().contains(&q)) && !label(&s.kind).to_lowercase().contains(&q) && ![&s.title,&s.project,&s.folder,&s.host,&s.model].iter().any(|t|t.to_lowercase().contains(&q)) {continue}
+                let group=match linked {
+                    Some(p)=>(format!("Linked · {}",p.name),crate::projects::display_path(&p.path),String::new(),true),
+                    None=>(s.project.clone(),s.folder.clone(),s.host.clone(),false),
+                };
+                projects.entry(group).or_default().push(s);
             }
             let mut groups:Vec<_>=projects.into_iter().collect();
             for (_,rows) in &mut groups {rows.sort_by_key(|s|std::cmp::Reverse(s.updated));}
@@ -93,21 +119,42 @@ impl Panel {
             let count=groups.iter().map(|(_,v)|v.len()).sum::<usize>();
             ui.weak(format!("{} projects · {count} chats",groups.len()));
             egui::ScrollArea::vertical().id_salt("groups").auto_shrink([false,false]).show(ui,|ui|{
-                for (i,((project,folder,host),rows)) in groups.into_iter().enumerate(){
+                for (i,((project,folder,host,linked),rows)) in groups.into_iter().enumerate(){
                     let header=if host.is_empty(){project.clone()}else{format!("{project} · {host}")};
                     egui::CollapsingHeader::new(format!("{}   {}",header,rows.len()))
-                        .id_salt((project,folder,host,!q.is_empty())).default_open(i==0 || !q.is_empty() || rows.iter().any(|s|s.key==self.selected))
+                        .id_salt((&project,&folder,&host,linked,!q.is_empty())).default_open(i==0 || !q.is_empty() || rows.iter().any(|s|s.key==self.selected))
                         .show(ui,|ui|{
-                            if id!="side" && !folder.is_empty(){ui.small(folder);}
-                            for row in rows{
-                                ui.horizontal(|ui|{
-                                    super::source_badge::Badge::connected(row,lib.permits_send(&row.key)).show(ui);
-                                    let btn=egui::Button::new(&row.title).frame(false).selected(row.key==self.selected).truncate();
-                                    if ui.add_sized([ui.available_width(),27.],btn)
-                                        .on_hover_text(format!("{}\n{}\n{}  {}",row.title,row.folder,source(row),when(row.updated))).clicked(){
-                                        self.select(row.key.clone(),tx);
-                                    }
-                                });
+                            if id!="side" && !folder.is_empty(){ui.small(&folder);}
+                            let mut related=BTreeMap::<&str,Vec<&Session>>::new();
+                            for row in &rows {
+                                if row.kind=="claude-code" && !row.family.is_empty(){
+                                    related.entry(&row.family).or_default().push(*row);
+                                }
+                            }
+                            for row in rows {
+                                let family=related.get(row.family.as_str()).filter(|v|v.len()>1);
+                                if family.is_some_and(|v|v[0].key!=row.key){continue;}
+                                let mut button=|ui:&mut egui::Ui,item:&Session,number:Option<usize>|{
+                                    ui.horizontal(|ui|{
+                                        super::source_badge::Badge::connected(item,lib.permits_send(&item.key)).show(ui);
+                                        let title=match number {
+                                            Some(n)=>format!("{n} · {} · {}",when(item.updated),item.title),
+                                            None=>item.title.clone(),
+                                        };
+                                        let btn=egui::Button::new(title).frame(false).selected(item.key==self.selected).truncate();
+                                        if ui.add_sized([ui.available_width(),27.],btn)
+                                            .on_hover_text(format!("{}\n{}\n{}  {}",item.title,item.folder,source(item),when(item.updated))).clicked(){
+                                            self.select(item.key.clone(),tx);
+                                        }
+                                    });
+                                };
+                                if let Some(siblings)=family {
+                                    let heading=format!("{} sessions · {}",siblings.len(),row.title.chars().take(64).collect::<String>());
+                                    egui::CollapsingHeader::new(heading).id_salt(("related",&row.family,&folder,&host))
+                                        .default_open(!q.is_empty()).show(ui,|ui|{
+                                            for (n,item) in siblings.iter().enumerate(){button(ui,item,Some(n+1));}
+                                        });
+                                }else{ button(ui,row,None); }
                             }
                         }).header_response.on_hover_text(folder);
                 }
@@ -180,11 +227,12 @@ impl Panel {
             });
         }
     }
-    fn actions(&mut self, ui: &mut egui::Ui, row: &Session, view: &View, tx: &Tx) {
+    fn actions(&mut self, ui: &mut egui::Ui, row: &Session, view: &View, tx: &Tx, recent: &[crate::projects::Project]) {
         let state = &view.state;
         let lib = &state.libraries;
         let key = &row.key;
         let local = row.host.is_empty();
+        links::picker(ui, lib, row, recent, tx);
         let all = local
             && state
                 .space
@@ -248,6 +296,10 @@ impl Panel {
                 } else if ui.button("Share…").clicked() {
                     self.sharing = !self.sharing;
                 }
+            }
+            if local && !cfg!(target_os="android") && ui.add_enabled(lib.sending.is_none() && !lib.branching,
+                egui::Button::new("Hand off…")).on_hover_text("Continue in another connected session after reviewing the text").clicked(){
+                self.handoff=Some(handoff::Form::new(libraries::handoff::Origin::Native(key.clone())));
             }
         });
         if self.sharing && local && !all {
@@ -328,7 +380,7 @@ impl Panel {
             }
         }
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View, tx: &Tx) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View, tx: &Tx, recent: &[crate::projects::Project]) {
         let lib = &view.state.libraries;
         self.acknowledge(lib);
         libraries::LAST_VIEW.store(
@@ -408,12 +460,21 @@ impl Panel {
             ));
         }
         ui.separator();
+        if let Some(form)=&mut self.handoff {
+            if let Some(key)=form.show(ui,view,tx){self.select(key,tx);}
+            return;
+        }
         #[cfg(not(target_os = "android"))]
         if self.companion.draw(ui, view, lib.session(&self.selected), tx) {
             return;
         }
         if self.selected.is_empty() {
             ui.heading("Projects and conversations");
+            if !cfg!(target_os="android") && !view.state.history.is_empty() && !lib.enabled.is_empty()
+                && ui.add_enabled(lib.sending.is_none() && !lib.branching,egui::Button::new("Hand off current Spindle chat…"))
+                    .on_hover_text(view.state.thread.label(&view.state.history)).clicked(){
+                self.begin_handoff(tx, view.state.chat_id);
+            }
             self.list(ui, lib, tx, "main");
             return;
         }
@@ -487,6 +548,15 @@ impl Panel {
             ui.label("Loading history…");
             return;
         }
+        let claude=row.kind=="claude-code" || row.kind=="claude";
+        if claude{
+            ui.horizontal_wrapped(|ui|{
+                ui.selectable_value(&mut self.transcript,false,"Conversation");
+                ui.selectable_value(&mut self.transcript,true,"Transcript")
+                    .on_hover_text("Show the original visible messages in order, including notices.");
+                if !row.host.is_empty(){ui.weak("Agent details stay on the source device.");}
+            });
+        }
         let room = (ui.available_height()
             - if lib.permits_send(&row.key) {
                 if self.compose { 290. } else { 178. }
@@ -498,11 +568,15 @@ impl Panel {
         .max(80.);
         let start = (row.inherited.len() + row.lines.len()).saturating_sub(self.older + 40);
         egui::ScrollArea::vertical()
-            .id_salt(("native-history", &row.key))
+            .id_salt(("native-history", &row.key, self.transcript))
             .stick_to_bottom(true)
             .max_height(room)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if claude && !self.transcript {
+                    self.reading.show(ui,row);
+                    return;
+                }
                 if let Some(jobs)=row.delegates.as_ref().filter(|jobs|!jobs.is_empty()) {
                     egui::CollapsingHeader::new(format!("Delegated work · {}",jobs.len()))
                         .id_salt(("local-jobs",&row.key))
@@ -557,7 +631,7 @@ impl Panel {
         ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("connected-actions")
-            .show(ui, |ui| self.actions(ui, row, view, tx));
+            .show(ui, |ui| self.actions(ui, row, view, tx, recent));
     }
 }
 
@@ -571,6 +645,7 @@ fn connected_views_fit_narrow_and_desktop_panels() {
     let row = Session {
         key: "thread".into(),
         project: "Example".into(),
+            folder: "/workspace/Example".into(),
         title: "Two turns".into(),
         revision: "version".into(),
         kind: "claude-code".into(),
@@ -590,6 +665,7 @@ fn connected_views_fit_narrow_and_desktop_panels() {
     v.state.libraries.index = std::sync::Arc::new(index);
     v.state.libraries.enabled.insert("claude-code".into());
     v.state.libraries.enabled.insert("codex".into());
+    v.state.libraries.enabled.insert("opencode".into());
     let pool = crate::sync::adapter::SyncState::new(
         crate::sync::space::Space::create("desk", None).unwrap().id,
     );
@@ -628,7 +704,7 @@ fn connected_views_fit_narrow_and_desktop_panels() {
                             if selected.is_empty() {
                                 panel.sync_options(ui, &v.state, &tx);
                             }
-                            panel.show(ui, &v, &tx);
+                            panel.show(ui, &v, &tx, &[]);
                             assert!(
                                 ui.min_rect().width() <= width,
                                 "overflow {width} {:?}",

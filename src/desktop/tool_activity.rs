@@ -52,21 +52,8 @@ impl RequestView {
                 Some("cmd") => Syntax::Cmd,
                 _ => Syntax::Shell,
             };
-            let source = match fields
-                .get("path")
-                .and_then(Value::as_str)
-                .and_then(|path| path.rsplit_once('.'))
-                .map(|(_, extension)| extension.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("json") => Syntax::Json,
-                Some("ps1") => Syntax::PowerShell,
-                Some("sh" | "bash") => Syntax::Shell,
-                Some("bat" | "cmd") => Syntax::Cmd,
-                Some("py") => Syntax::Python,
-                Some("js" | "mjs" | "cjs") => Syntax::JavaScript,
-                _ => Syntax::Plain,
-            };
+            let source = fields.get("path").and_then(Value::as_str)
+                .map_or(Syntax::Plain, |p| Syntax::for_file(std::path::Path::new(p)));
             for (field, heading, syntax) in [
                 ("command", "Command", shell),
                 ("script", "Script", Syntax::JavaScript),

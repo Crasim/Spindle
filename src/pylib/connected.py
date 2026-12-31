@@ -56,7 +56,24 @@ def claude_name(path):
     return fallback
 
 
+def claude_request_id(text):
+    # Same wake can be delivered to many sessions. Never group by title alone.
+    if not text.lstrip().startswith("<wake") or len(text)>65536:
+        return ""
+    import xml.etree.ElementTree as xml
+    try:
+        project = xml.fromstring(text).find("project")
+        if project is not None and project.get("id"):
+            for msg in project.iter("message"):
+                if msg.get("from")=="human" and msg.get("trigger")=="true" and msg.get("id"):
+                    return digest("request",project.get("id"),msg.get("id"))
+    except (xml.ParseError, ValueError):
+        pass
+    return ""
+
+
 def header(kind, path, names):
+    family = ""
     folder, sid, title, first, model = "", "", "", "", ""
     for row in json_rows(path, True):
         data = row.get("payload") or {}
@@ -84,7 +101,9 @@ def header(kind, path, names):
             if tag in ("custom-title","ai-title"):
                 title = readable_title(row.get("customTitle") or row.get("aiTitle")) or title
             if tag == "user":
-                first = first or request_title(body((row.get("message") or {}).get("content")))
+                text = body((row.get("message") or {}).get("content"))
+                family = family or claude_request_id(text)
+                first = first or request_title(text)
         if first and first.startswith(CONTROL):
             first = ""
         if sid and (first or title) and (folder or kind=="codex"):
@@ -92,7 +111,7 @@ def header(kind, path, names):
     if sid:
         if kind == "claude-code":
             title = claude_name(path) or title
-        return dict(id=sid, title=title or first, cwd=folder, model=model)
+        return dict(id=sid, title=title or first, cwd=folder, model=model, family=family)
 
 
 def metadata(kind, root, meta, stamp, time, archived=False):
@@ -106,7 +125,7 @@ def metadata(kind, root, meta, stamp, time, archived=False):
         folder=folder[4:]
     # Group by full path. Never turn a harness working directory into a trusted project.
     project_name = folder.replace("\\","/").rstrip("/").rsplit("/",1)[-1]
-    return dict(key=digest(kind,str(root),sid),kind=kind,sid=sid,folder=folder,
+    return dict(key=digest(kind,str(root),sid),kind=kind,sid=sid,folder=folder,family=meta.get("family",""),
                 project=label(project_name or meta.get("project_id")) or "Unassigned",
                 title=label(meta.get("title"))[:110] or "Untitled conversation",
                 model=label(meta.get("model")),stamp=stamp,updated=time,archived=bool(archived))
@@ -196,7 +215,11 @@ def delegate_reply(call, result, failed, error=None):
 
 
 def delegated_rows(rows, kind, entry):
-    """Only expose the selected local session's own Spindle worker results."""
+    """Display-only native activity. Never materialize it as transcript lines."""
+    offset = 0
+    activity = {}
+    posts = {}
+    post_bytes = 0
     calls = {}
     completed = set()
     tool = "mcp__spindle_session__spindle_delegate"
@@ -206,7 +229,10 @@ def delegated_rows(rows, kind, entry):
             continue
         tag = row.get("type")
         if kind == "claude-code" and tag in ("user", "assistant"):
-            parts = (row.get("message") or {}).get("content")
+            message = row.get("message") or {}
+            parts = message.get("content")
+            if next(visible([message]), None):
+                offset += 1
         elif kind == "codex" and tag == "response_item":
             parts = [row.get("payload")]
         elif kind == "codex" and tag == "event_msg":
@@ -225,7 +251,22 @@ def delegated_rows(rows, kind, entry):
                 continue
             code = item.get("type")
             native = tag == "event_msg"
-            if native or (code in ("tool_use", "function_call") and item.get("name") == tool):
+            agent = False
+            if kind == "claude-code" and code == "tool_use":
+                name = item.get("name")
+                agent = name in ("Task","Agent")
+                if not agent and name != tool:
+                    # Count tool use, without retaining input, output or thinking.
+                    if len(activity) < 8192:
+                        activity.setdefault(offset,dict(at=offset, tools=0, posts=[]))["tools"] += 1
+                    ident = item.get("id")
+                    args = item.get("input")
+                    if (name=="mcp__hearthbot__post_message" and isinstance(args,dict)
+                            and isinstance(ident,str) and 0<len(ident)<=256 and len(posts)<64
+                            and isinstance(args.get("text"),str)):
+                        posts[ident] = (offset,clean(args["text"][:32000]))
+                    continue
+            if native or agent or (code in ("tool_use", "function_call") and item.get("name") == tool):
                 key = item.get("id") if native else item.get("call_id") or item.get("id")
                 if not isinstance(key, str) or not 0 < len(key) <= 256 or key in completed:
                     continue
@@ -235,6 +276,9 @@ def delegated_rows(rows, kind, entry):
                         args = json.loads(args)
                     except (ValueError, RecursionError):
                         continue
+                if agent and isinstance(args,dict):
+                    args = dict(model=args.get("subagent_type") or "Agent",
+                                task=args.get("description") or args.get("prompt"))
                 if (not isinstance(args, dict) or not isinstance(args.get("task"), str)
                         or not isinstance(args.get("model"), str)):
                     continue
@@ -245,6 +289,9 @@ def delegated_rows(rows, kind, entry):
                 if native or key not in calls:
                     calls[key] = dict(model=args["model"][:160], task=args["task"][:6000],
                                       answer="", failed=False)
+                    if kind=="claude-code":
+                        calls[key].update(at=offset, native_agent=agent)
+                        calls[key]["task"] = clean(calls[key]["task"])
                 if native:
                     # The completed event has both halves. A duplicate legacy pair
                     # must not replace its answer or clear its failure status.
@@ -253,9 +300,42 @@ def delegated_rows(rows, kind, entry):
                     completed.add(key)
             elif code in ("tool_result", "function_call_output"):
                 key = item.get("tool_use_id") or item.get("call_id")
+                if isinstance(key,str) and key in posts:
+                    at,post = posts.pop(key)
+                    if not item.get("is_error") and post and post_bytes<2*1024*1024 and len(activity)<8192:
+                        activity.setdefault(at,dict(at=at, tools=0, posts=[]))["posts"].append(post)
+                        post_bytes += len(post.encode())
                 if isinstance(key, str) and key in calls and key not in completed:
-                    delegate_reply(calls[key], item.get("content", item.get("output")), item.get("is_error"))
+                    result = item.get("content", item.get("output"))
+                    if calls[key].get("native_agent") and isinstance(row.get("toolUseResult"),dict):
+                        result = row["toolUseResult"].get("content") or result
+                    delegate_reply(calls[key], result, item.get("is_error"))
+                    if kind=="claude-code":
+                        calls[key]["answer"] = clean(calls[key]["answer"])
+    if kind=="claude-code":
+        entry["activity"] = list(activity.values())
     entry["delegates"] = list(calls.values())
+
+
+def needs_text(book, key, entry):
+    if request["stamps"].get(key) == entry["stamp"] and request["loaded"].get(key):
+        entry["revision"] = request["loaded"][key]
+        return False
+    if key not in wanted and (book["_count"] >= 64 or book["_bytes"] >= 8*1024*1024):
+        book["remaining"] += 1
+        entry.pop("revision", None)
+        return False
+    return True
+
+
+def count_background(book, key, entry):
+    if key not in wanted and "lines" in entry:
+        size = len(json.dumps(entry["lines"],ensure_ascii=False,separators=(",",":")).encode())
+        if size > 32*1024*1024:
+            entry.pop("lines")
+            raise ValueError("too large to share")
+        book["_bytes"] += size
+        book["_count"] += 1
 
 
 def file_sessions(kind,root,book):
@@ -293,19 +373,13 @@ def file_sessions(kind,root,book):
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
             book["skipped"] += 1
     # Keep the foreground thread responsive. A bulk scan adds a bounded batch
-    # of new or changed transcripts across both providers, newest first.
+    # of new or changed transcripts across all providers, newest first.
     bulk = kind in request.get("bulk", ())
     keys = paths.keys() if bulk else paths.keys() & wanted
     for key in sorted(keys, key=lambda k: (k not in wanted, -listing[k]["updated"], k)):
         entry = listing[key]
         path = paths[key]
-        if request["stamps"].get(key) == entry["stamp"] and request["loaded"].get(key):
-            entry["revision"] = request["loaded"][key]
-            continue
-        background = key not in wanted
-        if background and (book["_count"] >= 64 or book["_bytes"] >= 8*1024*1024):
-            book["remaining"] += 1
-            entry.pop("revision", None)
+        if not needs_text(book, key, entry):
             continue
         try:
             records = json_rows(path)
@@ -320,15 +394,9 @@ def file_sessions(kind,root,book):
                 entry["title"] = readable_title(chat["title"])[:110]
             if not entry.get("inherited") or any(m.get("role") == "user" for m in chat["messages"]):
                 materialize(entry,chat["messages"])
-            if background and "lines" in entry:
-                size = len(json.dumps(entry["lines"],ensure_ascii=False,separators=(",",":")).encode())
-                if size > 32*1024*1024:
-                    entry.pop("lines")
-                    raise ValueError("too large to share")
-                book["_bytes"] += size
-                book["_count"] += 1
+            count_background(book, key, entry)
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
-            for field in ("delegates", "inherited", "inherited_jobs"):
+            for field in ("delegates", "activity", "inherited", "inherited_jobs"):
                 entry.pop(field, None)
             entry["unavailable"] = True
             book["skipped"] += 1
@@ -380,6 +448,19 @@ def database_version(path):
     return digest(versions)
 
 
+def session_versions(db, tables):
+    """Session-level invalidation on databases with per-message update clocks.
+    Older schemas lack these clocks. For those keep the whole-file stamp."""
+    versions = {}
+    for table in tables:
+        cols = {r[1] for r in db.execute("PRAGMA table_info("+table+")")}
+        if not {"session_id","time_updated"} <= cols:
+            return None
+        for sid,count,updated in db.execute("SELECT session_id,count(*),max(time_updated) FROM "+table+" GROUP BY session_id"):
+            versions.setdefault(sid, []).append((table, count, updated))
+    return versions
+
+
 def database_sessions(kind,root,book):
     path = root/("state.db" if kind=="hermes" else "opencode.db")
     stamp = database_version(path)
@@ -409,12 +490,26 @@ def database_sessions(kind,root,book):
                 variants.append("session")
         if not variants:
             raise ValueError("unsupported database")
+        pending = {}
+        bulk = kind == "opencode" and kind in request.get("bulk", ())
+        v2_present = None
+        if len(variants) > 1:
+            v2_present = {sid for sid, in db.execute("SELECT DISTINCT session_id FROM session_message")}
+            legacy = {sid for sid, in db.execute("SELECT id FROM session")}
         for table in variants:
+            versions = None
+            if bulk:
+                versions = session_versions(db, ("session_message","session_part") if table=="session_v2" else ("message","part"))
             cols = {r[1] for r in db.execute("PRAGMA table_info("+table+")")}
             fields = [n for n in ("id","title","cwd","directory","project_id","model","time_updated",
                       "updated_at","started_at","ended_at","time_archived") if n in cols]
             for row in db.execute("SELECT "+",".join(fields)+" FROM "+table):
                 meta = dict(zip(fields,row))
+                sid = meta["id"]
+                # During a v1 -> v2 migration a shell can precede its history.
+                # Prefer one complete timeline, never concatenate both copies.
+                if table=="session_v2" and v2_present is not None and sid not in v2_present and sid in legacy:
+                    continue
                 time = timestamp(meta.get("time_updated") or meta.get("updated_at") or
                                  meta.get("ended_at") or meta.get("started_at"))
                 entry = metadata(kind,root,meta,stamp,time,meta.get("time_archived"))
@@ -422,15 +517,20 @@ def database_sessions(kind,root,book):
                     continue
                 key = entry["key"]
                 book["entries"][key] = entry
-                if key in wanted:
-                    if request["stamps"].get(key)==stamp and request["loaded"].get(key):
-                        entry["revision"]=request["loaded"][key]
-                        continue
-                    try:
-                        materialize(entry,database_messages(db,kind,entry["sid"],table=="session_v2"))
-                    except (ValueError,TypeError,AttributeError,RecursionError):
-                        entry["unavailable"] = True
-                        book["skipped"] += 1
+                if key in wanted or bulk:
+                    if key not in wanted and versions is not None:
+                        entry["stamp"] = digest(table, sid, meta.get("time_updated"), versions.get(sid, []))
+                    pending[key] = (entry,table=="session_v2")
+        for key in sorted(pending, key=lambda k: (k not in wanted, -pending[k][0]["updated"], k)):
+            entry,v2 = pending[key]
+            if not needs_text(book,key,entry):
+                continue
+            try:
+                materialize(entry,database_messages(db,kind,entry["sid"],v2))
+                count_background(book,key,entry)
+            except (ValueError,TypeError,AttributeError,RecursionError):
+                entry["unavailable"] = True
+                book["skipped"] += 1
     if not live and stamp != database_version(path):
         raise ValueError("Source changed during the read")
 

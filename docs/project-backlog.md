@@ -1,5 +1,11 @@
 # Project import and sync regression checklist
 
+## Queued for later — share a conversation outside the sync group
+
+Let someone send a single conversation to a friend or team without joining devices to the same sync group. Preview exactly which messages and attachments would leave the workspace. Keep unrelated chats, projects, device access and credentials private. Decide separately whether to offer a one-time copy, ongoing access, or both.
+
+## Previous release checks
+
 Implemented in beta.171. Run these checks with disposable profiles.
 
 ## Stop sync after project removal

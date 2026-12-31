@@ -139,6 +139,7 @@ impl Bounds {
                 call,
                 Call::List { .. }
                     | Call::Finance(_)
+                    | Call::Present3d { .. }
                     | Call::Read { .. }
                     | Call::Search { .. }
                     | Call::Create { .. }

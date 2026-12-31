@@ -1,6 +1,6 @@
 """Manual integration QA. No signed-in profile or hosted provider required.
 
-Run with the Rust test executable and 'codex' or 'claude-code' as arguments.
+Run with the Rust test executable and 'codex', 'claude-code' or 'handoff' as arguments.
 Serve canned replies on loopback, then verify native -> Spindle -> native.
 """
 import http.server
@@ -82,11 +82,11 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 def run(binpath,kind,home,server):
-    assert kind in ("codex","claude-code")
+    assert kind in ("codex","claude-code","handoff")
     project=home/"work"
     project.mkdir()
     (home/"test-only").touch()
-    codex=kind=="codex"
+    codex=kind!="claude-code"
     cli=shutil.which("codex.exe" if codex else "claude.exe") if os.name=="nt" else shutil.which("codex" if codex else "claude")
     assert cli,"Install the native CLI for this check"
     base="http://127.0.0.1:%d"%server.server_port
@@ -110,7 +110,7 @@ def run(binpath,kind,home,server):
         if p.returncode:
             raise RuntimeError((p.stdout[-1100:],p.stderr[-650:]))
         return p.stdout
-    def direct(prompt,sid=None):
+    def direct(prompt,sid=None,codex=codex,cli=cli):
         if codex:
             args=[cli,"exec","--json","--skip-git-repo-check","--sandbox","read-only"]
             if sid:
@@ -129,6 +129,15 @@ def run(binpath,kind,home,server):
     else:
         sid=json.loads(first)["session_id"]
     print(kind,"created a session",flush=True)
+    if kind=="handoff":
+        claude=shutil.which("claude.exe" if os.name=="nt" else "claude")
+        assert claude,"Install Claude Code for the cross-app check"
+        env["PATH"]=str(Path(claude).parent)+os.pathsep+env["PATH"]
+        assert "LANTERN_REPLY_AUX" in direct("DESTINATION_ONLY",codex=False,cli=claude)
+        call([binpath,"libraries::handoff::tests::isolated_native_handoff","--exact","--ignored","--nocapture"])
+        assert server.observed["SECOND"][0] and server.observed["THIRD"]==(True,True),server.observed
+        print("Codex -> Claude Code -> Codex verified in temporary native sessions using loopback")
+        return
     call([binpath,"libraries::tests::isolated_real_cli","--exact","--ignored","--nocapture"])
     assert server.observed["SECOND"][0],server.observed
     third=direct("LANTERN_THIRD",sid)

@@ -124,6 +124,9 @@ impl HtmlPreview {
                     ui.add(
                         egui::Label::new(if crate::file_history::is_patch(Path::new(&self.title)) {
                             egui::WidgetText::from(super::notes::diff_text(&self.source))
+                        } else if self.source.len() <= 256 * 1024 {
+                            super::tool_syntax::Syntax::for_file(Path::new(&self.title))
+                                .layout(&self.source, ui.visuals().dark_mode).into()
                         } else { Text::new(&self.source).monospace().into() })
                             .selectable(true)
                             .extend(),

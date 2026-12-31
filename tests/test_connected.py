@@ -75,7 +75,7 @@ class Connected(unittest.TestCase):
         prev=(previous or {}).get("entries",{})
         req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,selected=selected,
             index={v["fid"]:{i:j for i,j in v.items() if i not in (
-                "lines","delegates","inherited","inherited_jobs","history_gap")} for v in prev.values() if "fid" in v},
+                "lines","delegates","activity","inherited","inherited_jobs","history_gap")} for v in prev.values() if "fid" in v},
             loaded={k:v["revision"] for k,v in prev.items() if v.get("lines")},
             stamps={k:v["stamp"] for k,v in prev.items() if v.get("lines") and
                     (k!=selected or "delegates" in v or v["kind"] not in ("codex","claude-code"))})
@@ -158,6 +158,78 @@ class Connected(unittest.TestCase):
             self.assertTrue(partial["history_gap"])
             self.assertNotIn("inherited",partial)
             self.assertEqual([m["answer"] for m in partial["delegates"]],["3"])
+
+    def test_claude_groups_by_request_and_keeps_native_activity_local(self):
+        def line(role,content,**fields):
+            return dict(type=role,sessionId=SID,cwd="/local",message=dict(role=role,content=content),**fields)
+        def call(key,name,args):
+            return line("assistant",[dict(type="tool_use",id=key,name=name,input=args)])
+        def result(key,text,failed=False):
+            return line("user",[dict(type="tool_result",tool_use_id=key,content=text,is_error=failed)])
+        wake='<wake><project id="shared"><message from="human" trigger="true" id="request-1">Explore</message></project></wake>'
+        self.cl.write_bytes(b"")
+        append(self.cl,line("user",wake),line("assistant","Progress"),
+               call("a","Agent",dict(subagent_type="Explore",description="Summarize",prompt="private worker prompt")),
+               result("a","summary"),call("b","Task",dict(prompt="Report")),result("b","failed",True),
+               call("x","Bash",dict(command="secret command")),result("x","private log"),
+               call("p","mcp__hearthbot__post_message",dict(text="Final post")),result("p","ack"),
+               call("q","mcp__hearthbot__post_message",dict(text="unsent")),result("q","error",True),
+               call("r","mcp__claude-code-remote__send_message",dict(message="private relay")),result("r","ack"),
+               line("assistant","Finished"))
+        for i in range(2):
+            append(self.cl.parent/f"peer{i}.jsonl",dict(line("user",wake.replace("request-1",f"request-{i+1}")),sessionId=f"peer{i}"))
+        catalog=self.scan(sources=["claude-code"])
+        by_id={s["sid"]:s for s in catalog["entries"].values()}
+        key=by_id[SID]["key"]
+        self.assertTrue(by_id[SID]["family"])
+        self.assertEqual(by_id[SID]["family"],by_id["peer0"]["family"])
+        self.assertNotEqual(by_id[SID]["family"],by_id["peer1"]["family"])
+        bulk=self.scan(catalog,bulk=["claude-code"],wanted=[])
+        local=self.scan(catalog,selected=key)["entries"][key]
+        self.assertEqual(local["lines"],bulk["entries"][key]["lines"])
+        self.assertEqual(local["revision"],bulk["entries"][key]["revision"])
+        self.assertEqual(local["activity"],[dict(at=2,tools=4,posts=["Final post"])])
+        self.assertEqual([(job["native_agent"],job["at"],job["failed"]) for job in local["delegates"]],
+                         [(True,2,False),(True,2,True)])
+        self.assertNotIn("Final post",json.dumps(bulk))
+        self.assertNotIn("delegates",bulk["entries"][key])
+        for hidden in ("private worker prompt","secret command","private log","unsent","private relay"):
+            self.assertNotIn(hidden,json.dumps(local))
+
+    def test_opencode_sync_all_two_schemas_and_migration(self):
+        self.oc.executescript("""
+          ALTER TABLE session_v2 ADD COLUMN time_archived INT;
+          INSERT INTO session_v2 VALUES('ses_before','Empty migration shell','/test',102,NULL);
+          UPDATE session_v2 SET time_archived=303 WHERE id='ses_after';
+        """)
+        for i in range(67):
+            sid=f"ses_{i}"
+            self.oc.execute("INSERT INTO session_v2 VALUES(?,?,?,?,NULL)",(sid,sid,"/test",i+110))
+            self.oc.execute("INSERT INTO session_message VALUES(?,?,?,?,?)",(sid,sid,"user",'{"text":"new"}',1))
+        self.oc.commit()
+        before=self.files()
+        opts=dict(bulk=["opencode"],wanted=[])
+        prev=None
+        loaded={}
+        for remaining in [5,0,0]:
+            book=self.scan(prev,**opts)
+            self.assertFalse(book["errors"])
+            self.assertEqual(book["remaining"],remaining)
+            batch={k:v for k,v in book["entries"].items() if v.get("lines")}
+            self.assertTrue(all(r["kind"]=="opencode" for r in batch.values()))
+            self.assertFalse(loaded.keys() & batch.keys())
+            loaded.update(batch)
+            book["entries"].update(loaded)
+            prev=book
+        self.assertEqual(len(loaded),69)
+        self.assertEqual(sum(s["archived"] for s in loaded.values()),1)
+        self.assertEqual(self.files(),before)
+        key=next(k for k,s in loaded.items() if s["sid"]=="ses_before")
+        self.assertEqual(len(loaded[key]["lines"]),2)
+        self.oc.executescript("""INSERT INTO session_message VALUES('later','ses_before','user','{"text":"migrated"}',1);""")
+        changed=self.scan(prev,**opts)
+        self.assertEqual(changed["entries"][key]["lines"],[dict(role="user",content="migrated")])
+        self.assertEqual(sum(bool(s.get("lines")) for s in changed["entries"].values()),1)
 
     def test_live_wal_and_all_four(self):
         self.assertFalse(self.scan(sources=[])["entries"])

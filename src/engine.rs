@@ -17,6 +17,7 @@ mod bounds;
 use bounds::Bounds;
 mod enhancement;
 pub(crate) mod run_limits;
+pub(crate) mod summarize;
 pub(crate) mod grants;
 pub(crate) mod background_draft;
 pub(crate) mod supervision;
@@ -35,7 +36,7 @@ mod remote_thread;
 pub(crate) mod worklist;
 pub(crate) use helper_session::tool_summary;
 
-pub const HELP: &str = "@files-only <request>   Limit this task to project files\n/worklist [--count N | files] <brief>   /worklist show | start [review] | pause | resume | clear\n/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
+pub const HELP: &str = "@files-only <request>   Limit this task to project files\n/worklist [--count N | files] <brief>   /worklist show | start [review] | pause | resume | clear\n/goal <objective>   /image <description>   /speak <text>   /sync [now | status | …]   /plan [show | revise <change> | accept <revision>]\n/model [model ID]   /swarm <brief> --worker role=model [--worker role=model]\n/queue [add <text> | remove <id> | steer <id>]   /steer <correction>   /cancel   /resume\n/read [--section N] <workspace file>   /add <workspace file>   /permissions   /approve   /deny\n/skills create <name> <brief>   /skills show <name>   /skills test <name> <example>\n/skills install <draft-name or local SKILL.md path>   /skills remove <name>   /<skill> <task>\n/council [review question]   /council roster   /council set MODEL MODEL\n/subagent MODEL <assignment>   /automation list   /defer YYYY-MM-DD HH:MM\n/fallback set MODEL [MODEL ...]   /fallback clear   /quota threshold PERCENT\n/summary   Rebuild context with the current model\n/compact [now | status | aggressive | normal | low | N% | inherit]\n/threads   /usage   /preview <workspace.html> (desktop)   /new   /open THREAD_ID   /status   /help   /exit";
 
 #[derive(Clone, Default)]
 pub struct View {
@@ -1884,6 +1885,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 }
                 Ok(format!("Thread #{chat} · Source file guidance saved"))
             }
+            "/summary" => summarize::command(self, args),
             "/compact" => {
                 use crate::threads::Action;
                 let id = self.state.chat_id;
@@ -2207,6 +2209,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     self.thread_action(*id, crate::threads::Action::Delete)?;
                 }
                 crate::projects::forget(&path)?;
+                self.state.libraries.forget_project(&path);
                 self.state.archived_projects.remove(&path);
                 self.state.project_notes.remove(&path);
                 Ok(format!(
@@ -3262,6 +3265,7 @@ You own this work. Continue through the permitted steps and return a concise res
     }
     let mut user = task.text.clone();
     let instruction = match &task.mode {
+        Mode::Summary(_) => bail!("Use the dedicated summary request"),
         Mode::Council(_) => {
             "You are an independent, read-only reviewer. Give feedback on the submitted material. Prioritize concrete issues, cite evidence, distinguish assumptions, and suggest corrections. Do not carry out the task or claim to edit anything.".into()
         }
@@ -3755,6 +3759,9 @@ fn chat_instructions(state: &State, chat: u64, request: &str, first: bool, andro
     tools.push(r#"- {"name":"read_skill","args":{"query":"words"}} or name to load. Omit to list."#.into());
     if mentions(&["import chat", "import conversation"]) || mentions(&["codex", "claude"]) && mentions(&["import", "migrate", "bring", "copy"]) {
         tools.push(r#"- Open the local chat picker: {"name":"import_conversations","args":{"source":"codex"}}. Source is codex or claude. The user chooses which chats to copy."#.into());
+    }
+    if crate::model_preview::requested(&asked) {
+        tools.push(r#"- Show saved 3D work with {"name":"present_3d","args":{"path":"models"}}. Use a relative model file or folder of GLB, glTF, FBX, OBJ, PLY, 3MF, STL or Godot binary meshes/scenes. For proprietary packages or runtime scripts, present an exported model. A presentation link does not verify how it renders."#.into());
     }
     if !bounds.browser_off && !bounds.execution_off && mentions(&["html", "interactive preview"]) {
         let html = if crate::html_preview::is_html(Path::new(&page)) { page.as_str() } else { "index.html" };
@@ -6521,10 +6528,17 @@ impl Engine {
                 Ok(Attachment { path, text })
             };
             let mut output_preview = None;
+            let mut models = Vec::new();
             let mut edit = None;
             let mut repeated_read = false;
             let mut snapshot = None;
-            let result = if matches!(p.call.call, crate::tools::Call::PreviewHtml { .. }) {
+            let result = if let crate::tools::Call::Present3d { path } = &p.call.call {
+                crate::model_preview::present(&p.root,path,&p.target).map(|names| {
+                    let count=names.len();
+                    models=names;
+                    format!("Added {count} model link(s) to the reply. The user can rotate, zoom and step through them. Files are loaded on demand. Rendering has not been verified.")
+                })
+            } else if matches!(p.call.call, crate::tools::Call::PreviewHtml { .. }) {
                 preview(&p.root, &p.target).map(|artifact| {
                     let notice = format!("Preview available. Link it in the final answer as [Open HTML preview](<{}>).", artifact.path);
                     output_preview = Some(artifact);
@@ -6563,10 +6577,11 @@ impl Engine {
             {
                 output_preview = preview(&p.root, &p.target).ok();
             }
-            if output_preview.is_some() || edit.is_some() {
+            if output_preview.is_some() || edit.is_some() || !models.is_empty() {
                 let index = self.state.thread_data(p.chat).map_or(0, |(_, h)| h.len().saturating_sub(1));
                 if let Some(turn) = thread_of(&mut self.state, p.chat).and_then(|t| t.turns.get_mut(&index)) {
                     turn.html_previews.extend(output_preview);
+                    turn.model_previews.extend(models);
                     turn.edits.extend(edit);
                 }
             }
@@ -6815,6 +6830,9 @@ fn stop_failed_inference(state: &mut State, reason: &str, measured: Turn) -> Str
     if state.automation.wake.as_ref().is_some_and(|wake| wake.task == task.id) {
         state.held = false;
         state.automation.wake = None;
+    }
+    if matches!(task.mode, Mode::Summary(_)) {
+        return format!("Summary unchanged. {reason}");
     }
     crate::bobbins::finish(state, chat, crate::bobbins::Status::Failed, reason);
     let target = if chat == state.chat_id {
@@ -7297,7 +7315,11 @@ fn finish_turn(
             message.role == "user" && !thread.tool_results.contains(i)
         }).map_or(history.len(), |(i, _)| i);
         let mut latest = std::collections::BTreeMap::new();
+        let mut shown=std::collections::BTreeSet::new();
         for (_, prior) in thread.turns.range_mut(from..) {
+            for name in std::mem::take(&mut prior.model_previews) {
+                if shown.insert(name.clone()) {turn.model_previews.push(name);}
+            }
             for file in std::mem::take(&mut prior.html_previews) {
                 latest.insert(file.path.clone(), file);
             }
@@ -9588,6 +9610,34 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].host, peer.id);
         assert!(engine.jobs.started.is_none(), "no local runner started");
+        Ok(())
+    }
+
+    #[test]
+    fn model_presentation_stays_in_workspace_and_follows_reply() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().canonicalize()?;
+        let project=root.join("Game");
+        std::fs::create_dir_all(project.join("models"))?;
+        crate::projects::create(&project,"Game")?;
+        for name in ["test.obj","second.OBJ","notes.txt"] {
+            std::fs::write(project.join("models").join(name),"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3")?;
+        }
+        let mut e=fixture(&root);
+        e.state.thread.project=Some(project.clone());
+        e.command("/trust model one medium",false)?;
+        e.command("Show me the STL and other files in models",false)?;
+        let (_,messages)=request(&e.state,&e.state.queue[0])?;
+        assert!(crate::tools::offered(&messages[0].content).iter().any(|f|f["function"]["name"]=="present_3d"));
+        finish_turn(&mut e.state,r#"{"name":"present_3d","args":{"path":"models"}}"#.into(),Turn::default(),Some(&root))?;
+        e.dispatch_ready(false)?;
+        assert!(e.state.queue.front().is_some_and(|t| t.text.contains("Added 2 model link")), "{:?}", e.state.queue.front().map(|t|&t.text));
+        finish_turn(&mut e.state,"Here are the models.".into(),Turn::default(),Some(&root))?;
+        let turn=e.state.thread.turns.values().next_back().unwrap();
+        assert_eq!(turn.model_previews,["models/second.OBJ","models/test.obj"]);
+        for name in ["../outside.obj","https://example.org/test.glb",".git/mesh.glb"] {
+            assert!(crate::tools::classify(&project,&crate::tools::Call::Present3d{path:name.into()},false).is_err());
+        }
         Ok(())
     }
 
@@ -13767,8 +13817,9 @@ impl Engine {
                                     }
                                     let window = request_window.unwrap_or(crate::compaction::UNKNOWN_WINDOW);
                                     let on_primary = model == primary;
-                                    let enhance_input = !limited && !scoped && enhancement::eligible(&self.state, task);
-                                    let recovery = (!limited && !scoped).then(|| enhancement::Recovery::for_step(&self.state, task)).flatten();
+                                    let summarizing = matches!(task.mode, Mode::Summary(_));
+                                    let enhance_input = !summarizing && !limited && !scoped && enhancement::eligible(&self.state, task);
+                                    let recovery = (!summarizing && !limited && !scoped).then(|| enhancement::Recovery::for_step(&self.state, task)).flatten();
                                     let review_available = matches!(recovery, Some(enhancement::Recovery::Review | enhancement::Recovery::AccessStopped | enhancement::Recovery::NeedsForeground))
                                         && enhancement::Recovery::unused(&self.state, origin);
                                     let native_tools = !limited && matches!(route(&model).0, "ollama" | "ollama-cloud")
@@ -13815,7 +13866,24 @@ impl Engine {
                                     let preparing = preparation.is_some() || consulting;
                                     let mut enhancement_brief = None;
                                     let mut enhancement_used = None;
-                                    let mut msgs = if let Some(preparation) = preparation {
+                                    let mut summary_part = None;
+                                    let mut msgs = if summarizing {
+                                        let cap = provider.as_ref().and_then(|p| p.input_limit(route(&model).1));
+                                        match summarize::prepare(&self.state,task,&model,window,cap) {
+                                            Ok(mut part) => {
+                                                notice_chat = Some(origin);
+                                                notice = std::mem::take(&mut part.notice);
+                                                let messages = std::mem::take(&mut part.messages);
+                                                summary_part = Some(part);
+                                                messages
+                                            }
+                                            Err(error) => {
+                                                notice_chat = Some(origin);
+                                                notice = stop_failed_task(&mut self.state, &format!("{error:#}"));
+                                                continue;
+                                            }
+                                        }
+                                    } else if let Some(preparation) = preparation {
                                         notice_chat = Some(origin);
                                         notice = if recovery.is_some() { "Reviewing the stalled step…" } else { "Enhancing the request…" }.into();
                                         preparation
@@ -13932,6 +14000,10 @@ impl Engine {
                                             continue;
                                         }
                                     };
+                                    if let Some(part) = summary_part {
+                                        charge.output = Some(part.output.min(charge.output.unwrap_or(u64::MAX)));
+                                        summarize::dispatched(self.state.queue.front_mut().unwrap(),part);
+                                    }
                                     if preparing && let Some(cap) = budget.as_ref().and_then(|b| b.cap(input, calls)) {
                                         charge.output = Some(cap);
                                     }
@@ -13970,7 +14042,7 @@ impl Engine {
                                         } else { task.continuation.text.clone() },
                                     });
                                     let mut api = self.api.clone();
-                                    api.1 = (!preparing).then_some(sender);
+                                    api.1 = (!preparing && !summarizing).then_some(sender);
                                     let threshold = self.state.automation.reported_percent;
                                     let over_18 = self.state.preferences.over_18;
                                     let swarm_segment = match &task.mode {
@@ -13992,6 +14064,10 @@ impl Engine {
                                         _ => None,
                                     }).flatten();
                                     let mut prompt_resources = Vec::new();
+                                    if msgs.get(1..).is_some_and(|items|items.iter().take(3)
+                                        .any(|m|m.role=="user" && m.content=="Conversation handoff · prior work for reference")) {
+                                        prompt_resources.push("Conversation handoff".into());
+                                    }
                                     if let Some(outcome) = enhancement_used {
                                         prompt_resources.push(format!("Enhancements · {outcome}"));
                                     }
@@ -14614,6 +14690,9 @@ impl Engine {
                             if model == window_for && obs.tuning.context == window_override {
                                 current_window = obs.window;
                             }
+                        }
+                        if self.state.queue.front().is_some_and(|q| matches!(q.mode,Mode::Summary(_))) {
+                            return summarize::receive(&mut self.state, &model, &obs, answer);
                         }
                         if preparing {
                             let brief = if !obs.rejected && !obs.output_limited {

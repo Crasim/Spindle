@@ -14,6 +14,7 @@ pub(super) struct ReaderPane {
     pub(super) preview: html_preview::HtmlPreview,
     pub(super) history: Option<super::file_versions::Pane>,
     width: Option<f32>,
+    maximized: bool,
     resizing: bool,
     pub(super) file: PathBuf,
     pub(super) preview_requested: bool,
@@ -726,7 +727,7 @@ impl ReaderPane {
         let edge = bounds.right() - width;
         // A fast drag may send press, movement and release before the next rendered frame.
         // Read those events in order and keep the release position as the final width.
-        let hovering = ctx.input(|input| {
+        let hovering = !self.maximized && !super::narrow(ctx) && ctx.input(|input| {
             for event in &input.events {
                 match event {
                     egui::Event::PointerButton {
@@ -759,13 +760,17 @@ impl ReaderPane {
                 .hover_pos()
                 .is_some_and(|pos| (pos.x - edge).abs() <= 6. && bounds.y_range().contains(pos.y))
         });
-        self.width = Some(width);
+        if !super::narrow(ctx) && !self.maximized {
+            self.width = Some(width);
+        }
         if self.resizing || hovering {
             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
         // On a phone the panel covers the conversation; Close brings it back.
         let width = if super::narrow(ctx) {
             ctx.screen_rect().width()
+        } else if self.maximized {
+            max
         } else {
             width
         };
@@ -843,6 +848,12 @@ impl ReaderPane {
                             self.open = false;
                             self.preview.hide();
                             self.browser.hide();
+                        }
+                        if !super::narrow(ctx) && ui.button(if self.maximized {"Restore"}else{"Expand"})
+                            .on_hover_text("Toggle full-width panel and return to the previous width").clicked(){
+                            self.resizing=false;
+                            self.maximized=!self.maximized;
+                            ctx.request_repaint();
                         }
                         let tabs = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.), tabs, |ui| {

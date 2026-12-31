@@ -854,7 +854,7 @@ impl Desktop {
                                 label
                             };
                             let badge=super::source_badge::Badge::for_chat(state,id);
-                            let extra=if badge.is_some(){16.+ui.spacing().item_spacing.x}else{0.};
+                            let extra=badge.map_or(0.,|b|b.width()+ui.spacing().item_spacing.x);
                             let width =
                                 (ui.available_width() - 32. - ui.spacing().item_spacing.x - extra)
                                     .max(30.);
@@ -1039,6 +1039,7 @@ impl Desktop {
         let state = &self.view.state;
         let ime = &mut self.android_ime;
         let active = self.threads.editing;
+        let mut handoff = None;
         self.threads.editors.retain(|&id, editor| {
             if Some(id) != active {
                 return true;
@@ -1206,8 +1207,22 @@ impl Desktop {
                                 {
                                     action(&self.tx, id, Action::CompactNow);
                                 }
+                                if id == state.chat_id && ui.small_button("Rebuild with model")
+                                    .on_hover_text(format!("Send the full conversation text in parts to {}. Uses model quota. Keeps the old summary until complete.",state.model))
+                                    .clicked() {
+                                    let _ = self.tx.send("/summary".into());
+                                }
+                                if !cfg!(target_os = "android") && id == state.chat_id
+                                    && !history.is_empty() && !state.libraries.enabled.is_empty()
+                                    && ui.add_enabled(
+                                        state.libraries.sending.is_none() && !state.libraries.branching,
+                                        egui::Button::new("Hand off…").small(),
+                                    ).on_hover_text("Preview a transfer to a connected conversation").clicked()
+                                {
+                                    handoff = Some(id);
+                                }
                                 if let Some(summary) = &info.summary {
-                                    ui.weak(format!("{} exchanges summarized", summary.covered / 2));
+                                    ui.weak(format!("{} messages summarized", summary.covered));
                                 }
                             });
                             ui.add_space(10.);
@@ -1310,6 +1325,11 @@ impl Desktop {
             open && !save && !cancel
         });
         self.threads.editing = active.filter(|id| self.threads.editors.contains_key(id));
+        if let Some(id) = handoff {
+            self.navigate_to(Page::Connected);
+            self.connected.begin_handoff(&self.tx, id);
+            return;
+        }
         if active.is_none()
             && let Some(id) = self.threads.reader
         {

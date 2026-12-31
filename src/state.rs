@@ -201,6 +201,7 @@ pub(crate) struct WaitingSwarm {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Mode {
+    Summary(Box<crate::engine::summarize::Rebuild>),
     /// Historical wire name for a tool-enabled turn.
     Chat,
     Conversation,
@@ -1355,6 +1356,9 @@ pub struct Turn {
     /// Workspace HTML previews published by a tool, with a fallback when the files are absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub html_previews: Vec<Attachment>,
+    /// Workspace-relative 3D presentations. Binary files stay subject to file sync settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_previews: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pastes: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1901,6 +1905,7 @@ pub fn read_project(root: &Path, input: &str, limit: usize) -> Result<Attachment
 
 pub const COMMANDS: &[&str] = &[
     "compact",
+    "summary",
     "send-pastes",
     "thread",
     "threads",
