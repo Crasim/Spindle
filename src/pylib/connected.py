@@ -33,7 +33,7 @@ def codex_skip(line, preview):
     return tag in (b"compacted", b"token_usage_record", b"world_state")
 
 
-def json_rows(path, preview=False, end=None, *, codex=False, snapshot=None):
+def json_rows(path, preview=False, end=None, *, codex=False, snapshot=None, project_entry=None):
     with path.open("rb", buffering=256*1024) as f:
         if snapshot is not None:
             end = snapshot.st_size
@@ -59,6 +59,9 @@ def json_rows(path, preview=False, end=None, *, codex=False, snapshot=None):
             if len(line) > 64 * 1024 * 1024:
                 raise ValueError("large line")
             if codex and line.endswith(b"\n") and codex_skip(line, preview):
+                continue
+            if project_entry is not None and blank_project_record(line):
+                project_entry["recovered"] = True
                 continue
             if not line.strip():
                 continue
@@ -123,6 +126,8 @@ def claude_request_id(text):
 
 def header(kind, path, names):
     family = ""
+    channel = parent = relation = ""
+    project_session = False
     folder, sid, title, first, model = "", "", "", "", ""
     for row in json_rows(path, True, codex=kind=="codex"):
         data = row.get("payload") or {}
@@ -134,6 +139,14 @@ def header(kind, path, names):
                         isinstance(source,dict) and source.get("subagent",{}).get("other") == "guardian_review"):
                     return
                 sid = data.get("id")
+                spawn = source.get("subagent") if isinstance(source, dict) else None
+                spawn = spawn.get("thread_spawn") if isinstance(spawn, dict) else None
+                if isinstance(spawn, dict):
+                    parent = project_id(spawn.get("parent_thread_id"))
+                    relation = "Subagent"
+                elif data.get("forked_from_id"):
+                    parent = project_id(data.get("forked_from_id"))
+                    relation = "Branch"
                 folder = data.get("cwd") or ""
                 title = readable_title(names.get(sid)) or readable_title(data.get("title"))
             elif tag == "turn_context":
@@ -143,6 +156,7 @@ def header(kind, path, names):
             elif data.get("role") == "user":
                 first = first or request_title(body(data.get("content")))
         else:
+            project_session |= row.get("projectsSession") is True
             if row.get("isSidechain") or row.get("isMeta"):
                 continue
             sid = sid or row.get("sessionId")
@@ -151,6 +165,7 @@ def header(kind, path, names):
                 title = readable_title(row.get("customTitle") or row.get("aiTitle")) or title
             if tag == "user":
                 text = body((row.get("message") or {}).get("content"))
+                channel = channel or wake_channel(row, text)
                 family = family or claude_request_id(text)
                 first = first or request_title(text)
         if first and first.startswith(CONTROL):
@@ -159,8 +174,20 @@ def header(kind, path, names):
             break
     if sid:
         if kind == "claude-code":
+            # Some workers receive assignment and tool calls before the
+            # first human turn, beyond the regular 2 MiB title preview.
+            if project_session and not channel:
+                for row in project_records(path, path.stat(), sid):
+                    if row.get("type") == "user" and row.get("projectsUserTurn"):
+                        text = body((row.get("message") or {}).get("content"))
+                        channel = wake_channel(row, text)
+                        if channel:
+                            family = claude_request_id(text)
+                            first = request_title(text) or first
+                            break
             title = claude_name(path) or title
-        return dict(id=sid, title=title or first, cwd=folder, model=model, family=family)
+        return dict(id=sid, title=title or first, cwd=folder, model=model, family=family,
+                    channel=channel, parent=parent, relation=relation)
 
 
 def metadata(kind, root, meta, stamp, time, archived=False):
@@ -175,6 +202,9 @@ def metadata(kind, root, meta, stamp, time, archived=False):
     # Group by full path. Never turn a harness working directory into a trusted project.
     project_name = folder.replace("\\","/").rstrip("/").rsplit("/",1)[-1]
     return dict(key=digest(kind,str(root),sid),kind=kind,sid=sid,folder=folder,family=meta.get("family",""),
+                timeline=channel_key(meta.get("channel"), folder),
+                parent=digest(kind,str(root),meta["parent"]) if meta.get("parent") else "",
+                relation=meta.get("relation",""),
                 project=label(project_name or meta.get("project_id")) or "Unassigned",
                 title=label(meta.get("title"))[:110] or "Untitled conversation",
                 model=label(meta.get("model")),stamp=stamp,updated=time,archived=bool(archived))
@@ -451,6 +481,9 @@ def file_sessions(kind,root,book):
             paths[key] = path
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
             book["skipped"] += 1
+    timeline = request.get("selected", "")
+    if kind == "claude-code" and not focus and timeline.startswith("timeline:"):
+        assemble_project(book, paths, timeline, request.get("project_cache") or {})
     if focus:
         # Rust falls back to normal discovery for nonstandard filenames.
         request["selected"] = digest(kind, str(root), focus)
@@ -462,13 +495,17 @@ def file_sessions(kind,root,book):
     for key in sorted(keys, key=lambda k: (k not in wanted, -listing[k]["updated"], k)):
         entry = listing[key]
         path = paths[key]
+        if entry.get("recovered") and (key != request.get("selected") or
+                                       request["stamps"].get(key) == entry["stamp"]):
+            continue
         if not needs_text(book, key, entry):
             continue
         try:
             snapshot = path.stat()
             entry["stamp"] = file_stamp(snapshot)
             entry["updated"] = int(snapshot.st_mtime)
-            records = json_rows(path, codex=kind=="codex", snapshot=snapshot)
+            records = json_rows(path, codex=kind=="codex", snapshot=snapshot,
+                                project_entry=entry if entry.get("timeline") else None)
             if key == request.get("selected"):
                 records = (local_codex_history(records, root, paths, entry) if kind == "codex"
                            else delegated_rows(records, kind, entry))
@@ -481,6 +518,11 @@ def file_sessions(kind,root,book):
                 entry["title"] = readable_title(chat["title"])[:110]
             if not entry.get("inherited") or any(m.get("role") == "user" for m in chat["messages"]):
                 materialize(entry,chat["messages"])
+            if entry.get("recovered"):
+                # No usable revision for sends, shares, handoffs or branches.
+                entry["revision"] = ""
+                if key != request.get("selected"):
+                    entry.pop("lines", None)
             count_background(book, key, entry)
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
             for field in ("delegates", "activity", "inherited", "inherited_jobs"):

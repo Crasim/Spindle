@@ -78,6 +78,9 @@ async fn run(lib: &Library, selected: &str, force: bool, focus: Option<&str>, mu
             index.insert(&s.fid, s);
         }
         let open = wanted.contains(key.as_str());
+        if !force && key == selected && s.recovered && !s.unavailable && !s.lines.is_empty() {
+            stamps.insert(key, &s.stamp);
+        }
         let saved = !open && lib.published.get(key) == Some(&s.revision);
         if (!force || key != selected)
             && (open || bulk.contains(&s.kind.as_str()))
@@ -92,10 +95,14 @@ async fn run(lib: &Library, selected: &str, force: bool, focus: Option<&str>, mu
             }
         }
     }
+    let cache = lib.index.timeline.as_ref().filter(|t| !force && t.key == selected)
+        .map(|t| &t.cache);
     let input = serde_json::to_vec(
         &json!([concat!(include_str!("../pylib/spindle_migrate.py"),"\n",
-        include_str!("../pylib/usage_history.py"),"\n",include_str!("../pylib/connected.py")),
-        {"sources":lib.enabled,"index":index,"wanted":wanted,"selected":selected,"bulk":bulk,"loaded":loaded,"stamps":stamps,"focus":focus}]),
+        include_str!("../pylib/usage_history.py"),"\n",include_str!("../pylib/project_history.py"),"\n",
+        include_str!("../pylib/connected.py")),
+        {"sources":lib.enabled,"index":index,"wanted":wanted,"selected":selected,"bulk":bulk,
+            "loaded":loaded,"stamps":stamps,"focus":focus,"project_cache":cache}]),
     )?;
     let mut proc = cmd
         .kill_on_drop(true)
@@ -129,12 +136,27 @@ async fn run(lib: &Library, selected: &str, force: bool, focus: Option<&str>, mu
     .await
     .context("History scan timed out")??;
     let mut book: Index = serde_json::from_slice(&out).context("Invalid session index")?;
+    if let Some(project) = &book.timeline {
+        ensure!(project.key == selected && lib.enabled.contains("claude-code")
+            && project.valid(&book.entries), "Project identity changed");
+    }
     for (key, s) in &mut book.entries {
         ensure!(
             s.key == *key && lib.enabled.contains(&s.kind),
             "Source identity changed"
         );
         let open = wanted.contains(key.as_str()) || focus == Some(s.sid.as_str());
+        if s.recovered {
+            s.revision.clear();
+            if key == selected && s.lines.is_empty()
+                && let Some(old) = lib.index.entries.get(key)
+                && old.recovered && old.stamp == s.stamp && old.sid == s.sid
+            {
+                s.lines = old.lines.clone();
+                s.delegates = old.delegates.clone();
+                s.activity = old.activity.clone();
+            }
+        }
         if open && s.unavailable {
             // A partial final JSON record is common during streaming. Keep the
             // previous view readable, without permitting a send or a branch.

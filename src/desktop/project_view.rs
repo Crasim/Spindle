@@ -634,10 +634,8 @@ impl Desktop {
             if let Some((thread, _)) = lead.and_then(|id| self.view.state.thread_data(id)) {
                 let count = thread.helper_runs.iter().map(|run| run.conversation_id())
                     .collect::<std::collections::HashSet<_>>().len();
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Orchestrator");
-                    ui.weak(if count == 1 { "1 task".into() } else { format!("{count} tasks") });
-                });
+                super::connected::timeline::heading(ui, "Spindle", count, "task");
+                ui.strong("Main conversation");
             } else {
                 ui.label(Text::new("Chats").strong().color(muted()));
             }

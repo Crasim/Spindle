@@ -10,7 +10,7 @@ from pathlib import Path
 
 LIB=Path(__file__).resolve().parents[1]/"src"/"pylib"
 CODE="\n".join((LIB/name).read_text(encoding="utf8") for name in (
-    "spindle_migrate.py","usage_history.py","connected.py"))
+    "spindle_migrate.py","usage_history.py","project_history.py","connected.py"))
 SOURCES=["codex","claude-code","opencode","hermes"]
 RUN="import sys,json; code,payload=json.load(sys.stdin); exec(code,{'__name__':'connected_reader','request':payload})"
 SID="802159f8-241f-4964-9144-0733d741ab5f"
@@ -79,10 +79,116 @@ class Connected(unittest.TestCase):
             loaded={k:v["revision"] for k,v in prev.items() if v.get("lines")},
             stamps={k:v["stamp"] for k,v in prev.items() if v.get("lines") and
                     (k!=selected or "delegates" in v or v["kind"] not in ("codex","claude-code"))})
+        if (previous or {}).get("timeline",{}).get("key")==selected:
+            req["project_cache"]=previous["timeline"]["cache"]
         data=subprocess.check_output([sys.executable,"-I","-S","-X","utf8","-c",RUN],
             input=json.dumps([CODE,req]).encode(),env=self.env)
         self.assertNotIn(b"private thinking",data)
         return json.loads(data)
+
+    def worker(self,sid,topic="",day=1,project="A",title="Shared label"):
+        file=self.cl.with_name(sid+".jsonl")
+        t=f"2026-01-{day:02d}T00:01:00Z"
+        base=dict(sessionId=sid,cwd="/work/farm",timestamp=t,projectsSession=True)
+        wake=f'<wake><project type="project" id="{project}"><message from="human" trigger="true" id="request" sent-at="2026-01-01T00:00:00Z">Start {project} 🌾</message></project></wake>'
+        relay='<relay from="coordinator" session="parent" reason="spawn"><note>Task '+sid+'</note></relay>'
+        append(file, dict(base,type="user",isMeta=True,hearthRelayThreadTs=topic,
+                         message=dict(role="user",content=relay)),
+               dict(base,type="user",projectsUserTurn=True,message=dict(role="user",content=wake)))
+        def call(name,args,data,key):
+            append(file,dict(base,type="assistant",message=dict(role="assistant",content=[
+                       dict(type="tool_use",id=key,name="mcp__hearthbot__"+name,input=args)])),
+                       dict(base,type="user",message=dict(role="user",content=[
+                       dict(type="tool_result",tool_use_id=key,content=json.dumps(data))])))
+        if topic:
+            call("list_threads",{},dict(sessions=[dict(thread_id=topic,session_id="remote-"+topic,title=title)]),"l")
+            call("post_message",dict(text="Reply "+sid),dict(message_id="posted-"+sid,thread_id=topic),"p")
+            call("read_project_chat",{},dict(messages=[
+                dict(id="msg",created_at=t,author="agent",body="I'm on it."),
+                dict(id="hidden",created_at=t,author="agent",body='{"kind":"status","text":"internal"}')]),"h")
+        return file
+
+    def test_dynamic_project_is_scoped_by_channel_and_topic_not_parent_or_title(self):
+        self.worker("second","topic1",3)
+        self.worker("first","topic1",2)
+        self.worker("other","topic2",4)
+        self.worker("separate",day=5)
+        self.worker("foreign","topic1",project="B")
+        index=self.scan(sources=["claude-code"])
+        lookup={e["sid"]:e["timeline"] for e in index["entries"].values()}
+        self.assertNotEqual(lookup["first"],lookup["foreign"])
+        self.assertNotIn("timeline",index)
+        book=self.scan(index,["claude-code"],wanted=[],selected=lookup["first"])
+        self.assertFalse(any("lines" in e for e in book["entries"].values()))
+        timeline=book["timeline"]
+        self.assertEqual([m["text"] for m in timeline["main"]],["Start A 🌾","I'm on it."])
+        self.assertNotIn("foreign", json.dumps(timeline))
+        self.assertNotIn("internal", json.dumps(timeline))
+        self.assertEqual(len(timeline["topics"]),3)
+        self.assertEqual(sum(t["unlinked"] for t in timeline["topics"]),1)
+        topic=next(t for t in timeline["topics"] if t["id"]=="topic1")
+        self.assertEqual([p["task"] for p in topic["sources"]],["Task first","Task second"])
+        self.assertEqual([p["text"] for p in topic["posts"]],["Reply first","Reply second"])
+
+    def test_dynamic_blank_record_recovers_display_only_and_flags_scope(self):
+        file=self.worker("first","topic1")
+        with file.open("ab") as stream:
+            stream.write(b"\0"*241313+b"\n")
+        append(file,dict(type="assistant",sessionId="first",projectsSession=True,
+                         message=dict(role="assistant",content="After the gap")))
+        book=self.scan(sources=["claude-code"])
+        key=next(k for k,v in book["entries"].items() if v["sid"]=="first")
+        project=book["entries"][key]["timeline"]
+        view=self.scan(book,["claude-code"],wanted=[],selected=project)["timeline"]
+        self.assertEqual(view["missing"],1)
+        self.assertTrue(view["topics"][0]["sources"][0]["unavailable"])
+        self.assertEqual(len(view["main"]),2)
+        bulk=self.scan(book,["claude-code"],wanted=[],bulk=["claude-code"])
+        self.assertFalse(bulk["entries"][key].get("revision"))
+        self.assertNotIn("lines",bulk["entries"][key])
+        row=self.scan(bulk,["claude-code"],selected=key)["entries"][key]
+        self.assertTrue(row["recovered"])
+        self.assertFalse(row["revision"])
+        self.assertEqual(row["lines"][-1]["content"],"After the gap")
+        with file.open("ab") as stream:
+            stream.write(b"\0bad json\n")
+        self.assertTrue(self.scan(book,["claude-code"],selected=key)["entries"][key]["unavailable"])
+
+    def test_dynamic_refresh_growth_partial_write_and_deleted_session(self):
+        file=self.worker("first","topic1")
+        index=self.scan(sources=["claude-code"])
+        key=next(e["timeline"] for e in index["entries"].values() if e["timeline"])
+        def load(book):
+            return self.scan(book,["claude-code"],wanted=[],selected=key)
+        first=load(index)
+        self.assertEqual(first["timeline"],load(first)["timeline"])
+        with file.open("ab") as f:
+            f.write(b'{"type":"user",')
+        pending=load(first)
+        self.assertEqual(pending["timeline"]["missing"],1)
+        self.assertEqual(pending["timeline"]["main"],first["timeline"]["main"])
+        with file.open("ab") as f:
+            f.write(b'"projectsSession":true}\n')
+        self.worker("another","topic1",day=2)
+        self.worker("third","topic2",day=3)
+        refreshed=load(pending)
+        self.assertEqual(len(refreshed["timeline"]["topics"]),2)
+        self.assertEqual(refreshed["timeline"]["missing"],0)
+        self.assertEqual(len(refreshed["timeline"]["cache"]),3)
+        file.unlink()
+        self.assertEqual(len(load(refreshed)["timeline"]["cache"]),2)
+
+    def test_codex_keeps_forks_and_agents_distinct(self):
+        for child,metadata in (("branch",dict(forked_from_id=SID)),
+                               ("worker",dict(source={"subagent":{"thread_spawn":{"parent_thread_id":SID}}}))):
+            append(self.co.with_name(child+".jsonl"),
+                dict(type="session_meta",payload=dict(id=child,cwd=str(self.root),**metadata)),
+                dict(type="event_msg",payload=dict(type="user_message",message="child task")))
+        rows={e["sid"]:e for e in self.scan(sources=["codex"])["entries"].values()}
+        self.assertEqual(rows["worker"]["parent"],rows[SID]["key"])
+        self.assertEqual(rows["branch"]["parent"],rows[SID]["key"])
+        self.assertEqual(rows["worker"]["relation"],"Subagent")
+        self.assertEqual(rows["branch"]["relation"],"Branch")
 
     def test_claude_project_wake_and_late_title(self):
         self.cl.write_bytes(b"")

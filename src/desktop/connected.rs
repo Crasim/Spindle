@@ -7,6 +7,7 @@ type Tx = UnboundedSender<String>;
 #[cfg(not(target_os = "android"))]
 mod companion_ui;
 mod links;
+pub(super) mod timeline;
 mod handoff;
 mod origin;
 #[cfg(not(target_os = "android"))]
@@ -19,6 +20,7 @@ pub(super) struct Panel {
     #[cfg(not(target_os = "android"))]
     pub(super) companion: companion_ui::Panel,
     selected: String,
+    navigation: timeline::Navigation,
     origin: Option<origin::Lookup>,
     copy: Option<u64>,
     filter: String,
@@ -74,7 +76,13 @@ impl Panel {
         if self.selected.is_empty() {
             return false;
         }
-        self.select(String::new(), tx);
+        if !self.navigation.project.is_empty() && self.navigation.project != self.selected {
+            let previous=std::mem::take(&mut self.navigation);
+            self.select(previous.project.clone(),tx);
+            self.navigation=previous;
+        } else {
+            self.select(String::new(), tx);
+        }
         true
     }
     pub(super) fn begin_handoff(&mut self, tx: &Tx, id: u64) {
@@ -87,6 +95,8 @@ impl Panel {
         self.handoff=None;
         #[cfg(not(target_os = "android"))]
         self.companion.show_history();
+        self.navigation=timeline::Navigation::default();
+        if key.starts_with("timeline:") { self.navigation.project=key.clone(); }
         self.selected = key;
         self.confirm_all = None;
         self.older = 0;
@@ -132,36 +142,8 @@ impl Panel {
                         .id_salt((&project,&folder,&host,linked,!q.is_empty())).default_open(i==0 || !q.is_empty() || rows.iter().any(|s|s.key==self.selected))
                         .show(ui,|ui|{
                             if id!="side" && !folder.is_empty(){ui.small(&folder);}
-                            let mut related=BTreeMap::<&str,Vec<&Session>>::new();
-                            for row in &rows {
-                                if row.kind=="claude-code" && !row.family.is_empty(){
-                                    related.entry(&row.family).or_default().push(*row);
-                                }
-                            }
-                            for row in rows {
-                                let family=related.get(row.family.as_str()).filter(|v|v.len()>1);
-                                if family.is_some_and(|v|v[0].key!=row.key){continue;}
-                                let mut button=|ui:&mut egui::Ui,item:&Session,number:Option<usize>|{
-                                    ui.horizontal(|ui|{
-                                        super::source_badge::Badge::connected(item,lib.permits_send(&item.key)).show(ui);
-                                        let title=match number {
-                                            Some(n)=>format!("{n} · {} · {}",when(item.updated),item.title),
-                                            None=>item.title.clone(),
-                                        };
-                                        let btn=egui::Button::new(title).frame(false).selected(item.key==self.selected).truncate();
-                                        if ui.add_sized([ui.available_width(),27.],btn)
-                                            .on_hover_text(format!("{}\n{}\n{}  {}",item.title,item.folder,source(item),when(item.updated))).clicked(){
-                                            self.select(item.key.clone(),tx);
-                                        }
-                                    });
-                                };
-                                if let Some(siblings)=family {
-                                    let heading=format!("{} sessions · {}",siblings.len(),row.title.chars().take(64).collect::<String>());
-                                    egui::CollapsingHeader::new(heading).id_salt(("related",&row.family,&folder,&host))
-                                        .default_open(!q.is_empty()).show(ui,|ui|{
-                                            for (n,item) in siblings.iter().enumerate(){button(ui,item,Some(n+1));}
-                                        });
-                                }else{ button(ui,row,None); }
+                            if let Some(key) = timeline::groups(ui,lib,&rows,&self.selected,!q.is_empty()) {
+                                self.select(key,tx);
                             }
                         }).header_response.on_hover_text(folder);
                 }
@@ -404,7 +386,10 @@ impl Panel {
             {
                 self.reopen = Some(id);
             }
-            if !self.selected.is_empty() && ui.button("← Projects").clicked() {
+            let back = if !self.navigation.project.is_empty() && self.navigation.project != self.selected {
+                "← Project timeline"
+            } else { "← Projects" };
+            if !self.selected.is_empty() && ui.button(back).clicked() {
                 self.back(tx);
             }
             if lib.sending.is_some() {
@@ -496,6 +481,10 @@ impl Panel {
             self.list(ui, lib, tx, "main");
             return;
         }
+        if self.selected.starts_with("timeline:") {
+            self.show_project(ui,lib,tx,recent);
+            return;
+        }
         let Some(row) = lib.session(&self.selected) else {
             ui.label(
                 "This session is unavailable. Check the source computer or choose another thread.",
@@ -560,7 +549,10 @@ impl Panel {
         } else if row.catching_up {
             ui.weak("More messages arrived during this check. Catching up…");
         }
-        if row.history_gap {
+        if row.recovered {
+            ui.colored_label(ui.visuals().warn_fg_color,
+                "Gap in Claude’s local file. Recovered messages are for reading only.");
+        } else if row.history_gap {
             ui.weak("Earlier turns from the original Codex thread are unavailable on this device.");
         }
         if row.lines.is_empty() && row.inherited.is_empty() {
@@ -645,7 +637,7 @@ impl Panel {
                     ui.add_space(10.);
                 }
             });
-        if row.lines.is_empty() || row.unavailable || row.catching_up {
+        if row.lines.is_empty() || row.unavailable || row.catching_up || row.recovered {
             return;
         }
         ui.separator();

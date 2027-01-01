@@ -152,7 +152,7 @@ impl Reading {
     }
 }
 
-fn text(ui: &mut egui::Ui, body: &str) {
+pub(super) fn text(ui: &mut egui::Ui, body: &str) {
     if body.len() <= 64000 {
         crate::desktop::reader::markdown(ui, body, false);
     } else {

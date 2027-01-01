@@ -304,6 +304,7 @@ impl Engine {
         let history: Vec<_> = target.into_iter().flat_map(|r| helper_session::transcript(thread, r.conversation_id()))
             .map(|r| (r.assignment.clone(), helper_activity::public_text(&r.result))).collect();
         let shared = source.as_deref().map(|id| helper_session::lookup(thread, id, None).map(|r| helper_session::evidence(thread,r))).transpose()?;
+        let dynamic_task = thread.project_lead;
         self.state.automation.select(model, &[], &[], automation::now()).map_err(|limit| anyhow::anyhow!(limit.reason))?;
         let mut messages = if cli.is_some() {
             enhancement::helper_brief(assignment, self.state.preferences.over_18,
@@ -312,6 +313,9 @@ impl Engine {
             enhancement::worker_messages(assignment, self.state.preferences.over_18)
         };
         messages[0].content.push_str(" When blocked, start with NEEDS_LEAD: followed by the exact missing input or check. Otherwise begin with your result. For new or corrected files return the full contents in fenced blocks with filename=RELATIVE_PATH on each opening fence. The lead stages and tests the files and can send further messages.");
+        if dynamic_task {
+            messages[0].content.push_str(" This is a focused project task. Keep working notes here. Give the coordinator a brief result with decisions, relevant paths, checks, blockers and the next step if unfinished. Omit repeated history and raw logs. Include all required deliverables.");
+        }
         let quoted_level = serde_json::to_string(&run_level)?;
         messages[0].content.push_str(&format!(" Your trust ceiling for this assignment is {quoted_level}. Return any action needing more access to the lead for user approval."));
         let charge = if let Some(run) = run_limits::pending_id(&self.state, p) {

@@ -66,15 +66,17 @@ pub(in crate::desktop) fn project_links(
     if lib.index.entries.is_empty() && lib.project_links.is_empty() {
         return None;
     }
+    let folder = Session {folder:display_path(&project.path), ..Default::default()}.folder_key();
     let mut linked: Vec<_> = lib
         .index
         .entries
         .values()
         .filter(|s| {
             !s.archived
-                && lib
-                    .linked_project(s)
-                    .is_some_and(|p| p.path == project.path)
+                && lib.linked_project(s).map_or_else(
+                    || folder.is_some() && s.folder_key() == folder,
+                    |p| p.path == project.path,
+                )
         })
         .collect();
     let mut open = None;
@@ -129,26 +131,8 @@ pub(in crate::desktop) fn project_links(
         egui::ScrollArea::vertical()
             .id_salt(("linked-chats", &project.path))
             .max_height(200.)
-            .show_rows(ui, 27., linked.len(), |ui, range| {
-                for row in &linked[range] {
-                    ui.horizontal(|ui| {
-                        super::super::source_badge::Badge::connected(
-                            row,
-                            lib.permits_send(&row.key),
-                        )
-                        .show(ui);
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 27.],
-                                egui::Button::new(&row.title).frame(false).truncate(),
-                            )
-                            .on_hover_text(format!("{}\n{}", label(&row.kind), row.folder))
-                            .clicked()
-                        {
-                            open = Some(row.key.clone());
-                        }
-                    });
-                }
+            .show(ui, |ui| {
+                open = super::timeline::groups(ui,lib,&linked,"",false);
             });
     }
     open

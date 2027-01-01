@@ -2,6 +2,27 @@
 
 Open **Misc → Connected chats** in the sidebar. Expand **Local libraries** and switch on the harnesses you use. Spindle groups sessions by their recorded project and checks for new sessions and messages automatically. The original harness stays in charge of its files.
 
+## Read a Claude dynamic project
+
+On the computer where Claude saved its work, enable **Claude Code**, expand the project and open **Main conversation**. The first visit assembles the history from local records. Subsequent checks reuse unchanged sessions. An existing Spindle project with the same working folder also lists the conversation under **Connected chats**. A manual folder link takes priority.
+
+- The main view combines available user and coordinator messages in time order. Spindle recognizes repeated copies by message ID and marks changes of coordinator where Claude recorded them. **Earlier messages** loads more of the timeline.
+- Choose a topic on the left, or **Browse threads** in a narrow window. A count such as **×3** means three original sessions are filed together. Session dividers identify each assignment. Expand **Reports to coordinator** and individual agents for details.
+- Use **Open original** to inspect a session and **← Project timeline** to return to the same topic. **Original sessions** also lists each source individually.
+- **Unlinked assignments** keeps work without a unique topic separate. The same request can start several independent assignments. Matching titles or a shared coordinator alone never join them.
+
+The timeline is a local, read-only view. It can only show messages, thread listings and reports recorded on this computer. A listed thread may have no local transcript. Selecting the timeline never sends a message, shares the assembled data, or changes a source file. Branching, syncing and experimental connected send still use individual original sessions.
+
+**Incomplete sessions** flags gaps in the local records. If an otherwise readable session contains a complete zero-filled record, you can still read messages on both sides of the gap. Spindle withholds that recovered version from sharing, branching, following and connected send. It checks again when the file changes.
+
+For Codex, expand **Sub-threads** under a session to inspect its recorded branches and delegated agents. If a parent is unavailable the child is still listed. Spindle’s own Dynamic Projects keep their interactive main conversation and delegated tasks on the project page.
+
+## Keep the main conversation focused
+
+In a Spindle Dynamic Project, the coordinator is instructed to keep goals, constraints, decisions and outcomes in the main conversation. Each helper receives its own assignment, and revisions reuse that helper’s context. The coordinator is asked to split long work at verified milestones, passing along paths, checks, decisions, blockers and remaining work. The model chooses those milestones. There is no automatic cutoff after a fixed number of messages. Classic projects keep their existing behavior.
+
+Browsing several Claude sessions as one topic does not concatenate their transcripts into a model prompt. Opening an original keeps its own context and permissions.
+
 ## When an imported chat looks out of date
 
 **Device sync** reports exchanges between Spindle devices. An imported conversation starts as a **Saved copy** and can be current on every device while the original session has newer messages.

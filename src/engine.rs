@@ -3478,7 +3478,7 @@ You own this work. Continue through the permitted steps and return a concise res
                         "model":route, "assignment":"One task, necessary context, deliverable and check"
                     }});
                     system.push_str(&format!(
-                        "\nDynamic project coordinator. You are the orchestrator in the main thread. For new work, split the request into concrete tasks. Delegate each distinct task to its own visible helper thread using {example} with a real assignment. Begin the assignment with a short task title on its own line, then give only the context and constraints needed. Use this same model unless the user requests another. Reuse the responsible helper via message_helper for revisions. After a tool result, continue from the receipt without repeating finished assignments. Coordinate dependencies, verify deliverables, and summarize outcomes and blockers here. Answer questions and status requests directly. Respect requests to work without helpers. If delegation is blocked, explain why. Never claim a helper ran without a result."
+                        "\nDynamic project coordinator. Keep the main thread focused on project goals, decisions, constraints and next steps. Answer questions and status requests directly. Keep investigations, drafts and logs in task threads unless the user asks for detail. For new work, delegate each distinct task to its own visible helper thread using {example} with a real assignment. Start with a short task title on its own line, then only the relevant context, deliverable and check. Use this same model unless the user requests another. Reuse the responsible helper via message_helper for revisions. Split long work at a verified milestone. Give the next part a brief handoff with decisions, artifact paths, checks, blockers and remaining work. Avoid replaying transcripts. Coordinate dependencies, verify results and report concise outcomes and decisions needed here. Continue from receipts without repeating completed work. Respect requests to work without helpers. If delegation is blocked, explain why. Never claim a helper ran without a result."
                     ));
                 }
                 if !state.cli_helpers.is_empty() {
@@ -12466,6 +12466,7 @@ mod tests {
                 .route("/api/show", post(|| async { Json(json!({})) }))
                 .route("/api/chat", post(|Json(body): Json<Value>| async move {
                     assert!(!body.to_string().contains("Dynamic project coordinator"));
+                    assert!(body["messages"][0]["content"].as_str().unwrap().contains("focused project task"));
                     let messages = body["messages"].as_array().unwrap();
                     let task = messages.last().unwrap()["content"].as_str().unwrap();
                     if task == "Revise the forest" {
@@ -12483,6 +12484,8 @@ mod tests {
         let main = e.state.chat_id;
         let (_, messages) = request(&e.state, &e.state.queue[0])?;
         assert!(messages[0].content.contains("Dynamic project coordinator"));
+        assert!(messages[0].content.contains("project goals, decisions"));
+        assert!(messages[0].content.contains("brief handoff"));
         for task in ["Describe the forest", "Describe the lake", "Revise the forest"] {
             let delegation = if task == "Revise the forest" {
                 let runs = &e.state.thread.helper_runs;

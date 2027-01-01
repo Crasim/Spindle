@@ -5,7 +5,7 @@ from pathlib import Path
 
 here = Path(__file__).resolve().parents[1] / "src" / "pylib"
 reader = {"__name__": "test_companion", "request": {}}
-for file in ("spindle_migrate.py", "usage_history.py", "connected.py"):
+for file in ("spindle_migrate.py", "usage_history.py", "project_history.py", "connected.py"):
     exec(compile((here / file).read_text(encoding="utf-8"), file, "exec"), reader)
 
 tool = "mcp__spindle_session__spindle_delegate"
@@ -26,7 +26,8 @@ codex = [
 for kind, rows in (("claude-code", claude), ("codex", codex)):
     result = {}
     assert list(reader["delegated_rows"](rows, kind, result)) == rows
-    assert result["delegates"] == [dict(args, answer="42", failed=False)], kind
+    extra = dict(at=0, native_agent=False) if kind=="claude-code" else {}
+    assert result["delegates"] == [dict(args, answer="42", failed=False, **extra)], kind
 print("Claude and Codex fixtures: one result each, no unrelated tools or duplicate request records")
 
 

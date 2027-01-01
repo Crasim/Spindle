@@ -16,6 +16,7 @@ pub(crate) mod native;
 mod reader;
 mod sharing;
 pub(crate) mod follow;
+pub(crate) mod timeline;
 pub(crate) mod handoff;
 pub use sharing::{publish, receive};
 #[cfg(test)]
@@ -80,6 +81,10 @@ pub struct Session {
     pub archived: bool,
     /// Non-reversible grouping key for multiple sessions of a single request.
     pub family: String,
+    /// Local navigation metadata only. Never a native send or sharing target.
+    pub timeline: String,
+    pub parent: String,
+    pub relation: String,
     pub fid: String,
     pub stamp: String,
     pub revision: String,
@@ -96,6 +101,8 @@ pub struct Session {
     pub inherited_jobs: usize,
     #[serde(skip_serializing)]
     pub history_gap: bool,
+    /// Display-only recovery of a damaged Claude project session.
+    pub recovered: bool,
     pub unavailable: bool,
     /// A complete prefix of an actively growing local transcript.
     #[serde(skip_serializing)]
@@ -109,6 +116,7 @@ pub struct Session {
 #[serde(default)]
 pub struct Index {
     pub entries: BTreeMap<String, Session>,
+    pub timeline: Option<Arc<timeline::Project>>,
     pub errors: BTreeMap<String, String>,
     pub skipped: usize,
     pub remaining: usize,
@@ -640,7 +648,8 @@ impl Controller {
             Action::Refresh => {
                 // An explicit refresh checks the transcript even when the
                 // harness has reused its last reported file stamp.
-                self.refresh_selected = lib.index.entries.contains_key(&self.selected);
+                self.refresh_selected = lib.index.entries.contains_key(&self.selected)
+                    || self.selected.starts_with("timeline:");
             }
         }
         self.next = Instant::now();
@@ -661,9 +670,12 @@ impl Controller {
         #[cfg(not(target_os = "android"))]
         if self.scheduled(&state.libraries) && Instant::now() >= self.next {
             let lib = &mut state.libraries;
-            let config = lib.scan_config(state.space.as_ref());
+            let mut config = lib.scan_config(state.space.as_ref());
             let selected = self.selected.clone();
             let force = std::mem::take(&mut self.refresh_selected) || self.pending.is_some();
+            let project_only = selected.starts_with("timeline:") && lib.enabled.contains("claude-code")
+                && Instant::now() < self.catalog_due && lib.index.remaining == 0
+                && lib.inspecting.is_none() && self.pending.is_none();
             let focus = self.locate.take().or_else(|| {
                 let row = lib.index.entries.get(&selected)?;
                 (lib.inspecting.is_none() && self.pending.is_none()
@@ -672,6 +684,14 @@ impl Controller {
             });
             lib.scanning = true;
             self.job = Some(tokio::spawn(async move {
+                if project_only {
+                    config.enabled.retain(|kind| kind == "claude-code");
+                    config.sync_all.clear();
+                    config.shares.clear();
+                    let mut result = reader::scan(&config, &selected, force).await?;
+                    result.focused = true;
+                    return Ok(result);
+                }
                 if let Some((kind, sid)) = focus {
                     return reader::focused(&config, &selected, force, &kind, &sid).await;
                 }
@@ -716,14 +736,28 @@ impl Controller {
                     // Keep other libraries and shares intact. A single file
                     // check says nothing about missing or deleted sessions.
                     let mut merged = (*lib.index).clone();
+                    if self.selected.starts_with("timeline:") {
+                        merged.timeline = book.timeline;
+                        merged.errors.remove("claude-code");
+                        merged.errors.extend(book.errors);
+                        merged.entries.retain(|key, row| row.kind != "claude-code"
+                            || book.entries.contains_key(key) || merged.errors.contains_key("claude-code"));
+                    }
                     for (key, mut row) in book.entries {
                         if let Some(old) = merged.entries.get(&key) {
-                            row.title = old.title.clone();
+                            if self.selected.starts_with("timeline:") {
+                                if old.stamp == row.stamp { continue; }
+                            } else {
+                                row.title = old.title.clone();
+                            }
                         }
                         merged.entries.insert(key, row);
                     }
                     book = merged;
                 } else {
+                    if !self.selected.starts_with("timeline:") && lib.enabled.contains("claude-code") {
+                        book.timeline = lib.index.timeline.clone();
+                    }
                     self.catalog_due = Instant::now() + Duration::from_secs(45);
                     lib.checked = now();
                 }
