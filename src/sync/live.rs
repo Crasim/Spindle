@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 /// Network work waiting for the next round.
 #[derive(Clone)]
 pub enum Job {
+    Preferences {url:String,prefs:super::checkins::Preferences,revision:u64},
     /// Register the space on a server with its admin token.
     Register { url: String, admin: String },
     /// Save an account for joining by sign-in.
@@ -85,6 +86,7 @@ static WATCHERS: Mutex<Vec<((String,String,String), tokio::task::JoinHandle<()>)
 
 /// Keep a live connection to each server, so changes arrive within seconds.
 pub(crate) fn watch(client: &Client, device:&str) {
+    if client.is_point() { return; }
     let mut w = WATCHERS.lock().unwrap();
     w.retain(|(_, h)| !h.is_finished());
     let key=(client.base.clone(),client.space.clone(),device.to_owned());
@@ -587,6 +589,15 @@ pub fn due(state: &State) -> Option<Want> {
     if !sync.switches.background || sync.links.is_empty() {
         return None;
     }
+    if sync.links.iter().any(|l| {
+        let enabled=match &l.place {
+            Place::Peer{device,..}=>sync.switches.peers && device.as_ref().is_none_or(|id|!sync.source_paused(id)),
+            _=>true
+        };
+        enabled && l.progress.schedule.due(crate::automation::now() as u64)
+    }) {
+        return Some(Want::Now);
+    }
     match g.as_ref().and_then(|l| l.next) {
         Some(t) if Instant::now() < t => None,
         _ => Some(Want::Now),
@@ -626,6 +637,7 @@ fn routing_state(state: &State) -> State {
 }
 
 pub(crate) fn start(state: &mut State, why: Want) -> tokio::task::JoinHandle<Exchange> {
+    let explicit=state.space.as_ref().is_some_and(|s|s.wanted==Some(Want::Now));
     let mut live = LIVE.lock().unwrap().take().unwrap_or_else(|| Live {
         root: crate::runtime::data_dir(), space: None, jobs: vec![], next: None,
     });
@@ -642,6 +654,9 @@ pub(crate) fn start(state: &mut State, why: Want) -> tokio::task::JoinHandle<Exc
             s.links.iter().map(|l| l.place.clone()).collect())
     });
     let mut routing = routing_state(state);
+    if let Some(s)=routing.space.as_mut(){
+        s.wanted=if explicit || !live.jobs.is_empty() {Some(Want::Now)} else if why!=Want::Now {Some(why)} else {None};
+    }
     let quick = why != Want::Now || !state.queue.is_empty() || !state.requests.is_empty();
     let leaving = LEAVING.lock().unwrap().is_some();
     let rt = tokio::runtime::Handle::current();
@@ -659,6 +674,7 @@ pub(crate) fn start(state: &mut State, why: Want) -> tokio::task::JoinHandle<Exc
 /// while a transport is pending. Only apply incoming records to the current state.
 pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -> Option<String> {
     let Exchange { mut live, mut routing, original, mut notice, leaving, ready } = result;
+    let updated_was_manual=routing.space.as_ref().is_some_and(|s|s.wanted==Some(Want::Now));
     let changed_space = original.as_ref().map(|(s,d,_)| (s,d)) !=
         state.space.as_ref().map(|s| (&s.identity.keys.space, &s.identity.device.id));
     if changed_space { return None; }
@@ -684,6 +700,21 @@ pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -
             let unchanged = original.as_ref().is_none_or(|(_, _, links)|
                 s.links.iter().map(|l| &l.place).eq(links.iter()));
             if unchanged {
+                for new in &mut updated.links {
+                    // Discovery can merge duplicate peers or remove stale routes.
+                    // Matching by position could transfer a peer's policy to a web host.
+                    let Some(old)=s.links.iter().find(|l|match (&l.place,&new.place) {
+                        (Place::Peer{device:Some(a),..},Place::Peer{device:Some(b),..})=>a==b,
+                        _=>l.place==new.place,
+                    }) else {continue};
+                    let before=&old.progress.schedule;
+                    let after=&mut new.progress.schedule;
+                    after.prefs=before.prefs;
+                    after.chosen=before.chosen;
+                    after.mode=before.mode;
+                    after.ready_until=before.ready_until;
+                    if before.chosen {after.suggested=None;}
+                }
                 s.links = std::mem::take(&mut updated.links);
                 s.pending_removals = updated.pending_removals;
             }
@@ -708,7 +739,9 @@ pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -
                 match merge {
                     // A follow-up transport pass sends newly committed records.
                     // It is independent of the pre-send wait for received history.
-                    Ok(n) if n > 0 && !s.links.is_empty() => { s.wanted.get_or_insert(Want::Activity); }
+                    Ok(n) if n > 0 && !s.links.is_empty() => {
+                        s.wanted.get_or_insert(if updated_was_manual {Want::Now} else {Want::Activity});
+                    }
                     Err(err) => {
                         s.status.error = Some(format!("{err:#}"));
                         s.status.syncing = false;
@@ -974,7 +1007,7 @@ async fn run_with(state: &mut State, live: &mut Live, quick: bool, ready: &mut b
     {
         return Some(format!("Peer records are pending · {err:#}"));
     }
-    let ts = match transports(state.space.as_ref().unwrap(), &members) {
+    let mut ts = match transports(state.space.as_ref().unwrap(), &members) {
         Ok(t) => t,
         Err(e) => return Some(format!("Couldn't sync: {e:#}")),
     };
@@ -999,10 +1032,20 @@ async fn run_with(state: &mut State, live: &mut Live, quick: bool, ready: &mut b
     for job in std::mem::take(&mut live.jobs) {
         let r = async {
             match &job {
+                Job::Preferences{url,prefs,revision}=>{
+                    Client::new(url,&space.id.keys.space,&space.id.device)?.recommend(*prefs,*revision).await
+                }
                 Job::Register { url, admin } => {
-                    Client::new(url, &space.id.keys.space, &space.id.device)?
-                        .create_space(admin)
-                        .await
+                    let client = Client::new(url, &space.id.keys.space, &space.id.device)?;
+                    let history=state.space.as_ref().is_some_and(|s|s.links.iter().any(|link|
+                        matches!(&link.place,Place::Hosted{url:u} if u==url) && link.progress.schedule.history_allowed()));
+                    client.register_space(admin,history).await?;
+                    if client.is_point() {
+                        for id in &members {
+                            if id != &me_id {client.add_device(id).await?;}
+                        }
+                    }
+                    Ok(())
                 }
                 Job::Account { user, password } => {
                     let url = hosted_url(state).context("Add a server first")?;
@@ -1023,6 +1066,7 @@ async fn run_with(state: &mut State, live: &mut Live, quick: bool, ready: &mut b
         }
         .await;
         let label = match &job {
+            Job::Preferences{..}=>"Updating suggested check-ins",
             Job::Register { .. } => "Registering with the server",
             Job::Account { .. } => "Saving the account",
             Job::Join { .. } => "Joining",
@@ -1063,8 +1107,27 @@ async fn run_with(state: &mut State, live: &mut Live, quick: bool, ready: &mut b
         return Some(format!("Could not prepare sync · {e:#}"));
     }
     let deadline = quick.then(|| tokio::time::Instant::now() + Duration::from_secs(3));
+    let count=ts.len();
+    if let Some(s)=state.space.as_mut(){
+        let now=crate::automation::now() as u64;
+        let force=s.wanted==Some(Want::Now) || LEAVING.lock().unwrap().is_some();
+        let signal=s.wanted==Some(Want::Activity);
+        ts.retain(|(i,t)| {
+            let schedule=&mut s.links[*i].progress.schedule;
+            if signal {schedule.signal(now,now);}
+            let preflight=matches!(s.wanted,Some(Want::Open|Want::Send)) && matches!(t,Transport::Peer(_));
+            if force || schedule.due(now) || preflight {
+                schedule.checked(now);
+                true
+            } else {false}
+        });
+        ts.sort_by_key(|(_,t)|matches!(t,Transport::Hosted(c) if c.is_point()));
+    }
     let (received, sent, errors, away, more) = super::adapter::pass(state, space, &ts, deadline).await;
-    super::adapter::record_progress(state, received, sent, errors, away, more, ts.len());
+    if !ts.is_empty(){
+        super::adapter::record_progress(state, received, sent, errors, away, more, ts.len());
+    } else if let Some(s)=state.space.as_mut(){s.status.syncing=false;}
+    if let Some(s)=state.space.as_mut(){s.status.all_checked &= ts.len()==count;}
     *ready = true;
     if received > 0 && notice.is_none() {
         notice = Some(format!("Synced {received} change{}", if received == 1 { "" } else { "s" }));
@@ -1373,9 +1436,13 @@ use std::sync::Arc;
 /// Start adding a device: returns the QR code, the link and the typed code.
 pub fn pair_start(state: &State, short: bool) -> Result<String> {
     let sync = state.space.as_ref().context("Set up sync first")?;
-    let relay = hosted_url(state);
+    let relay = hosted_url(state).filter(|url| !url.ends_with("/index.php") || (!short &&
+        sync.links.iter().any(|l| matches!(&l.place,Place::Hosted{url:u} if u==url) &&
+            l.progress.schedule.owner==sync.identity.device.id)));
+    let point=relay.as_ref().filter(|url|url.ends_with("/index.php"))
+        .map(|url|Client::new(url,&sync.identity.keys.space,&sync.identity.device)).transpose()?;
     // Only servers travel with the keys: folders are paths on this device.
-    let links: Vec<String> = sync
+    let mut links: Vec<String> = sync
         .links
         .iter()
         .filter_map(|l| match &l.place {
@@ -1389,14 +1456,24 @@ pub fn pair_start(state: &State, short: bool) -> Result<String> {
                 .map(|list| format!("peer:{list}")),
         )
         .collect();
+    for l in &sync.links {
+        if let Place::Hosted{url}=&l.place {
+            links.push(format!("prefs:{}",serde_json::to_string(&(url,l.progress.schedule.prefs,l.progress.schedule.mode,&l.progress.schedule.owner))?));
+        }
+    }
+    let mut welcome=records(state);
+    if point.is_some() {
+        welcome.retain(|r|super::core::Envelope::parse(r).is_ok_and(|e| matches!(e.kind,super::core::Kind::Devices|super::core::Kind::Keys)));
+    }
     let host = super::pair::start(
         sync.identity.keys.clone(),
         serde_json::json!(links),
-        records(state),
+        welcome,
         relay,
         true,
         short,
         &sync.peer_dns,
+        point,
     )?;
     let v = host.view.lock().unwrap().clone();
     if let Some(old) = HOST.lock().unwrap().replace(host) {
@@ -1525,7 +1602,7 @@ pub async fn pair_poll(state: &mut State) -> Option<String> {
                     .collect();
                 let mut links: Vec<Place> = given
                     .iter()
-                    .find(|u| !u.starts_with("peer:"))
+                    .find(|u| !u.starts_with("peer:") && !u.starts_with("prefs:"))
                     .map(|u| Place::Hosted {
                         url: (*u).to_owned(),
                     })
@@ -1541,6 +1618,17 @@ pub async fn pair_poll(state: &mut State) -> Option<String> {
                 }));
                 match adopt(state, identity, links) {
                     Ok(()) => {
+                        if let Some(s)=state.space.as_mut(){
+                            for entry in &given {
+                                if let Some(raw)=entry.strip_prefix("prefs:") &&
+                                    let Ok((url,prefs,mode,owner))=serde_json::from_str::<(String,super::checkins::Preferences,super::checkins::Mode,String)>(raw) &&
+                                    let Some(link)=s.links.iter_mut().find(|l|matches!(&l.place,Place::Hosted{url:u} if *u==url)) {
+                                    link.progress.schedule.suggest(prefs);
+                                    link.progress.schedule.mode=mode;
+                                    link.progress.schedule.owner=owner;
+                                }
+                            }
+                        }
                         let mut g = LIVE.lock().unwrap();
                         if let Some(space) = g.as_mut().and_then(|l| l.space.as_mut()) {
                             let _ = space.receive(joined.records);

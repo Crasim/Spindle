@@ -45,11 +45,28 @@ pub(crate) struct Link {
     pending_deletes: BTreeSet<String>,
     pub name: String,
     pub invite: String,
-    progress: Progress,
+    pub(crate) progress: Progress,
     pub status: String,
 }
 
 impl Link {
+    fn mark(&self,state:&State)->u64 {
+        use std::hash::{Hash,Hasher};
+        let mut hash=std::collections::hash_map::DefaultHasher::new();
+        let mut ids=self.chats.keys().copied().collect::<BTreeSet<_>>();
+        if let Some(root)=&self.project{
+            for (&id,c) in &state.chats {if c.thread.project.as_ref()==Some(root){ids.insert(id);}}
+            if state.thread.project.as_ref()==Some(root){ids.insert(state.chat_id);}
+        }
+        for id in ids {
+            if let Some((thread,history))=state.thread_data(id) {
+                id.hash(&mut hash);thread.title.hash(&mut hash);history.len().hash(&mut hash);
+                if let Some(last)=history.last(){last.content.hash(&mut hash);}
+            }
+        }
+        self.pending_deletes.hash(&mut hash);
+        hash.finish()
+    }
     pub(crate) fn tracks(&self, id: u64) -> bool {
         self.chats.contains_key(&id)
     }
@@ -600,6 +617,7 @@ fn accept(state: &mut State, update: Update) -> Result<()> {
 }
 
 pub(crate) struct Worker {
+    marks:BTreeMap<String,u64>,
     job: Option<tokio::task::JoinHandle<Result<Update>>>,
     next: Instant,
     cursor: usize,
@@ -607,6 +625,7 @@ pub(crate) struct Worker {
 impl Default for Worker {
     fn default() -> Self {
         Self {
+            marks:Default::default(),
             job: None,
             next: Instant::now(),
             cursor: 0,
@@ -636,8 +655,18 @@ impl Worker {
     pub fn tick(&mut self, state: &mut State) {
         let n = state.item_shares.links.len();
         if self.job.is_none() && n > 0 && Instant::now() >= self.next {
-            let id = state.item_shares.links[self.cursor % n].id().to_owned();
+            self.next=Instant::now()+Duration::from_secs(5);
+            let index=self.cursor%n;
             self.cursor = self.cursor.wrapping_add(1);
+            let link=&state.item_shares.links[index];
+            let id=link.id().to_owned();
+            let mark=link.mark(state);
+            let now=crate::automation::now() as u64;
+            let pending=!link.pending_deletes.is_empty();
+            let s=&mut state.item_shares.links[index].progress.schedule;
+            if pending || self.marks.insert(id.clone(),mark).is_some_and(|previous|previous!=mark){s.signal(now,now);}
+            if !s.due(now){return;}
+            s.checked(now);
             let _ = self.start(state, Command::Sync(id));
         }
     }

@@ -308,6 +308,21 @@ impl Request {
     }
 }
 
+/// Address requests and their receipts to a single member. Never relay project files.
+pub(super) fn point_destination(space:&Space,body:&core::Body)->Option<String>{
+    let (op,id)=body.id.strip_prefix(PREFIX)?.split_once('/')?;
+    if !matches!(op,"request"|"answer"|"stop"){return None;}
+    let value=if op=="request"{body.value.clone()}else{
+        space.value(Kind::Settings,&format!("{PREFIX}request/{id}"))?
+    };
+    let req: Request=serde_json::from_value(value).ok()?;
+    let now=crate::automation::now();
+    if !fresh(&req,now) || req.created<now-900 || signature(&req).ok()?!=id ||
+        !req.files.is_empty() || body.value.get("bytes").and_then(|s|s.as_str()).is_some_and(|s|!s.is_empty()){return None;}
+    let (from,to)=if op=="answer"{(req.to,req.from)}else{(req.from,req.to)};
+    (from==space.id.device.id && space.members().iter().any(|m|m.id==to && m.removed.is_none())).then_some(to)
+}
+
 pub fn export(sync: &SyncState, space: &mut Space) -> Result<usize> {
     let me = &sync.identity.device.id;
     let mut count = 0;
@@ -1155,6 +1170,143 @@ mod tests {
         transport::{Transport, sync as exchange},
     };
     use std::path::PathBuf;
+    // Run against a disposable local or deployed point using its one-time registration code.
+    #[tokio::test]
+    #[ignore = "needs a running sync point and disposable setup code"]
+    async fn php_sync_point_roundtrip()->Result<()> {
+        use crate::sync::{hosted::Client,space::tests::joined};
+        let url=std::env::var("SPINDLE_POINT_URL")?;
+        let code=std::env::var("SPINDLE_POINT_CODE")?;
+        let work=tempfile::tempdir()?;
+        let mut a=Space::create("Test sender",None)?;
+        let mut b=joined(&mut a,"Test worker");
+        let ca=Client::new(&url,&a.id.keys.space,&a.id.device)?;
+        let cb=Client::new(&url,&a.id.keys.space,&b.id.device)?;
+        ca.register_space(&code,true).await?;
+        use crate::sync::{checkins::Preferences,pair};
+        ca.recommend(Preferences::BALANCED,1).await?;
+        let links=serde_json::json!([url,format!("prefs:{}",serde_json::to_string(&(&url,Preferences::BALANCED,crate::sync::checkins::Mode::Both,&a.id.device.id))?)]);
+        let h=pair::start(a.keys_for(false),links.clone(),vec![],Some(url.clone()),false,false,"",Some(ca.clone()))?;
+        let invite=pair::Invite::parse(&h.view.lock().unwrap().link,None)?;
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        let (tx,rx)=tokio::sync::oneshot::channel();
+        let number=std::sync::Mutex::new(Some(tx));
+        let paired=tokio::time::timeout(std::time::Duration::from_secs(70),async {
+            let (result,())=tokio::join!(pair::join(&invite,&b.id.device,false,|n|{if let Some(tx)=number.lock().unwrap().take(){let _=tx.send(n);}}),async {
+                if let Ok(n)=rx.await {
+                    while !h.view.lock().unwrap().asking {tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
+                    h.answer(Some(n));
+                }
+            });
+            result
+        }).await??;
+        assert_eq!(paired.links,links);
+        assert_eq!(paired.keys.space,a.id.keys.space);
+        assert!(paired.keys.secrets.is_empty());
+        assert!(cb.list("").await.is_err());
+        ca.add_device(&b.id.device.id).await?;
+        assert!(cb.recommend(Preferences::FAST,2).await.is_err());
+        use crate::sync::{adapter::{self,Link,Place},peer,thread_live};
+        let now=core::Hlc::now_ms();
+        let mut clock=core::Hlc::tick(&Default::default(),&a.id.device.id);
+        clock.wall=now-65_000;
+        let frame=core::seal(&a.id.keys,&a.id.device,Kind::Chat,&core::Body{
+            id:format!("live-thread/{}",b.id.device.id),
+            value:serde_json::json!({"work":[],"receipts":{},"point_until":now+25_000,
+                "inputs":[{"chat":"test-chat","run":"test-run","action":"Stop","id":"control-test"}]}),
+            ..Default::default()},vec![],clock,false)?;
+        ca.frame(&b.id.device.id,&frame).await?;
+        let (_,meta)=cb.list_page("").await?;
+        assert_eq!(meta["frames"][0],core::b64(&frame.bytes()?));
+        let mut receiver=crate::state::State::default();
+        let mut link=Link{place:Place::Hosted{url:url.clone()},progress:Default::default()};
+        link.progress.schedule.configure("relay",1)?;
+        let mut sync=SyncState::new(b.id.clone());
+        sync.links.push(link.clone());
+        receiver.space=Some(sync);
+        let mut channel=thread_live::Channel::default();
+        let members=vec![(a.id.device.id.clone(),"Sender".into(),false,false)];
+        cb.receive_frames(&meta);
+        let arrived=channel.drain(&receiver,&members,&[]).0;
+        assert_eq!(arrived.len(),1);
+        assert_eq!(arrived[0].1.id,"control-test");
+        cb.receive_frames(&meta);
+        assert!(channel.drain(&receiver,&members,&[]).0.is_empty());
+        assert!(ca.list_page("").await?.1["frames"].as_array().unwrap().is_empty());
+        let other=Device::generate("Test observer")?;
+        assert!(cb.add_device(&other.id).await.is_err());
+        ca.add_device(&other.id).await?;
+        let observer=Client::new(&url,&a.id.keys.space,&other)?;
+        let crossed=Client::new(&url,&"9".repeat(32),&a.id.device)?;
+        assert!(crossed.list("").await.is_err());
+        assert!(crossed.create_space(&code).await.is_err());
+        let mut outbound=SyncState::new(a.id.clone());
+        let mut inbound=SyncState::new(b.id.clone());
+        inbound.device_rules.entry(a.id.device.id.clone()).or_default().allow_host_jobs=true;
+        let job=snapshot(&outbound,work.path(),b.id.device.id.clone(),String::new(),&[],Operation::Inventory,vec![],None)?;
+        let id=signature(&job)?;
+        outbound.remote.sent.insert(id.clone(),job);
+        a.put(Kind::Chat,"test-chat",serde_json::json!({"title":"Point test 你好"}))?;
+        a.put(Kind::Settings,"private",serde_json::json!("local only"))?;
+        a.put(Kind::Chat,"with-file",serde_json::json!({"turns":[{"images":["excluded"]}]}))?;
+        export(&outbound,&mut a)?;
+        let ta=Transport::Hosted(ca.clone());
+        let tb=Transport::Hosted(cb.clone());
+        let mut pb=crate::sync::transport::Progress::default();
+        // A relay-only sender must never enqueue its chat, even when the
+        // website allows storage and the receiving peer asks for all history.
+        // The transport runner must fall through to the point on its own.
+        // Use an unavailable local listener and an offline recipient.
+        let addr=std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
+        let direct=peer::Client::new(peer::Me{identity:a.id.clone(),
+            members:a.members().iter().map(|m|m.id.clone()).collect(),port:0},&addr,Some(&b.id.device.id));
+        let mut sender=crate::state::State::default();
+        let mut group=SyncState::new(a.id.clone());
+        group.links.push(Link{place:Place::Peer{device:Some(b.id.device.id.clone()),addr},progress:Default::default()});
+        group.links.push(link);
+        sender.space=Some(group);
+        let transports=[(0,Transport::Peer(direct)),(1,ta.clone())];
+        let (_,sent,errors,away,_)=adapter::pass(&mut sender,&mut a,&transports,None).await;
+        assert!(sent>0 && errors.is_empty() && away.len()==1,"{sent}, {errors:?}, {away:?}");
+        let mut pa=sender.space.unwrap().links.pop().unwrap().progress;
+        assert!(!pa.schedule.group_relay_only);
+        assert!(pa.schedule.point_contact>0);
+        assert_eq!(cb.list("").await?.ids.len(),observer.list("").await?.ids.len()+1);
+        // A lost cursor and repeat upload must still yield one inventory job.
+        let mut retry=crate::sync::transport::Progress::default();
+        retry.schedule.configure("relay",1)?;
+        exchange(&mut a,&ta,&mut retry).await?;
+        exchange(&mut b,&tb,&mut pb).await?;
+        assert!(b.value(Kind::Chat,"test-chat").is_none());
+        import(&mut inbound,&b)?;
+        assert!(inbound.remote.pending.contains_key(&id));
+        assert_eq!(inbound.remote.pending.len(),1);
+        pa.schedule.configure("both",2)?;
+        exchange(&mut a,&ta,&mut pa).await?;
+        exchange(&mut b,&tb,&mut pb).await?;
+        assert_eq!(pb.schedule.suggested,Some(Preferences::BALANCED));
+        assert_eq!(pb.schedule.prefs,Preferences::LOW);
+        assert_eq!(b.value(Kind::Chat,"test-chat").context("No conversation")?["title"],"Point test 你好");
+        assert!(b.value(Kind::Settings,"private").is_none());
+        assert!(b.value(Kind::Chat,"with-file").is_none());
+        import(&mut inbound,&b)?;
+        let request=inbound.remote.pending.remove(&id).context("Missing inventory")?;
+        let receipt=perform(&request,work.path(),false,&Arc::new(AtomicBool::new(false)))?;
+        assert!(receipt.ok);
+        inbound.remote.answers.insert(id.clone(),receipt);
+        export(&inbound,&mut b)?;
+        exchange(&mut b,&tb,&mut pb).await?;
+        exchange(&mut a,&ta,&mut pa).await?;
+        import(&mut outbound,&a)?;
+        assert!(outbound.remote.received.get(&id).is_some_and(|r|r.ok));
+        pb.cursor.clear();
+        exchange(&mut b,&tb,&mut pb).await?;
+        import(&mut inbound,&b)?;
+        assert!(inbound.remote.pending.is_empty());
+        ca.remove_device(&other.id).await?;
+        assert!(observer.list("").await.is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn an_unapproved_host_explains_its_decision_without_running_the_job() -> Result<()> {
         use crate::sync::transport::Hub;

@@ -1,0 +1,18 @@
+$ErrorActionPreference='Stop'
+$build=Join-Path $env:SPINDLE_PREVIEW_HOME 'spindle.exe'
+if ((Get-FileHash -LiteralPath $build -Algorithm SHA256).Hash -ne '#SHA256#'){throw 'Preview verification failed. Keep this launcher and its matching spindle.exe together.'}
+$profileDir=if ($env:SPINDLE_DATA_DIR){$env:SPINDLE_DATA_DIR}else{Join-Path $env:LOCALAPPDATA 'Spindle'}
+$choices=@(foreach($file in Get-ChildItem -LiteralPath (Join-Path $profileDir 'control') -Filter '*.json' -ErrorAction SilentlyContinue){try{$owner=Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json | Select-Object -Property pid,root
+if(!$owner.pid -or !$owner.root){continue}
+$app=Get-Process -Id $owner.pid -ErrorAction Stop
+if($app.ProcessName -ne 'spindle'){continue}
+$base=$owner.root -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
+if(Test-Path -LiteralPath $base -PathType Container){[PSCustomObject]@{Path=$base;App=$app}}}catch{continue}})
+if($choices.Count -ne 1){throw 'Please open ONLY your usual Spindle workspace first. Leave it showing your chats and run this launcher again.'}
+$choice=$choices[0]
+Write-Host 'Found running Spindle in' $choice.Path
+if ($env:SPINDLE_PREVIEW_CHECK -eq '1'){return}
+Write-Host 'Check that your normal Spindle window shows your chats. If it does, choose Exit from the Spindle tray menu now. This launcher will wait and open the preview in the same folder. Close this window to cancel.'
+if(!$choice.App.WaitForExit(300000)){throw 'Original Spindle still running. No change made.'}
+if(!(Test-Path -LiteralPath $choice.Path -PathType Container)){throw 'Workspace is no longer available.'}
+Start-Process -FilePath $build -WorkingDirectory $choice.Path -WindowStyle Normal

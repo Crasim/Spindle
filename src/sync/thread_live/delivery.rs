@@ -31,6 +31,8 @@ pub(crate) struct Pending {
     pub input: Arc<Input>,
     // Once a complete submission may have crossed the wire, only ask for status.
     pub exposed: bool,
+    #[serde(default)]
+    relay: bool,
     pub uncertain: bool,
 }
 
@@ -64,7 +66,8 @@ impl Ledger {
 }
 impl Pending {
     pub fn needs_attention(&self) -> bool {
-        self.uncertain || Hlc::now_ms().saturating_sub(self.at.max(self.last_progress)) >= INPUT_MS
+        let timeout=if self.relay {POINT_INPUT_MS} else {INPUT_MS};
+        self.uncertain || Hlc::now_ms().saturating_sub(self.at.max(self.last_progress)) >= timeout
     }
     pub fn prompt(&self) -> &str {
         match &self.input.action {
@@ -87,6 +90,7 @@ impl Channel {
                 continue;
             }
             let upload = self.outgoing.get(id);
+            let relay=upload.is_none() && has_point(s);
             let final_piece = upload.is_none_or(|t| t.offset + CHUNK >= t.bytes.len());
             if let Some(saved) = s.delivery.outgoing.get_mut(id) {
                 if upload.is_some_and(|t| t.offset > 0) {
@@ -110,6 +114,7 @@ impl Channel {
                     last_progress: *at,
                     input: Arc::new(input),
                     exposed: final_piece,
+                    relay,
                     uncertain: false,
                 },
             );

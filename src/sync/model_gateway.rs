@@ -75,6 +75,7 @@ fn bases(s: &SyncState) -> impl Iterator<Item = &str> {
         let Place::Hosted { url } = &link.place else {
             return None;
         };
+        if url.ends_with("/index.php") { return None; }
         let parsed = reqwest::Url::parse(url).ok()?;
         let local = parsed.host_str().is_some_and(|h| {
             h.trim_matches(['[', ']'])

@@ -243,6 +243,8 @@ impl Transport {
 /// How far this device has got with one transport.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Progress {
+    #[serde(default)]
+    pub schedule: super::checkins::Schedule,
     pub cursor: String,
     /// Records the transport is known to have.
     pub pushed: BTreeSet<String>,
@@ -267,12 +269,45 @@ pub async fn sync(space: &mut Space, t: &Transport, p: &mut Progress) -> Result<
     sync_selected(space,t,p,None).await
 }
 
+// A signed record can't be redacted in transit. Keep attachment-bearing
+// revisions on the direct route, where missing predecessors are recovered.
+fn contains_media(v:&serde_json::Value)->bool{
+    match v{
+        serde_json::Value::Array(items)=>items.iter().any(contains_media),
+        serde_json::Value::Object(fields)=>fields.iter().any(|(k,value)| {
+            (matches!(k.as_str(),"images"|"attachments"|"files"|"attachment") &&
+                match value{
+                    serde_json::Value::Array(a)=>!a.is_empty(),
+                    serde_json::Value::Object(m)=>!m.is_empty(),
+                    serde_json::Value::String(s)=>!s.is_empty(),
+                    _=>false
+                }) || contains_media(value)
+        }),
+        _=>false,
+    }
+}
+
 pub(super) async fn sync_selected(space:&mut Space,t:&Transport,p:&mut Progress,chat:Option<&str>)->Result<Outcome> {
     let sid = space.id.keys.space.clone();
     let focus=chat.map(|id| space.id.keys.tag(super::core::Kind::Chat,id)).transpose()?;
     let promote = focus.is_some() && focus != p.backlog_focus
         && (!p.backlog.is_empty() || p.pushed.iter().any(|id| !space.store.records.contains_key(id)));
+    let mut point_more=false;
     let listing = match t {
+        Transport::Hosted(c) if c.is_point() => {
+            let (page,meta)=c.list_filtered(&p.cursor,p.schedule.mode==super::checkins::Mode::Relay).await?;
+            point_more=meta["more"].as_bool().unwrap_or(false);
+            let owner=meta["owner"].as_str().context("Missing group owner")?;
+            ensure!(p.schedule.owner.is_empty() || owner==p.schedule.owner, "Sync point owner changed");
+            ensure!(space.members().is_empty() || space.is_member(owner),"Unknown group owner");
+            p.schedule.owner=owner.to_owned();
+            // The group can narrow the local policy. Never widen the local choice.
+            p.schedule.group_relay_only=meta["relay_only"].as_bool().unwrap_or(true);
+            p.schedule.point_contact=crate::automation::now() as u64;
+            c.suggestion(&meta,&mut p.schedule);
+            if p.schedule.mode!=super::checkins::Mode::Store {c.receive_frames(&meta);}
+            page
+        }
         Transport::Peer(client) => client.inventory(&p.pushed,focus.as_deref(),promote).await?,
         _ => t.list(&sid, &p.cursor).await?,
     };
@@ -304,14 +339,17 @@ pub(super) async fn sync_selected(space:&mut Space,t:&Transport,p:&mut Progress,
     }
     p.pushed.extend(listing.ids.iter().cloned());
     let mut outcome = Outcome::default();
+    outcome.more=point_more;
     let mut fetched = 0;
     let mut bytes = 0;
     let page_records = if listing.byte_pages { PAGE_RECORDS } else { 2 };
     while fetched < missing.len() && fetched < ROUND_RECORDS && bytes < ROUND_BYTES {
         let end = missing.len().min(fetched + page_records);
-        let page = t
-            .get_page(&sid, &missing[fetched..end], listing.byte_pages)
-            .await?;
+        let page = match t {
+            Transport::Hosted(c) if c.is_point() && !p.schedule.history_allowed() =>
+                c.get_filtered(&missing[fetched..end],listing.byte_pages,true).await?,
+            _=>t.get_page(&sid, &missing[fetched..end], listing.byte_pages).await?,
+        };
         let batch = &missing[fetched..fetched + page.advanced];
         fetched += page.advanced;
         bytes += page.records.iter().map(Vec::len).sum::<usize>();
@@ -321,6 +359,19 @@ pub(super) async fn sync_selected(space:&mut Space,t:&Transport,p:&mut Progress,
             .into_iter()
             .filter(|b| {
                 Envelope::parse(b)
+                    .and_then(|e| {
+                        if matches!(t,Transport::Hosted(c) if c.is_point()) {
+                            use super::{checkins::Mode,core::Kind};
+                            ensure!(match e.kind {
+                                Kind::Devices|Kind::Keys=>true,
+                                Kind::Settings=>p.schedule.mode!=Mode::Store && super::core::open(&space.id.keys,&e)
+                                    .is_ok_and(|body|body.id.starts_with("remote-job-v1/")),
+                                Kind::Project|Kind::Chat=>p.schedule.history_allowed(),
+                                _=>false,
+                            },"Unsupported sync point record");
+                        }
+                        Ok(e)
+                    })
                     .and_then(|e| e.id())
                     .is_ok_and(|id| batch.contains(&id))
             })
@@ -336,11 +387,29 @@ pub(super) async fn sync_selected(space:&mut Space,t:&Transport,p:&mut Progress,
     } else {
         outcome.more = true;
     }
+    let mut targets=std::collections::BTreeMap::new();
     let mut to_send: Vec<_> = space
         .store
         .records
         .iter()
         .filter(|(id, _)| !p.pushed.contains(*id))
+        .filter(|(id,e)| {
+            if !matches!(t,Transport::Hosted(c) if c.is_point()) { return true; }
+            let Some(body)=space.store.bodies.get(*id) else{return false};
+            if e.body.len()>PAGE_BYTES-2048 || e.device!=space.id.device.id {return false;}
+            use super::{core::Kind,checkins::Mode};
+            match e.kind {
+                Kind::Chat|Kind::Project=>p.schedule.history_allowed() && !contains_media(&body.value),
+                Kind::Devices|Kind::Keys=>true,
+                Kind::Settings if p.schedule.mode!=Mode::Store=>{
+                    if let Some(to)=super::remote::point_destination(space,body) {
+                        targets.insert((*id).clone(),to);
+                        true
+                    } else {false}
+                }
+                _=>false,
+            }
+        })
         .collect();
     // Schedule within existing pages. No second per-thread transport call.
     to_send.sort_by_cached_key(|(id,e)| {
@@ -352,8 +421,12 @@ pub(super) async fn sync_selected(space:&mut Space,t:&Transport,p:&mut Progress,
     let mut sent_bytes = 0;
     for (id, e) in to_send {
         let data = e.bytes()?;
+        if matches!(t,Transport::Hosted(c) if c.is_point()) && data.len()>PAGE_BYTES {continue;}
         if !batch.is_empty() && (bytes + data.len() > PAGE_BYTES || batch.len() == PAGE_RECORDS) {
-            t.put(&sid, &batch).await?;
+            match t {
+                Transport::Hosted(c) if c.is_point()=>c.put_addressed(&batch,&targets).await?,
+                _=>t.put(&sid, &batch).await?,
+            }
             sent_bytes += bytes;
             outcome.sent += batch.len();
             p.pushed.extend(batch.drain(..).map(|(id, _)| id));
@@ -367,7 +440,10 @@ pub(super) async fn sync_selected(space:&mut Space,t:&Transport,p:&mut Progress,
         batch.push((id.clone(), data));
     }
     if !batch.is_empty() {
-        t.put(&sid, &batch).await?;
+        match t {
+            Transport::Hosted(c) if c.is_point()=>c.put_addressed(&batch,&targets).await?,
+            _=>t.put(&sid, &batch).await?,
+        }
         outcome.sent += batch.len();
         p.pushed.extend(batch.into_iter().map(|(id, _)| id));
     }

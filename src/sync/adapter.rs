@@ -2560,6 +2560,17 @@ pub(super) async fn pass(
             .map(|l| l.progress.clone())
             .unwrap_or_default();
         let focus = state.space.as_ref().and_then(|s| s.chats.get(&state.chat_id)).map(String::as_str);
+        // A direct peer has already acknowledged these particular job records.
+        // Do not also enqueue them at the shared host, even on a later refresh.
+        if matches!(t,Transport::Hosted(c) if c.is_point()) && let Some(s)=&state.space {
+            for (rid,e) in &space.store.records {
+                if e.kind!=Kind::Settings || e.device!=space.id.device.id || progress.pushed.contains(rid){continue;}
+                if let Some(body)=space.store.bodies.get(rid) && let Some(to)=super::remote::point_destination(space,body)
+                    && s.links.iter().any(|l|matches!(&l.place,Place::Peer{device:Some(d),..} if d==&to) && l.progress.pushed.contains(rid)) {
+                    progress.pushed.insert(rid.clone());
+                }
+            }
+        }
         let result = tokio::time::timeout(limit, super::transport::sync_selected(space,t,&mut progress,focus)).await;
         if let Some(l) = state.space.as_mut().and_then(|s| s.links.get_mut(*i)) {
             l.progress = progress;

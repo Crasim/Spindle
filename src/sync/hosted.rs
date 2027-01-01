@@ -868,12 +868,27 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn is_point(&self) -> bool { self.base.ends_with("/index.php") }
+
+    pub(super) async fn open_room(&self,room:&str)->Result<()> {
+        self.call(Method::POST,&format!("/v1/spaces/{}/pair",self.space),Some(json!({"room":room}))).await?;
+        Ok(())
+    }
+
     pub fn new(base: &str, space: &str, device: &Device) -> Result<Self> {
+        if base.trim_end_matches('/').ends_with("/index.php") {
+            let url = reqwest::Url::parse(base)?;
+            ensure!((url.scheme()=="https" || (url.scheme()=="http" && url.host_str()==Some("127.0.0.1")))
+                && url.username().is_empty() && url.password().is_none() && url.query().is_none()
+                && url.fragment().is_none(), "Use the HTTPS sync point address ending in /index.php");
+        }
         Ok(Client {
             base: base.trim_end_matches('/').to_owned(),
             space: space.to_owned(),
             device: device.clone(),
             http: reqwest::Client::builder()
+                .user_agent(concat!("Spindle/",env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(60))
                 .build()?,
@@ -884,12 +899,14 @@ impl Client {
         let time = super::core::Hlc::now_ms().to_string();
         let nonce = hex(&crate::vault::random::<16>()?);
         let path_only = path.split('?').next().unwrap_or(path);
-        let msg = signed_message(method.as_str(), path_only, &time, &nonce, &body);
+        let scope = format!("{}{path}",self.base);
+        let msg = signed_message(method.as_str(), if self.is_point(){&scope}else{path_only}, &time, &nonce, &body);
         let sig = b64(&self.device.sign(msg.as_bytes())?);
         let m = reqwest::Method::from_bytes(method.as_str().as_bytes())?;
-        Ok(self
-            .http
-            .request(m, format!("{}{path}", self.base))
+        let builder = if self.is_point() {
+            self.http.post(&self.base).header("x-spindle-path",path).header("x-spindle-method",m.as_str())
+        } else { self.http.request(m,scope) };
+        Ok(builder
             .header("x-spindle-device", &self.device.id)
             .header("x-spindle-time", time)
             .header("x-spindle-nonce", nonce)
@@ -899,27 +916,45 @@ impl Client {
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        // Point operations are always HTTP POSTs. Even a logical GET needs
+        // a valid JSON entity and a length on shared HTTP servers.
+        let body = body.or_else(||self.is_point().then(||json!({})));
         let bytes = body
             .map(|b| serde_json::to_vec(&b))
             .transpose()?
             .unwrap_or_default();
-        let r = self
+        let mut r = self
             .signed(method, path, bytes)?
             .send()
             .await
             .with_context(|| format!("Couldn't reach the sync server at {}", self.base))?;
         let status = r.status();
-        let v: Value = r.json().await.unwrap_or(Value::Null);
+        let v: Value = if self.is_point(){
+            let mut payload=Vec::new();
+            while let Some(chunk)=r.chunk().await?{
+                ensure!(payload.len()+chunk.len()<=2*1024*1024,"Oversized sync point response");
+                payload.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&payload).unwrap_or(Value::Null)
+        }else{r.json().await.unwrap_or(Value::Null)};
         ensure!(
-            status.is_success(),
-            "Sync server: {} ({status})",
-            v["error"].as_str().unwrap_or("request failed")
+            status.is_success() && (!self.is_point() || v.is_object()),
+            "Sync server: {} ({status}, {})",
+            v["error"].as_str().unwrap_or("request failed"),if path.contains("/records?"){"list"}else if path.ends_with("/records"){"push"}else{"operation"}
         );
         Ok(v)
     }
 
     /// Register a new space on the server with the admin token.
     pub async fn create_space(&self, admin: &str) -> Result<()> {
+        self.register_space(admin,false).await
+    }
+
+    pub(super) async fn register_space(&self, admin: &str, history: bool) -> Result<()> {
+        if self.is_point() {
+            self.call(Method::POST,"/v1/spaces",Some(json!({"space":self.space,"device":self.device.id,"setup":admin,"history":history}))).await?;
+            return Ok(());
+        }
         let r = self
             .http
             .post(format!("{}/v1/spaces", self.base))
@@ -959,31 +994,93 @@ impl Client {
     }
 
     pub async fn list(&self, since: &str) -> Result<Listing> {
+        self.list_page(since).await.map(|v|v.0)
+    }
+
+    pub(super) fn receive_frames(&self,meta:&Value) {
+        for encoded in meta["frames"].as_array().into_iter().flatten().take(6) {
+            if let Some(data)=encoded.as_str().filter(|s|s.len()<=90000) &&
+                let Ok(bytes)=super::core::unb64(data) &&
+                let Ok(frame)=super::core::Envelope::parse(&bytes) &&
+                frame.space==self.space && frame.verified().is_ok() {
+                super::thread_live::receive_point(frame);
+            }
+        }
+    }
+
+    pub(super) async fn frame(&self,to:&str,e:&super::core::Envelope)->Result<()> {
+        ensure!(self.is_point() && e.device==self.device.id && e.space==self.space,"Invalid frame destination");
+        let encoded=b64(&e.bytes()?);
+        ensure!(encoded.len()<=90000,"Use a direct connection for large transfers");
+        let reply=self.call(Method::POST,&format!("/v1/spaces/{}/frames",self.space),
+            Some(json!({"target":to,"frame":encoded}))).await?;
+        self.receive_frames(&reply);
+        Ok(())
+    }
+
+    pub(super) async fn recommend(&self,prefs:super::checkins::Preferences,revision:u64)->Result<()> {
+        ensure!(self.is_point() && prefs.valid(),"Invalid point preferences");
+        self.call(Method::PUT,&format!("/v1/spaces/{}/preferences",self.space),
+            Some(json!({"revision":revision,"prefs":prefs}))).await?;
+        Ok(())
+    }
+
+    pub(super) fn suggestion(&self,meta:&Value,s:&mut super::checkins::Schedule)->Option<()> {
+        let [proof,sig,raw]:[String;3]=serde_json::from_str(meta["preferences"].as_str()?).ok()?;
+        let pieces=proof.split('|').collect::<Vec<_>>();
+        if pieces.len()!=6 {return None;}
+        let path=format!("{}/v1/spaces/{}/preferences",self.base,self.space);
+        if proof!=signed_message("PUT",&path,pieces[3],pieces[4],raw.as_bytes()) ||
+            !super::core::verify(&s.owner,proof.as_bytes(),&super::core::unb64(&sig).ok()?){return None;}
+        let value:Value=serde_json::from_str(&raw).ok()?;
+        let rev=value["revision"].as_u64()?;
+        if rev>s.revision {
+            let prefs=serde_json::from_value(value["prefs"].clone()).ok()?;
+            s.suggest(prefs);
+            s.revision=rev;
+        }
+        Some(())
+    }
+
+    pub(super) async fn list_page(&self,since:&str) -> Result<(Listing,Value)> {
+        self.list_filtered(since,false).await
+    }
+    pub(super) async fn list_filtered(&self,since:&str,relay_only:bool) -> Result<(Listing,Value)> {
         let v = self
             .call(
                 Method::GET,
                 &format!("/v1/spaces/{}/records?since={since}", self.space),
-                None,
+                relay_only.then(||json!({"relay_only":true})),
             )
             .await?;
-        Ok(serde_json::from_value(v)?)
+        Ok((serde_json::from_value(v.clone())?,v))
     }
 
     pub(super) async fn get_page(&self, ids: &[String], paged: bool) -> Result<Page> {
+        self.get_filtered(ids,paged,false).await
+    }
+    pub(super) async fn get_filtered(&self, ids: &[String], paged: bool, relay_only:bool) -> Result<Page> {
         let v = self
             .call(
                 Method::POST,
                 &format!("/v1/spaces/{}/get", self.space),
-                Some(json!({"ids": ids, "byte_pages": paged})),
+                Some(json!({"ids": ids, "byte_pages": paged,"relay_only":relay_only})),
             )
             .await?;
         Page::from_wire(&v, ids.len(), paged)
     }
 
     pub async fn put(&self, records: &[(String, Vec<u8>)]) -> Result<()> {
+        self.put_addressed(records,&std::collections::BTreeMap::new()).await
+    }
+
+    pub(super) async fn put_addressed(&self,records:&[(String,Vec<u8>)],targets:&std::collections::BTreeMap<String,String>) -> Result<()> {
         let list: Vec<Value> = records
             .iter()
-            .map(|(id, b)| json!({"id": id, "data": b64(b)}))
+            .map(|(id, b)| match targets.get(id) {
+                Some(to)=>json!({"id":id,"data":b64(b),"target":to}),
+                None=>json!({"id":id,"data":b64(b)})
+            })
             .collect();
         self.call(
             Method::PUT,

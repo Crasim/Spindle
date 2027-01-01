@@ -147,6 +147,7 @@ fn decode(s: &str) -> String {
 
 /// A framed channel to the other device: the server's rendezvous or a direct TCP connection.
 enum Channel {
+    Point(Room),
     Ws(
         tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -162,6 +163,7 @@ impl Channel {
 
     async fn send_text(&mut self, mut text: String) -> Result<()> {
         match self {
+            Channel::Point(room)=>room.post(json!({"send":text})).await.map(|_|()),
             Channel::Ws(ws) => ws
                 .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
                 .await
@@ -179,6 +181,11 @@ impl Channel {
 
     async fn recv_with_limit(&mut self, max: usize) -> Result<Value> {
         let text = match self {
+            Channel::Point(room)=>loop {
+                let result=room.post(json!({})).await?;
+                if let Some(text)=result["value"].as_str(){break text.to_owned();}
+                tokio::time::sleep(Duration::from_millis(950)).await;
+            },
             Channel::Ws(ws) => loop {
                 match ws.next().await {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
@@ -210,7 +217,40 @@ impl Channel {
     }
 }
 
-async fn rendezvous(relay: &str, id: &str) -> Result<Channel> {
+struct Room {
+    http:reqwest::Client,
+    base:String,
+    name:String,
+    host:bool,
+}
+impl Room {
+    async fn post(&self,mut fields:Value)->Result<Value>{
+        fields["room"]=json!(self.name);
+        fields["side"]=json!(if self.host {0}else{1});
+        let response=self.http.post(&self.base).header("x-spindle-pair","1").json(&fields).send().await?;
+        ensure!(response.status().is_success(),"The QR pairing room is unavailable. Open a new invitation on the owner.");
+        Ok(response.json().await?)
+    }
+}
+
+async fn rendezvous(relay: &str, id: &str, owner:Option<&super::hosted::Client>) -> Result<Channel> {
+    if relay.ends_with("/index.php") {
+        let url=reqwest::Url::parse(relay)?;
+        ensure!((url.scheme()=="https" || (url.scheme()=="http" && url.host_str()==Some("127.0.0.1"))) &&
+            url.username().is_empty() && url.password().is_none() && super::core::is_digest_id(id),"Use the HTTPS QR invitation");
+        let room=Room{
+            http:reqwest::Client::builder().user_agent(concat!("Spindle/",env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(12)).build()?,
+            base:relay.to_owned(),name:id.to_owned(),host:owner.is_some(),
+        };
+        if let Some(c)=owner {
+            c.open_room(id).await?;
+            while room.post(json!({"peek":true})).await?["waiting"]!=true {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        }
+        return Ok(Channel::Point(room));
+    }
     let url = format!("{}/v1/pair/{id}", relay.trim_end_matches('/'))
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
@@ -319,7 +359,7 @@ async fn send_welcome(
     }
     let Some(compress) = batches else {
         let limit = match ch {
-            Channel::Ws(_) => MAX_HANDSHAKE_FRAME,
+            Channel::Ws(_) | Channel::Point(_) => MAX_HANDSHAKE_FRAME,
             Channel::Tcp(_) => MAX_LEGACY_WELCOME_FRAME,
         };
         let too_large = "Update Spindle on the new device to transfer this sync history";
@@ -558,7 +598,7 @@ pub async fn host(
     lan: bool,
     short: bool,
 ) -> Result<Host> {
-    start(keys, links, records, relay, lan, short, "")
+    start(keys, links, records, relay, lan, short, "",None)
 }
 
 /// The same as [`host`], callable from inside the engine (needs a running Tokio runtime).
@@ -570,6 +610,7 @@ pub fn start(
     lan: bool,
     short: bool,
     dns: &str,
+    point:Option<super::hosted::Client>,
 ) -> Result<Host> {
     let listener = if lan {
         let l = super::routes::listen(0)?;
@@ -591,7 +632,7 @@ pub fn start(
         .or_else(|| addr.as_ref().map(|a| a.replace(',', " or ")))
         .unwrap_or_default();
     let invite = Invite {
-        id: code(4)?.to_lowercase(),
+        id: if point.is_some(){hex(&crate::vault::random::<32>()?)}else{code(4)?.to_lowercase()},
         secret: if short {
             code(8)?
         } else {
@@ -613,7 +654,7 @@ pub fn start(
     let task = tokio::spawn(async move {
         let result = tokio::time::timeout(
             EXPIRES,
-            host_loop(v.clone(), invite, listener, keys, links, records, rx),
+            host_loop(v.clone(), invite, listener, keys, links, records, rx,point),
         )
         .await;
         let mut g = v.lock().unwrap();
@@ -643,15 +684,20 @@ async fn host_loop(
     links: Value,
     records: Vec<Vec<u8>>,
     mut answers: tokio::sync::mpsc::UnboundedReceiver<Option<u32>>,
+    point:Option<super::hosted::Client>,
 ) -> Result<Member> {
     for attempt in 1..=TRIES {
         // Whichever way the new device arrives first.
         let mut ch = match (&invite.relay, &listener) {
             (Some(r), Some(l)) => tokio::select! {
-                c = rendezvous(r, &invite.id) => c?,
+                c = rendezvous(r, &invite.id,point.as_ref()) => match c {
+                    Ok(c)=>c,
+                    Err(_) if point.is_some()=>Channel::Tcp(BufReader::new(l.accept().await?.0)),
+                    Err(e)=>return Err(e),
+                },
                 a = l.accept() => Channel::Tcp(BufReader::new(a?.0)),
             },
-            (Some(r), None) => rendezvous(r, &invite.id).await?,
+            (Some(r), None) => rendezvous(r, &invite.id,point.as_ref()).await?,
             (None, Some(l)) => Channel::Tcp(BufReader::new(l.accept().await?.0)),
             (None, None) => bail!("Nowhere to pair"),
         };
@@ -753,13 +799,13 @@ pub async fn join(
         (Some(a), relay) => match connect_first(a).await {
             Ok(s) => Channel::Tcp(BufReader::new(s)),
             Err(tried) => match relay.as_deref() {
-                Some(r) => rendezvous(r, &invite.id).await?,
+                Some(r) => rendezvous(r, &invite.id,None).await?,
                 None => bail!(
                     "Couldn't reach the other device: {tried}. \"No answer\" usually means a firewall (allow Spindle on all networks, including Tailscale's) or that this device isn't on that network; \"refused\" means the pairing there has ended."
                 ),
             },
         },
-        (None, Some(r)) => rendezvous(r, &invite.id).await?,
+        (None, Some(r)) => rendezvous(r, &invite.id,None).await?,
         (None, None) => bail!("The pairing has nowhere to connect"),
     };
     let key = agree(&mut ch, invite, false).await.map_err(|e| {

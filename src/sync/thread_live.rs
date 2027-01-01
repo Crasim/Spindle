@@ -15,6 +15,26 @@ use std::{
 
 const LEASE_MS: u64 = 20_000;
 const INPUT_MS: u64 = 60_000;
+// A ready device checks once per minute. Only addressed controls may outlive
+// a presence lease. A retry cannot extend the original input's lifetime.
+const POINT_FRAME_MS: u64 = 90_000;
+const POINT_INPUT_MS: u64 = 120_000;
+#[test]
+fn only_addressed_controls_survive_the_minute_between_checkins() {
+    let sent=123_000;
+    assert!(!fresh_frame(sent+60_000,sent,false));
+    assert!(fresh_frame(sent+65_000,sent,true));
+    assert!(!fresh_frame(sent+90_001,sent,true));
+    assert!(!fresh_frame(sent,sent+20_001,true));
+}
+fn has_point(s: &SyncState) -> bool {
+    s.links.iter().any(|l| matches!(&l.place, Place::Hosted {url} if url.ends_with("/index.php"))
+        && l.progress.schedule.mode != super::checkins::Mode::Store)
+}
+fn fresh_frame(now: u64, wall: u64, point: bool) -> bool {
+    wall.saturating_sub(now) <= LEASE_MS
+        && now.saturating_sub(wall) <= if point { POINT_FRAME_MS } else { LEASE_MS }
+}
 pub(crate) mod delivery;
 const MAX_FRAME: usize = 512 * 1024;
 pub const INTERVAL: Duration = Duration::from_secs(2);
@@ -62,6 +82,8 @@ pub struct Input {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Packet {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    point_until: Option<u64>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     queries: Vec<String>,
     work: Vec<Work>,
@@ -116,12 +138,13 @@ pub struct Channel {
     incoming: BTreeMap<(String, String), Partial>,
     receipts: BTreeMap<(String, String), (u64, (bool, String))>,
     tasks: BTreeMap<String, tokio::task::JoinHandle<()>>,
+    point_last:BTreeMap<String,u64>,
     last_busy: Option<u64>,
     last_sent: u64,
     device: String,
     clients: BTreeMap<String, peer::Client>,
 }
-type Incoming = VecDeque<(String, Envelope)>;
+type Incoming = VecDeque<(String, Envelope, bool)>;
 static INBOX: Mutex<Incoming> = Mutex::new(VecDeque::new());
 // A phone can reach a workstation even when it cannot accept inbound connections.
 // Its authenticated poll can carry input and retrieve the owner's latest frame at once.
@@ -145,6 +168,12 @@ pub(super) fn relays() -> &'static tokio::sync::broadcast::Sender<Relay> {
 }
 
 pub(super) fn receive(sender: &str, envelope: Envelope) {
+    enqueue(sender, envelope, false);
+}
+pub(super) fn receive_point(envelope: Envelope) {
+    enqueue(&envelope.device.clone(), envelope, true);
+}
+fn enqueue(sender: &str, envelope: Envelope, point: bool) {
     if envelope.device != sender
         || envelope.kind != Kind::Chat
         || envelope.has_compressed_body()
@@ -156,7 +185,7 @@ pub(super) fn receive(sender: &str, envelope: Envelope) {
     if inbox.len() >= 128 {
         inbox.pop_front();
     }
-    inbox.push_back((sender.into(), envelope));
+    inbox.push_back((sender.into(), envelope, point));
 }
 
 pub fn gid(sync: &SyncState, chat: u64) -> String {
@@ -396,24 +425,25 @@ impl Channel {
             return (inputs, notices);
         };
         let mut arrived = vec![];
-        INBOX.lock().unwrap().retain(|(sender, e)| {
-            if e.clock.wall.abs_diff(now) > LEASE_MS {
+        let relay=has_point(sync);
+        INBOX.lock().unwrap().retain(|(sender, e, point)| {
+            if !fresh_frame(now,e.clock.wall,*point) {
                 return false;
             }
             if e.space == self.space && e.item == tag {
-                arrived.push((sender.clone(), e.clone()));
+                arrived.push((sender.clone(), e.clone(), *point));
                 false
             } else {
                 true
             }
         });
-        for (from, e) in arrived {
+        for (from, e, point) in arrived {
             if !members
                 .iter()
                 .any(|(id, _, me, removed)| *id == from && !me && !removed)
                 || sync.source_paused(&from)
                 || e.space != self.space
-                || e.clock.wall.abs_diff(now) > LEASE_MS
+                || (point && !relay)
                 || self.seen.get(&from).is_some_and(|old| old >= &e.clock)
             {
                 continue;
@@ -427,15 +457,21 @@ impl Channel {
             let Ok(p) = serde_json::from_value::<Packet>(body.value) else {
                 continue;
             };
+            if point {
+                // Older preview frames have no signed deadline. Keep their old limit.
+                if now > p.point_until.unwrap_or(e.clock.wall.saturating_add(LEASE_MS))
+                    || !p.work.is_empty() || p.piece.is_some() || !p.offsets.is_empty()
+                    || p.inputs.iter().any(|i|matches!(i.action,Action::Attach{..})) { continue; }
+            }
             self.seen.insert(from.clone(), e.clock);
-            self.dismissed.retain(|(host, _)| host != &from);
+            if !point { self.dismissed.retain(|(host, _)| host != &from); }
             let returning=self.peers.get(&from).is_none_or(|(at,_)| now.saturating_sub(*at)>LEASE_MS);
             if returning {
                 for (_,at) in self.queries.values_mut().filter(|(peer,_)| peer==&from) {
                     *at=now;
                 }
             }
-            self.peers.insert(from.clone(), (now, p.work));
+            if !point { self.peers.insert(from.clone(), (now, p.work)); }
             for id in p.queries.into_iter().take(16) {
                 if id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit()){continue}
                 let key=format!("{from}/{id}");
@@ -513,12 +549,13 @@ impl Channel {
                 notices.push((id.clone(),false,"Sharing for this conversation changed. Your input was kept.".into()));
                 return false;
             }
-            let fresh=now.saturating_sub(*at)<INPUT_MS;
+            let timeout=if relay && !self.outgoing.contains_key(id) {POINT_INPUT_MS} else {INPUT_MS};
+            let fresh=now.saturating_sub(*at)<timeout;
             if !fresh { notices.push((id.clone(),false,delivery::TIMEOUT.into())); }
             fresh
         });
         self.receipts
-            .retain(|_, (at, _)| now.saturating_sub(*at) < INPUT_MS + LEASE_MS);
+            .retain(|_, (at, _)| now.saturating_sub(*at) < if relay {POINT_INPUT_MS+POINT_FRAME_MS} else {INPUT_MS+LEASE_MS});
         self.incoming
             .retain(|_, p| now.saturating_sub(p.seen) < INPUT_MS);
         self.outgoing.retain(|id, _| self.pending.contains_key(id));
@@ -617,9 +654,10 @@ impl Channel {
         let Some(sync) = &state.space else {
             return Ok(());
         };
+        let query_ms=if has_point(sync) {POINT_INPUT_MS} else {INPUT_MS};
         let active = !work.is_empty()
             || !self.pending.is_empty()
-            || self.queries.values().any(|(_,at)|Hlc::now_ms().saturating_sub(*at)<INPUT_MS)
+            || self.queries.values().any(|(_,at)|Hlc::now_ms().saturating_sub(*at)<query_ms)
             || !self.receipts.is_empty()
             || !self.incoming.is_empty();
         let now = Hlc::now_ms();
@@ -652,8 +690,9 @@ impl Channel {
         for peer_id in &ids {
             let envelope = if send {
                 let mut packet = Packet {
+                    point_until: None,
                     queries:self.queries.iter().filter(|(id, (to,at))|to==peer_id &&
-                        now.saturating_sub(*at)<INPUT_MS && sync.delivery.outgoing.get(*id)
+                        now.saturating_sub(*at)<query_ms && sync.delivery.outgoing.get(*id)
                             .is_some_and(|p|local(state,&p.input.chat).is_some_and(|chat|permitted(state,to,chat))))
                         .take(16).map(|(id,_)|id.clone()).collect(),
                     work: work
@@ -755,6 +794,39 @@ impl Channel {
                     continue;
                 }
                 let job = match &link.place {
+                    Place::Hosted {url} if url.ends_with("/index.php") &&
+                            link.progress.schedule.mode!=super::checkins::Mode::Store => {
+                        let Some(frame)=envelope.as_ref() else {continue};
+                        // Give direct delivery two rounds first. Idle heartbeats and
+                        // attachment chunks must never use the shared host.
+                        let waiting=self.pending.iter().any(|(id,(to,at,_))|to==peer_id &&
+                            !self.outgoing.contains_key(id) && now.saturating_sub(*at)>=4000)
+                            || self.queries.values().any(|(to,at)|to==peer_id && (4000..query_ms).contains(&now.saturating_sub(*at)));
+                        let returning=self.receipts.iter().any(|((to,_),(at,_))|
+                            to==peer_id && now.saturating_sub(*at)<20_000);
+                        if !waiting && !returning {continue;}
+                        if self.point_last.get(&key).is_some_and(|t|now.saturating_sub(*t)<15_000){continue;}
+                        let direct=sync.links.iter().find_map(|l|match &l.place{
+                            Place::Peer{device:Some(id),addr} if id==peer_id=>self.clients.get(&format!("{peer_id}/{addr}")).cloned(),_=>None
+                        });
+                        let mut body=core::open(&identity.keys,frame)?;
+                        let mut packet:Packet=serde_json::from_value(body.value)?;
+                        packet.work.clear();packet.piece=None;packet.offsets.clear();
+                        packet.inputs.retain(|i|!matches!(i.action,Action::Attach{..}));
+                        packet.point_until=Some(packet.inputs.iter().filter_map(|i|self.pending.get(&i.id))
+                            .map(|(_,start,_)|start.saturating_add(POINT_INPUT_MS))
+                            .fold(now.saturating_add(POINT_FRAME_MS),u64::min));
+                        if packet.inputs.is_empty() && packet.queries.is_empty() && packet.receipts.is_empty(){continue;}
+                        body.value=serde_json::to_value(packet)?;
+                        let e=core::seal(&identity.keys,&identity.device,Kind::Chat,&body,vec![],self.clock.clone(),false)?;
+                        let c=super::hosted::Client::new(url,&self.space,&identity.device)?;
+                        self.point_last.insert(key.clone(),now);
+                        let to=peer_id.clone();
+                        tokio::spawn(async move {
+                            if !waiting && let Some(peer)=direct && peer.connected_device().await.is_some(){return;}
+                            let _=tokio::time::timeout(Duration::from_secs(7),c.frame(&to,&e)).await;
+                        })
+                    }
                     Place::Peer {
                         device: Some(id),
                         addr,

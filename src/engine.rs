@@ -7724,6 +7724,27 @@ impl Engine {
                 Ok("Syncing…".into())
             }
             "status" => Ok(self.sync_status()),
+            "checkins" => {
+                let (dest,cmd)=split(rest);
+                let at=crate::automation::now() as u64;
+                if let Some(id)=dest.strip_prefix("share-"){
+                    let link=self.state.item_shares.links.iter_mut().find(|l|l.id()==id).context("No such share")?;
+                    return link.progress.schedule.configure(cmd,at);
+                }
+                let sync=self.state.space.as_mut().context("Set up sync first")?;
+                let link=sync.links.get_mut(dest.parse::<usize>()?.checked_sub(1).context("Missing destination")?).context("Unknown destination")?;
+                if cmd=="publish" {
+                    let adapter::Place::Hosted{url}=&link.place else {bail!("Choose an HTTPS sync point")};
+                    ensure!(url.ends_with("/index.php") && link.progress.schedule.owner==sync.identity.device.id,"Only the group owner can recommend settings");
+                    live::queue(live::Job::Preferences{url:url.clone(),prefs:link.progress.schedule.prefs,revision:link.progress.schedule.revision+1});
+                    return Ok("Sending suggested check-ins to the group".into());
+                }
+                let old=link.progress.schedule.mode;
+                let saved=link.progress.schedule.configure(cmd,at)?;
+                if old!=link.progress.schedule.mode {link.progress.cursor.clear();}
+                if cmd=="ready" {sync.wanted=Some(adapter::Want::Now);}
+                Ok(saved)
+            }
             "image-routes" => {
                 use crate::sync::remote::delegation::{Ability, candidates, describe};
                 let sync = self.state.space.as_ref().context("Set up sync first")?;
@@ -7832,11 +7853,17 @@ impl Engine {
                 live::want(&mut self.state, adapter::Want::Now);
                 Ok("Folder added".into())
             }
-            "server" => {
+            "server" | "relay-point" | "history-point" => {
                 let (url, admin) = split(rest);
                 let url = need(url, "Use /sync server <url> [admin token]")?
                     .trim_end_matches('/')
                     .to_owned();
+                let url=if url.ends_with("/spindle-sync"){format!("{url}/index.php")}else{url};
+                ensure!(action=="server" || url.ends_with("/index.php"),"Use the shared-host index.php URL");
+                if url.ends_with("/index.php"){
+                    let id=&self.state.space.as_ref().context("Set up sync first")?.identity;
+                    crate::sync::hosted::Client::new(&url,&id.keys.space,&id.device)?;
+                }
                 ensure!(
                     url.starts_with("http://") || url.starts_with("https://"),
                     "Use an http:// or https:// address"
@@ -7848,6 +7875,12 @@ impl Engine {
                         place,
                         progress: Default::default(),
                     });
+                }
+                if url.ends_with("/index.php") && let Some(link)=sync.links.iter_mut().find(|l|matches!(&l.place,adapter::Place::Hosted{url:u} if u==&url)){
+                    use crate::sync::checkins::Mode;
+                    let mode=if action=="history-point" {Mode::Both} else {Mode::Relay};
+                    if link.progress.schedule.mode!=mode {link.progress.cursor.clear();}
+                    link.progress.schedule.mode=mode;
                 }
                 if !admin.is_empty() {
                     live::queue(live::Job::Register {
@@ -8076,6 +8109,8 @@ impl Engine {
                 match &l.place {
                     crate::sync::adapter::Place::Folder { path } =>
                         format!("Folder {}", path.display()),
+                    crate::sync::adapter::Place::Hosted { url } if url.ends_with("/index.php") =>
+                        format!("Server {url} · {:?} · group relay only {} · contact {}",l.progress.schedule.mode,l.progress.schedule.group_relay_only,l.progress.schedule.point_contact),
                     crate::sync::adapter::Place::Hosted { url } => format!("Server {url}"),
                     crate::sync::adapter::Place::Peer { device, addr } =>
                         crate::sync::live::peer_label(&self.state, device.as_deref(), addr),

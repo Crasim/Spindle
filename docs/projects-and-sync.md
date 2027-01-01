@@ -48,6 +48,8 @@ Spindle tries the device’s advertised DNS names and addresses directly. A LAN 
 
 ## Sync across devices
 
+**Using shared web hosting?** See [Set up an optional HTTPS sync point](https-sync-point.md) for the PHP application, dashboard, device enrollment, queue limits and relay-only setup. This preview can exchange encrypted changes and small addressed jobs using ordinary HTTPS. Provider streaming and single-item account invitations still need the standalone server or their documented direct alternatives.
+
 **Paired devices can sync directly.** On a shared LAN or reachable VPN, you can leave the server settings empty. A phone and laptop can exchange saved conversations while the desktop is off. A live job still runs on the device selected under **Run on**. Separate [single-item invitations](#share-a-single-item) currently require a shared folder or sync server.
 
 When another device is working in a synced chat, the chat shows its name, current step and reply as it arrives. Steering, queued messages, attachments and answers go to the device doing the work. To answer permission requests remotely, enable **Allow this device to answer permission prompts for my running threads** on the host under **Devices → Manage**. If the connection drops, you can wait for it to reconnect or choose **Continue on this device**.

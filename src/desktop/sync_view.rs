@@ -9,6 +9,8 @@ pub(super) struct SyncForm {
     share_code: String,
     name: Option<String>,
     server: String,
+    point_history: bool,
+    added_point: String,
     admin: String,
     user: String,
     password: String,
@@ -71,6 +73,86 @@ mod setup_tests {
         draw(&mut app, 460.);
         assert_eq!(app.sync_form.name.as_deref(), Some(""));
     }
+}
+
+fn checkins(ui:&mut egui::Ui, dest:&str, schedule:&crate::sync::checkins::Schedule,
+    point:bool, owner:bool, commands:&mut Vec<String>) {
+    use crate::sync::checkins::{Preferences,Mode};
+    let p=schedule.prefs;
+    let mut set=|cmd:&str|commands.push(format!("/sync checkins {dest} {cmd}"));
+    ui.push_id(("schedule",dest),|ui|{
+        ui.collapsing(format!("Check-ins · {}{}",p.label(),if p.fallback==0{" · on changes"}else{" · periodic"}),|ui|{
+            if !schedule.chosen {ui.weak("Keep Low for light traffic, or choose faster check-ins on this device.");}
+            if let Some(h)=schedule.suggested {
+                ui.label(format!("Host suggests {} · gap {} s · batch {} s · {} idle checks/day",h.label(),h.gap,h.batch,86400u64.checked_div(h.fallback).unwrap_or(0)));
+                if ui.button("Use host settings").clicked(){set("suggested");}
+            }
+            ui.horizontal_wrapped(|ui|{
+                for (label,cmd,preset) in [("Keep Low","low",Preferences::LOW),("Balanced","balanced",Preferences::BALANCED),("Fast","fast",Preferences::FAST)] {
+                    if ui.selectable_label(p==preset,label).clicked(){set(cmd);}
+                }
+            });
+            ui.weak(format!("Batch for {} s · minimum gap {} s · ignore signals older than {} s",p.batch,p.gap,p.window));
+            if p.fallback==0 {ui.weak("No idle checks. Use Sync now to catch up after a missed signal.");}
+            ui.collapsing("Custom timing",|ui|{
+                let key=ui.id().with(("timing",p.gap,p.batch,p.window,p.fallback));
+                let mut draft=ui.data(|d|d.get_temp::<Preferences>(key)).unwrap_or(p);
+                for (label,n) in [("Minimum gap",&mut draft.gap),("Signal window",&mut draft.window),("Batch delay",&mut draft.batch),("Idle check · 0 to disable",&mut draft.fallback)] {
+                    ui.horizontal_wrapped(|ui|{ui.add(egui::DragValue::new(n).range(0..=604800).suffix(" s"));ui.label(label);});
+                }
+                ui.data_mut(|d|d.insert_temp(key,draft));
+                if !draft.valid() {ui.weak("Gap 30 s to 1 day. Use a shorter batch and a longer window and idle interval.");}
+                if ui.add_enabled(draft.valid(),egui::Button::new("Save on this device")).clicked(){set(&serde_json::to_string(&draft).unwrap());}
+            });
+            if point {
+                if schedule.group_relay_only {
+                    ui.weak("This group blocks conversation history on the website. Direct sync is unchanged.");
+                }
+                ui.horizontal_wrapped(|ui|{
+                    for (label,cmd,m) in [("Store only","store",Mode::Store),("Relay only","relay",Mode::Relay),("Both","both",Mode::Both)]{
+                        if schedule.group_relay_only && m!=Mode::Relay {continue;}
+                        if ui.selectable_label(schedule.mode==m,label).clicked(){set(cmd);}
+                    }
+                });
+                ui.weak("Store queues encrypted conversation changes for 7 days. Relay carries addressed jobs for 15 minutes. Files and provider credentials stay off this point.");
+                if owner && ui.small_button("Recommend my timing to this group").clicked(){set("publish");}
+            }
+            if !dest.starts_with("share-") && !point {
+                let now=crate::automation::now() as u64;
+                if schedule.ready_until>now {
+                    if ui.small_button(format!("Stop remote readiness · {} min left",(schedule.ready_until-now).div_ceil(60))).clicked(){set("stop");}
+                }else if ui.small_button("Ready for remote work · check every minute for 15 min").clicked(){set("ready");}
+            }
+        });
+    });
+}
+
+fn point_status(ui: &mut egui::Ui, i: usize, url: &str, schedule: &crate::sync::checkins::Schedule, send: &mut Vec<String>) {
+    use crate::sync::checkins::Mode;
+    let now=crate::automation::now() as u64;
+    let mode=match (schedule.group_relay_only,schedule.mode) {
+        (true,Mode::Store)=>"History blocked by group · relay disabled locally",
+        (true,_)=>"Relay only · enforced by group",
+        (_,Mode::Relay)=>"Relay only · history off",
+        (_,Mode::Store)=>"History only",
+        (_,Mode::Both)=>"History and relay",
+    };
+    let contact=if schedule.point_contact==0 {"Waiting for first check-in".to_owned()}
+        else {format!("Last contact {}",when(schedule.point_contact as i64))};
+    ui.label(format!("{} · {mode}",url.trim_start_matches("https://").trim_end_matches("/index.php")));
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(contact);
+        if schedule.mode!=Mode::Store {
+            if schedule.ready_until>now {
+                if ui.small_button(format!("Stop · {} min left",(schedule.ready_until-now).div_ceil(60))).clicked(){
+                    send.push(format!("/sync checkins {} stop",i+1));
+                }
+            } else if ui.button("Ready for remote work · 15 min")
+                .on_hover_text("Check now and once a minute for 15 minutes. Existing permissions still apply.").clicked() {
+                send.push(format!("/sync checkins {} ready",i+1));
+            }
+        }
+    });
 }
 
 fn when(t: i64) -> String {
@@ -190,6 +272,7 @@ impl Desktop {
         let shares=&state.item_shares;
         let form=&mut self.sync_form;
         let mut command=None;
+        let mut timing=vec![];
         ui.heading("Share one item");
         ui.weak("Invites share titles and message text, including any private details in them. Files, tool receipts and permissions stay here. Project invites include archived chats and future conversations.");
         if !shares.status.is_empty(){ui.label(&shares.status);}
@@ -207,6 +290,7 @@ impl Desktop {
                             command=Some(Command::Leave(link.id().into()));
                         }
                     });
+                    checkins(ui,&format!("share-{}",link.id()),&link.progress.schedule,false,false,&mut timing);
                 });
             }
             ui.collapsing("Create or join a share",|ui|{
@@ -237,6 +321,7 @@ impl Desktop {
         });
         ui.separator();
         if let Some(cmd)=command {self.send(format!("/item-share {}",serde_json::to_string(&cmd).unwrap()));}
+        for line in timing {self.send(line);}
     }
 
     pub(super) fn sync_settings(&mut self, ui: &mut egui::Ui) {
@@ -436,6 +521,12 @@ impl Desktop {
                     send.push("/sync firewall".into());
                 }
             });
+            for (i,link) in sync.links.iter().enumerate() {
+                if let crate::sync::adapter::Place::Hosted{url}=&link.place && url.ends_with("/index.php") {
+                    ui.separator();
+                    ui.push_id(("point-status",i),|ui|point_status(ui,i,url,&link.progress.schedule,&mut send));
+                }
+            }
             if let Some(slot) = f.check.clone() {
                 let report = slot.lock().unwrap().clone();
                 ui.add_space(4.);
@@ -832,7 +923,9 @@ impl Desktop {
                 "Syncing on your network is off. You can enable it in Sync defaults."
             });
             for (i, l) in sync.links.iter().enumerate() {
-                if matches!(&l.place, crate::sync::adapter::Place::Peer { device: Some(_), .. }) {
+                if let crate::sync::adapter::Place::Peer { device: Some(id), .. }=&l.place {
+                    ui.label(format!("Paired device · {}",&id[..id.len().min(8)]));
+                    checkins(ui,&(i+1).to_string(),&l.progress.schedule,false,false,&mut send);
                     continue;
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -847,6 +940,8 @@ impl Desktop {
                         send.push(format!("/sync unlink {}", i + 1));
                     }
                 });
+                let point=matches!(&l.place,crate::sync::adapter::Place::Hosted{url} if url.ends_with("/index.php"));
+                checkins(ui,&(i+1).to_string(),&l.progress.schedule,point,l.progress.schedule.owner==sync.identity.device.id,&mut send);
             }
             ui.horizontal_wrapped(|ui| {
                 let width = ui.available_width().min(300.);
@@ -884,33 +979,48 @@ impl Desktop {
                     send.push(format!("/sync peer-dns {name}"));
                 }
             });
+            ui.checkbox(&mut f.point_history,"Include encrypted chat and project history on the web host");
+            ui.weak(if f.point_history {"History can upload on the first check-in and stays queued for seven days."}
+                else {"Shared web hosts default to relay only. Direct sync keeps working."});
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut f.server)
                         .id_salt("sync_view-field-12")
-                        .hint_text("https://your-sync-server:8443")
+                        .hint_text("https://site/spindle-sync/index.php")
                         .desired_width(ui.available_width().min(220.)),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut f.admin)
                         .id_salt("sync_view-field-13")
                         .password(true)
-                        .hint_text("admin token (first device)")
+                        .hint_text("Setup code · first device only")
                         .desired_width(170.),
                 );
                 if ui
                     .add_enabled(!f.server.trim().is_empty(), egui::Button::new("Add server"))
                     .clicked()
                 {
+                    let url=f.server.trim().trim_end_matches('/');
+                    let point=url.ends_with("/index.php") || url.ends_with("/spindle-sync");
+                    f.added_point=if url.ends_with("/spindle-sync"){format!("{url}/index.php")}else{url.to_owned()};
                     send.push(
-                        format!("/sync server {} {}", f.server.trim(), f.admin.trim())
+                        format!("/sync {} {} {}",if point && f.point_history {"history-point"}else{"server"},url, f.admin.trim())
                             .trim_end()
                             .to_owned(),
                     );
                     f.admin.clear();
+                    f.point_history=false;
                 }
             });
-            ui.weak("Run a server with: spindle sync-server --data DIR --admin-token TOKEN");
+            if let Some((i,link))=sync.links.iter().enumerate().find(|(_,l)|matches!(&l.place,
+                crate::sync::adapter::Place::Hosted{url} if url==&f.added_point)) {
+                ui.strong("Server saved on this device");
+                if f.added_point.ends_with("/index.php"){
+                    point_status(ui,i,&f.added_point,&link.progress.schedule,&mut send);
+                }
+            }
+            ui.weak("Only the first device needs a setup code. Already paired devices use just the address.");
+            ui.collapsing("Run a standalone server",|ui|{ui.code("spindle sync-server --data DIR --admin-token TOKEN");});
         });
         // Account for joining without another device.
         card(ui, "Account on your server", |ui| {

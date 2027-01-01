@@ -1,0 +1,5 @@
+Options -Indexes
+DirectoryIndex index.php
+<FilesMatch "(?i)^(settings\.php|dashboard\.php|.*\.(zip|db|sqlite|bak|log|txt))$">
+    Require all denied
+</FilesMatch>
