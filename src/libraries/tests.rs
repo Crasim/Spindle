@@ -420,10 +420,20 @@ async fn isolated_read_only_branches() -> Result<()> {
         let mut stale = state.libraries.index.entries[&key].clone();
         stale.revision = "old".into();
         stale.lines = Arc::new(vec![line("user", "stale")]);
+        stale.delegates = Some(Arc::default());
         let mut idx = Index::default();
         idx.entries = state.libraries.index.entries.clone();
         idx.entries.insert(key.clone(), stale);
         state.libraries.index = Arc::new(idx);
+        let saved = state.libraries.index.clone();
+        c.apply(&mut state, Action::Open(key.clone()), &[])?;
+        c.apply(&mut state, Action::Refresh, &[])?;
+        c.tick(&mut state);
+        let result = c.wait().await;
+        c.finish(&mut state, result);
+        assert_eq!(state.libraries.index.entries[&key].lines[1].content, "secret reply");
+        assert!(!c.refresh_selected);
+        state.libraries.index = saved;
         c.apply(
             &mut state,
             Action::Branch(key.clone(), "model".into()),

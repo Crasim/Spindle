@@ -323,6 +323,7 @@ struct PendingBranch {
 
 pub struct Controller {
     selected: String,
+    refresh_selected: bool,
     delivery: Option<handoff::Delivery>,
     pending: Option<PendingBranch>,
     next: Instant,
@@ -333,6 +334,7 @@ impl Default for Controller {
     fn default() -> Self {
         Self {
             selected: String::new(),
+            refresh_selected: false,
             delivery: None,
             pending: None,
             next: Instant::now(),
@@ -351,6 +353,7 @@ impl Drop for Controller {
 impl Controller {
     fn cancel(&mut self, lib: &mut Library) {
         self.delivery = None;
+        self.refresh_selected = false;
         if let Some(job) = self.job.take() {
             job.abort();
         }
@@ -587,7 +590,11 @@ impl Controller {
                 self.selected = key;
                 self.fast_until = Instant::now() + Duration::from_secs(30);
             }
-            Action::Refresh => {}
+            Action::Refresh => {
+                // An explicit refresh checks the transcript even when the
+                // harness has reused its last reported file stamp.
+                self.refresh_selected = lib.index.entries.contains_key(&self.selected);
+            }
         }
         self.next = Instant::now();
         Ok(())
@@ -609,8 +616,7 @@ impl Controller {
             let lib = &mut state.libraries;
             let config = lib.scan_config(state.space.as_ref());
             let selected = self.selected.clone();
-            // A branch always rereads its source even when metadata is unchanged.
-            let force = self.pending.is_some();
+            let force = std::mem::take(&mut self.refresh_selected) || self.pending.is_some();
             lib.scanning = true;
             self.job = Some(tokio::spawn(async move {
                 reader::scan(&config, &selected, force).await

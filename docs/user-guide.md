@@ -4,6 +4,8 @@
 
 ## Working in the desktop app
 
+- Use **Projects → +** to choose [Classic or Dynamic](projects-and-sync.md#projects). Dynamic keeps a main thread and shows delegated tasks underneath it.
+- Above the conversation, **Run on** picks a computer and [**Run in**](connected-chats.md#choose-where-to-run-a-message) opens the app and session for your next message.
 - Start a conversation, select a model, and type a message. Enter sends it and Shift+Enter inserts a line break. Responses appear as Ollama generates them. Recent chats reopen from the sidebar.
 - The default tabs are **Chats**, **Projects**, **Bobbins** and **Misc**. Chats lists standalone conversations, Projects groups conversations by folder and Bobbins shows your roster. Switching lists keeps your draft and scroll position. Search stays above the tabs and Settings stays at the bottom.
 - Choose a conversation or another destination in the sidebar to leave an open settings panel. Selecting the current chat returns to its messages. While Spindle is open, you can return to unfinished conversation settings or a new project draft. On a phone, closing the drawer without choosing a destination keeps your current panel open.

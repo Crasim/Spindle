@@ -1088,6 +1088,25 @@ impl Engine {
                 .map_err(anyhow::Error::from)
                 .and_then(|payload| self.submit_pastes(payload))
                 .context("Pasted files"),
+            "/project-lead" => {
+                let path: PathBuf = serde_json::from_str(args)?;
+                let project = crate::projects::existing(&path)?.context("Choose an existing Spindle project")?;
+                if self.state.project_lead(&project.path).is_some() {
+                    return Ok(String::new());
+                }
+                ensure!(self.state.thread.project.as_ref() != Some(&project.path)
+                    && !self.state.chats.values().any(|c| c.thread.project.as_ref() == Some(&project.path)),
+                    "Choose Dynamic when creating a new project.");
+                let mut main = crate::state::Conversation::default();
+                main.thread.project = Some(project.path);
+                main.thread.project_lead = true;
+                main.thread.started = true;
+                main.thread.title = format!("Main · {}", project.name);
+                main.thread.title_edited = true;
+                self.state.serial += 1;
+                self.state.chats.insert(self.state.serial, main);
+                Ok("Dynamic project ready".into())
+            }
             "/project-prompt" => {
                 let (path, prompt, model): (PathBuf, String, String) = serde_json::from_str(args)
                     .or_else(|_| serde_json::from_str::<(PathBuf, String)>(args)
@@ -1096,8 +1115,11 @@ impl Engine {
                     "The selected project model is unavailable. Choose another model.");
                 let project = crate::projects::existing(&path)?.context("Choose an existing Spindle project")?;
                 let previous = self.state.clone();
-                self.state.switch_chat(None)?;
-                self.state.thread.project = Some(project.path);
+                // A file picked in the chat composer belongs only to that draft.
+                ensure!(self.state.project_lead(&project.path) != Some(self.state.chat_id)
+                    || (self.state.attachment.is_none() && self.state.pending.is_none()),
+                    "Finish or clear the pending attachment in the main thread first.");
+                self.state.enter_project(&project.path)?;
                 self.state.thread.select_model(&self.state.model, &model);
                 self.state.model = model;
                 match self.enqueue(&prompt, Mode::Chat, String::new()) {
@@ -2237,9 +2259,10 @@ The user denied this action. Continue with other work or explain the denial. Do 
                     serde_json::from_str(args).context("Use /new-in <project folder as JSON>")?;
                 let project = crate::projects::existing(&path)?
                     .context("Choose an existing Spindle project")?;
-                self.state.switch_chat(None)?;
-                self.state.thread.project = Some(project.path);
-                Ok(format!("New conversation in {}", project.name))
+                self.state.enter_project(&project.path)?;
+                Ok(if self.state.thread.project_lead {
+                    format!("Main thread in {}", project.name)
+                } else { format!("New conversation in {}", project.name) })
             }
             "/note-chat" => {
                 let note: crate::notebook::Link = serde_json::from_str(args).context("Choose a saved note")?;
@@ -3444,6 +3467,20 @@ You own this work. Continue through the permitted steps and return a concise res
                 || model_calls::handoff_requested(request_intent) || task.text.contains("Connected helper IDs:") {
                 system.push_str(r#"
 - Discover helper models yourself with {"name":"call_model","args":{}}. Use the connected name or routing ID in tool arguments. If the name is ambiguous, offer up to four friendly model choices. Never ask the user to find IDs. Spindle assigns each helper its own identity at launch. To delegate: {"name":"call_model","args":{"model":"CONNECTED MODEL","assignment":"Self-contained assignment"}}. Start at inherited trust and request elevation only for a specific action that needs it. Verify returned work."#);
+                if !bounds.no_tools && !task.subagent && task.parent_model.is_none() && task.schedule.is_none()
+                    && project.is_some() && state.thread_data(origin).is_some_and(|(t, _)| t.project_lead)
+                    && level.get(crate::trust::Capability::CallModel) != crate::trust::Permit::Deny
+                    && background_draft::active(state, origin, task.run_id()).is_none()
+                    && worklist::active(state, task).is_none()
+                {
+                    let route = task.actual.as_ref().unwrap_or(&task.model);
+                    let example = serde_json::json!({"name":"call_model","args":{
+                        "model":route, "assignment":"One task, necessary context, deliverable and check"
+                    }});
+                    system.push_str(&format!(
+                        "\nDynamic project coordinator. You are the orchestrator in the main thread. For new work, split the request into concrete tasks. Delegate each distinct task to its own visible helper thread using {example} with a real assignment. Begin the assignment with a short task title on its own line, then give only the context and constraints needed. Use this same model unless the user requests another. Reuse the responsible helper via message_helper for revisions. After a tool result, continue from the receipt without repeating finished assignments. Coordinate dependencies, verify deliverables, and summarize outcomes and blockers here. Answer questions and status requests directly. Respect requests to work without helpers. If delegation is blocked, explain why. Never claim a helper ran without a result."
+                    ));
+                }
                 if !state.cli_helpers.is_empty() {
                     system.push_str("\nExternal coding helpers enabled on this device: ");
                     for id in &state.cli_helpers {
@@ -12291,6 +12328,199 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_project_reuses_main_and_leaves_classic_and_branches_independent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?;
+        crate::projects::create(&path, "Plans")?;
+        let mut e = fixture(&path);
+        let setup = format!("/project-lead {}", serde_json::json!(path));
+        let submit = format!("/project-prompt {}", serde_json::json!([path, "Draft a story", "one"]));
+        let enter = format!("/new-in {}", serde_json::json!(path));
+        e.command(&setup, false)?;
+        e.command(&setup, false)?;
+        assert!(e.state.queue.is_empty());
+        let main = e.state.project_lead(&path).unwrap();
+        assert_eq!(e.state.project_leads().count(), 1);
+        e.command(&enter, false)?;
+        assert_eq!(e.state.chat_id, main);
+        e.command(&submit, false)?;
+        // A default low-trust model must not be directed to delegate.
+        let (_, messages) = request(&e.state, &e.state.queue[0])?;
+        assert!(!messages[0].content.contains("Dynamic project coordinator"));
+        finish_turn(&mut e.state, "Story".into(), Turn::default(), Some(&path))?;
+        e.state.switch_chat(None)?;
+        e.state = serde_json::from_slice(&serde_json::to_vec(&e.state)?)?;
+        assert_eq!(e.state.project_lead(&path), Some(main));
+        let mut branch = e.state.conversation(main)?;
+        crate::threads::make_branch(&mut branch);
+        assert!(!branch.thread.project_lead);
+        e.command(&submit, false)?;
+        assert_eq!(e.state.chat_id, main);
+        assert!(e.state.history.iter().any(|m| m.content == "Story"));
+        e.state.thread.archived = true;
+        e.command(&enter, false)?;
+        let first = e.state.chat_id;
+        e.command(&enter, false)?;
+        assert_ne!(first, e.state.chat_id);
+        assert!(!e.state.thread.project_lead);
+        assert!(e.command(&setup, false).is_err());
+        e.state.thread_mut(main)?.archived = false;
+        e.command(&enter, false)?;
+        assert_eq!(e.state.chat_id, main);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dynamic_project_one_prompt_runs_the_orchestrator_and_two_tasks() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use serde_json::{Value, json};
+        use std::time::Duration;
+        let root = tempfile::tempdir()?;
+        let path = crate::projects::create_described(&root.path().join("Atlas"), "Atlas", "")?.path;
+        let mut engine = fixture(root.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        // Script only the provider's replies. Spindle must do all the scheduling,
+        // authorization, routing and continuation without input between calls.
+        let router = Router::new()
+            .route("/models", get(|| async { Json(json!({"data":[{"id":"guide"}]})) }))
+            .route("/chat/completions", post(|Json(body): Json<Value>| async move {
+                let messages = body["messages"].as_array().unwrap();
+                let system = messages[0]["content"].as_str().unwrap();
+                let prompt = messages.last().unwrap()["content"].as_str().unwrap();
+                let delegate = |task| json!({"name":"call_model","args":{"model":"@mock/guide","assignment":task}}).to_string();
+                let reply = if system.contains("Dynamic project coordinator") {
+                    if prompt.contains("Lake result") {
+                        "Atlas complete.".to_owned()
+                    } else if prompt.contains("Forest result") {
+                        delegate("Write lake section")
+                    } else if prompt.contains("Prepare atlas") {
+                        delegate("Write forest section")
+                    } else {
+                        "Unexpected turn.".to_owned()
+                    }
+                } else if prompt.contains("Write forest section") {
+                    "Forest result".into()
+                } else if prompt.contains("Write lake section") {
+                    "Lake result".into()
+                } else {
+                    "Unexpected helper.".into()
+                };
+                let chunk = json!({"choices":[{"delta":{"content":reply},"finish_reason":"stop"}]});
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let model = "@mock/guide";
+        engine.state.preferences.ollama_on = false;
+        engine.state.providers.push(serde_json::from_value(json!({
+            "id":"mock","name":"Test","base":base,"protocol":"ChatCompletions","models":["guide"]
+        }))?);
+        engine.models = vec![model.into()];
+        engine.state.model = model.into();
+        engine.state.tuning.entry(model.into()).or_default().context = Some(32768);
+        engine.command("/trust model @mock/guide medium", false)?;
+        engine.command(&format!("/project-lead {}", json!(path)), false)?;
+        engine.command(&format!("/project-prompt {}", json!([path, "Prepare atlas", model])), false)?;
+        let main = engine.state.chat_id;
+        let (input, commands) = channel::unbounded_channel();
+        let (output, views) = mpsc::channel::<View>();
+        let check = async {
+            loop {
+                for view in views.try_iter() {
+                    assert!(view.state.requests.iter().all(|r| r.approved), "Unexpected approval");
+                    if view.state.queue.is_empty() && !view.working_in(main) && view.state.thread.helper_runs.iter()
+                        .all(|r| r.status != HelperStatus::Running) && !view.state.history.is_empty() {
+                        assert_eq!(view.state.history.last().unwrap().content, "Atlas complete.", "{}",view.notice);
+                        let runs = &view.state.thread.helper_runs;
+                        assert_eq!(runs.len(), 2);
+                        assert_eq!(runs[0].result, "Forest result");
+                        assert_eq!(runs[1].result, "Lake result");
+                        input.send("/exit".into()).unwrap();
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(engine.run(commands, output, SessionMode::Headless), check)
+        }).await?;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn dynamic_project_routes_tasks_to_separate_helpers_and_keeps_the_results() -> Result<()> {
+        use axum::{Json, Router, routing::{get, post}};
+        use serde_json::{Value, json};
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?;
+        crate::projects::create(&path, "Field guide")?;
+        let mut e = fixture(&path);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        e.api = e.api.scoped("ollama", &format!("http://{}", listener.local_addr()?), String::new());
+        e.models = vec!["@ollama/two".into()];
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/api/tags", get(|| async { Json(json!({"models":[{"name":"two"}]})) }))
+                .route("/api/show", post(|| async { Json(json!({})) }))
+                .route("/api/chat", post(|Json(body): Json<Value>| async move {
+                    assert!(!body.to_string().contains("Dynamic project coordinator"));
+                    let messages = body["messages"].as_array().unwrap();
+                    let task = messages.last().unwrap()["content"].as_str().unwrap();
+                    if task == "Revise the forest" {
+                        assert!(messages.iter().any(|m| m["content"] == "Completed Describe the forest"));
+                        assert!(!body.to_string().contains("Describe the lake"));
+                    }
+                    let output = format!("Completed {task}");
+                    Json(json!({"message":{"role":"assistant","content":output},"done":true}))
+                }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        e.command(&format!("/project-lead {}", json!(path)), false)?;
+        e.command("/trust model @ollama/two medium", false)?;
+        e.command(&format!("/project-prompt {}", json!([path, "Prepare two field guide chapters", "@ollama/two"])), false)?;
+        let main = e.state.chat_id;
+        let (_, messages) = request(&e.state, &e.state.queue[0])?;
+        assert!(messages[0].content.contains("Dynamic project coordinator"));
+        for task in ["Describe the forest", "Describe the lake", "Revise the forest"] {
+            let delegation = if task == "Revise the forest" {
+                let runs = &e.state.thread.helper_runs;
+                let names = crate::state::HelperRun::names(runs);
+                json!({"name":"message_helper","args":{"helper":names[runs[0].conversation_id()],"message":task}})
+            } else {
+                json!({"name":"call_model","args":{"model":"@ollama/two","assignment":task}})
+            };
+            finish_turn(&mut e.state, delegation.to_string(), Turn::default(), Some(&path))?;
+            e.dispatch_ready(false)?;
+            let done = e.jobs.started.take().context("Expected an authorized helper")?.await?;
+            e.state.switch_chat(None)?;
+            e.finish_job(done);
+            assert!(e.state.thread.helper_runs.is_empty());
+            assert!(e.state.queue.iter().any(|q| q.origin == Some(main) && q.text.contains(&format!("Completed {task}"))),
+                "Expected a helper receipt for {task}, got {:?}", e.state.queue.iter().map(|q| &q.text).collect::<Vec<_>>());
+            e.state.switch_chat(Some(main))?;
+        }
+        finish_turn(&mut e.state, "Two chapters complete.".into(), Turn::default(), Some(&path))?;
+        e.state.switch_chat(None)?;
+        let data = tempfile::tempdir()?;
+        let (store, _) = crate::state::Store::open_directory(data.path())?;
+        store.save_on_exit(&e.state)?;
+        drop(store);
+        let (_store, mut reopened) = crate::state::Store::open_directory(data.path())?;
+        reopened.enter_project(&path)?;
+        assert_eq!(reopened.chat_id, main);
+        let runs = &reopened.thread.helper_runs;
+        assert_eq!(runs.len(), 3);
+        assert_ne!(runs[0].conversation_id(), runs[1].conversation_id());
+        assert_eq!(runs[0].conversation_id(), runs[2].conversation_id());
+        assert_eq!(runs[2].result, "Completed Revise the forest");
+        assert!(runs.iter().all(|r| r.status == HelperStatus::Completed));
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
     fn project_chats_pick_the_first_model_before_enqueue() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().canonicalize()?;
@@ -14685,14 +14915,15 @@ impl Engine {
                         }
                         if let Some(args) = line.strip_prefix("/project-prompt ") && submission.is_some() {
                             let (path,prompt,model):(PathBuf,String,String)=serde_json::from_str(args)?;
-                            if let Some(host)=self.state.project_host(&path).map(str::to_owned) {
+                            let target = self.state.project_prompt_host(&path);
+                            if let Some(host)=target.map(str::to_owned) {
                                 let member = sync_devices.iter().find(|m| m.0 == host && !m.2 && !m.3)
                                     .context("Project host is unavailable. Your draft was kept.")?;
                                 ensure!(!prompt.trim().is_empty() && crate::projects::existing(&path)?.is_some(),"Choose a project and enter a prompt");
                                 let previous=self.state.clone();
-                                self.state.switch_chat(None)?;
-                                self.state.thread.project=Some(path);
+                                self.state.enter_project(&path)?;
                                 self.state.thread.started=true;
+                                self.state.thread.select_model(&self.state.model, &model);
                                 self.state.model=model;
                                 let chat=self.state.chat_id;
                                 let result=remote.start(&mut self.state,chat,&host,&member.1,crate::sync::thread_live::Action::Queue(prompt),submission);

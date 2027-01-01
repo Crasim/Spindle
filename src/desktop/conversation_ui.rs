@@ -217,6 +217,8 @@ impl Desktop {
                     ui.ctx().request_repaint();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    #[cfg(not(target_os = "android"))]
+                    self.run_in_picker(ui);
                     self.run_on_picker(ui)
                 });
             }

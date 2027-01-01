@@ -272,6 +272,8 @@ impl crate::engine::Engine {
         let count = chats.len();
         for mut chat in chats {
             chat.thread.project = Some(project.path.clone());
+            // Imported archives cannot opt a project into automatic delegation.
+            chat.thread.project_lead = false;
             chat.thread.model.clone_from(&self.state.model);
             self.state.serial += 1;
             self.state.insert_import(self.state.serial, chat);

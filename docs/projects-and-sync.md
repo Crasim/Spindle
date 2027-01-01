@@ -4,9 +4,18 @@
 
 ## Projects
 
-The sidebar's **Projects** section lists your projects with their chats nested beneath them, above your standalone **Chats**. Click a project's name to open its page, click its folder icon to show or hide its chats, and use its **+** for a new chat in that project. The **+** on the Projects header creates a project.
+The **Projects** tab lists your projects with their chats nested beneath them. Click a project's name to open its page or its folder icon to show or hide its chats. The **+** on the Projects header creates a project.
 
-**Create a project** asks what you are working on and what you want to achieve, with optional instructions. The folder defaults to `Documents\Spindle Projects\<name>`. **Change** picks another location. A project's page shows its goal, a **New chat in …** box, its conversations, and controls for **Instructions**, **Name and goal**, **Files** (opens the artifacts folder), the folder path, **Sync and sharing** and **Delete project**. The project's goal and instructions are added to every chat in it. Files generated in a project chat go to that project's `artifacts` folder.
+**Create a project** asks what you are working on and what you want to achieve, with optional instructions. Choose a project style.
+
+- **Classic** is the default. The project page starts a new conversation for each prompt. Existing projects keep this behavior.
+- **Dynamic** creates a main conversation. Pick a model and use **Send to main**. Each request from the project page continues that conversation. Spindle asks the model to act as the orchestrator, split work into tasks, delegate each task to a helper, check the results and report back. It can answer questions directly. Helper calls count toward usage and follow the usual permission limits. Creating the project itself uses no model calls.
+
+For example, ask the main thread to draft a field guide with separate forest and lake sections. Under **Orchestrator**, open a task to read its assignment and replies. Revisions sent to the same helper stay together. **← Main thread** returns to the orchestrator and **All project tasks** returns to the project. The Projects sidebar lists the main thread first and expands its task list by default. Use the chevron to collapse it.
+
+The main thread keeps its own **Run on** choice. Its project and task history travel together when conversation sync is enabled. Archiving the main thread pauses coordination and lets you start independent chats. Restoring it resumes coordination. Moving or deleting it ends coordination. A branch is an independent chat.
+
+The folder defaults to `Documents\Spindle Projects\<name>`. **Change** picks another location. A project's page shows its goal, composer, conversations, and controls for **Instructions**, **Name and goal**, **Files** (opens the artifacts folder), the folder path, **Sync and sharing** and **Delete project**. The project's goal and instructions are added to every chat in it. Files generated in a project chat go to that project's `artifacts` folder.
 
 **Delete project** removes the project, conversations, queued work and schedules from Spindle. Type the project's name to confirm. Deleting synced conversations can also remove them from paired devices. Project files stay on disk unless you explicitly choose to delete them.
 

@@ -2,6 +2,14 @@
 
 Open **Misc → Connected chats** in the sidebar. Expand **Local libraries** and switch on the harnesses you use. Spindle groups sessions by their recorded project and checks for new sessions and messages automatically. The original harness stays in charge of its files.
 
+## When an imported chat looks out of date
+
+An imported conversation is a snapshot. On the original computer, open the copy and choose **Imported · Connect Codex** (or the other source’s name) in the header. On a narrow screen, open **Imported** first. This enables that local library in read-only mode and looks up the exact session. It leaves the imported copy intact and does not enable Connected send or device sharing.
+
+Once connected, choose **Imported · Open source** to read current messages and **← My copy** to return. A linked branch offers **Branch · Open source**. Matching uses the original session ID and app, so two chats with the same title stay separate. If the original is unavailable on this computer, you can still use your copy.
+
+While Spindle’s desktop window is running, connected libraries normally check about five seconds after the previous scan in Connected chats and 45 seconds elsewhere. **Refresh** also rereads the selected local transcript if its file timestamp looks unchanged. Another device sees the latest complete copy it has received through sync.
+
 ## Work from the latest copy
 
 1. Choose a project and conversation. You can search by folder, title, source computer or model. **Archived** includes archived sessions.
@@ -16,6 +24,15 @@ On the project page, choose **Connected chats → Link folders…**. Pick the lo
 You can also open a local connected conversation and choose **Link project…** to pick an existing Spindle project. Search for the Spindle project name in Connected chats to see the group. If a folder belongs elsewhere, choose **Relink** or **Unlink**. The full working directory identifies the source, so two folders called Garden can have separate links.
 
 Links stay on this device. They organize conversations without copying files, merging transcripts, changing permissions, enabling connected send or sharing anything with peers. Remote snapshots omit their source folder. A new branch starts with its own access settings. For an independent import, select groups together under **Bring projects into Spindle** and choose **Add to an existing Spindle project**.
+
+## Choose where to run a message
+
+In a desktop chat, **Run on** selects the computer. **Run in** selects Spindle or an existing local session in Codex, Claude Code or OpenCode. Native sessions require **This computer**. A remote copy is read-only.
+
+1. Choose **Run in** and the app. Connect its library if necessary. **Connected send** is an extra opt-in for that app on this device.
+2. Search for the destination session. The original session and linked projects appear first. Open the session and check the title, working folder and latest reply.
+3. Spindle copies plain draft text into an empty native draft. Existing native drafts take priority. The original draft, chat history, attachments and project instructions stay in Spindle. To transfer earlier messages, use **Hand off**.
+4. Finish any active turn in the other app. Choose **Send via** for that app to submit. Selecting a session alone sends nothing. The app uses its own account and permissions. **← My copy** returns to your Spindle chat.
 
 ## Hand off work to another app
 

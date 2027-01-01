@@ -178,6 +178,15 @@ pub struct Placement {
 }
 
 impl State {
+    /// A Dynamic project's composer continues the main chat, including its
+    /// explicit local override even when the project normally runs elsewhere.
+    pub(crate) fn project_prompt_host(&self, path: &std::path::Path) -> Option<&str> {
+        match self.project_lead(path) {
+            Some(chat) => self.chat_host(chat),
+            None => self.project_host(path),
+        }
+    }
+
     pub fn project_host(&self, path: &std::path::Path) -> Option<&str> {
         let p = &self.placement;
         match p.defaults.get(path) {
@@ -376,6 +385,13 @@ mod tests {
         assert_eq!(state.chat_host(chat), Some("chosen"));
         state.placement.local.insert(chat);
         assert_eq!(state.chat_host(chat), None);
+        let path = state.thread.project.clone().unwrap();
+        assert_eq!(state.project_prompt_host(&path), Some("chosen"));
+        state.thread.project_lead = true;
+        state.thread.started = true;
+        assert_eq!(state.project_prompt_host(&path), None);
+        state.switch_chat(None)?;
+        assert_eq!(state.project_prompt_host(&path), None);
         Ok(())
     }
 

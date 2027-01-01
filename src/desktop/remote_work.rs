@@ -147,20 +147,24 @@ pub(super) fn indicator(ui:&mut egui::Ui,view:&crate::engine::View,scope:Scope){
     }else{response.on_hover_text(format!("Run on · {name}"));}
 }
 
-pub(super) fn project_picker(ui:&mut egui::Ui,view:&crate::engine::View,path:&std::path::Path)->Option<Selection>{
+pub(super) fn project_picker(ui:&mut egui::Ui,view:&crate::engine::View,path:&std::path::Path,lead:Option<u64>)->Option<Selection>{
     let state=&view.state;
-    if state.space.is_none() && state.project_host(path).is_none(){return None;}
-    let device=state.project_host(path);
+    let device=state.project_prompt_host(path);
+    if state.space.is_none() && device.is_none(){return None;}
     let name=device.map(|id|view.sync_devices.iter().find(|d|d.0==id).map(|m|m.1.clone())
         .unwrap_or_else(||target_label(state,Some(&Target::Device(id.into()))))).unwrap_or_else(||LOCAL_DEVICE.into());
-    let mut selected=state.placement.project_default(path).cloned();
+    let mut selected=match lead {
+        Some(id) => state.placement.pinned(id).then(|| device.map_or(Target::Local, |d| Target::Device(d.into()))),
+        None => state.placement.project_default(path).cloned(),
+    };
     let before=selected.clone();
-    let label=if selected.is_none(){format!("Last active · {name}")}else{name};
+    let label=if selected.is_none() && lead.is_some(){format!("Automatic · {name}")}
+        else if selected.is_none(){format!("Last active · {name}")}else{name};
     ui.horizontal(|ui|{
         ui.label("Run on");
         crate::widgets::InlineChoice::from_id_salt(("project-host",path)).width(ui.available_width().min(380.))
             .selected_text(label).show_ui(ui,|ui|{
-                ui.selectable_value(&mut selected,None,"Last active device");
+                ui.selectable_value(&mut selected,None,if lead.is_some() {"Follow thread default"} else {"Last active device"});
                 ui.selectable_value(&mut selected,Some(Target::Local),LOCAL_DEVICE);
                 for (id,title,removed,local) in &view.sync_devices{
                     if !removed && !local {ui.selectable_value(&mut selected,Some(Target::Device(id.clone())),title);}
@@ -168,7 +172,11 @@ pub(super) fn project_picker(ui:&mut egui::Ui,view:&crate::engine::View,path:&st
             });
     });
     if device.is_some(){ui.weak("Project files and tools stay on the host. Conversation history syncs here.");}
-    (selected!=before).then(||Selection::ProjectDevice{project:path.to_owned(),device:selected})
+    (selected!=before).then(|| match (lead, selected) {
+        (Some(chat), Some(device)) => Selection::ChatDevice { chat, device },
+        (Some(follow), None) => Selection::FollowLast { follow },
+        (None, device) => Selection::ProjectDevice { project:path.to_owned(), device },
+    })
 }
 
 impl Desktop {

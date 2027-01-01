@@ -108,6 +108,7 @@ pub(super) enum ComposerMenu {
     Usage,
     Attachments,
     RunOn,
+    RunIn,
 }
 
 /// The kinds of provider set up under Settings › Model providers.
@@ -143,7 +144,7 @@ impl ProviderKind {
 }
 
 impl ComposerMenu {
-    const ALL: [Self; 5] = [Self::Models, Self::ResponseSettings, Self::Usage, Self::Attachments, Self::RunOn];
+    const ALL: [Self; 6] = [Self::Models, Self::ResponseSettings, Self::Usage, Self::Attachments, Self::RunOn, Self::RunIn];
 
     fn id(self) -> egui::Id {
         egui::Id::new(("composer-menu", self))
@@ -156,6 +157,7 @@ impl ComposerMenu {
             Self::Usage => "Usage",
             Self::Attachments => "Attach to message",
             Self::RunOn => "Run on",
+            Self::RunIn => "Run in",
         }
     }
 
@@ -203,8 +205,8 @@ impl ComposerMenu {
         let margin = frame.total_margin().sum();
         let width = width.min(bounds.width()).max(1.);
         let left = button.rect.left().min(bounds.right() - width).max(bounds.left());
-        // Run on sits above the messages. The other pickers live below the draft.
-        let (edge, pivot, space) = if self == Self::RunOn {
+        // Execution pickers sit above the messages. The others live below the draft.
+        let (edge, pivot, space) = if matches!(self, Self::RunOn | Self::RunIn) {
             let top = button.rect.bottom() + 6.;
             (top, egui::Align2::LEFT_TOP, bounds.bottom() - top)
         } else {

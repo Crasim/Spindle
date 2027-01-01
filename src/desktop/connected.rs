@@ -8,6 +8,9 @@ type Tx = UnboundedSender<String>;
 mod companion_ui;
 mod links;
 mod handoff;
+mod origin;
+#[cfg(not(target_os = "android"))]
+mod run_in;
 pub(super) use links::project_links;
 pub(super) mod claude;
 
@@ -16,6 +19,8 @@ pub(super) struct Panel {
     #[cfg(not(target_os = "android"))]
     pub(super) companion: companion_ui::Panel,
     selected: String,
+    origin: Option<origin::Lookup>,
+    copy: Option<u64>,
     filter: String,
     provider: String,
     archive: bool,
@@ -77,6 +82,8 @@ impl Panel {
         self.handoff = Some(handoff::Form::new(libraries::handoff::Origin::Chat(id)));
     }
     pub(super) fn select(&mut self, key: String, tx: &Tx) {
+        self.origin = None;
+        self.copy = None;
         self.handoff=None;
         #[cfg(not(target_os = "android"))]
         self.companion.show_history();
@@ -331,7 +338,7 @@ impl Panel {
                     );
                 }
                 let (rev, text) = self.drafts.entry(key.clone()).or_default();
-                if text.is_empty() {
+                if text.is_empty() || rev.is_empty() {
                     rev.clone_from(&row.revision);
                 }
                 let busy = lib.sending.is_some() || lib.branching || self.pending.is_some();
@@ -383,6 +390,7 @@ impl Panel {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, view: &View, tx: &Tx, recent: &[crate::projects::Project]) {
         let lib = &view.state.libraries;
         self.acknowledge(lib);
+        self.resolve_origin(lib, tx);
         libraries::LAST_VIEW.store(
             crate::automation::now(),
             std::sync::atomic::Ordering::Relaxed,
@@ -390,6 +398,12 @@ impl Panel {
         ui.ctx().request_repaint_after(Duration::from_secs(3));
 
         ui.horizontal_wrapped(|ui| {
+            if let Some(id) = self.copy
+                && view.state.thread_data(id).is_some()
+                && ui.button("← My copy").clicked()
+            {
+                self.reopen = Some(id);
+            }
             if !self.selected.is_empty() && ui.button("← Projects").clicked() {
                 self.back(tx);
             }
@@ -401,7 +415,8 @@ impl Panel {
                 }
             } else if lib.scanning {
                 ui.spinner();
-            } else if !cfg!(target_os = "android") && ui.button("Refresh").clicked() {
+            } else if !cfg!(target_os = "android") && ui.button("Refresh")
+                .on_hover_text("Check local libraries and reread the open local conversation.").clicked() {
                 issue(tx, Action::Refresh);
             }
             if lib.checked > 0 {
@@ -444,6 +459,7 @@ impl Panel {
         if let Some(e) = &lib.error {
             ui.colored_label(ui.visuals().warn_fg_color, e);
         }
+        self.origin_status(ui, lib);
         for (kind, e) in &lib.index.errors {
             ui.weak(format!("{} · {e}", label(kind)));
         }

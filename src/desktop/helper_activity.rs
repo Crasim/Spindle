@@ -9,7 +9,7 @@ mod tests;
 pub(super) use replies::Quote;
 
 // A trailing disclosure keeps the beginning of every sibling title aligned.
-pub(super) fn toggle(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> bool {
+pub(super) fn toggle(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun], open_by_default: bool) -> bool {
     if runs.is_empty() {
         return false;
     }
@@ -17,8 +17,9 @@ pub(super) fn toggle(ui: &mut egui::Ui, chat: u64, runs: &[HelperRun]) -> bool {
     // target even when the number of earlier widgets in the row changes.
     let (_, rect) = ui.allocate_space(egui::vec2(20., 30.));
     let response = ui.interact(rect, ui.make_persistent_id(("toggle-helpers", chat)), egui::Sense::click());
-    let id = egui::Id::new(("nested-subagents", chat));
-    let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    // A compact sidebar should never hide the task list on the project page.
+    let id = ui.make_persistent_id(("nested-subagents", chat));
+    let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(open_by_default));
     let hint = if expanded {
         "Collapse subagents"
     } else {
@@ -52,6 +53,7 @@ pub(super) fn children(
     chat: u64,
     runs: &[HelperRun],
     selection: Option<&(u64, String)>,
+    tasks: bool,
 ) -> Option<String> {
     let active = selection
         .filter(|(owner, _)| *owner == chat)
@@ -60,7 +62,7 @@ pub(super) fn children(
     ui.indent(("subagents", chat), |ui| {
         for group in conversations(runs) {
             if group
-                .conversation_row(ui, active == Some(group.first.conversation_id()))
+                .conversation_row(ui, active == Some(group.first.conversation_id()), tasks)
                 .clicked()
             {
                 picked = Some(group.first.conversation_id().to_owned());
@@ -92,12 +94,23 @@ impl Desktop {
             return;
         };
         let owner = *owner;
-        if ui.button("← Parent chat").clicked() {
+        let state = &self.view.state;
+        let data = state.thread_data(owner);
+        let project = data.filter(|(t, _)| t.project_lead).and_then(|(t, _)| t.project.as_deref());
+        let (parent, tasks) = ui.horizontal_wrapped(|ui| {
+            let parent = ui.button(if project.is_some() { "← Main thread" } else { "← Parent chat" });
+            let tasks = project.filter(|_| ui.button("All project tasks").clicked());
+            (parent.clicked(), tasks.map(Path::to_owned))
+        }).inner;
+        if parent {
             self.navigate_to(Page::Chat);
             return;
         }
-        let state = &self.view.state;
-        let Some((thread, history)) = state.thread_data(owner) else {
+        if let Some(path) = tasks {
+            self.open_project(&path);
+            return;
+        }
+        let Some((thread, history)) = data else {
             ui.weak("The parent conversation is unavailable.");
             return;
         };
@@ -169,15 +182,11 @@ impl Conversation<'_> {
     }
 
     pub fn row(&self, ui: &mut egui::Ui) -> egui::Response {
-        self.conversation_row(ui, false)
+        self.conversation_row(ui, false, false)
     }
 
-    fn conversation_row(&self, ui: &mut egui::Ui, selected: bool) -> egui::Response {
-        let status = self.latest.status_label();
-        let title = self.title();
-        let label = format!("{} · {status} · {title}", self.name);
-        let preview = self
-            .latest
+    fn preview(&self) -> Option<String> {
+        self.latest
             .result
             .lines()
             .map(str::trim)
@@ -199,7 +208,19 @@ impl Conversation<'_> {
                 }
                 let title = line.trim_start_matches(['#', '*', ' ']);
                 format!("Reply · {}", title.chars().take(160).collect::<String>())
-            });
+            })
+    }
+
+    fn conversation_row(&self, ui: &mut egui::Ui, selected: bool, task: bool) -> egui::Response {
+        let status = self.latest.status_label();
+        let title = self.title();
+        let label = format!("{} · {status} · {title}", self.name);
+        // Task names stay readable even in the narrow Projects sidebar.
+        let preview = if task {
+            Some(format!("{status} · {}", self.name))
+        } else {
+            self.preview()
+        };
         let response = ui
             .push_id(self.first.conversation_id(), |ui| {
                 let (rect, response) = ui.allocate_exact_size(
@@ -221,7 +242,7 @@ impl Conversation<'_> {
                 helper_badges::symbol(&mut row, self.first.glyph());
                 row.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.;
-                    ui.add(egui::Label::new(&label).truncate().selectable(false));
+                    ui.add(egui::Label::new(if task { title } else { &label }).truncate().selectable(false));
                     if let Some(text) = preview {
                         ui.add(
                             egui::Label::new(egui::RichText::new(text).weak().small())

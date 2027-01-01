@@ -2799,6 +2799,64 @@ mod tests {
         assert!(compact["Composer layout test"].y > with_stats["Composer layout test"].y);
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn run_in_opens_only_the_chosen_local_session_and_does_not_send() {
+        use crate::libraries::{Index, Line, Session};
+        let dir = tempfile::tempdir().unwrap();
+        for (kind, name) in [("codex", "Codex"), ("claude-code", "Claude Code"), ("opencode", "OpenCode")] {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            let (_views, rx) = std::sync::mpsc::channel();
+            let (_stream, preview) = tokio::sync::watch::channel(Default::default());
+            let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+            app.draft = "Review the atlas".into();
+            let mut index = Index::default();
+            for (key, remote, archived) in [("Local", false, false), ("Remote", true, false), ("Old", false, true)] {
+                index.entries.insert(key.into(), Session {
+                    key: key.into(), kind: kind.into(), project: "Atlas".into(), title: key.into(),
+                    host: if remote { "Laptop".into() } else { String::new() },
+                    revision: "rev".into(), archived,
+                    lines: std::sync::Arc::new(vec![Line {role:"user".into(), content:"Plan the route".into()}]),
+                    ..Default::default()
+                });
+            }
+            app.view.state.libraries.index = std::sync::Arc::new(index);
+            app.view.state.libraries.enabled.insert(kind.into());
+            run(&mut app, &ctx, vec![]);
+            let page = run(&mut app, &ctx, vec![]);
+            let apps = click(&mut app, &ctx, page["Run in · Spindle"]);
+            let off = click(&mut app, &ctx, apps[name]);
+            assert!(!off.contains_key("Local · Atlas"));
+            assert!(off.contains_key(&format!("Connected send for {name} · Experimental")));
+            app.view.state.libraries.connected_send.insert(kind.into());
+            // Let the floating menu grow to fit the newly visible destination list.
+            run(&mut app, &ctx, vec![]);
+            let choices = run(&mut app, &ctx, vec![]);
+            assert!(choices.contains_key("Local · Atlas"), "{name}: {:?}", choices.keys());
+            assert!(!choices.contains_key("Remote · Atlas"));
+            assert!(!choices.contains_key("Old · Atlas"));
+            click(&mut app, &ctx, choices["Local · Atlas"]);
+            assert_eq!(app.page, Page::Connected);
+            let destination = run(&mut app, &ctx, vec![]);
+            assert!(destination.contains_key("Review the atlas"));
+            assert!(destination.contains_key(&format!("Send via {name}")), "{name}: {:?}", destination.keys());
+            assert_eq!(app.draft, "Review the atlas");
+            let mut controller = crate::libraries::Controller::default();
+            let mut opened = 0;
+            while let Ok(cmd) = commands.try_recv() {
+                if let Some(ticket) = cmd.strip_prefix("/library ") {
+                    controller.command(&mut app.view.state, ticket, &[]).unwrap();
+                    opened += 1;
+                }
+            }
+            assert_eq!(opened, 1);
+            assert!(app.view.state.libraries.sending.is_none());
+        }
+    }
+
     #[test]
     fn run_on_picks_a_device_inline_and_keeps_advanced_routes_in_settings() {
         use crate::sync::{adapter::SyncState, placement::Selection, space::Space};

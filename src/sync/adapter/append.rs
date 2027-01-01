@@ -40,6 +40,7 @@ fn metadata(t: &ThreadInfo) -> String {
         t.imported_from,
         t.imported_messages,
         t.title_edited,
+        t.project_lead,
         t.imported_usage,
         t.summary,
         t.helper_runs

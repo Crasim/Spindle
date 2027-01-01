@@ -151,6 +151,31 @@ impl State {
         files_root(root, self.thread_data(id).and_then(|(t, _)| t.project.as_deref()))
     }
 
+    pub(crate) fn project_leads(&self) -> impl Iterator<Item = (&Path, u64)> {
+        std::iter::once((self.chat_id, &self.thread))
+            .chain(self.chats.iter().map(|(&id, c)| (id, &c.thread)))
+            .filter(|(_, t)| t.project_lead && !t.archived)
+            .filter_map(|(id, t)| Some((t.project.as_deref()?, id)))
+    }
+
+    pub(crate) fn project_lead(&self, path: &Path) -> Option<u64> {
+        self.project_leads().find_map(|(p, id)| (p == path).then_some(id))
+    }
+
+    /// Project entry points share the main conversation. Classic still starts fresh.
+    pub(crate) fn enter_project(&mut self, path: &Path) -> Result<()> {
+        let lead = self.project_lead(path);
+        if lead != Some(self.chat_id) {
+            self.switch_chat(lead)?;
+        }
+        if lead.is_none() {
+            self.thread.project = Some(path.to_owned());
+        } else {
+            self.unread.remove(&self.chat_id);
+        }
+        Ok(())
+    }
+
     pub fn thread_data(&self, id: u64) -> Option<(&ThreadInfo, &crate::state::History)> {
         if id == self.chat_id {
             Some((&self.thread, &self.history))
@@ -486,7 +511,12 @@ impl Engine {
                     .as_ref()
                     .map(|p| format!("Moved to project {}", p.name))
                     .unwrap_or_else(|| "Removed from project".into());
-                self.state.thread_mut(id)?.project = project.map(|p| p.path);
+                let thread = self.state.thread_mut(id)?;
+                let target = project.map(|p| p.path);
+                if thread.project != target {
+                    thread.project_lead = false;
+                    thread.project = target;
+                }
                 label
             }
             Action::Pin(value) => {
@@ -601,6 +631,7 @@ impl Engine {
 }
 
 pub(crate) fn make_branch(c: &mut Conversation) {
+    c.thread.project_lead = false;
     c.thread.helper_runs.retain(|r| r.status != crate::state::HelperStatus::Running);
     let label = c
         .thread

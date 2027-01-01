@@ -22,8 +22,6 @@ pub(super) struct ProjectScreen {
     shares: Vec<String>,
     pending: Option<mpsc::Receiver<Result<Event>>>,
     notice: String,
-    create_at: Option<PathBuf>,
-    name: String,
     preview: Option<Snapshot>,
     passphrase: String,
     exporting: Option<ExportProject>,
@@ -48,6 +46,7 @@ struct ImportProject {
 
 #[derive(Default)]
 struct NewProject {
+    dynamic: bool,
     name: String,
     goal: String,
     instructions: Option<String>,
@@ -134,6 +133,7 @@ mod tests {
 
 enum Event {
     Loaded(Option<Project>, Vec<Project>, Vec<String>),
+    #[cfg(windows)]
     Open(Project),
     Preview(Snapshot),
     Exported(String),
@@ -199,6 +199,7 @@ impl Desktop {
             Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("Project operation stopped")),
         };
         screen.pending = None;
+        #[cfg(windows)]
         let mut start_in = None;
         match result {
             Err(e) => {
@@ -230,6 +231,7 @@ impl Desktop {
                 screen.instructions = None;
                 self.page = Page::Project;
             }
+            #[cfg(windows)]
             Ok(Event::Open(p)) => {
                 screen.refresh(self.root.clone());
                 if p.path == self.root {
@@ -243,6 +245,7 @@ impl Desktop {
                 }
             }
         }
+        #[cfg(windows)]
         if let Some(path) = start_in {
             self.new_chat_in(&path);
         }
@@ -351,33 +354,6 @@ impl Desktop {
                 Err(e) => screen.notice = format!("{e:#}"),
             }
         }
-        if let Some(path) = screen.create_at.clone() {
-            ui.group(|ui| {
-                ui.label(display_path(&path));
-                ui.label("Project name");
-                ui.text_edit_singleline(&mut screen.name);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !screen.name.trim().is_empty() && screen.pending.is_none(),
-                            egui::Button::new("Create in this folder"),
-                        )
-                        .clicked()
-                    {
-                        let name = screen.name.clone();
-                        screen.start(move || {
-                            let p = projects::create(&path, &name)?;
-                            projects::library(Some(&p))?;
-                            Ok(Event::Open(p))
-                        });
-                        screen.create_at = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        screen.create_at = None;
-                    }
-                });
-            });
-        }
         if screen.pending.is_some() {
             ui.spinner();
         }
@@ -420,7 +396,13 @@ impl Desktop {
                 }
             }else{
                 ui.label(display_path(&self.root));
-                if ui.button("Create project here").clicked(){screen.create_at=Some(self.root.clone());screen.name=self.root.file_name().unwrap_or_default().to_string_lossy().into();}
+                if ui.button("Create project here").clicked() {
+                    screen.creating = Some(NewProject {
+                        name: self.root.file_name().unwrap_or_default().to_string_lossy().into(),
+                        folder: Some(self.root.clone()),
+                        ..Default::default()
+                    });
+                }
             }
         });
         if screen.current.is_some() && !screen.shares.is_empty() {
@@ -455,6 +437,7 @@ impl Desktop {
         let mut archive = None;
         let manage_archive = ui.link("View archive").clicked();
         let mut shown = 0;
+        let dynamic: std::collections::HashSet<_> = self.view.state.project_leads().map(|(p, _)| p).collect();
         for p in screen.recent.clone() {
             if self.view.state.archived_projects.contains(&p.path) { continue; }
             shown += 1;
@@ -469,7 +452,9 @@ impl Desktop {
                 self.analytics.project(ui, &self.view.state, &p.path);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Open project").clicked() { project_home = Some(p.path.clone()); }
-                    if ui.button("New chat").clicked() { new_chat = Some(p.path.clone()); }
+                    if ui.button(if dynamic.contains(p.path.as_path()) { "Open main thread" } else { "New chat" }).clicked() {
+                        new_chat = Some(p.path.clone());
+                    }
                     if ui.button("Archive").on_hover_text("Hide this project and its chats on this device. Keep all files.").clicked() {
                         archive = Some(p.path.clone());
                     }
@@ -498,6 +483,9 @@ impl Desktop {
     pub(super) fn open_project(&mut self, path: &Path) {
         match projects::existing(path) {
             Ok(Some(p)) => {
+                if self.view.state.project_lead(&p.path).is_some() {
+                    self.projects.composer_models.remove(&p.path);
+                }
                 self.projects.home = Some(p);
                 self.projects.details = None;
                 self.projects.instructions = None;
@@ -528,6 +516,8 @@ impl Desktop {
             return;
         };
         let chats = self.project_chats(&project.path, false);
+        let lead = self.view.state.project_lead(&project.path);
+        let hint = if lead.is_some() { "Message the main thread".into() } else { format!("New chat in {}", project.name) };
         let archived = self.project_chats(&project.path, true);
         let project_archived = self.view.state.archived_projects.contains(&project.path);
         self.project_note_section(ui, &project.path);
@@ -567,7 +557,11 @@ impl Desktop {
                     ui.label(Text::new(&project.description).color(muted()));
                 }
             }
-            destination=super::remote_work::project_picker(ui,&self.view,&project.path);
+            if lead.is_some() {
+                ui.weak("Dynamic · The main thread coordinates work. Open any task to read its conversation.")
+                    .on_hover_text("Archive the main thread to pause coordination. Restore it to resume.");
+            }
+            destination=super::remote_work::project_picker(ui,&self.view,&project.path,lead);
             ui.add_space(14.);
             egui::Frame::new()
                 .fill(raised())
@@ -579,7 +573,7 @@ impl Desktop {
                     #[cfg(not(target_os = "android"))]
                     let r = ui.add(
                         egui::TextEdit::multiline(draft)
-                            .hint_text(format!("New chat in {}", project.name))
+                            .hint_text(&hint)
                             .desired_rows(2)
                             .frame(false)
                             .desired_width(f32::INFINITY),
@@ -587,13 +581,13 @@ impl Desktop {
                     #[cfg(target_os = "android")]
                     let r = {
                         let id = ui.make_persistent_id(("project-composer", &project.path));
-                        ime.edit(ui, id, id, draft, &format!("New chat in {}", project.name), 2)
+                        ime.edit(ui, id, id, draft, &hint, 2)
                     };
                     let enter = r.has_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                     let state = &self.view.state;
                     let model = screen.composer_models.entry(project.path.clone())
-                        .or_insert_with(|| state.model.clone());
+                        .or_insert_with(|| lead.map_or(&state.model[..], |id| state.thread_model(id)).to_owned());
                     if model.is_empty() { model.clone_from(&state.model); }
                     let label = if model.is_empty() { "Choose model".into() } else { state.model_label(model) };
                     ui.horizontal(|ui| {
@@ -609,6 +603,12 @@ impl Desktop {
                                 }
                             });
                     });
+                    if let Some(id) = lead {
+                        let level = crate::trust::effective(state, model, id, Some(&project.path)).0;
+                        if level.get(crate::trust::Capability::CallModel) == crate::trust::Permit::Deny {
+                            ui.label("This model’s current permissions block delegation. It can still reply in the main thread.");
+                        }
+                    }
                     ui.add(egui::Label::new(Text::new(
                         "Files from this project's chats go to its artifacts folder",
                     ).weak()).wrap());
@@ -618,7 +618,8 @@ impl Desktop {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let ready = !sending && !draft.trim().is_empty();
-                            if (ui.add_enabled(ready, egui::Button::new("Start chat")).clicked() || enter)
+                            let action = if lead.is_some() { "Send to main" } else { "Start chat" };
+                            if (ui.add_enabled(ready, egui::Button::new(action)).clicked() || enter)
                                 && ready
                             {
                                 send = Some((std::mem::take(draft), model.clone()));
@@ -630,11 +631,25 @@ impl Desktop {
             self.analytics.project(ui, &self.view.state, &project.path);
             connected_chat = super::connected::project_links(ui, &self.view.state.libraries, &project, &self.tx);
             ui.separator();
-            ui.label(Text::new("Chats").strong().color(muted()));
+            if let Some((thread, _)) = lead.and_then(|id| self.view.state.thread_data(id)) {
+                let count = thread.helper_runs.iter().map(|run| run.conversation_id())
+                    .collect::<std::collections::HashSet<_>>().len();
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Orchestrator");
+                    ui.weak(if count == 1 { "1 task".into() } else { format!("{count} tasks") });
+                });
+            } else {
+                ui.label(Text::new("Chats").strong().color(muted()));
+            }
             if chats.is_empty() {
                 ui.weak("No conversations yet. Start one above.");
             }
-            for (id, title) in &chats {
+            for (i, (id, title)) in chats.iter().filter(|(id, _)| Some(*id) == lead)
+                .chain(chats.iter().filter(|(id, _)| Some(*id) != lead)).enumerate() {
+                if i == 1 && lead.is_some() {
+                    ui.separator();
+                    ui.strong("Other chats");
+                }
                 let runs = self.view.state.thread_data(*id).map_or(&[][..], |(t, _)| t.helper_runs.as_slice());
                 let mut expanded = false;
                 ui.horizontal(|ui| {
@@ -657,15 +672,19 @@ impl Desktop {
                     }
                     if let Some(badge) = source { badge.show(ui); }
                     super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Chat(*id));
-                    expanded = super::helper_activity::toggle(ui, *id, runs);
-                    if !working && small(ui, Icon::Archive, "Archive conversation") {
+                    expanded = super::helper_activity::toggle(ui, *id, runs, Some(*id) == lead);
+                    let archive = if Some(*id) == lead { "Archive main thread and pause coordination" } else { "Archive conversation" };
+                    if !working && small(ui, Icon::Archive, archive) {
                         super::thread_view::action(&self.tx, *id, crate::threads::Action::Archive(true));
                     }
                 });
-                self.analytics.chat(ui, &self.view.state, *id);
-                if expanded && let Some(key) = super::helper_activity::children(ui, *id, runs, None) {
+                if Some(*id) == lead && runs.is_empty() {
+                    ui.weak("Delegated tasks will appear here.");
+                }
+                if expanded && let Some(key) = super::helper_activity::children(ui, *id, runs, None, Some(*id) == lead) {
                     helper = Some((*id, key));
                 }
+                self.analytics.chat(ui, &self.view.state, *id);
             }
             if !archived.is_empty() {
                 ui.separator();
@@ -995,6 +1014,17 @@ impl Desktop {
                         let name = field(&mut new.name, "Name your project", 1, ui);
                         enter = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.add_space(10.);
+                        ui.label(Text::new("Project style").strong().size(14.));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut new.dynamic, false, "Classic");
+                            ui.selectable_value(&mut new.dynamic, true, "Dynamic");
+                        });
+                        ui.weak(if new.dynamic {
+                            "One main thread orchestrates work and delegates tasks to visible threads when permitted. Each helper uses model budget."
+                        } else {
+                            "Start independent chats that share project files and instructions."
+                        });
+                        ui.add_space(10.);
                         ui.label(
                             Text::new("What are you trying to achieve?")
                                 .strong()
@@ -1098,7 +1128,7 @@ impl Desktop {
                             }
                             _ => Ok(p),
                         },
-                    ),
+                    ).map(|p| (p, new.dynamic)),
                 );
             }
             if cancel || create {
@@ -1106,7 +1136,12 @@ impl Desktop {
             }
         }
         match created {
-            Some(Ok(p)) => {
+            Some(Ok((p, dynamic))) => {
+                if dynamic {
+                    self.sidebar_tab = super::sidebar::Tab::Projects;
+                    self.threads.show_project(&p.path);
+                    self.send(format!("/project-lead {}", serde_json::json!(p.path)));
+                }
                 let _ = projects::library(Some(&p));
                 self.projects.refresh(self.root.clone());
                 self.open_project(&p.path);

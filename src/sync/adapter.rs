@@ -1262,6 +1262,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
             "turns": turns,
         });
         if thread.title_edited { value["title_edited"]=json!(true); }
+        if thread.project_lead { value["project_lead"]=json!(true); }
         if let Some(count) = thread.imported_messages {
             value["imported_messages"] = json!(count);
         }
@@ -2056,7 +2057,7 @@ fn import_with(
         }
         let summary = synced_summary(&records, &view.main);
         let branch_summaries: Vec<_> = view.branches.iter().map(|b| synced_summary(&records, &b.turns)).collect();
-        let fp = fingerprint(&json!({
+        let mut chat_view = json!({
             "main": view.main.iter().map(|t| &t.turn.h).collect::<Vec<_>>(),
             "branches": view.branches.iter().map(|b| (b.new_from, b.turns.iter()
                 .map(|t| &t.turn.h).collect::<Vec<_>>())).collect::<Vec<_>>(),
@@ -2067,7 +2068,10 @@ fn import_with(
             "branch_summaries": branch_summaries,
             "helper_runs": transcript.helper_runs,
             "meta": [&v["title"], &v["pinned"], &v["archived"], &v["section"], &v["project"], &v["prompt_versions"], &v["prompt_family"], &v["imported_from"], &v["imported_messages"], &v["imported_usage"], &v["title_edited"]],
-        }));
+        });
+        // Preserve existing view fingerprints for Classic projects.
+        if v["project_lead"] == true { chat_view["project_lead"] = json!(true); }
+        let fp = fingerprint(&chat_view);
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
             if let (Some(id),Some(t))=(local,view.main.last()) && id==state.chat_id &&
                 view.main.len()==state.history.len() && line_tip(&state.history)==t.turn.h {
@@ -2174,6 +2178,7 @@ fn import_with(
         if let Some(t) = v["title"].as_str() {
             thread.title = t.to_owned();
             thread.title_edited = v["title_edited"].as_bool().unwrap_or(false);
+            thread.project_lead = v["project_lead"].as_bool().unwrap_or(false);
         }
         if let Some(count) = v["imported_messages"].as_u64().and_then(|n| usize::try_from(n).ok()) {
             thread.imported_messages = Some(count);
@@ -2368,6 +2373,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     let mut thread = incoming.thread;
     thread.title = previous.thread.title;
     thread.title_edited = previous.thread.title_edited;
+    thread.project_lead = previous.thread.project_lead;
     thread.started = previous.thread.started;
     thread.pinned = previous.thread.pinned;
     thread.archived = previous.thread.archived;
@@ -3636,6 +3642,42 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn dynamic_project_syncs_empty_main_then_tasks_to_the_same_thread() -> Result<()> {
+        use crate::state::HelperStatus;
+        let network = [(0, Transport::Memory(Hub::default()))];
+        let dir = tempfile::tempdir()?;
+        let project = crate::projects::create_described(&dir.path().join("Desktop"), "Field guide", "")?;
+        let mut desktop = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut desktop, "Phone");
+        let mut a = device_state(&desktop);
+        let mut b = device_state(&phone);
+        b.preferences.projects_dir = dir.path().join("Phone").display().to_string();
+        a.thread.project = Some(project.path);
+        a.thread.title = "Main · Field guide".into();
+        a.thread.started = true;
+        a.thread.project_lead = true;
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let (here, main) = b.project_leads().next().map(|(p, id)| (p.to_owned(), id))
+            .context("An empty orchestrator should reach the other device")?;
+        assert_ne!(Some(&here), a.thread.project.as_ref());
+        say(&mut a, "user", "Prepare two chapters.");
+        let forest = a.start_helper(a.chat_id, 1, "model", "Forest")?;
+        let lake = a.start_helper(a.chat_id, 2, "model", "Lake")?;
+        a.finish_helper(&forest, HelperStatus::Completed, "Finished chapter".into(), crate::automation::now());
+        a.finish_helper(&lake, HelperStatus::NeedsLead, "Missing map".into(), crate::automation::now());
+        round(&mut a, &mut desktop, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        b.enter_project(&here)?;
+        assert_eq!(b.chat_id, main);
+        assert_eq!(b.project_leads().count(), 1);
+        assert_eq!(b.thread.helper_runs.len(), 2);
+        assert_eq!(b.thread.helper_runs, a.thread.helper_runs);
+        assert_eq!(b.history, a.history);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_project_from_another_device_holds_its_chats() {
         let hub = Transport::Memory(Hub::default());
         let tmp = tempfile::tempdir().unwrap();
@@ -3678,6 +3720,7 @@ mod tests {
         assert_eq!(chat.thread.imported_usage.as_ref().unwrap().input, Some(89));
         assert_eq!(chat.thread.imported_from.as_deref(),Some("hermes:test"));
         assert!(chat.thread.title_edited);
+        assert!(!chat.thread.project_lead);
         assert!(!b.development_only);
         assert_eq!(b.household_reserve,0);
         let here = chat

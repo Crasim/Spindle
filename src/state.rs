@@ -1205,6 +1205,9 @@ pub struct ThreadInfo {
     /// Manual titles always take precedence over import repair suggestions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_edited: bool,
+    /// The coordinating conversation of an explicitly created Dynamic project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_lead: bool,
     /// Prompt position → shared identifier for independently saved versions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_versions: BTreeMap<usize, PromptVersion>,

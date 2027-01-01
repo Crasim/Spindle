@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "spindle-android"
-version = "0.3.0-beta.175"
+version = "0.3.0-beta.176"
 dependencies = [
  "ab_glyph",
  "anyhow",

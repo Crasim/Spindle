@@ -194,6 +194,7 @@ fn thread_entries(
     archived: bool,
     hidden: bool,
     collapsed: &BTreeSet<PathBuf>,
+    leads: &BTreeMap<&std::path::Path, u64>,
 ) -> Vec<Entry<ThreadRow>> {
     rows.retain(|row| row.2 == archived && row.6.is_some() == library.is_some());
     rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.3.cmp(&b.3)).then_with(|| b.0.cmp(&a.0)));
@@ -234,8 +235,13 @@ fn thread_entries(
     }
     if !hidden {
         for (path, name) in projects {
-            let mine = grouped.remove(&path).unwrap_or_default();
+            let mut mine = grouped.remove(&path).unwrap_or_default();
             if archived && mine.is_empty() { continue; }
+            if let Some(lead) = leads.get(path.as_path())
+                && let Some(pos) = mine.iter().position(|row| row.0 == *lead)
+            {
+                mine[..=pos].rotate_right(1);
+            }
             let closed = collapsed.contains(&path);
             entries.push(Entry::Project(path, name, mine.len(), closed));
             if !closed { entries.extend(mine.into_iter().map(Entry::Row)); }
@@ -532,6 +538,12 @@ impl Editor {
     }
 }
 impl Threads {
+    pub(super) fn show_project(&mut self, path: &std::path::Path) {
+        self.projects_hidden = false;
+        self.archived = false;
+        self.collapsed.remove(path);
+    }
+
     pub(super) fn open_import_request(&mut self, source: &str) {
         self.asked_to_import = true;
         #[cfg(not(target_os = "android"))]
@@ -638,7 +650,12 @@ impl Desktop {
         let mut edit = None;
         let mut delete_dialog = None;
         let state = &self.view.state;
-        let families = state.prompt_families();
+        let mut families = state.prompt_families();
+        // An edited prompt opens a new version. Keep the orchestrator and its
+        // tasks accessible even when a newer version is selected.
+        if projects {
+            families.retain(|id, _| !state.thread_data(*id).is_some_and(|(t, _)| t.project_lead));
+        }
         let mut representatives = BTreeMap::new();
         let mut unread_families = BTreeSet::new();
         let mut working_families = BTreeSet::new();
@@ -720,9 +737,12 @@ impl Desktop {
             .filter(|p| p.path != self.root && !state.archived_projects.contains(&p.path))
             .map(|p| (p.path.clone(), p.name.clone()))
             .collect();
+        let dynamic: BTreeMap<_, _> = if projects {
+            state.project_leads().collect()
+        } else { Default::default() };
         let entries = thread_entries(
             rows, projects.then_some(library.as_slice()), archived,
-            self.threads.projects_hidden, &self.threads.collapsed,
+            self.threads.projects_hidden, &self.threads.collapsed, &dynamic,
         );
         let mut toggle = None;
         let mut start_in = None;
@@ -784,6 +804,7 @@ impl Desktop {
                         continue;
                     }
                     Entry::Project(path, name, count, collapsed) => {
+                        let has_lead = dynamic.contains_key(path.as_path());
                         ui.push_id(("project", &path), |ui| {
                             let options = ui
                                 .horizontal(|ui| {
@@ -825,7 +846,8 @@ impl Desktop {
                                     {
                                         open_home = Some(path.clone());
                                     }
-                                    if small(ui, Icon::New, "New chat in this project") {
+                                    if small(ui, if has_lead { Icon::Chevron } else { Icon::New },
+                                        if has_lead { "Open main thread" } else { "New chat in this project" }) {
                                         start_in = Some(path.clone());
                                     }
                                     small(ui, Icon::More, "Project options") || secondary
@@ -834,7 +856,7 @@ impl Desktop {
                             row_options(ui, options, "Project options", |ui| {
                                 use super::project_view::ProjectMenu as M;
                                 let mut pick = |m| project_menu = Some((path.clone(), m));
-                                if menu_item(ui, Icon::New, "New chat in project") {
+                                if menu_item(ui, Icon::New, if has_lead { "Open main thread" } else { "New chat in project" }) {
                                     pick(M::NewChat);
                                 }
                                 if menu_item(ui, Icon::Folder, "Open project page") {
@@ -890,7 +912,8 @@ impl Desktop {
                 let working = self.view.working_in(id)
                     || families.get(&id).is_some_and(|family| working_families.contains(family));
                 ui.push_id(id, |ui| {
-                    let runs = state.thread_data(id).map_or(&[][..], |(t, _)| t.helper_runs.as_slice());
+                    let Some((thread, _)) = state.thread_data(id) else { return };
+                    let runs = thread.helper_runs.as_slice();
                     let mut expanded = false;
                     let options = ui
                         .horizontal(|ui| {
@@ -931,7 +954,7 @@ impl Desktop {
                                 dots.clicked()
                             } else { false };
                             if !runs.is_empty() {
-                                expanded = super::helper_activity::toggle(ui, id, runs);
+                                expanded = super::helper_activity::toggle(ui, id, runs, thread.project_lead);
                             }
                             more || context
                         })
@@ -1014,7 +1037,7 @@ impl Desktop {
                         close_row_options(ui);
                     }
                     let selected = if self.page == Page::Subagent { self.main_helper.as_ref() } else { None };
-                    if expanded && let Some(key) = super::helper_activity::children(ui, id, runs, selected) {
+                    if expanded && let Some(key) = super::helper_activity::children(ui, id, runs, selected, thread.project_lead) {
                         helper = Some((id, key));
                     }
                 });
@@ -1539,16 +1562,21 @@ mod tests {
             Entry::Row(row) => row.4,
         }).collect::<Vec<_>>();
         let collapsed = BTreeSet::from([discovered]);
-        assert_eq!(summarize(thread_entries(rows.clone(), Some(&library), false, false, &collapsed)), [
+        let classic = BTreeMap::new();
+        let dynamic = BTreeMap::from([(known.as_path(), 1)]);
+        assert_eq!(summarize(thread_entries(rows.clone(), Some(&library), false, false, &collapsed, &dynamic)), [
+            "projects 3 false", "Known 2 false", "chat 1", "chat 3", "Empty 0 false", "discovered 2 true",
+        ]);
+        assert_eq!(summarize(thread_entries(rows.clone(), Some(&library), false, false, &collapsed, &classic)), [
             "projects 3 false", "Known 2 false", "chat 3", "chat 1", "Empty 0 false", "discovered 2 true",
         ]);
-        assert_eq!(summarize(thread_entries(rows.clone(), None, false, false, &collapsed)), [
+        assert_eq!(summarize(thread_entries(rows.clone(), None, false, false, &collapsed, &classic)), [
             "chats", "Pinned", "chat 4", "Recent", "chat 7", "Ideas", "chat 5",
         ]);
-        assert_eq!(summarize(thread_entries(rows.clone(), Some(&library), true, false, &collapsed)), [
+        assert_eq!(summarize(thread_entries(rows.clone(), Some(&library), true, false, &collapsed, &classic)), [
             "projects 2 false", "Known 1 false", "chat 6",
         ]);
-        assert_eq!(summarize(thread_entries(rows, Some(&library), false, true, &collapsed)), [
+        assert_eq!(summarize(thread_entries(rows, Some(&library), false, true, &collapsed, &classic)), [
             "projects 3 true",
         ]);
     }
@@ -1592,7 +1620,9 @@ mod tests {
         let output = ctx.run(input, |ctx| {
             app.sidebar(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
-                if app.page == Page::Project {
+                if app.projects.has_dialog() {
+                    app.project_dialogs(ui);
+                } else if app.page == Page::Project {
                     app.project_home(ui);
                 } else if app.page == Page::Subagent {
                     app.subagent_page(ui);
@@ -2036,6 +2066,100 @@ mod tests {
             serde_json::from_str(sent[0].strip_prefix("/preferences ").unwrap()).unwrap();
         let width = prefs.sidebar_width.unwrap();
         assert!((290..=310).contains(&width), "{width}");
+    }
+
+    #[test]
+    fn dynamic_project_is_opt_in_at_creation() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        app.view.state.preferences.projects_dir = dir.path().display().to_string();
+        app.threads.archived = true;
+        app.threads.projects_hidden = true;
+        app.projects.start_create();
+        frame(&mut app, &ctx, vec![]);
+        let page = frame(&mut app, &ctx, vec![]);
+        assert!(page.keys().any(|s| s.starts_with("Start independent chats")));
+        let page = click(&mut app, &ctx, page["Dynamic"], PointerButton::Primary);
+        assert!(page.keys().any(|s| s.starts_with("One main thread orchestrates")));
+        let page = click(&mut app, &ctx, page["Classic"], PointerButton::Primary);
+        assert!(page.keys().any(|s| s.starts_with("Start independent chats")));
+        let page = click(&mut app, &ctx, page["Dynamic"], PointerButton::Primary);
+        click(&mut app, &ctx, page["Name your project"], PointerButton::Primary);
+        let page = frame(&mut app, &ctx, vec![Event::Text("Sky atlas".into())]);
+        click(&mut app, &ctx, page["Create project"], PointerButton::Primary);
+        let path = dir.path().join("Sky atlas").canonicalize().unwrap();
+        assert_eq!(app.projects.home.as_ref().unwrap().path, path);
+        assert_eq!(app.page, Page::Project);
+        assert!(app.sidebar_tab == sidebar::Tab::Projects);
+        assert!(!app.threads.archived && !app.threads.projects_hidden);
+        let commands: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|cmd| cmd.starts_with("/project-")).collect();
+        assert_eq!(commands, [format!("/project-lead {}", serde_json::json!(path))]);
+    }
+
+    #[test]
+    fn dynamic_project_exposes_task_threads_on_the_project_page() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (_, preview) = tokio::sync::watch::channel(Default::default());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = Desktop::new(&cc, dir.path().into(), tx, rx, preview, Accent::Blue);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let path = dir.path().canonicalize().unwrap();
+        crate::projects::create(&path, "Field guide").unwrap();
+        let state = &mut app.view.state;
+        state.thread.started = true;
+        state.thread.project = Some(path.clone());
+        state.thread.project_lead = true;
+        state.thread.title = "Main · Field guide".into();
+        let chat = state.chat_id;
+        let key = state.start_helper(chat, 1, "fixture", "Describe the forest").unwrap();
+        state.thread.helper_runs[0].name = Some("Rowan".into());
+        let second = state.start_helper(chat, 2, "fixture", "Describe the lake").unwrap();
+        state.start_helper(chat, 3, "fixture", "Revise the forest").unwrap();
+        state.thread.helper_runs[2].conversation = Some(key.clone());
+        state.thread.helper_runs[2].name = Some("Rowan".into());
+        app.open_project(&path);
+        frame(&mut app, &ctx, vec![]);
+        let page = frame(&mut app, &ctx, vec![]);
+        assert!(page.contains_key("Send to main"));
+        assert!(page.contains_key("Main · Field guide"));
+        assert!(page.contains_key("2 tasks"));
+        assert!(page.contains_key("Describe the forest"));
+        assert!(page.contains_key("Describe the lake"));
+        let child = *page.iter().find(|(s,_)| s.contains("Rowan")).unwrap().1;
+        click(&mut app, &ctx, child, PointerButton::Primary);
+        assert_eq!(app.page, Page::Subagent);
+        assert_eq!(app.main_helper, Some((chat, key)));
+        let task = frame(&mut app, &ctx, vec![]);
+        assert!(task.contains_key("← Main thread"));
+        click(&mut app, &ctx, task["All project tasks"], PointerButton::Primary);
+        assert_eq!(app.page, Page::Project);
+        let tasks = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, tasks["Describe the lake"], PointerButton::Primary);
+        assert_eq!(app.main_helper, Some((chat, second)));
+        app.navigate_to(Page::Chat);
+        app.sidebar_tab = sidebar::Tab::Projects;
+        let state = &mut app.view.state;
+        state.thread.prompt_family = Some("edit".into());
+        let other = state.chats.entry(74).or_default();
+        other.thread.project = Some(path);
+        other.thread.title = "Independent edit".into();
+        other.thread.prompt_family = Some("edit".into());
+        frame(&mut app, &ctx, vec![]);
+        let sidebar = frame(&mut app, &ctx, vec![]);
+        assert!(sidebar["Main · Field guide"].y < sidebar["Describe the forest"].y);
+        assert!(sidebar["Describe the forest"].y < sidebar["Independent edit"].y);
+        click(&mut app, &ctx, sidebar["Describe the lake"], PointerButton::Primary);
+        assert_eq!(app.page, Page::Subagent);
     }
 
     #[test]

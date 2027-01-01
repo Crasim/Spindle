@@ -1910,6 +1910,11 @@ impl Desktop {
                     if self.page == Page::Chat && small(ui,Icon::Shield,"Trust and activity · Supervise this task") {
                         self.supervisor.open(&self.view.state,&self.draft);
                     }
+                    if self.page == Page::Chat
+                        && self.connected.source_button(ui, &self.view.state, &self.tx, compact)
+                    {
+                        self.navigate_to(Page::Connected);
+                    }
                         if (!mobile_navigation(ctx) || self.page != Page::Settings) && control(
                             ui,
                             Icon::Reader,
