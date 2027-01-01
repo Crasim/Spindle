@@ -7,6 +7,38 @@ use tokio::{
 };
 
 pub(super) async fn scan(lib: &Library, selected: &str, force: bool) -> Result<Index> {
+    read(lib, selected, force, None).await
+}
+
+/// A foreground check must not wait for all other histories. Never use
+/// this shortcut to authorize native sends or confirm a handoff.
+pub(super) async fn focused(
+    lib: &Library, selected: &str, force: bool, kind: &str, sid: &str,
+) -> Result<Index> {
+    if matches!(kind, "codex" | "claude-code") && lib.enabled.contains(kind) && !sid.is_empty() {
+        let mut one = Library::default();
+        one.enabled.insert(kind.to_owned());
+        if let Some(old) = lib.index.entries.get(selected) {
+            let mut index = Index::default();
+            index.entries.insert(selected.to_owned(), old.clone());
+            one.index = Arc::new(index);
+        }
+        let mut book = read(&one, selected, force, Some(sid)).await?;
+        if let Some(row) = book.entries.values().next()
+            && book.entries.len() == 1 && row.kind == kind && row.sid == sid
+            && (selected.is_empty() || row.key == selected)
+            && !row.history_gap
+        {
+            book.focused = true;
+            return Ok(book);
+        }
+    }
+    // Renames, removals, nonstandard filenames and paginated forks need
+    // the full index, including the verified path of the parent.
+    scan(lib, selected, force).await
+}
+
+async fn read(lib: &Library, selected: &str, force: bool, focus: Option<&str>) -> Result<Index> {
     let path = crate::migration::interpreter().context(
         "Install Python 3.11 or newer in Spindle’s dependency settings to connect local histories.",
     )?;
@@ -15,10 +47,10 @@ pub(super) async fn scan(lib: &Library, selected: &str, force: bool) -> Result<I
         "import sys,json; code,payload=json.load(sys.stdin); exec(code,{'__name__':'connected_reader','request':payload})"]);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    run(lib, selected, force, cmd).await
+    run(lib, selected, force, focus, cmd).await
 }
 
-async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Result<Index> {
+async fn run(lib: &Library, selected: &str, force: bool, focus: Option<&str>, mut cmd: Command) -> Result<Index> {
     let mut wanted: BTreeSet<&str> = lib
         .shares
         .keys()
@@ -63,7 +95,7 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
     let input = serde_json::to_vec(
         &json!([concat!(include_str!("../pylib/spindle_migrate.py"),"\n",
         include_str!("../pylib/usage_history.py"),"\n",include_str!("../pylib/connected.py")),
-        {"sources":lib.enabled,"index":index,"wanted":wanted,"selected":selected,"bulk":bulk,"loaded":loaded,"stamps":stamps}]),
+        {"sources":lib.enabled,"index":index,"wanted":wanted,"selected":selected,"bulk":bulk,"loaded":loaded,"stamps":stamps,"focus":focus}]),
     )?;
     let mut proc = cmd
         .kill_on_drop(true)
@@ -102,7 +134,19 @@ async fn run(lib: &Library, selected: &str, force: bool, mut cmd: Command) -> Re
             s.key == *key && lib.enabled.contains(&s.kind),
             "Source identity changed"
         );
-        let open = wanted.contains(key.as_str());
+        let open = wanted.contains(key.as_str()) || focus == Some(s.sid.as_str());
+        if open && s.unavailable {
+            // A partial final JSON record is common during streaming. Keep the
+            // previous view readable, without permitting a send or a branch.
+            if let Some(old) = lib.index.entries.get(key)
+                && old.sid == s.sid && !old.lines.is_empty()
+            {
+                *s = old.clone();
+                s.unavailable = true;
+            }
+        } else if open {
+            s.read_at = now();
+        }
         if !open && !bulk.contains(&s.kind.as_str()) {
             s.revision.clear();
         } else if s.lines.is_empty()

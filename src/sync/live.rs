@@ -277,6 +277,19 @@ pub fn want(state: &mut State, why: Want) {
     }
 }
 
+/// A submission or completion is interactive. It can reach the paired
+/// computer directly without changing any folder or hosted check-in policy.
+pub(crate) fn run_transition(state: &mut State, peer: &str, chat: u64) {
+    if !super::thread_live::permitted(state, peer, chat) { return; }
+    if let Some(s) = state.space.as_mut()
+        && s.switches.peers && !s.source_paused(peer)
+        && s.links.iter().any(|l| matches!(&l.place, Place::Peer{device:Some(id),..} if id == peer))
+    {
+        s.direct_runs.insert(peer.to_owned(), (chat, false));
+    }
+    want(state, Want::Activity);
+}
+
 fn transports(sync: &SyncState, members: &[String]) -> Result<Vec<(usize, Transport)>> {
     let me = super::peer::Me {
         identity: sync.identity.clone(),
@@ -624,6 +637,12 @@ fn routing_state(state: &State) -> State {
             r.chats.insert(state.chat_id,id.clone());
         }
         r.exchange_view.clone_from(&s.exchange_view);
+        for (peer, &(chat, second)) in &s.direct_runs {
+            if s.switches.peers && super::thread_live::permitted(state, peer, chat) && !s.source_paused(peer) {
+                r.direct_runs.insert(peer.clone(), (chat, second));
+                if let Some(gid) = s.chats.get(&chat) { r.chats.insert(chat, gid.clone()); }
+            }
+        }
         r.links = s.links.clone();
         r.switches = s.switches.clone();
         r.paused = s.paused;
@@ -654,6 +673,7 @@ pub(crate) fn start(state: &mut State, why: Want) -> tokio::task::JoinHandle<Exc
             s.links.iter().map(|l| l.place.clone()).collect())
     });
     let mut routing = routing_state(state);
+    if let Some(s) = &mut state.space { s.direct_runs.clear(); }
     if let Some(s)=routing.space.as_mut(){
         s.wanted=if explicit || !live.jobs.is_empty() {Some(Want::Now)} else if why!=Want::Now {Some(why)} else {None};
     }
@@ -740,6 +760,11 @@ pub(crate) fn finish(state: &mut State, result: Exchange, before_send: &[u64]) -
                     // A follow-up transport pass sends newly committed records.
                     // It is independent of the pre-send wait for received history.
                     Ok(n) if n > 0 && !s.links.is_empty() => {
+                        // The first pass exports only after the transport
+                        // returns. Send those new records on the same route.
+                        for (peer, (id, second)) in updated.direct_runs {
+                            if !second { s.direct_runs.entry(peer).or_insert((id, true)); }
+                        }
                         s.wanted.get_or_insert(if updated_was_manual {Want::Now} else {Want::Activity});
                     }
                     Err(err) => {
@@ -819,6 +844,65 @@ mod exchange_tests {
     use crate::sync::{adapter, core::Kind, space::tests::joined};
     use serde_json::json;
 
+    #[tokio::test]
+    async fn run_on_pushes_reply_to_only_the_requester_despite_low_checkins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut phone = Space::create("Phone", Some(dir.path().to_owned()))?;
+        let mut desktop = joined(&mut phone, "Desktop");
+        phone.save()?;
+        let members:Vec<_> = phone.members().into_iter().map(|m|m.id).collect();
+        let (addr, server) = super::super::peer::loopback(&phone.id, dir.path(), members.clone()).await?;
+        let peer = phone.id.device.id.clone();
+        let mut s = SyncState::new(desktop.id.clone());
+        let now = crate::automation::now() as u64;
+        for place in [
+            Place::Folder {path:dir.path().join("unused")},
+            Place::Peer {device:Some(peer.clone()),addr},
+            Place::Hosted {url:"https://example.invalid/spindle-sync/index.php".into()},
+        ] {
+            let mut link = Link {place, progress:Default::default()};
+            link.progress.schedule.checked(now);
+            s.links.push(link);
+        }
+        let mut state = State::default();
+        state.space = Some(s);
+        state.history.push(crate::ollama::Message::new("user", "run remotely"));
+        let id = state.chat_id;
+        let start = Instant::now();
+        for (role, line) in [("assistant","final reply"),("user","next message")] {
+            state.history.push(crate::ollama::Message::new(role, line));
+            run_transition(&mut state, &peer, id);
+            let mut route = routing_state(&state);
+            let sync = route.space.as_mut().unwrap();
+            assert!(sync.direct_runs.contains_key(&peer));
+            assert!(serde_json::to_value(&*sync)?.get("direct_runs").is_none());
+            sync.wanted=Some(Want::Activity);
+            let mut ts = transports(sync, &members)?;
+            select_routes(sync, &mut ts, now+1, false);
+            assert_eq!(ts.iter().map(|x|x.0).collect::<Vec<_>>(), [1]);
+            assert!(sync.links.iter().all(|l|l.progress.schedule.last == now));
+            adapter::export(&mut state,&mut desktop)?;
+            let (_, sent, errors, away, _) = adapter::pass(&mut route,&mut desktop,&ts,
+                Some(tokio::time::Instant::now()+Duration::from_secs(3))).await;
+            assert!(sent>0 && errors.is_empty() && away.is_empty(), "{errors:?} {away:?}");
+            assert!(super::super::peer::drain_inbox(dir.path(),&mut phone)? > 0);
+            phone.save()?;
+        }
+        let mut recipient = State::default();
+        recipient.space = Some(SyncState::new(phone.id.clone()));
+        adapter::import(&mut recipient,&phone)?;
+        let history = &recipient.chats.values().next().context("No conversation delivered")?.history;
+        assert_eq!(history.len(),3);
+        assert_eq!(history[1].content,"final reply");
+        assert_eq!(history[2].content,"next message");
+        println!("Direct delivery and follow-up under Low: {:?}",start.elapsed());
+        server.abort();
+        let sync = state.space.as_mut().unwrap();
+        sync.paused=true;
+        assert!(routing_state(&state).space.unwrap().direct_runs.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn a_late_exchange_cannot_restore_a_disconnected_workspace() -> Result<()> {
         let mut state = State::default();
@@ -883,6 +967,30 @@ mod exchange_tests {
         assert!(sync.exchange_view.is_none());
         Ok(())
     }
+}
+
+fn select_routes(s: &mut SyncState, ts: &mut Vec<(usize, Transport)>, now: u64, force: bool) {
+    let signal = s.wanted == Some(Want::Activity);
+    let direct = |t: &Transport| matches!(t, Transport::Peer(c)
+        if c.device.as_ref().is_some_and(|id| s.direct_runs.contains_key(id)));
+    // During a direct handoff, don't divide the interactive timeout among
+    // sleeping devices. An explicit sync and send preflight still check all.
+    let priority = !force && signal && ts.iter().any(|(_, t)| direct(t));
+    ts.retain(|(i, t)| {
+        let schedule = &mut s.links[*i].progress.schedule;
+        if signal { schedule.signal(now, now); }
+        if priority { return direct(t); }
+        let preflight = matches!(s.wanted, Some(Want::Open | Want::Send)) && matches!(t, Transport::Peer(_));
+        if force || schedule.due(now) || preflight {
+            schedule.checked(now);
+            true
+        } else { direct(t) }
+    });
+    ts.sort_by_key(|(_, t)| match t {
+        _ if direct(t) => 0,
+        Transport::Hosted(c) if c.is_point() => 2,
+        _ => 1,
+    });
 }
 
 async fn run_with(state: &mut State, live: &mut Live, quick: bool, ready: &mut bool) -> Option<String> {
@@ -1111,17 +1219,7 @@ async fn run_with(state: &mut State, live: &mut Live, quick: bool, ready: &mut b
     if let Some(s)=state.space.as_mut(){
         let now=crate::automation::now() as u64;
         let force=s.wanted==Some(Want::Now) || LEAVING.lock().unwrap().is_some();
-        let signal=s.wanted==Some(Want::Activity);
-        ts.retain(|(i,t)| {
-            let schedule=&mut s.links[*i].progress.schedule;
-            if signal {schedule.signal(now,now);}
-            let preflight=matches!(s.wanted,Some(Want::Open|Want::Send)) && matches!(t,Transport::Peer(_));
-            if force || schedule.due(now) || preflight {
-                schedule.checked(now);
-                true
-            } else {false}
-        });
-        ts.sort_by_key(|(_,t)|matches!(t,Transport::Hosted(c) if c.is_point()));
+        select_routes(s, &mut ts, now, force);
     }
     let (received, sent, errors, away, more) = super::adapter::pass(state, space, &ts, deadline).await;
     if !ts.is_empty(){

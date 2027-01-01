@@ -205,6 +205,10 @@ pub struct SyncState {
     /// Membership at the start of an active exchange. Never store a worker's cache on disk.
     #[serde(skip)]
     pub(super) exchange_view: Option<std::sync::Arc<super::live::ExchangeView>>,
+    /// Short-lived direct routes for a Run on transition, never a change
+    /// to the user's check-in policy. Peer -> (conversation, export pass).
+    #[serde(skip)]
+    pub(super) direct_runs: BTreeMap<String, (u64, bool)>,
     #[serde(skip)]
     pub(crate) relay_catalog: super::model_relay::Catalog,
     /// Host-signed catalog revisions for this device, restored from the sync store.
@@ -498,6 +502,7 @@ impl SyncState {
             delivery: Default::default(),
             confirmed: None,
             exchange_view: None,
+            direct_runs: Default::default(),
             relay_catalog: Default::default(),
             relay_offers: Default::default(),
             relay_grants: Default::default(),
@@ -2565,7 +2570,13 @@ pub(super) async fn pass(
             .and_then(|s| s.links.get(*i))
             .map(|l| l.progress.clone())
             .unwrap_or_default();
-        let focus = state.space.as_ref().and_then(|s| s.chats.get(&state.chat_id)).map(String::as_str);
+        let focus = state.space.as_ref().and_then(|s| {
+            let target = match t {
+                Transport::Peer(client) => client.device.as_ref().and_then(|d| s.direct_runs.get(d)),
+                _ => None,
+            };
+            s.chats.get(&target.map_or(state.chat_id, |&(chat, _)| chat))
+        }).map(String::as_str);
         // A direct peer has already acknowledged these particular job records.
         // Do not also enqueue them at the shared host, even on a later refresh.
         if matches!(t,Transport::Hosted(c) if c.is_point()) && let Some(s)=&state.space {

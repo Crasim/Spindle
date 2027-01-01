@@ -4,23 +4,62 @@ Only selected threads and opted-in shares return message text.
 import itertools
 
 
-def version_of(path):
-    st = path.stat()
+def file_stamp(st):
     return digest(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def json_rows(path, preview=False, end=None):
-    with path.open("rb") as f:
-        while end is None or f.tell() < end:
-            line = f.readline(64 * 1024 * 1024 + 1)
+def version_of(path):
+    return file_stamp(path.stat())
+
+
+# Most bytes in a large Codex log are compactions, reasoning and tool records.
+# Recognize the native envelope only. Fall back to JSON for other layouts.
+_ENVELOPE = re.compile(rb'^\{"timestamp":"[^"\\]{1,64}",(?:"ordinal":\d+,)?"type":"(\w+)","payload":\{"(?:type":"(\w+)")?')
+
+
+def codex_skip(line, preview):
+    fields = _ENVELOPE.match(line, 0, 256)
+    if not fields:
+        return False
+    tag, kind = fields.groups()
+    if tag == b"response_item":
+        if kind in (b"function_call", b"function_call_output", b"tool_use", b"tool_result"):
+            return preview
+        return kind is not None and kind != b"message"
+    if tag == b"event_msg":
+        if kind == b"item_completed":
+            return preview or b'McpToolCall' not in line
+        return kind is not None and kind not in (b"task_started", b"user_message", b"agent_message")
+    return tag in (b"compacted", b"token_usage_record", b"world_state")
+
+
+def json_rows(path, preview=False, end=None, *, codex=False, snapshot=None):
+    with path.open("rb", buffering=256*1024) as f:
+        if snapshot is not None:
+            end = snapshot.st_size
+            if not os.path.samestat(snapshot, os.fstat(f.fileno())):
+                raise ValueError("Session replaced")
+        offset = 0
+        while end is None or offset < end:
+            limit = 64 * 1024 * 1024 + 1
+            if snapshot is not None:
+                limit = min(limit, end-offset)
+            if preview:
+                limit = min(limit, 2 * 1024 * 1024 - offset)
+                if not limit:
+                    return
+            line = f.readline(limit)
             if not line:
                 if end is not None:
                     raise ValueError("Incomplete history prefix")
                 break
-            if end is not None and f.tell() > end:
+            offset += len(line)
+            if end is not None and offset > end:
                 raise ValueError("Invalid history boundary")
             if len(line) > 64 * 1024 * 1024:
                 raise ValueError("large line")
+            if codex and line.endswith(b"\n") and codex_skip(line, preview):
+                continue
             if not line.strip():
                 continue
             try:
@@ -31,8 +70,18 @@ def json_rows(path, preview=False, end=None):
                 raise
             if isinstance(obj, dict):
                 yield obj
-            if preview and f.tell() > 2 * 1024 * 1024:
-                return
+
+
+def check_snapshot(path, before, stamp, entry):
+    # An active writer can append several times while we are reading. Show
+    # the completed prefix and schedule another pass using the older stamp.
+    after = path.stat()
+    if file_stamp(after) == stamp:
+        return
+    if os.path.samestat(before, after) and after.st_size > before.st_size:
+        entry["catching_up"] = True
+        return
+    raise ValueError("Session replaced or rewritten")
 
 
 def claude_name(path):
@@ -75,7 +124,7 @@ def claude_request_id(text):
 def header(kind, path, names):
     family = ""
     folder, sid, title, first, model = "", "", "", "", ""
-    for row in json_rows(path, True):
+    for row in json_rows(path, True, codex=kind=="codex"):
         data = row.get("payload") or {}
         tag = row.get("type")
         if kind == "codex":
@@ -338,21 +387,49 @@ def count_background(book, key, entry):
         book["_count"] += 1
 
 
+def focus_paths(kind, root, sid):
+    # Only search the normal library tree. A session ID from an import is
+    # never interpreted as a pathname, regular expression or glob.
+    def visit(folder, depth, files):
+        if not regular(folder, True):
+            return
+        with os.scandir(folder) as it:
+            for child in it:
+                if depth and child.is_dir(follow_symlinks=False):
+                    yield from visit(Path(child.path), depth-1, True)
+                elif files and child.name.endswith(".jsonl") and (
+                        child.name[:-6] == sid or child.name[:-6].endswith("-"+sid)):
+                    path = Path(child.path)
+                    if regular(path):
+                        yield path
+    if kind == "codex":
+        yield from visit(root/"sessions", 4, True)
+        yield from visit(root/"archived_sessions", 0, True)
+    elif regular(root/"projects", True):
+        yield from visit(root/"projects", 1, False)
+    elif root.name.casefold() == "projects":
+        yield from visit(root, 1, False)
+    elif root.name.casefold() not in ("subagents", ".claude"):
+        yield from visit(root, 0, True)
+
+
 def file_sessions(kind,root,book):
     names = {}
-    if kind == "codex" and regular(root/"session_index.jsonl"):
+    focus = request.get("focus")
+    if not focus and kind == "codex" and regular(root/"session_index.jsonl"):
         with contextlib.suppress(OSError, ValueError):
             for row in json_rows(root/"session_index.jsonl"):
                 if row.get("thread_name") and isinstance(row.get("id"),str):
                     names[row["id"]] = label(row["thread_name"])
     listing = book["entries"]
     paths = {}
-    for path in session_paths_for(kind,root):
+    for path in (focus_paths(kind, root, focus) if focus else session_paths_for(kind,root)):
         try:
             fid = digest(str(path))
             stamp = version_of(path)
             entry = request["index"].get(fid)
-            if not entry or entry["stamp"] != stamp or not readable_title(entry.get("title")):
+            if not entry or entry["stamp"] != stamp or (
+                    entry.get("title") != "Untitled conversation" and not readable_title(entry.get("title"))):
                 meta = header(kind,path,names)
                 if not meta:
                     continue
@@ -361,6 +438,8 @@ def file_sessions(kind,root,book):
                 if not entry:
                     continue
                 entry["fid"] = fid
+            if focus and entry["sid"] != focus:
+                continue
             if readable_title(names.get(entry["sid"])):
                 entry["title"] = names[entry["sid"]][:110]
             key = entry["key"]
@@ -372,6 +451,10 @@ def file_sessions(kind,root,book):
             paths[key] = path
         except (ValueError, OSError, TypeError, AttributeError, RecursionError):
             book["skipped"] += 1
+    if focus:
+        # Rust falls back to normal discovery for nonstandard filenames.
+        request["selected"] = digest(kind, str(root), focus)
+        wanted.add(request["selected"])
     # Keep the foreground thread responsive. A bulk scan adds a bounded batch
     # of new or changed transcripts across all providers, newest first.
     bulk = kind in request.get("bulk", ())
@@ -382,13 +465,17 @@ def file_sessions(kind,root,book):
         if not needs_text(book, key, entry):
             continue
         try:
-            records = json_rows(path)
+            snapshot = path.stat()
+            entry["stamp"] = file_stamp(snapshot)
+            entry["updated"] = int(snapshot.st_mtime)
+            records = json_rows(path, codex=kind=="codex", snapshot=snapshot)
             if key == request.get("selected"):
                 records = (local_codex_history(records, root, paths, entry) if kind == "codex"
                            else delegated_rows(records, kind, entry))
             chat = transcript(kind,path,names,records=records)
-            if not chat or chat.get("id") != entry["sid"] or entry["stamp"] != version_of(path):
+            if not chat or chat.get("id") != entry["sid"]:
                 raise ValueError("session changed")
+            check_snapshot(path, snapshot, entry["stamp"], entry)
             entry["model"] = label(chat.get("model")) or entry["model"]
             if readable_title(chat.get("title")):
                 entry["title"] = readable_title(chat["title"])[:110]

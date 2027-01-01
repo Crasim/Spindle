@@ -13892,6 +13892,7 @@ impl Engine {
         let mut usage_fetch = None;
         let mut reports=crate::reporting::Refresh::default();
         let mut libraries=crate::libraries::Controller::default();
+        let mut followed=crate::libraries::follow::Watcher::default();
         let mut credit_fetch: Option<JoinHandle<Vec<(String, f64)>>> = None;
         let mut announce_usage = false;
         if background
@@ -13990,6 +13991,9 @@ impl Engine {
             }
             if may_work && !background && matches!(mode,SessionMode::Window){ reports.tick(&mut self.state.reporting); }
             if may_work && !background && matches!(mode,SessionMode::Window){ libraries.tick(&mut self.state); }
+            let following = !cfg!(target_os="android") && may_work && !background
+                && matches!(mode,SessionMode::Window | SessionMode::Service);
+            if following { followed.tick(&mut self.state); }
             if may_work && usage_fetch.is_none() && tokio::time::Instant::now() >= next_usage && !background {
                 if credit_fetch.is_none() {
                     let client = self.api.0.clone();
@@ -14805,6 +14809,13 @@ impl Engine {
                 fresh=reports.wait(),if reports.busy()=>{reports.finish(&mut self.state.reporting,fresh);}
                 _=tokio::time::sleep_until(libraries.deadline()),if may_work && !background && matches!(mode,SessionMode::Window) && libraries.scheduled(&self.state.libraries)=>{}
                 book=libraries.wait(),if libraries.busy()=>{libraries.finish(&mut self.state,book);}
+                result=followed.wait(),if following=>{
+                    if let Some((id,origin,read)) = result {
+                        let busy = active.contains_key(&id) || remote.watching.contains_key(&id)
+                            || self.awaiting_tool(id);
+                        followed.finish(&mut self.state,id,origin,read,busy);
+                    }
+                }
                 _=crate::reporting::FOREGROUND.notified(),if may_work && !background=>{reports.wake(false);}
                 _=tokio::time::sleep_until(next_usage),if may_work && !background && usage_fetch.is_none()=>{}
                 Some((key, window, sending)) = windows.fetches.next(), if !windows.fetches.is_empty() => {

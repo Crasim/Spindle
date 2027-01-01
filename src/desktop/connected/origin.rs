@@ -56,12 +56,12 @@ impl Panel {
         let lib = &state.libraries;
         let (what, action, help) = match source {
             Origin::Import(kind, _) if !lib.enabled.contains(kind) => (
-                "Imported",
+                "Saved copy",
                 format!("Connect {}", label(kind)),
-                "This is a saved copy. Enable the read-only local library and open the latest source. Your copy stays separate. Sending and sharing stay off.",
+                "View the original in Connected chats. This enables the local library. Connected send stays off.",
             ),
             Origin::Import(..) => (
-                "Imported",
+                "Saved copy",
                 "Open source".into(),
                 "Open the latest local conversation. This imported copy stays separate.",
             ),
@@ -72,6 +72,46 @@ impl Panel {
             ),
         };
         let enabled = !lib.branching && lib.sending.is_none();
+        if let Origin::Import(kind, sid) = source {
+            let id = state.chat_id;
+            let following = lib.followed.get(&id).is_some_and(|s| s.split_once(':') == Some((kind,sid)));
+            let name = label(kind);
+            let status = lib.follow_status.get(&id);
+            let title = if !following {
+                format!("{name} · Saved copy")
+            } else if status.is_some_and(|s| s.warning.is_some()) {
+                format!("{name} · Check source")
+            } else if let Some(s) = status {
+                format!("{name} · Checked {}", super::when(s.checked))
+            } else { format!("{name} · Checking…") };
+            let mut open = false;
+            ui.menu_button(if compact { if following { name } else { "Saved copy" } } else { &title }, |ui| {
+                ui.set_max_width(305.);
+                ui.strong(&title);
+                if let Some(warn) = status.and_then(|s|s.warning.as_ref()) {
+                    ui.colored_label(ui.visuals().warn_fg_color, warn);
+                }
+                ui.label("Device sync shares this saved chat. To include new messages from the original, follow it on this computer.");
+                ui.weak("Only matching history is extended. Edits and branches stay separate. Normal device sync applies.");
+                if following {
+                    if ui.button("Check now").clicked() {
+                        issue(tx, Action::Follow(id, true));
+                        ui.close_menu();
+                    }
+                }
+                if ui.button(if following { "Stop following".into() } else { format!("Follow {name} in this chat") }).clicked() {
+                    issue(tx, Action::Follow(id, !following));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.add_enabled(enabled, egui::Button::new(action)).on_hover_text(help).clicked() {
+                    open = true;
+                    ui.close_menu();
+                }
+            });
+            if open { self.open_origin(source, lib, id, tx); }
+            return open;
+        }
         let clicked = if compact {
             ui.menu_button(what, |ui| {
                 ui.set_max_width(235.);
@@ -106,6 +146,7 @@ impl Panel {
                     if !lib.enabled.contains(kind) {
                         issue(tx, Action::Source(kind.into(), true));
                     }
+                    issue(tx, Action::Locate(kind.into(), sid.to_owned()));
                     self.origin = Some(Lookup {
                         kind,
                         sid: sid.to_owned(),

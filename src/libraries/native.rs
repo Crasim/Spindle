@@ -166,7 +166,7 @@ pub(super) async fn submit(mut cmd: Command, text: &str) -> Result<()> {
 pub(super) fn matches_reply(old: &Session, new: &Session, text: &str) -> bool {
     if old.key != new.key
         || old.sid != new.sid
-        || new.unavailable
+        || new.unavailable || new.catching_up
         || !new.lines.starts_with(&old.lines)
     {
         return false;
@@ -197,7 +197,7 @@ pub(super) async fn resume(lib: Library, s: Session, text: String) -> Result<Ind
         .context("The session is no longer available")?;
     ensure!(
         !last.archived
-            && !last.unavailable
+            && !last.unavailable && !last.catching_up
             && last.revision == s.revision
             && last.folder == s.folder
             && last.sid == s.sid

@@ -226,7 +226,7 @@ pub fn prepare(
                 key != target_key
                     && s.host.is_empty()
                     && lib.enabled.contains(&s.kind)
-                    && !s.unavailable
+                    && !s.unavailable && !s.catching_up
                     && !s.revision.is_empty()
                     && !s.lines.is_empty(),
                 "Choose a different, complete local conversation."

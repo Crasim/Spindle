@@ -4,11 +4,13 @@ Open **Misc → Connected chats** in the sidebar. Expand **Local libraries** and
 
 ## When an imported chat looks out of date
 
-An imported conversation is a snapshot. On the original computer, open the copy and choose **Imported · Connect Codex** (or the other source’s name) in the header. On a narrow screen, open **Imported** first. This enables that local library in read-only mode and looks up the exact session. It leaves the imported copy intact and does not enable Connected send or device sharing.
+**Device sync** reports exchanges between Spindle devices. An imported conversation starts as a **Saved copy** and can be current on every device while the original session has newer messages.
 
-Once connected, choose **Imported · Open source** to read current messages and **← My copy** to return. A linked branch offers **Branch · Open source**. Matching uses the original session ID and app, so two chats with the same title stay separate. If the original is unavailable on this computer, you can still use your copy.
+On the original computer, open **Saved copy** in the chat header. For example, choose **Follow Codex in this chat** to check that exact local session. Spindle appends new messages only while the saved history matches and the conversation is idle. If the histories differ, **Check source** explains why the update stopped. Your saved messages stay in place. New messages follow this chat’s existing device sync settings.
 
-While Spindle’s desktop window is running, connected libraries normally check about five seconds after the previous scan in Connected chats and 45 seconds elsewhere. **Refresh** also rereads the selected local transcript if its file timestamp looks unchanged. Another device sees the latest complete copy it has received through sync.
+Following is local to this computer. It leaves the source files untouched and does not enable Connected send or connect your entire library. Spindle normally checks a followed chat about two seconds after the last check while you view it and every 45 seconds in the background. Open the source badge to see the last check, **Check now**, or **Stop following**. Stopping keeps the messages already added.
+
+To browse the original separately, choose **Connect Codex** to enable its read-only library, or **Open source** if already connected. Use **← My copy** to return. A linked branch offers **Branch · Open source**. Matching uses the original session ID and app, so two chats with the same title stay separate. **Refresh** in Connected chats rereads the selected local transcript even if its file timestamp looks unchanged.
 
 ## Work from the latest copy
 

@@ -71,9 +71,9 @@ class Connected(unittest.TestCase):
         self.addCleanup(self.h.close)
         self.addCleanup(self.oc.close)
 
-    def scan(self,previous=None,sources=SOURCES,bulk=(),wanted=None,selected=""):
+    def scan(self,previous=None,sources=SOURCES,bulk=(),wanted=None,selected="",focus=None):
         prev=(previous or {}).get("entries",{})
-        req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,selected=selected,
+        req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,selected=selected,focus=focus,
             index={v["fid"]:{i:j for i,j in v.items() if i not in (
                 "lines","delegates","activity","inherited","inherited_jobs","history_gap")} for v in prev.values() if "fid" in v},
             loaded={k:v["revision"] for k,v in prev.items() if v.get("lines")},
@@ -96,6 +96,48 @@ class Connected(unittest.TestCase):
         self.assertEqual(self.scan(book,sources=["claude-code"])["entries"][key]["title"],"Let's try 🌊")
         append(self.cl,dict(type="custom-title",customTitle="氷の森 🧊"))
         self.assertEqual(self.scan(book,sources=["claude-code"])["entries"][key]["title"],"氷の森 🧊")
+
+    def test_single_thread_uses_verified_id_and_ignores_unrelated_logs(self):
+        self.co=self.co.rename(self.co.with_name("rollout-2026-"+SID+".jsonl"))
+        other=self.co.with_name("rollout-else.jsonl")
+        other.write_bytes(self.co.read_bytes())
+        with self.co.open("a",encoding="utf8") as f:
+            for i,(kind,payload) in enumerate([
+                ("compacted",{"message":"must not appear","replacement_history":["x"*500000]}),
+                ("response_item",{"type":"reasoning","content":"private thinking"}),
+                ("response_item",{"type":"custom_tool_call_output","output":"private thinking"}),
+                ("event_msg",{"type":"task_started"}),
+                ("response_item",{"type":"message","role":"user","content":"new"}),
+                ("response_item",{"type":"message","role":"assistant","content":"answer"}),
+            ]):
+                f.write(json.dumps(dict(timestamp="2027-01-01",ordinal=i,type=kind,payload=payload),
+                                   separators=(",",":"))+"\n")
+        before=self.files()
+        opened=self.scan(sources=["codex"],focus=SID)
+        self.assertEqual(len(opened["entries"]),1)
+        key,row=next(iter(opened["entries"].items()))
+        self.assertEqual([m["content"] for m in row["lines"]],["first","secret reply","new","answer"])
+        warm=self.scan(opened,sources=["codex"],focus=SID,selected=key)
+        self.assertNotIn("lines",warm["entries"][key])
+        for invalid in ("else","../"+SID,"*"):
+            self.assertFalse(self.scan(sources=["codex"],focus=invalid)["entries"])
+        self.assertEqual(before,self.files())
+
+    def test_concurrent_append_returns_the_completed_prefix_then_catches_up(self):
+        helpers={"__name__":"test"}
+        exec(CODE,helpers)
+        before=self.co.stat()
+        stamp=helpers["file_stamp"](before)
+        append(self.co,dict(type="event_msg",payload=dict(type="agent_message",message="after")))
+        entry={}
+        prefix=list(helpers["json_rows"](self.co,snapshot=before,codex=True))
+        helpers["check_snapshot"](self.co,before,stamp,entry)
+        self.assertTrue(entry["catching_up"])
+        self.assertNotIn("after",json.dumps(prefix))
+        self.assertIn("after",json.dumps(list(helpers["json_rows"](self.co))))
+        self.co.write_bytes(b"{}\n")
+        with self.assertRaises(ValueError):
+            helpers["check_snapshot"](self.co,before,stamp,{})
 
     def test_codex_mixed_history_and_local_delegates(self):
         item=dict(type="McpToolCall",id="job",server="spindle_session",tool="spindle_delegate",

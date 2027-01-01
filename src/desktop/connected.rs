@@ -419,8 +419,10 @@ impl Panel {
                 .on_hover_text("Check local libraries and reread the open local conversation.").clicked() {
                 issue(tx, Action::Refresh);
             }
-            if lib.checked > 0 {
-                ui.weak(format!("Checked {}", when(lib.checked)));
+            if let Some(row) = lib.session(&self.selected) && row.host.is_empty() && row.read_at > 0 {
+                ui.weak(format!("Source checked {}", when(row.read_at)));
+            } else if lib.checked > 0 && self.selected.is_empty() {
+                ui.weak(format!("Library checked {}", when(lib.checked)));
             }
         });
         if !cfg!(target_os = "android") {
@@ -510,7 +512,7 @@ impl Panel {
                 } else if row.host.is_empty() {
                     "Read-only source"
                 } else {
-                    "Read-only · latest synced copy"
+                    "Read-only · copy from device"
                 },
             );
             ui.label(source(row));
@@ -553,8 +555,10 @@ impl Panel {
             );
         }
         if row.unavailable {
-            ui.label("Waiting for a complete transcript. Your existing branches are unchanged.");
-            return;
+            ui.label("Waiting for a complete transcript. Showing the last available messages.");
+            if row.lines.is_empty() { return; }
+        } else if row.catching_up {
+            ui.weak("More messages arrived during this check. Catching up…");
         }
         if row.history_gap {
             ui.weak("Earlier turns from the original Codex thread are unavailable on this device.");
@@ -641,7 +645,7 @@ impl Panel {
                     ui.add_space(10.);
                 }
             });
-        if row.lines.is_empty() {
+        if row.lines.is_empty() || row.unavailable || row.catching_up {
             return;
         }
         ui.separator();

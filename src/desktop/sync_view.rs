@@ -1501,9 +1501,9 @@ impl Desktop {
             )
         } else {
             (
-                "Synced".into(),
+                "Device sync".into(),
                 Color::from_rgb(90, 170, 110),
-                format!("Synced{with} · {last}. Tap to sync now."),
+                format!("Device exchange{with} · {last}. Imported copies follow their original only when enabled. Tap to sync now."),
                 false,
             )
         })

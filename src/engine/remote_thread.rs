@@ -8,6 +8,7 @@ pub(super) struct Live {
     channel: Channel,
     space: String,
     leases: BTreeMap<u64, (u64, String)>,
+    return_to: std::collections::BTreeSet<(u64, String)>,
     pub watching: BTreeMap<u64, Watching>,
     forms: BTreeMap<String, u64>,
     pub delivered: Vec<(u64, bool, String)>,
@@ -66,6 +67,7 @@ impl Live {
             }
             self.channel.reset();
             self.leases.clear();
+            self.return_to.clear();
             self.watching.clear();
             self.space.clear();
         }
@@ -106,7 +108,7 @@ impl Live {
         self.channel.enter(&self.space);
         let id = self.channel.submit_to(host, &thread_live::gid(sync, chat), &thread_live::start_key(state, chat)?, action)?;
         if let Some(form) = form { self.forms.insert(id, form); }
-        crate::sync::live::want(state, crate::sync::adapter::Want::Activity);
+        crate::sync::live::run_transition(state, host, chat);
         Ok(format!("Sending conversation to {name}…"))
     }
     fn snapshot(&mut self, e: &Engine, active: &BTreeMap<u64, RunningReply>) -> Vec<(u64, Work)> {
@@ -288,8 +290,11 @@ impl Live {
                 if let Some(p)=ledger.outgoing.get_mut(&id) && p.exposed {
                     p.uncertain=true;
                 }
-            } else {
-                ledger.outgoing.remove(&id);
+            } else if let Some(sent) = ledger.outgoing.remove(&id)
+                && ok && let Some(chat) = thread_live::start_chat(&e.state, &sent.input.chat)
+            {
+                // A short reply can finish between two live preview frames.
+                crate::sync::live::run_transition(&mut e.state, &sent.host, chat);
             }
             if let Some(form) = self.forms.remove(&id) {
                 self.delivered.push((form, ok, message.clone()));
@@ -368,17 +373,27 @@ impl Live {
                     continue;
                 }
             }
+            if ok && let Some(chat) = thread_live::start_chat(&e.state, &input.chat) {
+                self.return_to.insert((chat, from.clone()));
+                crate::sync::live::run_transition(&mut e.state, &from, chat);
+            }
             let message = result.unwrap_or_else(|err| format!("Input was not applied: {err}"));
             self.channel.acknowledge(from, input.id, ok, message);
         }
         let work = if started { self.snapshot(e, active) } else { work };
         let watching = self.channel.watching(&e.state, members);
-        if self
-            .watching
-            .keys()
-            .any(|chat| !watching.contains_key(chat))
-        {
-            crate::sync::live::want(&mut e.state, crate::sync::adapter::Want::Activity);
+        // Finishing a remote run needs both halves: push the committed
+        // answer from the host and pull on the device where the user waits.
+        self.return_to.retain(|(chat, peer)| {
+            if work.iter().any(|(id, _)| id == chat) { return true; }
+            crate::sync::live::run_transition(&mut e.state, peer, *chat);
+            false
+        });
+        for (chat, old) in &self.watching {
+            if !watching.get(chat).is_some_and(|new|
+                new.host == old.host && new.work.run == old.work.run) {
+                crate::sync::live::run_transition(&mut e.state, &old.host, *chat);
+            }
         }
         self.watching = watching;
         // A local run always owns this device's composer.

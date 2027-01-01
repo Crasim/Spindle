@@ -261,6 +261,8 @@ impl State {
 
     pub fn forget_thread(&mut self, id: u64) -> Result<()> {
         ensure!(self.thread_data(id).is_some(), "Thread no longer exists");
+        self.libraries.followed.remove(&id);
+        self.libraries.follow_status.remove(&id);
         self.queue
             .retain(|t| t.origin.unwrap_or(self.chat_id) != id);
         self.automation.schedules.retain(|s| s.chat != id);

@@ -33,6 +33,8 @@ Spindle encrypts the full local session for the signed-in Windows user, includin
 
 For work that belongs on another computer, open the project there and enable conversation sync between paired devices. On the controlling device, open the synced project and choose that host under **Run on**. The host must be available, recognize the same project and permit the work. Tools operate on the host's files. The controller keeps project metadata and conversation history. An offline host cannot execute a task. Selecting a different machine does not move the files.
 
+When a remote task starts or finishes, Spindle prioritizes the conversation over a direct connection between those two devices. The host sends the saved reply and the requesting device checks for it without waiting for the regular batch. This requires an available direct route and respects conversation sharing, peer permissions and pause settings. Shared folders and HTTPS servers keep their check-in schedules. A relay-only server cannot deliver saved conversation history.
+
 ### Share a single item
 
 1. Open a conversation, then **Settings › Sync › Share one item › Create or join a share**.

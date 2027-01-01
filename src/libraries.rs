@@ -15,6 +15,7 @@ pub(crate) mod native;
 #[cfg(not(target_os = "android"))]
 mod reader;
 mod sharing;
+pub(crate) mod follow;
 pub(crate) mod handoff;
 pub use sharing::{publish, receive};
 #[cfg(test)]
@@ -96,22 +97,35 @@ pub struct Session {
     #[serde(skip_serializing)]
     pub history_gap: bool,
     pub unavailable: bool,
+    /// A complete prefix of an actively growing local transcript.
+    #[serde(skip_serializing)]
+    pub catching_up: bool,
+    #[serde(skip)]
+    pub read_at: i64,
     #[serde(skip)]
     pub host: String,
 }
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Index {
     pub entries: BTreeMap<String, Session>,
     pub errors: BTreeMap<String, String>,
     pub skipped: usize,
     pub remaining: usize,
+    #[serde(skip)]
+    focused: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
     pub enabled: BTreeSet<String>,
+    /// Local opt-ins bind a chat to its exact original session. Only the
+    /// appended user/assistant messages participate in normal chat sync.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub followed: BTreeMap<u64, String>,
+    #[serde(skip)]
+    pub follow_status: BTreeMap<u64, follow::Status>,
     /// Local navigation only. Source labels are never opened as filesystem paths.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub project_links: BTreeMap<String, ProjectLink>,
@@ -218,6 +232,7 @@ impl Library {
                     && s.host.is_empty()
                     && !s.archived
                     && !s.unavailable
+                    && !s.catching_up
                     && !s.lines.is_empty()
                     && !s.revision.is_empty()
                     && self.enabled.contains(&s.kind)
@@ -230,7 +245,7 @@ impl Library {
     fn current(&self, key: &str, rev: &str) -> Result<&Session> {
         let item = self.session(key).context("Session no longer available")?;
         ensure!(
-            !item.unavailable && !item.lines.is_empty() && !rev.is_empty() && item.revision == rev,
+            !item.unavailable && !item.catching_up && !item.lines.is_empty() && !rev.is_empty() && item.revision == rev,
             "Conversation changed. Review the latest messages first."
         );
         Ok(item)
@@ -248,6 +263,8 @@ pub enum Action {
     Send(String, String, String),
     Stop,
     Open(String),
+    Locate(String, String),
+    Follow(u64, bool),
     Refresh,
     Share(String, String, bool),
     SyncAll(String, String, bool),
@@ -278,7 +295,7 @@ fn branch(state: &mut State, key: &str, model: String) -> Result<()> {
         .session(key)
         .context("The source conversation is no longer available.")?;
     ensure!(
-        !item.unavailable && !item.lines.is_empty() && !item.revision.is_empty(),
+        !item.unavailable && !item.catching_up && !item.lines.is_empty() && !item.revision.is_empty(),
         "Waiting for a complete conversation. No branch was created."
     );
     let rev = item.revision.clone();
@@ -323,6 +340,8 @@ struct PendingBranch {
 
 pub struct Controller {
     selected: String,
+    locate: Option<(String, String)>,
+    catalog_due: Instant,
     refresh_selected: bool,
     delivery: Option<handoff::Delivery>,
     pending: Option<PendingBranch>,
@@ -334,6 +353,8 @@ impl Default for Controller {
     fn default() -> Self {
         Self {
             selected: String::new(),
+            locate: None,
+            catalog_due: Instant::now(),
             refresh_selected: false,
             delivery: None,
             pending: None,
@@ -352,6 +373,7 @@ impl Drop for Controller {
 }
 impl Controller {
     fn cancel(&mut self, lib: &mut Library) {
+        self.locate = None;
         self.delivery = None;
         self.refresh_selected = false;
         if let Some(job) = self.job.take() {
@@ -384,6 +406,21 @@ impl Controller {
         result.map(|()| String::new())
     }
     fn apply(&mut self, state: &mut State, action: Action, models: &[String]) -> Result<()> {
+        if let Action::Follow(id, on) = action {
+            let origin = state.thread_data(id)
+                .and_then(|(thread, _)| thread.imported_from.clone())
+                .context("This saved import is no longer available.")?;
+            let (kind, sid) = origin.split_once(':').context("No original session ID.")?;
+            ensure!(!cfg!(target_os="android") && !sid.is_empty()
+                && SOURCES.iter().any(|(k, _)| *k == kind), "Choose an imported local conversation.");
+            if on {
+                state.libraries.followed.insert(id, origin);
+            } else {
+                state.libraries.followed.remove(&id);
+            }
+            state.libraries.follow_status.remove(&id);
+            return Ok(());
+        }
         let (action,delivery)=match action {
             Action::Handoff(preview,prompt)=>{
                 let (action,receipt)=preview.validate(state,&prompt)?;
@@ -393,7 +430,7 @@ impl Controller {
         };
         let lib = &mut state.libraries;
         match action {
-            Action::Handoff(..)=>unreachable!(),
+            Action::Handoff(..) | Action::Follow(..)=>unreachable!(),
             Action::Inspect(key)=>{
                 ensure!(lib.sending.is_none() && !lib.branching,"Another connected action is in progress.");
                 if let Some(k)=&key {
@@ -468,7 +505,7 @@ impl Controller {
                     self.job = Some(tokio::spawn(async move {
                         if let Some((key,rev))=check {
                             let fresh=reader::scan(&config,&key,true).await?;
-                            ensure!(fresh.entries.get(&key).is_some_and(|s|!s.unavailable && s.revision==rev),
+                            ensure!(fresh.entries.get(&key).is_some_and(|s|!s.unavailable && !s.catching_up && s.revision==rev),
                                 "The handoff source changed. Review the latest messages first.");
                         }
                         native::resume(config, s, text).await
@@ -476,6 +513,7 @@ impl Controller {
                 }
             }
             Action::Source(kind, on) => {
+                self.catalog_due = Instant::now();
                 ensure!(
                     SOURCES.iter().any(|(k, _)| *k == kind) && !cfg!(target_os = "android"),
                     "Unknown desktop library"
@@ -492,6 +530,7 @@ impl Controller {
                     lib.connected_send.remove(&kind);
                     lib.sync_all.remove(&kind);
                     lib.enabled.remove(&kind);
+                    lib.followed.retain(|_, id| !id.starts_with(&format!("{kind}:")));
                     lib.shares
                         .retain(|key, _| !key.starts_with(&format!("{kind}:")));
                     let mut index = Index::default();
@@ -582,9 +621,17 @@ impl Controller {
                 });
                 lib.branching = true;
             }
+            Action::Locate(kind, sid) => {
+                ensure!(lib.enabled.contains(&kind) && lib.sending.is_none() && !lib.branching,
+                    "Connect this library before opening a source.");
+                self.cancel(lib);
+                self.selected.clear();
+                self.locate = Some((kind, sid));
+                self.fast_until = Instant::now() + Duration::from_secs(30);
+            }
             Action::Open(key) => {
                 lib.inspecting=None;
-                if key != self.selected && lib.sending.is_none() {
+                if (key != self.selected || self.locate.is_some()) && lib.sending.is_none() {
                     self.cancel(lib);
                 }
                 self.selected = key;
@@ -617,8 +664,17 @@ impl Controller {
             let config = lib.scan_config(state.space.as_ref());
             let selected = self.selected.clone();
             let force = std::mem::take(&mut self.refresh_selected) || self.pending.is_some();
+            let focus = self.locate.take().or_else(|| {
+                let row = lib.index.entries.get(&selected)?;
+                (lib.inspecting.is_none() && self.pending.is_none()
+                    && (force || (Instant::now() < self.catalog_due && lib.index.remaining == 0)))
+                    .then(|| (row.kind.clone(), row.sid.clone()))
+            });
             lib.scanning = true;
             self.job = Some(tokio::spawn(async move {
+                if let Some((kind, sid)) = focus {
+                    return reader::focused(&config, &selected, force, &kind, &sid).await;
+                }
                 reader::scan(&config, &selected, force).await
             }));
             self.next = Instant::now() + Duration::from_secs(45);
@@ -648,13 +704,34 @@ impl Controller {
                 if Instant::now() < self.fast_until
                     || now() - LAST_VIEW.load(std::sync::atomic::Ordering::Relaxed) < 12
                 {
-                    5
+                    if self.selected.is_empty() { 5 } else { 2 }
                 } else {
                     45
                 },
             );
         match result {
-            Ok(book) => {
+            Ok(mut book) => {
+                let focused = book.focused;
+                if focused {
+                    // Keep other libraries and shares intact. A single file
+                    // check says nothing about missing or deleted sessions.
+                    let mut merged = (*lib.index).clone();
+                    for (key, mut row) in book.entries {
+                        if let Some(old) = merged.entries.get(&key) {
+                            row.title = old.title.clone();
+                        }
+                        merged.entries.insert(key, row);
+                    }
+                    book = merged;
+                } else {
+                    self.catalog_due = Instant::now() + Duration::from_secs(45);
+                    lib.checked = now();
+                }
+                if let Some(row) = book.entries.get(&self.selected)
+                    && (row.catching_up || row.unavailable)
+                {
+                    self.next = Instant::now() + Duration::from_secs(1);
+                }
                 let catching_up = lib.index.remaining > 0;
                 let notify = book.remaining == 0
                     && state.space.as_ref().is_some_and(|sync| {
@@ -675,7 +752,6 @@ impl Controller {
                     self.next = Instant::now() + Duration::from_millis(750);
                 }
                 lib.index = Arc::new(book);
-                lib.checked = now();
                 lib.error = None;
                 if let Some(key) = sending {
                     if let Some(delivery)=delivery && let Some(target)=lib.index.entries.get(&key).cloned(){
