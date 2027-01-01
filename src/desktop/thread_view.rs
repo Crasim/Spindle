@@ -740,6 +740,11 @@ impl Desktop {
         let dynamic: BTreeMap<_, _> = if projects {
             state.project_leads().collect()
         } else { Default::default() };
+        let groups = if projects && !archived && !self.threads.projects_hidden {
+            super::connected::saved::collect(ui, &self.view, rows.iter().map(|r| r.0))
+        } else { Default::default() };
+        let mut saved_project = None;
+        let mut folded = BTreeSet::new();
         let entries = thread_entries(
             rows, projects.then_some(library.as_slice()), archived,
             self.threads.projects_hidden, &self.threads.collapsed, &dynamic,
@@ -804,6 +809,7 @@ impl Desktop {
                         continue;
                     }
                     Entry::Project(path, name, count, collapsed) => {
+                        let count = super::connected::saved::entry_count(&groups, &path, count);
                         let has_lead = dynamic.contains_key(path.as_path());
                         ui.push_id(("project", &path), |ui| {
                             let options = ui
@@ -904,11 +910,20 @@ impl Desktop {
                             if project_menu.is_some() {
                                 close_row_options(ui);
                             }
+                            if !collapsed && groups.contains_key(&path) {
+                                ui.indent("claude", |ui| {
+                                    super::connected::saved::controls(ui, &self.view, &path, &groups, &mut saved_project, &mut folded);
+                                });
+                            }
                         });
                         continue;
                     }
+                    Entry::Row(r) if folded.contains(&r.0) => continue,
                     Entry::Row(r) => r,
                 };
+                let title = in_project.as_deref()
+                    .and_then(|path|super::connected::saved::display_title(&groups,path,id))
+                    .map(str::to_owned).unwrap_or(title);
                 let working = self.view.working_in(id)
                     || families.get(&id).is_some_and(|family| working_families.contains(family));
                 ui.push_id(id, |ui| {
@@ -1047,7 +1062,9 @@ impl Desktop {
             self.threads.archived = false;
             self.navigate_to(Page::Archive);
         }
-        if let Some(id) = open_chat {
+        if let Some(request) = saved_project {
+            self.open_claude_project(request);
+        } else if let Some(id) = open_chat {
             self.open_conversation(id);
         }
         if let Some(id) = branch {
@@ -1441,7 +1458,7 @@ impl Desktop {
             self.view.state.preferences.imports_unread = !read;
             self.send(format!("/preferences {}", serde_json::to_string(&self.view.state.preferences).expect("Serializable preferences")));
         }
-        ui.weak("Applies to imported history on this device. New messages and live synced conversations still appear as unread.");
+        ui.weak("This default applies to new imports on this device. Marking previous imports as read also clears their unread dots on synced devices.");
         let imports = self.view.state.unread.iter().filter(|id| self.view.state.historical_import(**id)).count();
         if imports > 0 && ui.button(format!("Mark {imports} previous imports as read")).clicked() {
             self.send("/read-imports");

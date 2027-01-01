@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 mod append;
+mod reading;
 
 /// Global switches (Settings › Sync).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -250,6 +251,9 @@ pub struct SyncState {
     /// Local chat ID → synced chat ID.
     #[serde(default)]
     pub chats: BTreeMap<u64, String>,
+    /// Local reads awaiting publication, keyed by local conversation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_reads: BTreeMap<u64, String>,
     /// Suppress incoming copies on this device independently of the shared log.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     removed_chats: BTreeSet<String>,
@@ -523,6 +527,7 @@ impl SyncState {
             accepted_starts: Default::default(),
             admitted_records: None,
             chats: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
             removed_chats: BTreeSet::new(),
             chat_deletions: BTreeSet::new(),
             resend_chats: BTreeSet::new(),
@@ -849,6 +854,7 @@ impl SyncState {
     }
 
     pub(crate) fn remove_chat(&mut self, id: u64, everywhere: bool) {
+        self.pending_reads.remove(&id);
         let Some(gid) = self.chats.remove(&id) else { return; };
         if everywhere && self.owns_chat_key(&gid) {
             self.chat_deletions.insert(gid.clone());
@@ -865,6 +871,7 @@ impl SyncState {
         self.seen.remove(&format!("chat:{gid}"));
         self.seen.remove(&format!("chat:held:{gid}"));
         self.seen.remove(&format!("chatview:{gid}"));
+        self.seen.remove(&format!("chat-read:{gid}"));
         self.seen.remove(&format!("chat-loading:{gid}"));
         self.removed_chats.insert(gid);
     }
@@ -1177,6 +1184,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
     // Conversations, as branch trees.
     let ids: Vec<u64> = state.chats.keys().copied().chain([state.chat_id]).collect();
     let compress = space.can_compress_chats();
+    let mut reads = Vec::new();
     for id in ids {
         let Some((thread, history)) = state.thread_data(id) else {
             continue;
@@ -1209,6 +1217,11 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         // Never publish a sidebar-only row as a new empty conversation.
         if history.is_empty() && sync.seen.contains_key(&format!("chat-loading:{gid}")) {
             continue;
+        }
+        // A read is independent of transcript edits, including the unchanged
+        // fast path. Publish after the chat itself, through the same filters.
+        if sync.pending_reads.contains_key(&id) && !sync.history_gap(id) {
+            reads.push((id, gid.clone(), project.clone()));
         }
         if append::unchanged(sync,state,&gid,id) && sync.linear.as_ref().is_some_and(|c|
             c.present(space,&gid,&project)) {continue;}
@@ -1387,6 +1400,9 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         sync.seen.remove(&format!("chat:held:{gid}"));
         if let Some(main) = main { sync.main.insert(gid, main); }
         sync.seen.insert(key, f);
+    }
+    for (id, gid, project) in reads {
+        n += reading::publish(sync, space, id, &gid, project)?;
     }
     Ok(n)
 }
@@ -2078,6 +2094,9 @@ fn import_with(
         if v["project_lead"] == true { chat_view["project_lead"] = json!(true); }
         let fp = fingerprint(&chat_view);
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
+            if let Some(id) = local {
+                n += reading::receive(state, sync, id, &gid, &records, false);
+            }
             if let (Some(id),Some(t))=(local,view.main.last()) && id==state.chat_id &&
                 view.main.len()==state.history.len() && line_tip(&state.history)==t.turn.h {
                 append::capture(sync,state,&gid,id,&records,&t.turn.h);
@@ -2271,9 +2290,11 @@ fn import_with(
         } else {
             sync.branches.insert(id, branches);
         }
-        if messages_changed || branches_changed || helpers_changed || local.is_none() {
+        let updated = messages_changed || branches_changed || helpers_changed || local.is_none();
+        if updated {
             state.note_synced_chat(id, local.is_none());
         }
+        reading::receive(state, sync, id, &gid, &records, updated);
         if before != after || added > 0 {
             crate::diagnostics::sync(state, id, crate::diagnostics::SyncDecision::BranchesChanged { before, after, added }, vec![]);
         }
@@ -2676,7 +2697,8 @@ pub(super) fn confirm_open(state:&mut State,space:&Space) {
         if let Place::Peer {device:Some(id),..}=&l.place {
             if host.is_some_and(|h|h!=id) || s.source_paused(id){return None;}
         } else if host.is_some(){return None;}
-        records.iter().all(|(rid,_,_)|l.progress.pushed.contains(*rid)).then_some((l,name))
+        // A pending read receipt does not mean the peer is missing any messages.
+        records.iter().all(|(rid,_,body)|l.progress.pushed.contains(*rid) || reading::receipt(body).is_some()).then_some((l,name))
     }) else {return};
     let c=Confirmation{chat,gid:gid.clone(),at:crate::automation::now(),history:state.history.clone(),
         place:link.place.clone(),name:name.clone()};
@@ -3864,6 +3886,171 @@ mod tests {
         round(&mut b,&mut b_space,&ts,false).await.unwrap();
         assert!(b.unread.contains(&id));
         assert!(!b.historical_import(id));
+    }
+
+    #[tokio::test]
+    async fn synced_read_status_follows_the_chat_across_three_devices() -> Result<()> {
+        let mut pc = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut pc, "Phone");
+        let mut laptop = joined(&mut pc, "Laptop");
+        let mut a = device_state(&pc);
+        let mut b = device_state(&phone);
+        let mut c = device_state(&laptop);
+        let network = [(0, Transport::Memory(Hub::default()))];
+        b.serial = 60;
+        c.serial = 120;
+        say(&mut a, "user", "First question");
+        say(&mut a, "assistant", "First answer");
+        let first = a.chat_id;
+        a.note_thread_update(first);
+        a.switch_chat(None)?;
+        say(&mut a, "user", "Unrelated");
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut c, &mut laptop, &network, false).await?;
+        let gid = a.space.as_ref().unwrap().chats[&first].clone();
+        let local = |s: &State| {
+            *s.space
+                .as_ref()
+                .unwrap()
+                .chats
+                .iter()
+                .find(|(_, g)| **g == gid)
+                .unwrap()
+                .0
+        };
+        let on_b = local(&b);
+        let on_c = local(&c);
+        assert_ne!(on_b, on_c);
+        assert!(b.unread.contains(&on_b) && c.unread.contains(&on_c));
+        b.switch_chat(Some(on_b))?;
+        // A read made offline also survives a restart before the next round.
+        b = serde_json::from_slice(&serde_json::to_vec(&b)?)?;
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut c, &mut laptop, &network, false).await?;
+        assert!(!a.unread.contains(&first) && !c.unread.contains(&on_c));
+        assert_eq!(c.unread.len(), 1, "the unrelated chat stays unread");
+        let mut restored = device_state(&laptop);
+        import(&mut restored, &laptop)?;
+        assert!(
+            !restored.unread.contains(&local(&restored)),
+            "a first sync includes read history"
+        );
+        let receipts = || {
+            phone
+                .item(Kind::Chat, &gid)
+                .into_iter()
+                .filter(|(_, _, body)| body.value.get("read_through").is_some())
+                .count()
+        };
+        assert_eq!(receipts(), 1);
+        let count = phone.item(Kind::Chat, &gid).len();
+        b.mark_chat_read(on_b);
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(phone.item(Kind::Chat, &gid).len(), count, "no read echo");
+        c.unread.insert(on_c);
+        round(&mut c, &mut laptop, &network, false).await?;
+        assert!(
+            c.unread.contains(&on_c),
+            "preserve a local reminder on replay"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn synced_read_status_is_bound_to_the_history_actually_seen() -> Result<()> {
+        let mut pc = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut pc, "Phone");
+        let mut a = device_state(&pc);
+        let mut b = device_state(&phone);
+        let network = [(0, Transport::Memory(Hub::default()))];
+        say(&mut a, "user", "Original");
+        let id = a.chat_id;
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let remote = *b.chats.keys().next().unwrap();
+        b.mark_chat_read(remote);
+        say(&mut a, "assistant", "A newer reply");
+        a.note_thread_update(id);
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut a, &mut pc, &network, false).await?;
+        assert!(a.unread.contains(&id) && b.unread.contains(&remote));
+        // Manual read travels without opening. A live reply while reading
+        // also gets acknowledged without closing and reopening the chat.
+        b.mark_chat_read(remote);
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut a, &mut pc, &network, false).await?;
+        assert!(!a.unread.contains(&id));
+        b.switch_chat(Some(remote))?;
+        b.viewed_chat = Some(remote);
+        say(&mut a, "user", "Follow-up");
+        a.note_thread_update(id);
+        round(&mut a, &mut pc, &network, false).await?;
+        for _ in 0..2 {
+            round(&mut b, &mut phone, &network, false).await?;
+        }
+        round(&mut a, &mut pc, &network, false).await?;
+        assert!(!a.unread.contains(&id) && !b.unread.contains(&remote));
+        assert_eq!(b.history.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn synced_read_status_keeps_new_helper_results_unread() -> Result<()> {
+        use crate::state::HelperStatus;
+        let mut pc = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut pc, "Phone");
+        let mut a = device_state(&pc);
+        let mut b = device_state(&phone);
+        let network = [(0, Transport::Memory(Hub::default()))];
+        say(&mut a, "user", "Review the project");
+        let id = a.chat_id;
+        let run = a.start_helper(id, 1, "model", "Check the data")?;
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let remote = *b.chats.keys().next().unwrap();
+        b.mark_chat_read(remote);
+        a.finish_helper(
+            &run,
+            HelperStatus::Completed,
+            "Done".into(),
+            crate::automation::now(),
+        );
+        a.note_thread_update(id);
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut a, &mut pc, &network, false).await?;
+        assert!(a.unread.contains(&id) && b.unread.contains(&remote));
+        b.mark_chat_read(remote);
+        round(&mut b, &mut phone, &network, false).await?;
+        round(&mut a, &mut pc, &network, false).await?;
+        assert!(!a.unread.contains(&id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn synced_read_status_respects_disabled_conversation_sharing() -> Result<()> {
+        let mut pc = Space::create("Desktop", None)?;
+        let mut phone = joined(&mut pc, "Phone");
+        let mut a = device_state(&pc);
+        let mut b = device_state(&phone);
+        let network = [(0, Transport::Memory(Hub::default()))];
+        say(&mut a, "user", "Private read");
+        round(&mut a, &mut pc, &network, false).await?;
+        round(&mut b, &mut phone, &network, false).await?;
+        let remote = *b.chats.keys().next().unwrap();
+        b.space.as_mut().unwrap().switches.conversations = false;
+        b.mark_chat_read(remote);
+        assert!(!b.unread.contains(&remote));
+        let sync = b.space.as_ref().unwrap();
+        assert!(sync.pending_reads.is_empty());
+        let gid = sync.chats[&remote].clone();
+        let before = phone.item(Kind::Chat, &gid).len();
+        round(&mut b, &mut phone, &network, false).await?;
+        assert_eq!(phone.item(Kind::Chat, &gid).len(), before);
+        Ok(())
     }
 
     #[tokio::test]

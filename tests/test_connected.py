@@ -71,9 +71,9 @@ class Connected(unittest.TestCase):
         self.addCleanup(self.h.close)
         self.addCleanup(self.oc.close)
 
-    def scan(self,previous=None,sources=SOURCES,bulk=(),wanted=None,selected="",focus=None):
+    def scan(self,previous=None,sources=SOURCES,bulk=(),wanted=None,selected="",focus=None,project_ids=None):
         prev=(previous or {}).get("entries",{})
-        req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,selected=selected,focus=focus,
+        req=dict(sources=sources,wanted=list(prev) if wanted is None else wanted,bulk=bulk,selected=selected,focus=focus,project_ids=project_ids,
             index={v["fid"]:{i:j for i,j in v.items() if i not in (
                 "lines","delegates","activity","inherited","inherited_jobs","history_gap")} for v in prev.values() if "fid" in v},
             loaded={k:v["revision"] for k,v in prev.items() if v.get("lines")},
@@ -111,6 +111,23 @@ class Connected(unittest.TestCase):
                 dict(id="msg",created_at=t,author="agent",body="I'm on it."),
                 dict(id="hidden",created_at=t,author="agent",body='{"kind":"status","text":"internal"}')]),"h")
         return file
+
+    def test_saved_project_preview_only_reads_the_matching_directory_and_channel(self):
+        source=self.worker("original","topic")
+        self.worker("continuation","topic",day=2)
+        self.worker("separate","topic",project="B")
+        outside=self.worker("elsewhere","topic")
+        other=source.parent.parent/"another"
+        other.mkdir()
+        outside.rename(other/outside.name)
+        def preview(selected="", ids=("original",)):
+            return self.scan(sources=["claude-code"],wanted=[],selected=selected,project_ids=ids)
+        book=preview()
+        entries={row["sid"]:row for row in book["entries"].values()}
+        self.assertNotIn("elsewhere",entries)
+        timeline=preview(entries["original"]["timeline"])["timeline"]
+        self.assertEqual(set(timeline["cache"]),{entries[s]["key"] for s in ("original","continuation")})
+        self.assertEqual(preview(ids=("../elsewhere",))["entries"],{})
 
     def test_assignment_requires_unique_project_scoped_parent_directory_match(self):
         core="01Ab"*6

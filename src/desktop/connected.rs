@@ -8,6 +8,7 @@ type Tx = UnboundedSender<String>;
 mod companion_ui;
 mod links;
 pub(super) mod timeline;
+pub(super) mod saved;
 mod handoff;
 mod origin;
 #[cfg(not(target_os = "android"))]

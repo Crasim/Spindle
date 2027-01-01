@@ -3638,6 +3638,8 @@ impl Desktop {
     }
 
     fn navigate_to(&mut self, page: Page) {
+        #[cfg(not(target_os = "android"))]
+        { self.projects.claude = None; }
         if self.page == Page::Archive && page != Page::Archive {
             self.archive = Default::default();
         }
@@ -3695,6 +3697,11 @@ impl Desktop {
         if self.shortcuts.dismiss() { ctx.request_repaint(); return; }
         if ctx.memory(|mem| mem.any_popup_open()) {
             ctx.memory_mut(|mem| mem.close_popup());
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        if self.page == Page::Project && !self.drawer && !self.has_detail_panel() && self.projects.claude.take().is_some() {
+            ctx.request_repaint();
             return;
         }
         if self.sidebar_reorder.take().is_some() {
@@ -4363,6 +4370,8 @@ impl eframe::App for Desktop {
                     Page::Projects => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.projects_page(ui));
                     }
+                    #[cfg(not(target_os = "android"))]
+                    Page::Project if self.projects.claude.is_some() => self.preview_claude_project(ui),
                     Page::Project => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.project_home(ui));
                     }

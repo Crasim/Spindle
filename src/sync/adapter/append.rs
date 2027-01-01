@@ -17,6 +17,10 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
+    pub(super) fn tip_for(&self, gid: &str, history: &History) -> Option<&str> {
+        (self.gid == gid && self.history.shares_storage(history)).then_some(&self.tip)
+    }
+
     pub(super) fn present(&self, space: &Space, gid: &str, project: &Option<String>) -> bool {
         let records = space.item(Kind::Chat, gid);
         self.ids
@@ -123,6 +127,9 @@ pub(super) fn apply(
     let mut tip = cursor.tip.clone();
     let mut tail = vec![];
     for (_, envelope, body) in &records[old..] {
+        if reading::receipt(body).is_some() {
+            continue;
+        }
         if body.deleted
             || body.changed.as_slice() != ["turns"]
             || body
@@ -133,7 +140,11 @@ pub(super) fn apply(
         {
             return None;
         }
-        for value in body.value["turns"].as_array()? {
+        let values = body.value["turns"].as_array()?;
+        if values.is_empty() {
+            return None;
+        }
+        for value in values {
             let t: Turn = serde_json::from_value(value.clone()).ok()?;
             if t.p != tip || t.h != chat::turn_hash(&tip, &t.role, &t.content, &t.images) {
                 return None;
@@ -143,7 +154,8 @@ pub(super) fn apply(
         }
     }
     if tail.is_empty() {
-        return None;
+        capture(s, state, gid, id, records, &tip);
+        return Some(reading::receive(state, s, id, gid, records, false));
     }
     // No state mutation until the entire chain has been verified.
     for (t, e) in tail {
@@ -172,5 +184,6 @@ pub(super) fn apply(
     s.seen
         .insert(format!("chatview:{gid}"), format!("appended-{tip}"));
     capture(s, state, gid, id, records, &tip);
+    reading::receive(state, s, id, gid, records, true);
     Some(1)
 }

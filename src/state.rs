@@ -1680,7 +1680,7 @@ impl State {
         });
         self.attachment = None;
         self.pending = None;
-        self.unread.remove(&self.chat_id);
+        self.mark_chat_read(self.chat_id);
         Ok(())
     }
 }

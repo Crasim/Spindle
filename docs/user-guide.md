@@ -233,6 +233,8 @@ For the original local workflow, expand **Scan this computer for Codex and Claud
 
 ### Group the same project across coding apps
 
+For imported Claude Code dynamic projects, expand the project in **Projects**. Open **Main conversation** on the source computer to see the coordinator's discussion, then expand **Task threads** for delegated work. **Saved sessions** reveals the individual Spindle copies, including on Android. Pinned chats and chats with new Spindle replies stay visible.
+
 Connect your local libraries in **Misc → Connected chats**. Open a Spindle project and choose **Link folders…** under **Connected chats**. A single folder link covers every connected app using that directory. You can link multiple checkouts. Select a chat to read it in Connected chats. Links only organize this device. [Linking and branching](connected-chats.md#link-a-project-across-apps) explains what stays separate.
 
 ### Rebuild context with the selected model
@@ -278,7 +280,9 @@ Hover over a thread for **…**, right-click the title, or long-press it on touc
 
 The source badge and remote computer icon stay visible after the title when applicable. The badge shows the source logo or a single initial on a colored background. Hover over it for the full source name. A single marker on the left shows a pulsing brain for a response, a spinner for work in progress, a shield for an approval, or a dot for unread messages.
 
-**Settings → Imports → Mark imported conversations as read** is on by default for this device. Turn it off to flag new imports as unread. If previous imports are cluttering the unread list, use **Mark … previous imports as read** there. New messages and live synced chats still appear as unread.
+Open a conversation or choose **Mark as read** to clear its unread dot on your other Spindle devices at the next sync. This works with device sync and passphrase-paired project folders. Each device needs a version that supports synced read status and must sync that conversation. If you read offline, any newer reply you haven't seen stays unread. **Mark as unread** sets a reminder on this device only. Sharing an individual conversation or project with someone outside your sync group keeps read status separate.
+
+**Settings → Imports → Mark imported conversations as read** is on by default for this device. Turn it off to flag new imports as unread. Use **Mark … previous imports as read** to clear earlier imports, including their synced copies. New replies still appear as unread until you read them.
 
 **Delete conversation** asks for confirmation and removes the thread and its queued work and schedules. Removal defaults to this device. See [Where a chat is deleted](#where-a-chat-is-deleted) to remove synced copies too. Earlier encrypted revision files, independent branches, generated files and backups have their own retention. Re-export the phone companion from Projects to use the updated thread list.
 

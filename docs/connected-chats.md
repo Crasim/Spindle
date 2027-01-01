@@ -4,7 +4,9 @@ Open **Misc → Connected chats** in the sidebar. Expand **Local libraries** and
 
 ## Read a Claude dynamic project
 
-On the computer where Claude saved its work, enable **Claude Code**, expand the project and open **Main conversation**. The first visit assembles the history from local records. Subsequent checks reuse unchanged sessions. An existing Spindle project with the same working folder also lists the conversation under **Connected chats**. A manual folder link takes priority.
+If you already imported a dynamic project, open **Projects → your project → Main conversation** on the computer where Claude saved its work. Spindle matches the saved session IDs against local history. With Claude Code disconnected, this opens a read-only preview and leaves your connection settings unchanged. Use **Refresh** to pick up newer sessions and continuations. **Saved sessions** reveals the individual imports even if Claude's files are unavailable.
+
+For automatic updates, enable **Claude Code** in **Connected chats** and open **Main conversation**. Subsequent checks reuse unchanged sessions. An existing Spindle project with the same working folder also lists the conversation under **Connected chats**. A manual folder link takes priority.
 
 - The main view combines available user and coordinator messages in time order. Spindle recognizes repeated copies by message ID and marks changes of coordinator where Claude recorded them. **Earlier messages** loads more of the timeline.
 - Choose a topic on the left, or **Browse threads** in a narrow window. A count such as **×3** means three original sessions are filed together. Session dividers identify each assignment. Expand **Reports to coordinator** and individual agents for details.

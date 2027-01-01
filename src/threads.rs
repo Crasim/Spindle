@@ -171,7 +171,7 @@ impl State {
         if lead.is_none() {
             self.thread.project = Some(path.to_owned());
         } else {
-            self.unread.remove(&self.chat_id);
+            self.mark_chat_read(self.chat_id);
         }
         Ok(())
     }
@@ -256,6 +256,8 @@ impl State {
     pub(crate) fn note_thread_update(&mut self, id: u64) {
         if self.viewed_chat != Some(id) {
             self.unread.insert(id);
+        } else {
+            self.mark_chat_read(id);
         }
     }
 
@@ -529,7 +531,7 @@ impl Engine {
                 if value {
                     self.state.unread.insert(id);
                 } else {
-                    self.state.unread.remove(&id);
+                    self.state.mark_chat_read(id);
                 }
                 "Read status updated".into()
             }

@@ -453,7 +453,15 @@ def file_sessions(kind,root,book):
                     names[row["id"]] = label(row["thread_name"])
     listing = book["entries"]
     paths = {}
-    for path in (focus_paths(kind, root, focus) if focus else session_paths_for(kind,root)):
+    candidates = focus_paths(kind, root, focus) if focus else session_paths_for(kind, root)
+    if request.get("project_ids") is not None:
+        # Only enumerate native library files. Imported IDs are never paths.
+        # Include siblings for new continuations, then match by channel ID.
+        ids = set(request["project_ids"])
+        candidates = list(candidates)
+        folders = {p.parent for p in candidates if kind == "claude-code" and p.stem in ids}
+        candidates = (p for p in candidates if p.parent in folders)
+    for path in candidates:
         try:
             fid = digest(str(path))
             stamp = version_of(path)

@@ -12,6 +12,8 @@ pub(super) struct ProjectScreen {
     loaded: bool,
     /// The project whose page is open.
     pub(super) home: Option<Project>,
+    #[cfg(not(target_os = "android"))]
+    pub(super) claude: Option<super::connected::saved::Preview>,
     pub(super) composers: std::collections::BTreeMap<PathBuf, String>,
     composer_models: std::collections::BTreeMap<PathBuf, String>,
     details: Option<(String, String)>,
@@ -533,6 +535,9 @@ impl Desktop {
         let mut destination = None;
         let mut bobbin_prompt = None;
         let mut connected_chat = None;
+        let mut saved_project = None;
+        let groups = super::connected::saved::collect(ui, &self.view, chats.iter().map(|r| r.0));
+        let mut folded = std::collections::BTreeSet::new();
         let sending = self.awaiting_submission();
         #[cfg(target_os = "android")]
         let ime = &mut self.android_ime;
@@ -561,6 +566,7 @@ impl Desktop {
                 ui.weak("Dynamic · The main thread coordinates work. Open any task to read its conversation.")
                     .on_hover_text("Archive the main thread to pause coordination. Restore it to resume.");
             }
+            super::connected::saved::controls(ui, &self.view, &project.path, &groups, &mut saved_project, &mut folded);
             destination=super::remote_work::project_picker(ui,&self.view,&project.path,lead);
             ui.add_space(14.);
             egui::Frame::new()
@@ -636,14 +642,14 @@ impl Desktop {
                     .collect::<std::collections::HashSet<_>>().len();
                 super::connected::timeline::heading(ui, "Spindle", count, "task");
                 ui.strong("Main conversation");
-            } else {
+            } else if folded.len() < chats.len() || chats.is_empty() {
                 ui.label(Text::new("Chats").strong().color(muted()));
             }
             if chats.is_empty() {
                 ui.weak("No conversations yet. Start one above.");
             }
             for (i, (id, title)) in chats.iter().filter(|(id, _)| Some(*id) == lead)
-                .chain(chats.iter().filter(|(id, _)| Some(*id) != lead)).enumerate() {
+                .chain(chats.iter().filter(|(id, _)| Some(*id) != lead && !folded.contains(id))).enumerate() {
                 if i == 1 && lead.is_some() {
                     ui.separator();
                     ui.strong("Other chats");
@@ -662,7 +668,8 @@ impl Desktop {
                         + super::remote_work::chat_width(ui, &self.view, *id)
                         + if runs.is_empty() { 0. } else { 23. };
                     let width = (ui.available_width() - if working { 0. } else { 42. } - extra).max(16.);
-                    let label = Text::new(title).size(15.);
+                    let display = super::connected::saved::display_title(&groups,&project.path,*id).unwrap_or(title);
+                    let label = Text::new(display).size(15.);
                     if super::thread_view::thread_button(
                         ui, if unread { label.strong().color(accent()) } else { label }, egui::vec2(width, 32.), false,
                     ).clicked() {
@@ -862,7 +869,9 @@ impl Desktop {
             if let Some(command)=setup {self.send(command);}
             if requirements!=project.requirements {action=Some("requirements");}
         }
-        if let Some(key) = connected_chat {
+        if let Some(request) = saved_project {
+            self.open_claude_project(request);
+        } else if let Some(key) = connected_chat {
             self.navigate_to(Page::Connected);
             self.connected.select(key, &self.tx);
         }

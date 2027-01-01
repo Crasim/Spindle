@@ -7,7 +7,7 @@ use tokio::{
 };
 
 pub(super) async fn scan(lib: &Library, selected: &str, force: bool) -> Result<Index> {
-    read(lib, selected, force, None).await
+    read(lib, selected, force, None, None).await
 }
 
 /// A foreground check must not wait for all other histories. Never use
@@ -23,7 +23,7 @@ pub(super) async fn focused(
             index.entries.insert(selected.to_owned(), old.clone());
             one.index = Arc::new(index);
         }
-        let mut book = read(&one, selected, force, Some(sid)).await?;
+        let mut book = read(&one, selected, force, Some(sid), None).await?;
         if let Some(row) = book.entries.values().next()
             && book.entries.len() == 1 && row.kind == kind && row.sid == sid
             && (selected.is_empty() || row.key == selected)
@@ -38,7 +38,28 @@ pub(super) async fn focused(
     scan(lib, selected, force).await
 }
 
-async fn read(lib: &Library, selected: &str, force: bool, focus: Option<&str>) -> Result<Index> {
+/// One foreground preview. No account, sharing or follow settings are inherited.
+pub(super) async fn imported_project(ids: &BTreeSet<String>, previous: Option<Arc<Index>>) -> Result<Index> {
+    ensure!(!ids.is_empty(), "No imported Claude sessions.");
+    let mut local = Library::default();
+    local.enabled.insert("claude-code".to_owned());
+    if let Some(index) = previous { local.index = index; }
+    let mut catalog = read(&local, "", false, None, Some(ids)).await?;
+    let keys: BTreeSet<_> = catalog.entries.values()
+        .filter(|s| ids.contains(&s.sid) && !s.timeline.is_empty())
+        .map(|s| s.timeline.clone()).collect();
+    ensure!(keys.len() == 1, "Could not match these saved sessions to a single local Claude project. Open Saved sessions to read the individual copies.");
+    let key = keys.into_iter().next().unwrap();
+    catalog.timeline = local.index.timeline.clone();
+    local.index = Arc::new(catalog);
+    let mut book = read(&local, &key, false, None, Some(ids)).await?;
+    book.entries.retain(|_, s| s.timeline == key);
+    ensure!(book.timeline.is_some() && book.entries.values().any(|s| ids.contains(&s.sid)),
+        "Claude project changed while opening. Refresh to try again.");
+    Ok(book)
+}
+
+async fn read(lib: &Library, selected: &str, force: bool, focus: Option<&str>, project_ids: Option<&BTreeSet<String>>) -> Result<Index> {
     let path = crate::migration::interpreter().context(
         "Install Python 3.11 or newer in Spindle’s dependency settings to connect local histories.",
     )?;
@@ -47,10 +68,10 @@ async fn read(lib: &Library, selected: &str, force: bool, focus: Option<&str>) -
         "import sys,json; code,payload=json.load(sys.stdin); exec(code,{'__name__':'connected_reader','request':payload})"]);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    run(lib, selected, force, focus, cmd).await
+    run(lib, selected, force, focus, project_ids, cmd).await
 }
 
-async fn run(lib: &Library, selected: &str, force: bool, focus: Option<&str>, mut cmd: Command) -> Result<Index> {
+async fn run(lib: &Library, selected: &str, force: bool, focus: Option<&str>, project_ids: Option<&BTreeSet<String>>, mut cmd: Command) -> Result<Index> {
     let mut wanted: BTreeSet<&str> = lib
         .shares
         .keys()
@@ -102,7 +123,7 @@ async fn run(lib: &Library, selected: &str, force: bool, focus: Option<&str>, mu
         include_str!("../pylib/usage_history.py"),"\n",include_str!("../pylib/project_history.py"),"\n",
         include_str!("../pylib/connected.py")),
         {"sources":lib.enabled,"index":index,"wanted":wanted,"selected":selected,"bulk":bulk,
-            "loaded":loaded,"stamps":stamps,"focus":focus,"project_cache":cache}]),
+            "loaded":loaded,"stamps":stamps,"focus":focus,"project_ids":project_ids,"project_cache":cache}]),
     )?;
     let mut proc = cmd
         .kill_on_drop(true)

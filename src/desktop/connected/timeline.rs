@@ -152,7 +152,8 @@ pub(super) fn groups(
                 ));
             }
             egui::CollapsingHeader::new(format!("Original sessions · {}", sessions.len()))
-                .default_open(searching || sessions.iter().any(|r| r.key == selected))
+                .id_salt(("originals", key))
+                .default_open(false)
                 .show(ui, |ui| {
                     for row in sessions {
                         ui.push_id(&row.key, |ui| {
@@ -242,7 +243,13 @@ impl Navigation {
                 });
             }
         };
-        show(ui, self, false);
+        let tasks = p.topics.iter().filter(|t| !t.unlinked).count();
+        if tasks > 0 {
+            egui::CollapsingHeader::new(format!("Task threads · {tasks}"))
+                .id_salt(("tasks", &p.key, !query.is_empty()))
+                .default_open(tasks <= 5 || !self.topic.is_empty() || !query.is_empty())
+                .show(ui, |ui| show(ui, self, false));
+        }
         let other = p.topics.iter().filter(|t| t.unlinked).count();
         if other > 0 {
             egui::CollapsingHeader::new(format!("Unlinked assignments · {other}"))
@@ -275,7 +282,13 @@ fn post(ui: &mut egui::Ui, m: &Post) {
     ui.add_space(8.);
 }
 
-fn part(ui: &mut egui::Ui, n: usize, item: &Source, open: &mut Option<String>) {
+fn part(
+    ui: &mut egui::Ui,
+    n: usize,
+    item: &Source,
+    open: &mut Option<String>,
+    copies: Option<&BTreeMap<String, u64>>,
+) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         ui.strong(if n == 0 {
@@ -288,7 +301,9 @@ fn part(ui: &mut egui::Ui, n: usize, item: &Source, open: &mut Option<String>) {
             ui.small("Via parent")
                 .on_hover_text("Claude listed this assignment’s parent session under this thread.");
         }
-        if ui.small_button("Open original").clicked() {
+        if copies.is_some_and(|c| !c.contains_key(&item.key)) {
+            ui.weak("No saved copy");
+        } else if copies.is_none() && ui.small_button("Open original").clicked() {
             *open = Some(item.key.clone());
         }
     });
@@ -317,7 +332,12 @@ fn part(ui: &mut egui::Ui, n: usize, item: &Source, open: &mut Option<String>) {
     ui.add_space(8.);
 }
 
-fn topic_body(ui: &mut egui::Ui, topic: &Topic, open: &mut Option<String>) {
+fn topic_body(
+    ui: &mut egui::Ui,
+    topic: &Topic,
+    open: &mut Option<String>,
+    copies: Option<&BTreeMap<String, u64>>,
+) {
     if topic.sources.is_empty() {
         ui.weak("Listed by Claude. The original session is unavailable on this device.");
     }
@@ -329,7 +349,7 @@ fn topic_body(ui: &mut egui::Ui, topic: &Topic, open: &mut Option<String>) {
         while posts.peek().is_some_and(|m| m.at < s.at) {
             post(ui, posts.next().unwrap());
         }
-        ui.push_id(&s.key, |ui| part(ui, n, s, open));
+        ui.push_id(&s.key, |ui| part(ui, n, s, open, copies));
     }
     for m in posts {
         post(ui, m);
@@ -356,15 +376,30 @@ impl Panel {
             }
             return;
         };
-        let nav = &mut self.navigation;
-        nav.reconcile(p);
-        let linked = p.topics.iter().filter(|t| !t.unlinked).count();
         ui.horizontal_wrapped(|ui| {
             ui.heading(&p.title);
             if let Some(row) = lib.index.entries.values().find(|r| r.timeline == p.key) {
                 super::links::picker(ui, lib, row, recent, tx);
             }
         });
+        if let Some(key) = self.navigation.history(ui, p, None) {
+            let back = std::mem::take(&mut self.navigation);
+            self.select(key, tx);
+            self.navigation = back;
+        }
+    }
+}
+
+impl Navigation {
+    pub(super) fn history(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Project,
+        copies: Option<&BTreeMap<String, u64>>,
+    ) -> Option<String> {
+        let nav = self;
+        nav.reconcile(p);
+        let linked = p.topics.iter().filter(|t| !t.unlinked).count();
         heading(ui, "Claude", linked, "thread");
         if p.missing > 0 || p.conflicts > 0 {
             ui.colored_label(
@@ -393,12 +428,57 @@ impl Panel {
                 if topic.is_some() && ui.small_button("← Main").clicked() {
                     jump = Some(String::new());
                 }
+                // The transcript initially scrolls to the bottom. Keep the
+                // saved chat reachable even when the assignment is far above.
+                if let (Some(t), Some(copies)) = (topic, copies) {
+                    let mut saved = t
+                        .sources
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(|(_, s)| copies.contains_key(&s.key));
+                    if let Some((_, last)) = saved.next() {
+                        if ui
+                            .small_button("Open saved chat")
+                            .on_hover_text("Open the latest saved session for this task")
+                            .clicked()
+                        {
+                            open = Some(last.key.clone());
+                        }
+                        if t.sources
+                            .iter()
+                            .filter(|s| copies.contains_key(&s.key))
+                            .count()
+                            > 1
+                        {
+                            ui.menu_button("Earlier sessions", |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(240.)
+                                    .show(ui, |ui| {
+                                        for (i, source) in saved {
+                                            if ui
+                                                .button(format!(
+                                                    "Session {} · {}",
+                                                    i + 1,
+                                                    when(source.at / 1000)
+                                                ))
+                                                .clicked()
+                                            {
+                                                open = Some(source.key.clone());
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                    }
+                }
                 ui.strong(topic.map_or("Main conversation", |t| &t.title));
             });
             egui::ScrollArea::vertical().id_salt(("history",&p.key,&nav.topic)).auto_shrink([false,false])
                 .stick_to_bottom(true).show(ui,|ui|{
                     if let Some(t)=topic {
-                        topic_body(ui,t,&mut open);
+                        topic_body(ui,t,&mut open,copies);
                     } else {
                         if p.main.is_empty(){ui.weak("No coordinator messages saved locally. Select a thread to see its work.");}
                         let start=p.main.len().saturating_sub(48+nav.older);
@@ -458,10 +538,6 @@ impl Panel {
         if let Some(id) = jump {
             nav.choose(&id);
         }
-        if let Some(key) = open {
-            let back = std::mem::take(nav);
-            self.select(key, tx);
-            self.navigation = back;
-        }
+        open
     }
 }

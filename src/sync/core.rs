@@ -719,7 +719,7 @@ pub fn lww(records: &[(&String, &Envelope, &Body)]) -> Option<serde_json::Value>
         };
         for (k, v) in obj {
             // These chat records are merged across revisions by the conversation adapter.
-            if r.1.kind == Kind::Chat && matches!(k.as_str(), "turns" | "context_summary" | "helper_run") {
+            if r.1.kind == Kind::Chat && matches!(k.as_str(), "turns" | "context_summary" | "helper_run" | "read_through") {
                 continue;
             }
             let changed = r.2.changed.is_empty() || r.2.changed.iter().any(|c| c == k);

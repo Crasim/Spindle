@@ -39,7 +39,7 @@ pub(super) fn generic_title(title: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b"_-:".contains(&b)))
 }
 
-pub(super) fn prompt_title(prompt: &str) -> Option<String> {
+pub(crate) fn prompt_title(prompt: &str) -> Option<String> {
     let mut text = prompt
         .get(..prompt.floor_char_boundary(prompt.len().min(65536)))?
         .trim();

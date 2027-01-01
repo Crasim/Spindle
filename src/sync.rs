@@ -68,6 +68,8 @@ pub struct Pairing {
     own_chats: BTreeSet<u64>,
     #[serde(default)]
     local_removals: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_reads: BTreeMap<u64, String>,
     pub remote_work: BTreeMap<u64, String>,
 }
 
@@ -77,6 +79,7 @@ impl Pairing {
     }
 
     pub(crate) fn remove_local(&mut self, id: u64) {
+        self.pending_reads.remove(&id);
         if let Some(head) = self.heads.remove(&id) {
             self.local_removals.insert(head);
         }
@@ -86,6 +89,7 @@ impl Pairing {
     }
 
     pub fn delete(&mut self, id: u64) {
+        self.pending_reads.remove(&id);
         self.own_chats.remove(&id);
         if let Some(head) = self.heads.remove(&id) {
             self.local_removals.insert(head.clone());
@@ -185,6 +189,7 @@ pub fn pair(root: &Path, pass: &str) -> Result<Pairing> {
         pending_deletes: Default::default(),
         own_chats: Default::default(),
         local_removals: Default::default(),
+        pending_reads: Default::default(),
         remote_work: Default::default(),
     })
 }
@@ -216,13 +221,16 @@ pub fn refresh(root: &Path, state: &mut State) -> Result<usize> {
 }
 
 fn publish_record(dir: &Path, pair: &Pairing, record: &Record) -> Result<String> {
-    let bytes = serde_json::to_vec(&record)?;
+    publish_file(dir, pair, "thread", serde_json::to_vec(&record)?)
+}
+
+fn publish_file(dir: &Path, pair: &Pairing, prefix: &str, bytes: Vec<u8>) -> Result<String> {
     ensure!(
         bytes.len() as u64 + 28 <= LIMIT,
         "Thread exceeds the 16 MiB sync limit"
     );
     let revision = revision_id(&pair.key, &bytes);
-    let path = dir.join(format!("thread-{revision}.spindle"));
+    let path = dir.join(format!("{prefix}-{revision}.spindle"));
     if !path.try_exists()? {
         let sealed = vault::seal(&pair.key, revision.as_bytes(), bytes.clone())?;
         if let Err(e) = write(&path, &sealed) {
@@ -314,10 +322,33 @@ fn reconcile(root: &Path, state: &mut State, pair: &mut Pairing) -> Result<usize
         pair.fingerprints.insert(id, hash);
         changes += 1;
     }
+    // Receipts refer to a specific encrypted revision and never advance the
+    // conversation head. Old clients only look for thread-*.spindle.
+    for (id, mark) in pair.pending_reads.clone() {
+        if let Some(head) = pair.heads.get(&id)
+            && state.folder_read_version(id).as_ref() == Some(&mark)
+        {
+            let payload = format!("read:{head}").into_bytes();
+            let key = format!("read-{}", revision_id(&pair.key, &payload));
+            if !pair.seen.contains(&key) {
+                publish_file(&dir, pair, "read", payload)?;
+                pair.seen.insert(key);
+                changes += 1;
+            }
+        }
+        pair.pending_reads.remove(&id);
+    }
     let mut waiting = BTreeMap::new();
+    let mut receipts = BTreeSet::new();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let name = entry.file_name();
+        if let Some(key) = name.to_str().and_then(|s| s.strip_suffix(".spindle"))
+            && key.starts_with("read-") && !pair.seen.contains(key)
+        {
+            receipts.insert(key.to_owned());
+            continue;
+        }
         let Some(rev) = name
             .to_str()
             .and_then(|s| s.strip_prefix("thread-"))
@@ -426,6 +457,9 @@ fn reconcile(root: &Path, state: &mut State, pair: &mut Pairing) -> Result<usize
             state.chats.insert(id, c);
         }
         state.note_synced_chat(id, reused.is_none() && !preserved_conflict);
+        if state.viewed_chat == Some(id) && let Some(mark) = state.folder_read_version(id) {
+            pair.pending_reads.insert(id, mark);
+        }
         if preserved_conflict {
             crate::diagnostics::sync(state, id, crate::diagnostics::SyncDecision::PreservedSeparateChat { active_local_work }, parent_id.into_iter().collect());
         }
@@ -435,6 +469,18 @@ fn reconcile(root: &Path, state: &mut State, pair: &mut Pairing) -> Result<usize
         pair.heads.insert(id, rev.clone());
         pair.seen.insert(rev);
         changes += 1;
+    }
+    if !receipts.is_empty() {
+        for (&id, head) in &pair.heads {
+            let payload = format!("read:{head}").into_bytes();
+            let tag = revision_id(&pair.key, &payload);
+            let key = format!("read-{tag}");
+            if !receipts.contains(&key) { continue; }
+            let bytes = read(&dir.join(format!("{key}.spindle")), 256)?;
+            ensure!(vault::open(&pair.key, tag.as_bytes(), &bytes)? == payload, "Invalid read marker");
+            pair.seen.insert(key);
+            changes += usize::from(state.unread.remove(&id));
+        }
     }
     Ok(changes)
 }
@@ -446,6 +492,46 @@ mod tests {
     fn reply(state: &mut State, q: &str, a: &str) {
         state.history.push(Message::new("user", q));
         state.history.push(Message::new("assistant", a));
+    }
+    #[test]
+    fn synced_read_status_in_a_paired_project_folder_does_not_fork_the_thread() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        projects::create(dir.path(), "Shared")?;
+        let paired = || -> Result<State> {
+            Ok(State {
+                sync: Some(pair(dir.path(), "shared project test")?),
+                ..Default::default()
+            })
+        };
+        let mut a = paired()?;
+        let mut b = paired()?;
+        let id = a.chat_id;
+        reply(&mut a, "question", "first");
+        a.note_thread_update(id);
+        refresh(dir.path(), &mut a)?;
+        refresh(dir.path(), &mut b)?;
+        let remote = *b.chats.keys().next().unwrap();
+        assert!(b.unread.contains(&remote));
+        b.switch_chat(Some(remote))?;
+        refresh(dir.path(), &mut b)?;
+        refresh(dir.path(), &mut a)?;
+        assert!(!a.unread.contains(&id));
+        assert!(a.chats.is_empty());
+        assert_eq!(refresh(dir.path(), &mut a)?, 0);
+        reply(&mut a, "again", "second");
+        a.note_thread_update(id);
+        refresh(dir.path(), &mut a)?;
+        refresh(dir.path(), &mut b)?;
+        assert!(b.unread.contains(&remote));
+        assert_eq!(b.history.len(), 4);
+        assert!(b.chats.is_empty());
+        b.mark_chat_read(remote);
+        reply(&mut a, "once more", "third");
+        refresh(dir.path(), &mut a)?;
+        refresh(dir.path(), &mut b)?;
+        refresh(dir.path(), &mut a)?;
+        assert!(a.unread.contains(&id) && b.unread.contains(&remote));
+        Ok(())
     }
     #[test]
     fn identical_first_turns_belong_to_distinct_threads() {

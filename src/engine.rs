@@ -2127,8 +2127,8 @@ The user denied this action. Continue with other work or explain the denial. Do 
             "/read-imports" => {
                 let ids: Vec<_> = self.state.unread.iter().copied()
                     .filter(|id| self.state.historical_import(*id)).collect();
-                for id in &ids { self.state.unread.remove(id); }
-                Ok(format!("Marked {} imported conversations as read on this device.", ids.len()))
+                for id in &ids { self.state.mark_chat_read(*id); }
+                Ok(format!("Marked {} imported conversations as read.", ids.len()))
             }
             "/import-harness" => {
                 let status = crate::migration::receive(&mut self.state, args)?;
@@ -2250,7 +2250,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
                 let visible: Option<u64> = serde_json::from_str(args)?;
                 self.state.viewed_chat = visible.filter(|id| *id == self.state.chat_id);
                 if let Some(id) = self.state.viewed_chat {
-                    self.state.unread.remove(&id);
+                    self.state.mark_chat_read(id);
                 }
                 Ok(String::new())
             }
@@ -2309,7 +2309,7 @@ The user denied this action. Continue with other work or explain the denial. Do 
             "/open" => {
                 let id = args.parse()?;
                 if self.state.chat_id == id {
-                    self.state.unread.remove(&id);
+                    self.state.mark_chat_read(id);
                 } else {
                     self.state.switch_chat(Some(id))?;
                 }

@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 pub(crate) mod native;
 #[cfg(not(target_os = "android"))]
 mod reader;
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn preview_imports(ids: &BTreeSet<String>, previous: Option<Arc<Index>>) -> Result<Index> {
+    reader::imported_project(ids, previous).await
+}
 mod sharing;
 pub(crate) mod follow;
 pub(crate) mod timeline;

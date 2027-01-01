@@ -40,6 +40,58 @@ fn open(space: &Space, gid: &str) -> Result<State> {
 }
 
 #[test]
+fn synced_read_status_does_not_rebuild_or_hold_up_a_long_conversation() -> Result<()> {
+    let mut space = Space::create("desktop", None)?;
+    let rows = line(1000);
+    space.put_chat("chat", json!({"title":"Chat","turns":rows}), vec![], true)?;
+    let mut state = open(&space, "chat")?;
+    import(&mut state, &space)?;
+    let history = state.history.clone();
+    let metadata = space.value(Kind::Chat, "chat");
+    let mut link = Link {
+        place: Place::Folder {
+            path: PathBuf::from("test"),
+        },
+        progress: Progress::default(),
+    };
+    link.progress
+        .pushed
+        .extend(space.store.records.keys().cloned());
+    let sync = state.space.as_mut().unwrap();
+    sync.links.push(link);
+    sync.status.checked.insert(0, "Test".into());
+    // All messages have been sent. An unsent receipt must not block a reply.
+    let mark = rows.last().unwrap().h.clone();
+    space.put_chat(
+        "chat",
+        json!({"project":null, "read_through":mark}),
+        vec!["read_through".into()],
+        false,
+    )?;
+    assert_eq!(space.value(Kind::Chat, "chat"), metadata);
+    state.unread.insert(state.chat_id);
+    import(&mut state, &space)?;
+    assert!(!state.unread.contains(&state.chat_id));
+    assert!(state.history.shares_storage(&history));
+    assert!(append::unchanged(
+        state.space.as_ref().unwrap(),
+        &state,
+        "chat",
+        state.chat_id
+    ));
+    confirm_open(&mut state, &space);
+    assert!(
+        state
+            .space
+            .as_ref()
+            .unwrap()
+            .confirmed_contact(&state, state.chat_id, crate::automation::now())
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
 fn verified_tail_skips_tree_rebuild_and_invalidates_contact_on_local_edit() -> Result<()> {
     let mut space = Space::create("desktop", None)?;
     let rows = line(1001);
