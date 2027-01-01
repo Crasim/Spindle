@@ -96,7 +96,8 @@ def receipt(text):
 
 def project_part(path, snapshot, entry):
     events, calls, titles, roots, triggers, agents, routes = {}, {}, {}, set(), set(), [], {}
-    started, channel, task, parent, rename = 0, "", "", "", ""
+    started, channel, task, rename = 0, "", "", ""
+    parents, directory = set(), set()
     clipped = False
     reports = []
     coordinators, replies = {}, {}
@@ -135,7 +136,9 @@ def project_part(path, snapshot, entry):
                 if kind not in ("message", "text", "onboarding", "thread_started", "message_routed"):
                     continue
                 text = item.get("text")
-            add(m.get("id"), event_time(m.get("created_at")), role, text, topic, 3)
+            # A project message may also be quoted in read_thread. Prefer
+            # its main-chat copy regardless of which file was synced last.
+            add(m.get("id"), event_time(m.get("created_at")), role, text, topic, 3 if topic else 4)
 
     for r in project_records(path, snapshot, entry["sid"]):
         if r["type"] == "gap":
@@ -166,14 +169,15 @@ def project_part(path, snapshot, entry):
             relay = project_xml(body(content), "relay")
             if relay is not None and relay.get("from") == "coordinator":
                 if relay.get("reason") == "spawn":
-                    parent = parent or project_id(relay.get("session"))
+                    if parent := project_id(relay.get("session")):
+                        parents.add(parent)
                     task = task or (relay.findtext("note") or "").strip()[:1800]
                 if project_id(r.get("hearthRelayThreadTs")):
                     roots.add(r["hearthRelayThreadTs"])
                 for item in r.get("hearthRelayRows", []):
                     if item.get("where") == "timeline":
                         role = {"owner":"You", "agent":"Claude"}.get(item.get("author_kind"))
-                        add(item.get("id"), event_time(item.get("written_at")), role, item.get("text"), rank=4)
+                        add(item.get("id"), event_time(item.get("written_at")), role, item.get("text"), rank=5)
                         if project_id(item.get("id")) and project_id(item.get("in_reply_to")):
                             replies[item["id"]] = item["in_reply_to"]
                 for m in relay.iter("cited"):
@@ -212,22 +216,29 @@ def project_part(path, snapshot, entry):
             elif name == "list_threads":
                 for row in data.get("sessions", []):
                     tid = project_id(row.get("thread_id"))
-                    if tid and project_id(row.get("session_id")):
+                    session = project_id(row.get("session_id"))
+                    if tid and session:
                         titles[tid] = [at, readable_title(row.get("title"))[:150]]
+                        # A launch relay calls a directory session session_X.
+                        # Accept only the complete, case-sensitive Claude ID.
+                        if re.fullmatch(r"cse_[A-Za-z0-9]{24}", session):
+                            directory.add(("session_" + session[4:], tid))
             elif name == "read_project_chat":
                 read_messages(data, "")
             elif name == "read_thread" and topic:
                 read_messages(data, topic)
             elif name == "post_message" and topic and project_id(data.get("message_id")):
                 roots.add(topic)
-                add(data["message_id"], call_at, "Claude", args.get("text"), topic, 5, True)
+                add(data["message_id"], call_at, "Claude", args.get("text"), topic, 6, True)
             elif name == "rename_thread":
                 rename = readable_title(args.get("title"))[:150]
     if not channel:
         raise ValueError("Project identity unavailable")
     if len(roots) == 1 and rename:
         titles[next(iter(roots))] = [at, rename]
+    parent = next(iter(parents)) if len(parents) == 1 else ""
     return dict(stamp=entry["stamp"], started=started, parent=parent, task=task,
+                directory=sorted(directory),
                 roots=sorted(roots), triggers=sorted(triggers), events=events, agents=agents,
                 titles=titles, routes=routes, reports=reports, clipped=clipped,
                 coordinators=coordinators, replies=replies)
@@ -239,6 +250,7 @@ def assemble_project(book, paths, key, old):
     if not files:
         return
     cache, titles, groups, routes, events = {}, {}, defaultdict(list), defaultdict(set), {}
+    directory, observed = defaultdict(set), defaultdict(set)
     missing, repeats, conflicts, size = 0, 0, 0, 0
     coordinators, replies = {}, {}
     ordered = sorted(files, key=lambda k: (files[k]["updated"], k))
@@ -275,6 +287,13 @@ def assemble_project(book, paths, key, old):
                 titles[topic] = (at, title)
         for mid, topic in part["routes"].items():
             routes[mid].add(topic)
+        # Rebuild from this project's current files, including unchanged
+        # cached parts. A late listing can resolve a previously unlinked task.
+        if part["stamp"] == entry["stamp"]:
+            for parent, topic in part["directory"]:
+                directory[parent].add(topic)
+        if part["parent"]:
+            observed[part["parent"]].update(part["roots"])
         for mid, event in part["events"].items():
             prior = events.get(mid)
             if prior:
@@ -294,10 +313,19 @@ def assemble_project(book, paths, key, old):
                 matches.update(routes.get(mid, ()))
                 if mid in titles:
                     matches.add(mid)
+        via_parent = False
+        if not matches:
+            parent = part.get("parent")
+            choices = directory.get(parent)
+            # A coordinator may own multiple topics. Never infer a thread
+            # from siblings alone, or override conflicting direct evidence.
+            if choices and len(choices) == 1 and observed[parent] <= choices:
+                matches = choices
+                via_parent = True
         topic = next(iter(matches)) if len(matches) == 1 else ""
         groups[topic or "unlinked/" + k].append(dict(
             key=k, at=part.get("started", 0), task=part.get("task", ""),
-            agents=part.get("agents", []), parent=part.get("parent", ""),
+            agents=part.get("agents", []), parent=part.get("parent", ""), via_parent=via_parent,
             reports=part.get("reports", []),
             triggers=part.get("triggers", []),
             unavailable=not part or part["clipped"] or part["stamp"] != files[k]["stamp"]))

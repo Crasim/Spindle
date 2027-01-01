@@ -9,7 +9,8 @@ On the computer where Claude saved its work, enable **Claude Code**, expand the 
 - The main view combines available user and coordinator messages in time order. Spindle recognizes repeated copies by message ID and marks changes of coordinator where Claude recorded them. **Earlier messages** loads more of the timeline.
 - Choose a topic on the left, or **Browse threads** in a narrow window. A count such as **×3** means three original sessions are filed together. Session dividers identify each assignment. Expand **Reports to coordinator** and individual agents for details.
 - Use **Open original** to inspect a session and **← Project timeline** to return to the same topic. **Original sessions** also lists each source individually.
-- **Unlinked assignments** keeps work without a unique topic separate. The same request can start several independent assignments. Matching titles or a shared coordinator alone never join them.
+- **Via parent** means the assignment lacks a direct thread ID and Claude’s saved thread directory lists its parent session under exactly one topic in this project. If that directory arrives later, the open assignment follows its topic.
+- **Unlinked assignments** keeps work without a unique topic separate. Conflicting directory entries or contradictory thread IDs on sibling assignments prevent a parent match. Matching titles or a shared coordinator alone never join sessions.
 
 The timeline is a local, read-only view. It can only show messages, thread listings and reports recorded on this computer. A listed thread may have no local transcript. Selecting the timeline never sends a message, shares the assembled data, or changes a source file. Branching, syncing and experimental connected send still use individual original sessions.
 

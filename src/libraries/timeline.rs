@@ -32,6 +32,8 @@ pub(crate) struct Source {
     pub task: String,
     pub agents: Vec<Agent>,
     pub triggers: Vec<String>,
+    #[serde(default)]
+    pub via_parent: bool,
     pub unavailable: bool,
     #[serde(default)]
     pub reports: Vec<Report>,

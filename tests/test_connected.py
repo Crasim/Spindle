@@ -86,12 +86,12 @@ class Connected(unittest.TestCase):
         self.assertNotIn(b"private thinking",data)
         return json.loads(data)
 
-    def worker(self,sid,topic="",day=1,project="A",title="Shared label"):
+    def worker(self,sid,topic="",day=1,project="A",title="Shared label",parent="parent",directory=()):
         file=self.cl.with_name(sid+".jsonl")
         t=f"2026-01-{day:02d}T00:01:00Z"
         base=dict(sessionId=sid,cwd="/work/farm",timestamp=t,projectsSession=True)
         wake=f'<wake><project type="project" id="{project}"><message from="human" trigger="true" id="request" sent-at="2026-01-01T00:00:00Z">Start {project} 🌾</message></project></wake>'
-        relay='<relay from="coordinator" session="parent" reason="spawn"><note>Task '+sid+'</note></relay>'
+        relay=f'<relay from="coordinator" session="{parent}" reason="spawn"><note>Task {sid}</note></relay>'
         append(file, dict(base,type="user",isMeta=True,hearthRelayThreadTs=topic,
                          message=dict(role="user",content=relay)),
                dict(base,type="user",projectsUserTurn=True,message=dict(role="user",content=wake)))
@@ -100,13 +100,86 @@ class Connected(unittest.TestCase):
                        dict(type="tool_use",id=key,name="mcp__hearthbot__"+name,input=args)])),
                        dict(base,type="user",message=dict(role="user",content=[
                        dict(type="tool_result",tool_use_id=key,content=json.dumps(data))])))
+        if directory or topic:
+            entries=[dict(thread_id=t,session_id=s,title=title) for t,s in directory]
+            if topic:
+                entries.append(dict(thread_id=topic,session_id="remote-"+topic,title=title))
+            call("list_threads",{},dict(sessions=entries),"l")
         if topic:
-            call("list_threads",{},dict(sessions=[dict(thread_id=topic,session_id="remote-"+topic,title=title)]),"l")
             call("post_message",dict(text="Reply "+sid),dict(message_id="posted-"+sid,thread_id=topic),"p")
             call("read_project_chat",{},dict(messages=[
                 dict(id="msg",created_at=t,author="agent",body="I'm on it."),
                 dict(id="hidden",created_at=t,author="agent",body='{"kind":"status","text":"internal"}')]),"h")
         return file
+
+    def test_assignment_requires_unique_project_scoped_parent_directory_match(self):
+        core="01Ab"*6
+        parent="session_"+core
+        alias="cse_"+core
+        self.worker("first",parent=parent)
+        self.worker("short",parent=parent[:-1])
+        self.worker("case",parent=parent.lower())
+        self.worker("elsewhere","other",project="B",directory=[("foreign",alias)])
+        book=self.scan(sources=["claude-code"])
+        key=next(e["timeline"] for e in book["entries"].values() if e["sid"]=="first")
+        def advance():
+            nonlocal book
+            book=self.scan(book,["claude-code"],wanted=[],selected=key)
+            return {book["entries"][s["key"]]["sid"]:(t["id"] if not t["unlinked"] else "",s["via_parent"])
+                    for t in book["timeline"]["topics"] for s in t["sources"]}
+        self.assertEqual(advance()["first"],("",False))
+        listing=self.worker("directory","other",directory=[("one",alias)])
+        result=advance()
+        self.assertEqual(result["first"],("one",True))
+        self.assertEqual(result["case"],("",False))
+        self.assertEqual(result["short"],("",False))
+        self.assertNotIn("elsewhere",result)
+        self.assertEqual(advance(),result)
+        conflict=self.worker("different","third",directory=[("two",alias)])
+        self.assertEqual(advance()["first"],("",False))
+        conflict.unlink()
+        self.assertEqual(advance()["first"],("one",True))
+        direct=self.worker("explicit","two",parent=parent)
+        result=advance()
+        self.assertEqual(result["explicit"],("two",False))
+        self.assertEqual(result["first"],("",False))
+        direct.unlink()
+        listing.unlink()
+        self.assertEqual(advance()["first"],("",False))
+
+    def test_topic_copy_never_displaces_identical_main_message(self):
+        main=self.worker("first","topic1")
+        file=self.worker("copy")
+        base=dict(sessionId="copy",projectsSession=True,timestamp="2026-01-01T00:04:00Z")
+        append(file,dict(base,type="assistant",message=dict(role="assistant",content=[
+                   dict(type="tool_use",id="threadread",name="mcp__hearthbot__read_thread",input={})])),
+               dict(base,type="user",message=dict(role="user",content=[
+                   dict(type="tool_result",tool_use_id="threadread",content=json.dumps(dict(
+                       thread_id="topic1",messages=[dict(id="msg",author="agent",body="I'm on it.",
+                       created_at=base["timestamp"])])))])))
+        for offset in [5,-5]:
+            stamp=main.stat().st_mtime+offset
+            os.utime(file,(stamp,stamp))
+            book=self.scan(sources=["claude-code"])
+            key=next(e["timeline"] for e in book["entries"].values() if e["sid"]=="first")
+            view=self.scan(book,["claude-code"],wanted=[],selected=key)["timeline"]
+            self.assertEqual([m["id"] for m in view["main"]],["request","msg"])
+            self.assertEqual([m["id"] for t in view["topics"] for m in t["posts"]],["posted-first"])
+
+    @unittest.skipUnless(os.environ.get("SPINDLE_LIBRARY_TEST_BIN"),"Requires the compiled Spindle test executable")
+    def test_automatic_project_refresh(self):
+        (self.root/"test-only").touch()
+        core="01Xy"*6
+        self.worker("first",parent="session_"+core)
+        self.worker("topic","topic2",day=2,directory=[("topic1","cse_"+core)]).rename(self.root/"topic.jsonl")
+        self.worker("next","topic1",day=3).rename(self.root/"next.jsonl")
+        run=subprocess.run([os.environ["SPINDLE_LIBRARY_TEST_BIN"],
+                            "desktop::connected::timeline::tests::automatic_project_refresh",
+                            "--exact","--ignored","--nocapture"],
+                           env=dict(self.env,SPINDLE_LIBRARY_FIXTURE=str(self.root)),capture_output=True,text=True,timeout=45)
+        self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+        self.assertIn("1 passed",run.stdout)
+        self.assertIn("Automatic scan for 3 sessions",run.stdout)
 
     def test_dynamic_project_is_scoped_by_channel_and_topic_not_parent_or_title(self):
         self.worker("second","topic1",3)

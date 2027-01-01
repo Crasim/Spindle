@@ -199,6 +199,20 @@ impl Navigation {
         self.older = 0;
     }
 
+    fn reconcile(&mut self, p: &Project) {
+        if self.topic.is_empty() || p.topics.iter().any(|t| t.id == self.topic) {
+            return;
+        }
+        // A directory can arrive after its assignment. Keep the reader in
+        // the same conversation when the temporary entry gains a topic.
+        let destination = self.topic.strip_prefix("unlinked/").and_then(|key| {
+            p.topics
+                .iter()
+                .find(|t| t.sources.iter().any(|s| s.key == key))
+        });
+        self.choose(destination.map_or("", |t| &t.id));
+    }
+
     fn topics(&mut self, ui: &mut egui::Ui, p: &Project) {
         if button(ui, "Main conversation", self.topic.is_empty()) {
             self.choose("");
@@ -270,6 +284,10 @@ fn part(ui: &mut egui::Ui, n: usize, item: &Source, open: &mut Option<String>) {
             format!("Session {}", n + 1)
         });
         ui.small(when(item.at / 1000));
+        if item.via_parent {
+            ui.small("Via parent")
+                .on_hover_text("Claude listed this assignment’s parent session under this thread.");
+        }
         if ui.small_button("Open original").clicked() {
             *open = Some(item.key.clone());
         }
@@ -339,9 +357,7 @@ impl Panel {
             return;
         };
         let nav = &mut self.navigation;
-        if !nav.topic.is_empty() && !p.topics.iter().any(|t| t.id == nav.topic) {
-            nav.choose("");
-        }
+        nav.reconcile(p);
         let linked = p.topics.iter().filter(|t| !t.unlinked).count();
         ui.horizontal_wrapped(|ui| {
             ui.heading(&p.title);
