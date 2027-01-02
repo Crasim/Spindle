@@ -174,6 +174,7 @@ impl Engine {
         }
         if let Some(run) = self.state.bobbins.runs.get_mut(&chat) {
             run.awaiting_answer = None;
+            crate::bobbins::name_interview(&mut self.state, chat, &answer);
         }
         let thread=self.state.thread_mut(chat)?;
         thread.questions.remove(at);

@@ -223,6 +223,16 @@ pub struct Run {
     pub finish_interview: bool,
     #[serde(default)]
     pub brief_saved: bool,
+    /// Sticky even after a suggestion is rejected or the borrowed page is removed.
+    #[serde(default)]
+    pub home_only: bool,
+}
+
+/// Don't stream a tool transcript while a notebook run could still read a
+/// borrowed page or draft an edit. Publish ordinary work once it finishes.
+pub(crate) fn withhold_chat(state: &State, chat: u64) -> bool {
+    state.bobbins.runs.get(&chat).is_some_and(|r| r.home_only
+        || (!r.interview && r.configuration.continuity && r.status.active()))
 }
 
 #[derive(Deserialize)]
@@ -710,9 +720,34 @@ pub(crate) fn queue(
             interview: false,
             finish_interview: false,
             brief_saved: false,
+            home_only: false,
         },
     );
+    crate::sync::bobbin::changed(state, chat);
     Ok(chat)
+}
+
+pub(crate) const INTERVIEW_START: &str = "Help me work out what I need. Start by asking about my goal.";
+
+fn task_title(prefix: &str, subject: &str) -> String {
+    let clean = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    continuity::excerpt(&format!("{prefix} · {clean}"), 100).trim_end().to_owned()
+}
+
+pub(crate) fn name_interview(state: &mut State, chat: u64, input: &str) {
+    let Some(run) = state.bobbins.runs.get(&chat).filter(|r| r.interview) else { return };
+    let goal = continuity::dialogue(state, chat).into_iter()
+        .filter(|(owner, _)| *owner).map(|(_, text)| text).chain([input])
+        .map(str::trim).find(|s| !s.is_empty() && *s != INTERVIEW_START)
+        .unwrap_or(&run.configuration.purpose);
+    let title = task_title(&format!("Interview #{chat}"), goal);
+    let name = run.configuration.name.clone();
+    state.bobbins.runs.get_mut(&chat).unwrap().title = title.clone();
+    if let Ok(thread) = state.thread_mut(chat) && !thread.title_edited {
+        thread.title = format!("{name} · {title}");
+    }
+    state.note_thread_update(chat);
+    crate::sync::bobbin::changed(state, chat);
 }
 
 fn interview(s:&mut State,models:&[String],key:&str,text:&str)->Result<u64>{
@@ -720,12 +755,12 @@ fn interview(s:&mut State,models:&[String],key:&str,text:&str)->Result<u64>{
     let chat=queue(s,models,key,None,Some(text),automation::now(),0)?;
     let run=s.bobbins.runs.get_mut(&chat).unwrap();
     run.interview=true;
-    run.title="Getting to know your work".into();
     run.configuration.read_project=false;
     run.configuration.output_files=false;
     run.configuration.web=false;
     run.configuration.check_back=false;
     run.configuration.continuity=false;
+    name_interview(s, chat, text);
     Ok(chat)
 }
 
@@ -761,10 +796,26 @@ pub fn finish(state: &mut State, chat: u64, status: Status, outcome: &str) {
             thread.questions.clear();
         }
         state.note_thread_update(chat);
+        crate::sync::bobbin::changed(state, chat);
     }
 }
 
 pub fn recover(state: &mut State) {
+    let legacy: Vec<_> = state.bobbins.runs.iter()
+        .filter(|(_, r)| r.interview && r.title == "Getting to know your work")
+        .map(|(&id, _)| id).collect();
+    for chat in legacy {
+        name_interview(state, chat, "");
+    }
+    // An upgrade cannot retract a previous sync. Protect pending reviews from
+    // being exported again, including to a newly joined space.
+    for profile in state.bobbins.profiles.values() {
+        for proposal in profile.desk.book.pages.values().filter_map(|p| p.suggestion.as_ref()) {
+            if let Some(run) = state.bobbins.runs.get_mut(&proposal.chat) {
+                run.home_only = true;
+            }
+        }
+    }
     let pending: BTreeSet<_> = state
         .queue
         .iter()
@@ -1123,7 +1174,7 @@ impl crate::engine::Engine {
                 ensure!(p.can_dispatch() && p.revision==revision && p.desk.generation==run.generation,
                     "The Bobbin changed. Review the current settings and interview again.");
                 let draft=AssignmentDraft{
-                    title:continuity::excerpt(&p.draft.purpose,100).to_owned(),
+                    title:task_title(&format!("Brief #{chat}"), text.trim_start_matches('#').trim()),
                     prompt:text.trim().to_owned(),
                     done:"Deliver the agreed result in the requested format and explain anything left open.".into()
                 };

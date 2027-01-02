@@ -253,6 +253,7 @@ pub(crate) fn allows_start(state: &State, peer: &str) -> bool {
 }
 
 pub(crate) fn permitted(state: &State, peer: &str, chat: u64) -> bool {
+    if crate::bobbins::withhold_chat(state, chat) { return false; }
     let Some(sync) = &state.space else {
         return false;
     };

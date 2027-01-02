@@ -51,7 +51,7 @@ impl Screen {
         &mut self,
         ui: &mut egui::Ui,
         key: &str,
-        tasks: Vec<(Option<u64>, &str, bool)>,
+        tasks: Vec<(Option<u64>, &str, bool, bool)>,
         page: Page,
         current: u64,
     ) -> (bool, Option<u64>) {
@@ -83,9 +83,13 @@ impl Screen {
                 .id_salt(("tasks", key))
                 .default_open(tasks.len() <= 5)
                 .show(ui, |ui| {
-                    for (chat, title, running) in tasks {
+                    for (chat, title, running, home_only) in tasks {
+                        if home_only {
+                            ui.weak(format!("{title} · Home only"));
+                            continue;
+                        }
                         let Some(chat) = chat else {
-                            ui.weak("Waiting for thread sync");
+                            ui.weak(if running { title } else { "Waiting for thread sync" });
                             continue;
                         };
                         let title = if running {
@@ -241,6 +245,10 @@ impl Screen {
         };
         if self.tab == Tab::Runs {
             for t in &c.tasks {
+                if t.home_only {
+                    ui.weak(format!("{} · {} · Open on {}", t.title, t.status.label(), m.device));
+                    continue;
+                }
                 if let Some(chat) = local(t) {
                     if ui
                         .link(format!("{} · {}", t.title, t.status.label()))
@@ -249,17 +257,21 @@ impl Screen {
                         open = Some(chat);
                     }
                 } else {
-                    ui.weak(format!("{} · Waiting for chat sync", t.title));
+                    ui.weak(format!("{} · {}", t.title, if t.status.active() { t.status.label() } else { "Waiting for chat sync" }));
                 }
             }
         } else {
             egui::ScrollArea::vertical()
                 .id_salt(("mirror", key))
                 .stick_to_bottom(true)
-                .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 215.).clamp(120., 620.))
+                .max_height((ui.clip_rect().height() * 0.4).clamp(120., 620.))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for t in c.tasks.iter().take(12).rev() {
+                        if t.home_only {
+                            ui.weak(format!("{} · {} · Open on {}", t.title, t.status.label(), m.device));
+                            continue;
+                        }
                         if let Some(chat) = local(t) {
                             if t.assignment {
                                 if ui
@@ -283,7 +295,7 @@ impl Screen {
                                 open = Some(chat);
                             }
                         } else {
-                            ui.weak(format!("{} · Waiting for chat sync", t.title));
+                            ui.weak(format!("{} · {}", t.title, if t.status.active() { t.status.label() } else { "Waiting for chat sync" }));
                         }
                     }
                 });

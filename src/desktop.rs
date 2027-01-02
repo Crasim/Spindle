@@ -4357,7 +4357,7 @@ impl eframe::App for Desktop {
                     }
                     Page::Subagent => chat_layout::column(ui, layout.column, |ui| self.subagent_page(ui)),
                     Page::Notes => self.notes_page(ui),
-                    Page::Bobbins => egui::ScrollArea::vertical().id_salt("bobbins").show(ui, |ui| self.bobbins_page(ui)).inner,
+                    Page::Bobbins => self.bobbins_page(ui),
                     Page::ChatSearch => self.search_chats(ui),
                     Page::Archive => self.archive_page(ui),
                     Page::Connected => {

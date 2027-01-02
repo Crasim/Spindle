@@ -117,17 +117,17 @@ pub(in crate::desktop) fn compose_reply(
             if ui.add(egui::Button::new(choice).wrap()).clicked() { result = Some((json!(i), false)); }
         }
     });
-    let send = egui::ScrollArea::vertical().id_salt(key).max_height(125.).show(ui, |ui| {
+    let (send, edit) = egui::ScrollArea::vertical().id_salt(key).max_height(125.).show(ui, |ui| {
         let send = !mobile_navigation(ui.ctx()) && ui.memory(|m| m.has_focus(ui.make_persistent_id(key)))
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         let response = ime.multiline(ui, key, &mut draft, |edit| edit.hint_text("Your reply…")
             .desired_width(f32::INFINITY).desired_rows(2).char_limit(4000));
         if response.changed() { ui.data_mut(|d| d.insert_temp(key, draft.clone())); }
-        send
+        (send, response)
     }).inner;
     let ready = !draft.trim().is_empty() && draft.trim().len() <= 4000;
     if draft.trim().len() > 4000 { ui.weak("Keep your answer under 4,000 bytes."); }
-    ui.horizontal_wrapped(|ui| {
+    let buttons = ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(ready,egui::Button::new("Send")).clicked() || ready && send { result = Some((json!(draft.trim()), false)); }
         if interview && ui.button("Draft brief now").on_hover_text("Finish with this reply or skip this question if the box is empty").clicked()
             && draft.trim().len() <= 4000 {
@@ -135,6 +135,7 @@ pub(in crate::desktop) fn compose_reply(
         }
         if ui.small_button("Skip").clicked() { result = Some((Value::Null, false)); }
     });
+    super::follow_input(ui, &edit, buttons.response.rect.bottom() + 6.);
     result
 }
 

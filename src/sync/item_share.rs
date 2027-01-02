@@ -408,7 +408,7 @@ async fn exchange(state: State, cmd: Command, dir: PathBuf) -> Result<Update> {
             let Some((thread, h)) = state.thread_data(id) else {
                 continue;
             };
-            if !link.includes(id, thread.project.as_deref()) {
+            if !link.includes(id, thread.project.as_deref()) || crate::bobbins::withhold_chat(&state, id) {
                 continue;
             }
             let gid = link

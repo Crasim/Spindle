@@ -137,6 +137,25 @@ fn label(app: &Desktop, model: &str) -> String {
     format!("{} / {tag}", app.provider_name(provider))
 }
 
+// The native keyboard resizes the outer viewport. The reply editor can
+// also have an inner scrollbar, so reveal the controls from the outer UI.
+fn follow_input(ui: &mut egui::Ui, edit: &egui::Response, bottom: f32) {
+    if !edit.has_focus() || !mobile_navigation(ui.ctx()) { return; }
+    let key = edit.id.with("bobbin-viewport");
+    let height = ui.clip_rect().height();
+    let shrank = ui.data_mut(|data| {
+        let previous = data.get_temp::<f32>(key);
+        data.insert_temp(key, height);
+        previous.is_none_or(|old| old > height)
+    });
+    if (shrank || edit.gained_focus() || edit.changed()) && bottom > ui.clip_rect().bottom() {
+        let mut rect = edit.rect;
+        rect.max.y = bottom;
+        rect.min.y = rect.min.y.max(bottom - 180.);
+        ui.scroll_to_rect(rect, Some(egui::Align::Max));
+    }
+}
+
 fn field(
     ime: &mut android_ime::ComposerIme,
     ui: &mut egui::Ui,
@@ -145,11 +164,14 @@ fn field(
     rows: usize,
 ) {
     ui.label(label);
-    ime.multiline(ui, ("bobbin", label), value, |edit| {
+    let response = ime.multiline(ui, ("bobbin", label), value, |edit| {
         edit.desired_width(f32::INFINITY)
             .desired_rows(rows)
             .char_limit(if rows == 1 { 240 } else { 6_000 })
     });
+    if label == "Message" {
+        follow_input(ui, &response, response.rect.bottom() + 54.);
+    }
     ui.add_space(6.);
 }
 
@@ -377,7 +399,7 @@ impl Desktop {
                     let rows = self.view.state.bobbins.runs.iter().rev().filter(|(chat,r)|r.bobbin==*id &&
                         self.view.state.thread_data(**chat).is_some_and(|(t,_)|!t.archived));
                     let tasks=rows.filter(|(_,r)|r.assignment.is_some() || r.handed_from.is_some() || r.interview)
-                        .map(|(&chat,r)|(Some(chat),r.title.as_str(),r.status.active())).collect();
+                        .map(|(&chat,r)|(Some(chat),r.title.as_str(),r.status.active(),false)).collect();
                     let (show, chat) = screen.tree(ui, id, tasks, self.page, self.view.state.chat_id);
                     open |= show;
                     task = chat;
@@ -390,7 +412,7 @@ impl Desktop {
                 if screen.selected.as_ref()==Some(key) {
                     ui.indent(("remote-work",key),|ui|{
                         let tasks=m.card.tasks.iter().filter(|t|t.assignment || t.interview)
-                            .map(|t|(crate::sync::thread_live::start_chat(&self.view.state,&t.chat),t.title.as_str(),t.status.active())).collect();
+                            .map(|t|(crate::sync::thread_live::start_chat(&self.view.state,&t.chat),t.title.as_str(),t.status.active(),t.home_only)).collect();
                         let (show,chat)=screen.tree(ui,key,tasks,self.page,self.view.state.chat_id);
                         open |= show;
                         if chat.is_some(){task=chat;}
@@ -408,7 +430,12 @@ impl Desktop {
     pub(super) fn bobbins_page(&mut self, ui: &mut egui::Ui) {
         let mut screen = std::mem::take(&mut self.bobbins);
         let lane = super::chat_layout::Layout::reader(ui.available_rect_before_wrap(), false).column;
-        super::chat_layout::column(ui, lane, |ui| screen.render(self, ui));
+        // Keep the column clip fixed to the viewport as its contents scroll.
+        super::chat_layout::column(ui, lane, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("bobbins", &screen.selected, screen.tab as u8))
+                .show(ui, |ui| screen.render(self, ui));
+        });
         self.bobbins = screen;
     }
 
@@ -814,7 +841,7 @@ impl Screen {
                 let ready = !p.paused && app.view.models.contains(&p.draft.model);
                 if ui.add_enabled(ready && self.sent_chat.is_none(),egui::Button::new("Talk it through…"))
                     .on_hover_text("Interview me about this work before proposing an assignment").clicked() {
-                    let text=if self.message.trim().is_empty() {"Help me work out what I need. Start by asking about my goal."} else {self.message.as_str()};
+                    let text=if self.message.trim().is_empty() {crate::bobbins::INTERVIEW_START} else {self.message.as_str()};
                     self.sent_chat=Some(app.view.state.bobbins.runs.keys().next_back().copied().unwrap_or(0));
                     send(app,json!({"action":"interview","id":id,"text":text}));
                 }

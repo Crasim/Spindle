@@ -196,6 +196,7 @@ pub(crate) fn context(state: &State, run: &Run, window: u64) -> String {
             continue;
         };
         if previous.bobbin != run.bobbin
+            || previous.home_only
             || previous.assignment != run.assignment
             || previous.status != Status::Done
             || !profile.accepts(previous)

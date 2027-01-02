@@ -1191,6 +1191,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
     let compress = space.can_compress_chats();
     let mut reads = Vec::new();
     for id in ids {
+        if crate::bobbins::withhold_chat(state, id) { continue; }
         let Some((thread, history)) = state.thread_data(id) else {
             continue;
         };

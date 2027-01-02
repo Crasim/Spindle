@@ -5236,6 +5236,7 @@ fn route_resolved_call(
         let (status, detail) = match questions::post(state, chat, model, question, choices) {
             Ok(true) if is_bobbin => {
                 state.bobbins.runs.get_mut(&chat).unwrap().awaiting_answer = Some(steps + 1);
+                crate::sync::bobbin::changed(state, chat);
                 set_tool_note(state, chat, env.call.summary(), "Waiting for your answer");
                 return;
             }

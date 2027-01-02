@@ -136,7 +136,9 @@ To discuss an existing Spindle note, save it, open **Notes → Share with a Bobb
 2. To send work or answer questions from a paired device, on the home device open **Settings → Sync → Devices → Manage** for that sender. Enable **Allow this device to run conversations here** only for trusted devices.
 3. Open **Bobbins** on the other device. The home computer appears under **Run on**. Check **Needs attention** for questions. Work and schedules still run at home. One message at a time can wait per host for up to 24 hours. Both devices need a sync pass for delivery and another for the receipt. Use **Sync now** if background sync is off. Bobbin sync uses regular device sync. A relay-only website does not store these records.
 
-Paired devices see recent task links, questions and the Bobbin's own notebook pages. Review suggestions and snapshots of shared notes stay on the home device. Run transcripts can contain quoted material and tool results and follow normal conversation sharing. Turning off Bobbin sync withdraws the listing on the next sync. Previously synced chats remain under their normal policies.
+Paired devices see recent tasks, questions and the Bobbin's own notebook pages. With background sync enabled, new work, answers and receipts can go directly to an available paired device. Hosted check-ins still use the configured schedule. An offline device will need to reconnect.
+
+Interviews and messages can sync, so leave private text out of your instructions. A notebook task's transcript waits until the task finishes. If the Bobbin reads a note you lent it or proposes an edit, the transcript stays on the home device. Other devices show its status and where to review it. Start a separate task to create more synced pages. Turning off Bobbin sync withdraws the listing on the next sync. Earlier copies of chats are retained.
 
 ## Notes
 

@@ -30,6 +30,10 @@ pub(crate) struct Mailbox {
     acknowledged: BTreeMap<String, Receipt>,
     #[serde(skip)]
     inbox: BTreeMap<String, Letter>,
+    // Only for the transport pass following a changed publication. Never saved
+    // or replicated. A targeted request or receipt takes priority over fan-out.
+    #[serde(skip)]
+    pub(super) direct: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -62,6 +66,8 @@ pub(crate) struct Task {
     pub status: Status,
     pub interview: bool,
     pub assignment: bool,
+    #[serde(default)]
+    pub home_only: bool,
     pub question: Option<(u64, String, Vec<String>)>,
 }
 
@@ -126,6 +132,19 @@ impl Mailbox {
         }
         (true, Some("Queued for the home device · Waiting for sync"))
     }
+}
+
+pub(crate) fn changed(state: &mut State, chat: u64) {
+    if state.bobbins.runs.get(&chat).is_some_and(|r|
+        state.space.as_ref().is_some_and(|s| s.bobbin.enabled(&r.bobbin))) {
+        super::live::want(state, Want::Activity);
+    }
+}
+
+pub(super) fn direct_allowed(s: &SyncState, peer: &str) -> bool {
+    !s.paused && s.switches.background && s.switches.peers && s.switches.conversations
+        && !s.source_paused(peer)
+        && !s.device_rules.get(peer).is_some_and(|r| r.blocked.contains("conversations"))
 }
 
 pub(crate) fn share(state: &mut State, id: &str, enabled: bool) -> Result<String> {
@@ -263,9 +282,8 @@ pub(super) fn publish(
             if tasks.len() >= 80 && r.awaiting_answer.is_none() {
                 continue;
             }
-            let Some(gid) = s.chats.get(&chat) else {
-                continue;
-            };
+            let withheld = crate::bobbins::withhold_chat(state, chat);
+            if !withheld && !s.chats.contains_key(&chat) { continue; }
             let Some((t, _)) = state.thread_data(chat) else {
                 continue;
             };
@@ -278,13 +296,15 @@ pub(super) fn publish(
             let question = t
                 .questions
                 .first()
-                .filter(|_| r.awaiting_answer.is_some())
+                .filter(|_| !r.home_only && r.awaiting_answer.is_some())
                 .map(|q| (q.id, q.prompt.clone(), q.choices.clone()));
             tasks.push(Task {
                 run: r.id.clone(),
-                chat: gid.clone(),
-                title: r.title.clone(),
+                chat: super::thread_live::gid(s, chat),
+                title: if r.home_only { format!("Notebook review · #{chat}") }
+                    else if withheld { format!("Working · #{chat}") } else { r.title.clone() },
                 status: r.status,
+                home_only: r.home_only,
                 interview: r.interview,
                 assignment: r.assignment.is_some() || r.handed_from.is_some(),
                 question,
@@ -335,6 +355,8 @@ pub(super) fn publish(
         );
         active.insert(key);
     }
+    let mut broadcast = n > 0;
+    let mut targets = BTreeSet::new();
     for (peer, l) in &s.bobbin.sent {
         if !s.switches.conversations
             || l.sent < now() - TTL
@@ -354,6 +376,7 @@ pub(super) fn publish(
             continue;
         }
         let key = format!("{prefix}mail/{peer}");
+        let before = n;
         n += usize::from(
             space
                 .put(
@@ -363,15 +386,18 @@ pub(super) fn publish(
                 )?
                 .is_some(),
         );
+        if n > before { targets.insert(peer.clone()); }
         active.insert(key);
     }
     for (peer, ack) in &s.bobbin.received {
         let key = format!("{prefix}ack/{peer}");
+        let before = n;
         n += usize::from(
             space
                 .put(Kind::Settings, &key, json!({"ack":ack}))?
                 .is_some(),
         );
+        if n > before { targets.insert(peer.clone()); }
         active.insert(key);
     }
     // Withdraw archived, unshared or removed profiles and delivered messages.
@@ -388,7 +414,19 @@ pub(super) fn publish(
         })
         .collect::<Vec<_>>();
     for key in stale {
+        broadcast |= !key.starts_with(&format!("{prefix}mail/"));
         n += usize::from(space.delete(Kind::Settings, &key)?.is_some());
+    }
+    // Export takes place after fetch. Wake the next pass only for real deltas,
+    // never for an idle mirror, a timer or a hosted endpoint.
+    if broadcast || !targets.is_empty() {
+        for link in &s.links {
+            let super::adapter::Place::Peer { device: Some(peer), .. } = &link.place else { continue };
+            let priority = targets.contains(peer);
+            if (broadcast || priority) && direct_allowed(s, peer) && space.is_member(peer) {
+                *s.bobbin.direct.entry(peer.clone()).or_default() |= priority;
+            }
+        }
     }
     Ok(n)
 }

@@ -105,19 +105,20 @@ fn interview_renders_saved_speakers_and_sends_multiline_answers() -> anyhow::Res
             choices: vec![],
             model: "one".into(),
         });
+        let height = std::cell::Cell::new(800.);
         let frame = |app: &mut Desktop, events| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         Pos2::ZERO,
-                        egui::vec2(width, 800.),
+                        egui::vec2(width, height.get()),
                     )),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| app.bobbins_page(ui));
+                        app.bobbins_page(ui);
                     });
                 },
             )
@@ -146,14 +147,30 @@ fn interview_renders_saved_speakers_and_sends_multiline_answers() -> anyhow::Res
         assert!(position("What format?").y > position("Wakeward").y);
         click(&mut app, position("Your reply…"));
         let response = "A checklist\nInclude reasons and follow-up decisions.".to_owned();
+        if width == 360. {
+            // Simulate a phone keyboard covering the lower part of the screen.
+            height.set(440.);
+        }
         frame(&mut app, vec![Event::Paste(response.clone())]);
+        for _ in 0..24 { frame(&mut app, vec![]); }
         let page = frame(&mut app, vec![]);
+        assert!(visible_text(&page, "Draft brief now").is_some(), "hidden by keyboard at {width}");
         click(&mut app, visible_text(&page, "Send").unwrap());
         let msg = commands.try_recv()?;
         let cmd: Value = serde_json::from_str(msg.strip_prefix("/bobbin ").unwrap())?;
         assert_eq!(cmd["value"], response);
         assert_eq!(cmd["question"], 42);
         assert!(commands.try_recv().is_err());
+        height.set(360.);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![
+            Event::PointerMoved(Pos2::new(width / 2., 40.)),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -1500.), modifiers: Modifiers::NONE },
+        ]);
+        for _ in 0..24 { frame(&mut app, vec![]); }
+        let bottom = frame(&mut app, vec![]);
+        assert!(visible_text(&bottom, "Open conversation").is_some(), "clipped at {width}");
     }
     Ok(())
 }

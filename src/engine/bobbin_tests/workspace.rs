@@ -72,7 +72,7 @@ async fn paired_bobbin_owner_keeps_execution_and_answers_exactly_once() -> Resul
     let p = e.state.bobbins.profiles.get_mut(&id).unwrap();
     p.draft.instructions = "do not copy my instructions".into();
     p.desk.book.insert("Decision", "Own page", None)?;
-    p.desk
+    let lent = p.desk
         .book
         .insert("Private", "Lent text", Some("test.md".into()))?;
     let mut host_round = async |e: &mut Engine| -> Result<()> {
@@ -112,6 +112,8 @@ async fn paired_bobbin_owner_keeps_execution_and_answers_exactly_once() -> Resul
     let m = &mailbox.mirrors[&key];
     assert_eq!(m.device, "Studio");
     assert!(m.needs_answer());
+    assert!(m.card.tasks[0].title.contains("Track our decisions"));
+    assert!(m.card.tasks[0].title.contains(&format!("#{chat}")));
     assert_eq!(
         m.pages,
         vec![("Decision".to_string(), "Own page".to_string())]
@@ -187,6 +189,29 @@ async fn paired_bobbin_owner_keeps_execution_and_answers_exactly_once() -> Resul
     assert_eq!(e.state.queue.len(), 1);
     assert_eq!(e.state.queue[0].text, "What changed?");
     assert!(phone.state.queue.is_empty());
+    let review = e.state.queue[0].origin.unwrap();
+    let hidden = |e: &Engine| !e.state.space.as_ref().unwrap().chats.contains_key(&review);
+    assert!(hidden(&e), "don't publish before the model chooses its tools");
+    assert!(!prompt(&e, 0)?.contains("Lent text"));
+    let hash = e.state.bobbins.profiles[&id].desk.book.pages[&lent].hash();
+    complete(&mut e, &json!({"name":"read_note","args":{"path":lent}}).to_string())?;
+    assert!(e.state.bobbins.runs[&review].home_only);
+    host_round(&mut e).await?;
+    assert!(hidden(&e));
+    complete(&mut e,&json!({"name":"patch_note","args":{"path":lent,"hash":hash,"find":"Lent","replace":"Revised"}}).to_string())?;
+    complete(&mut e, "Lent text becomes Revised text.")?;
+    e.state = serde_json::from_slice(&serde_json::to_vec(&e.state)?)?;
+    assert!(e.state.bobbins.profiles[&id].desk.book.pages[&lent].suggestion.is_some());
+    host_round(&mut e).await?;
+    phone_round(&mut phone).await?;
+    assert!(hidden(&e));
+    let task = &phone.state.space.as_ref().unwrap().bobbin.mirrors[&key].card.tasks[0];
+    assert!(task.home_only && task.status == Status::Done && task.question.is_none());
+    assert!(crate::sync::thread_live::start_chat(&phone.state, &task.chat).is_none());
+    let copy = serde_json::to_string(&phone.state)?;
+    assert!(!copy.contains("Lent text") && !copy.contains("Revised text"));
+    send(&mut e, &id, "Continue")?;
+    assert!(!prompt(&e, 0)?.contains("Revised text"));
     phone.state.space.as_mut().unwrap().switches.conversations = false;
     phone_round(&mut phone).await?;
     assert!(
@@ -224,5 +249,27 @@ async fn paired_bobbin_owner_keeps_execution_and_answers_exactly_once() -> Resul
             .mirrors
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn interviews_use_the_first_goal_and_preserve_renames_on_upgrade() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut e = tests::fixture(tmp.path());
+    let id = create(&mut e, "Inky")?;
+    action(&mut e, json!({"action":"interview","id":id,"text":crate::bobbins::INTERVIEW_START}))?;
+    let chat = e.state.queue[0].origin.unwrap();
+    complete(&mut e, r#"{"name":"ask_user","args":{"question":"Goal?","choices":[]}}"#)?;
+    let q = e.state.thread_data(chat).unwrap().0.questions[0].id;
+    action(&mut e, json!({"action":"answer","id":id,"chat":chat,"question":q,"value":"Plan\nWakeward 🚢","finish":true}))?;
+    assert!(e.state.bobbins.runs[&chat].title.contains("Plan Wakeward 🚢"));
+    complete(&mut e, "Plan Wakeward")?;
+    e.state.bobbins.runs.get_mut(&chat).unwrap().title = "Getting to know your work".into();
+    let thread = e.state.thread_mut(chat)?;
+    thread.title_edited = true;
+    thread.title = "My own title".into();
+    crate::bobbins::recover(&mut e.state);
+    assert!(e.state.bobbins.runs[&chat].title.contains("Plan Wakeward 🚢"));
+    assert_eq!(e.state.thread_data(chat).unwrap().0.title, "My own title");
     Ok(())
 }

@@ -637,6 +637,11 @@ fn routing_state(state: &State) -> State {
             r.chats.insert(state.chat_id,id.clone());
         }
         r.exchange_view.clone_from(&s.exchange_view);
+        for (peer, priority) in &s.bobbin.direct {
+            if super::bobbin::direct_allowed(s, peer) {
+                r.bobbin.direct.insert(peer.clone(), *priority);
+            }
+        }
         for (peer, &(chat, second)) in &s.direct_runs {
             if s.switches.peers && super::thread_live::permitted(state, peer, chat) && !s.source_paused(peer) {
                 r.direct_runs.insert(peer.clone(), (chat, second));
@@ -673,7 +678,10 @@ pub(crate) fn start(state: &mut State, why: Want) -> tokio::task::JoinHandle<Exc
             s.links.iter().map(|l| l.place.clone()).collect())
     });
     let mut routing = routing_state(state);
-    if let Some(s) = &mut state.space { s.direct_runs.clear(); }
+    if let Some(s) = &mut state.space {
+        s.direct_runs.clear();
+        s.bobbin.direct.clear();
+    }
     if let Some(s)=routing.space.as_mut(){
         s.wanted=if explicit || !live.jobs.is_empty() {Some(Want::Now)} else if why!=Want::Now {Some(why)} else {None};
     }
@@ -844,6 +852,45 @@ mod exchange_tests {
     use crate::sync::{adapter, core::Kind, space::tests::joined};
     use serde_json::json;
 
+    #[test]
+    fn bobbin_direct_delivery_respects_pause_and_leaves_low_host_on_schedule() -> Result<()> {
+        let mut home = Space::create("Home", None)?;
+        let phone = joined(&mut home, "Phone");
+        let peer = phone.id.device.id.clone();
+        let members: Vec<_> = home.members().into_iter().map(|m| m.id).collect();
+        let mut s = SyncState::new(home.id.clone());
+        let now = crate::automation::now() as u64;
+        for place in [
+            Place::Peer { device: Some(peer.clone()), addr: "127.0.0.1:39115".into() },
+            Place::Hosted { url: "https://example.invalid/spindle-sync/index.php".into() },
+        ] {
+            let mut link = Link { place, progress: Default::default() };
+            link.progress.schedule.checked(now);
+            s.links.push(link);
+        }
+        let mut state = State::default();
+        state.space = Some(s);
+        let routes = |state: &State| -> Result<Vec<usize>> {
+            let mut route = routing_state(state);
+            let sync = route.space.as_mut().unwrap();
+            sync.wanted = Some(Want::Activity);
+            let mut ts = transports(sync, &members)?;
+            select_routes(sync, &mut ts, now + 1, false);
+            assert!(sync.links.iter().all(|l| l.progress.schedule.last == now));
+            Ok(ts.into_iter().map(|(i, _)| i).collect())
+        };
+        assert!(routes(&state)?.is_empty());
+        state.space.as_mut().unwrap().bobbin.direct.insert(peer.clone(), true);
+        assert_eq!(routes(&state)?, [0]);
+        state.space.as_mut().unwrap().switches.background = false;
+        assert!(routes(&state)?.is_empty());
+        let s = state.space.as_mut().unwrap();
+        s.switches.background = true;
+        s.device_rules.entry(peer).or_default().blocked.insert("conversations".into());
+        assert!(routes(&state)?.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn run_on_pushes_reply_to_only_the_requester_despite_low_checkins() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -972,7 +1019,7 @@ mod exchange_tests {
 fn select_routes(s: &mut SyncState, ts: &mut Vec<(usize, Transport)>, now: u64, force: bool) {
     let signal = s.wanted == Some(Want::Activity);
     let direct = |t: &Transport| matches!(t, Transport::Peer(c)
-        if c.device.as_ref().is_some_and(|id| s.direct_runs.contains_key(id)));
+        if c.device.as_ref().is_some_and(|id| s.direct_runs.contains_key(id) || s.bobbin.direct.contains_key(id)));
     // During a direct handoff, don't divide the interactive timeout among
     // sleeping devices. An explicit sync and send preflight still check all.
     let priority = !force && signal && ts.iter().any(|(_, t)| direct(t));
@@ -987,9 +1034,11 @@ fn select_routes(s: &mut SyncState, ts: &mut Vec<(usize, Transport)>, now: u64, 
         } else { direct(t) }
     });
     ts.sort_by_key(|(_, t)| match t {
-        _ if direct(t) => 0,
-        Transport::Hosted(c) if c.is_point() => 2,
-        _ => 1,
+        Transport::Peer(c) if c.device.as_ref().is_some_and(|id|
+            s.direct_runs.contains_key(id) || s.bobbin.direct.get(id) == Some(&true)) => 0,
+        _ if direct(t) => 1,
+        Transport::Hosted(c) if c.is_point() => 3,
+        _ => 2,
     });
 }
 
