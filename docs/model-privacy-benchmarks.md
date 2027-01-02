@@ -23,6 +23,10 @@ All 34,816 filtered messages matched the reference byte for byte. These timings 
 
 The timing harness uses the app’s filter in an isolated Windows release build with synthetic message containers, six workers and no provider requests. It varies 82 fixtures with a unique prefix per turn. Long turns combine 24 fixtures. Token counts use the bundled tokenizer before window overlap or special tokens. The reference reproduces the previous serial path above 512 misses with the improved cache lookup. Cold history figures are single wall times with the model loaded. Repeat and append are medians of nine passes. Live values measure 31 independent prompts during a separate history scan. First use including model load took 51–75 ms. Workload and machine load vary. The Android build has a two-worker cap and was not timed here.
 
+### Final single-pass check for long replies
+
+With the compilers idle, the tagged beta.184 code rechecked the same 1,024 long messages in 16.28 s versus 111.86 s for the serial SDK, a 6.87× speedup. The final filtered outputs matched for all 1,024 messages. A prompt submitted during a separate history scan took 6.7 ms at the median and 8.4 ms at p95. Checking the full cached context again took 234 ms at the median, and appending one turn took 260 ms. A prior run during compilation took 17.68 s. The difference between 16.28 s and the earlier 16.77 s grouping trial is small relative to run-to-run variation.
+
 ## Privacy evaluation and engine trials
 
 [Explore both runs and filter individual mistakes](benchmarks/privacy-windows.html) or [repeat the experiments](../tools/privacy-eval/README.md). The tests below used a Windows Ryzen 7 8700G. The GPU was excluded throughout.
