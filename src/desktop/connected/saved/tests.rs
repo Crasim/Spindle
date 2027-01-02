@@ -87,7 +87,7 @@ fn only_unmodified_dynamic_imports_fold() -> Result<()> {
         .push(crate::ollama::Message::new("assistant", "Newer"));
     app.view.state.unread.insert(1);
     let out = frame(&ctx, 285., |ui| {
-        let groups = collect(ui, &app.view, 1..=9);
+        let groups = collect(ui, &app, 1..=9);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[&path].len(), 1);
         let mut hidden = BTreeSet::new();
@@ -102,7 +102,7 @@ fn only_unmodified_dynamic_imports_fold() -> Result<()> {
     let pos =
         visible_text(&out, "▸ Saved sessions · 2 · 1 unread").context("Missing saved sessions")?;
     click(&ctx, 285., pos, |ui| {
-        let groups = collect(ui, &app.view, 1..=9);
+        let groups = collect(ui, &app, 1..=9);
         controls(
             ui,
             &app.view,
@@ -113,7 +113,7 @@ fn only_unmodified_dynamic_imports_fold() -> Result<()> {
         );
     });
     let _ = frame(&ctx, 285., |ui| {
-        let groups = collect(ui, &app.view, 1..=9);
+        let groups = collect(ui, &app, 1..=9);
         let mut hidden = BTreeSet::new();
         controls(ui, &app.view, &path, &groups, &mut None, &mut hidden);
         assert!(hidden.is_empty());
@@ -126,6 +126,128 @@ fn only_unmodified_dynamic_imports_fold() -> Result<()> {
         visible_text(&project, "Main conversation").is_some(),
         "Missing project page entry"
     );
+    Ok(())
+}
+
+#[test]
+fn saved_phone_sidebar_and_inline_links_use_the_same_threads() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctx, mut app) = fixture(dir.path(), 0);
+    let path = dir.path().to_owned();
+    crate::projects::create(&path, "Phone project")?;
+    app.projects
+        .recent
+        .push(crate::projects::existing(&path)?.unwrap());
+    let mut rows = Vec::new();
+    for (id, task, channel, root) in [
+        (11, "Build the bridge", "a", "river"),
+        (12, "Repair the ship", "a", ""),
+        (13, "Check bridge supports", "a", "river"),
+        (14, "Other project", "b", "river"),
+    ] {
+        let mut c = Conversation::default();
+        c.thread.project = Some(path.clone());
+        c.thread.imported_from = Some(format!("claude-code:fake-{id}"));
+        c.thread.title = task.into();
+        let relay = format!(
+            r#"<relay from="coordinator" reason="spawn"><note>{task}</note><cited where="timeline" id="ack" author="coordinator" at="2026-01-01T00:01:00Z">I will get started</cited></relay>"#
+        );
+        let wake = format!(
+            r#"<wake><project id="{channel}" type="project"><message id="start" from="human" trigger="true" sent-at="2026-01-01T00:00:00Z">Build a crossing</message><thread ts="{root}"/></project></wake>"#
+        );
+        for text in [relay, wake] {
+            c.history.push(crate::ollama::Message::new("user", text));
+        }
+        rows.push((id, String::new(), c.history.clone()));
+        if channel == "a" {
+            app.view.state.insert_import(id, c);
+        }
+    }
+    let p = libraries::timeline::Project::from_saved("a", "Example".into(), rows);
+    ensure!(p.sessions() == 3 && p.missing == 1 && p.topics.len() == 2 && p.main.len() == 2);
+    let sites = p.call_sites();
+    ensure!(
+        sites.len() == 1 && sites["start"].len() == 2,
+        "Do not link every quoted message"
+    );
+    let ids = (11..=13).map(|id| (id, format!("fake-{id}"))).collect();
+    let mut index = libraries::Index::default();
+    index.timeline = Some(std::sync::Arc::new(p));
+    app.projects.outline = Some(Preview {
+        path: path.clone(),
+        channel: "a".into(),
+        sessions: ids,
+        navigation: Default::default(),
+        pending: None,
+        book: Some(std::sync::Arc::new(index)),
+        copies: (11..=13).map(|id| (format!("saved/{id}"), id)).collect(),
+        error: None,
+    });
+    app.drawer = true;
+    let sidebar = |ui: &mut egui::Ui, app: &mut crate::desktop::Desktop| {
+        app.thread_list(ui, true);
+        assert!(ui.min_rect().width() <= 304.);
+    };
+    let out = frame(&ctx, 304., |ui| sidebar(ui, &mut app));
+    let caret = visible_text(&out, "▸").context("missing tree toggle")?;
+    click(&ctx, 304., caret, |ui| sidebar(ui, &mut app));
+    let out = frame(&ctx, 304., |ui| sidebar(ui, &mut app));
+    ensure!(app.drawer && app.projects.claude.is_none());
+    ensure!(visible_text(&out, "×2").is_some());
+    let item = visible_text(&out, "Repair the ship").context("missing sidebar child")?;
+    click(&ctx, 304., item, |ui| sidebar(ui, &mut app));
+    ensure!(!app.drawer && app.projects.claude.as_ref().unwrap().navigation.topic == "saved/12");
+    let out = frame(&ctx, 320., |ui| app.preview_claude_project(ui));
+    ensure!(visible_text(&out, "Open saved chat").is_some());
+    app.go_back(&ctx);
+    ensure!(
+        app.projects
+            .claude
+            .as_ref()
+            .unwrap()
+            .navigation
+            .topic
+            .is_empty()
+    );
+    let out = frame(&ctx, 320., |ui| app.preview_claude_project(ui));
+    ensure!(visible_text(&out, "↳ Repair the ship").is_some());
+    let link = visible_text(&out, "↳ Build the bridge").context("missing call link")?;
+    click(&ctx, 320., link, |ui| app.preview_claude_project(ui));
+    ensure!(app.projects.claude.as_ref().unwrap().navigation.topic == "river");
+    let out = frame(&ctx, 320., |ui| app.preview_claude_project(ui));
+    ensure!(
+        app.projects
+            .claude
+            .as_ref()
+            .unwrap()
+            .navigation
+            .assignment
+            .as_deref()
+            == Some("saved/11"),
+        "A link into a multi-session thread must target the original assignment"
+    );
+    let back = visible_text(&out, "← Main").context("missing return")?;
+    click(&ctx, 320., back, |ui| app.preview_claude_project(ui));
+    ensure!(
+        app.projects
+            .claude
+            .as_ref()
+            .unwrap()
+            .navigation
+            .topic
+            .is_empty()
+    );
+    for width in [320., 400., 1250.] {
+        let out = frame(&ctx, width, |ui| {
+            app.preview_claude_project(ui);
+            assert!(ui.min_rect().width() <= width);
+        });
+        ensure!(visible_text(&out, "Threads · 2").is_some());
+        ensure!(
+            visible_text(&out, "Find a thread").is_none()
+                && visible_text(&out, "Repair the ship").is_none()
+        );
+    }
     Ok(())
 }
 
@@ -154,7 +276,7 @@ fn saved_project_from_snapshot() -> Result<()> {
     ensure!(!ids.is_empty());
     let mut groups = Groups::new();
     let _ = frame(&ctx, 280., |ui| {
-        groups = collect(ui, &app.view, ids.iter().copied())
+        groups = collect(ui, &app, ids.iter().copied())
     });
     println!(
         "Saved {} groups {} sizes {:?}",
@@ -185,6 +307,22 @@ fn saved_project_from_snapshot() -> Result<()> {
         && !s.contains("Untitled conversation")
         && !s.contains("The messages below are picked by the coordinator")
         && !s.contains("This session is being continued")));
+    let offline = libraries::timeline::Project::from_saved(
+        channels.keys().next().unwrap(),
+        "Snapshot".into(),
+        group
+            .ids
+            .keys()
+            .map(|&id| (id, String::new(), state.thread_data(id).unwrap().1.clone()))
+            .collect(),
+    );
+    println!(
+        "Saved only: {} sessions, {} unique messages, {} assignments, {} main messages with targets.",
+        offline.sessions(),
+        offline.main.len(),
+        offline.topics.len(),
+        offline.call_sites().len()
+    );
     let original = state.libraries.enabled.clone();
     let project = crate::projects::existing(path)?.context("Missing project")?;
     app.projects.recent.push(project);
@@ -221,6 +359,24 @@ fn saved_project_from_snapshot() -> Result<()> {
         p.missing
     );
     ensure!(!p.main.is_empty() && preview.copies.len() == group.ids.len());
+    let sites = p.call_sites();
+    let targets: BTreeSet<_> = sites.values().flat_map(|links| links.keys()).collect();
+    println!(
+        "Linked {} topics from {} messages, {} links, {} receipt sites.",
+        targets.len(),
+        sites.len(),
+        sites.values().map(|s| s.len()).sum::<usize>(),
+        p.main.iter().filter(|m| !m.calls.is_empty()).count()
+    );
+    let child = p.topics.first().unwrap();
+    let child_id = child.id.clone();
+    let label = child.title.clone();
+    app.drawer = true;
+    let out = frame(&ctx, 340., |ui| app.thread_list(ui, true));
+    let pos = visible_text(&out, &label).context("Sub-thread missing from drawer")?;
+    click(&ctx, 340., pos, |ui| app.thread_list(ui, true));
+    ensure!(!app.drawer && app.projects.claude.as_ref().unwrap().navigation.topic == child_id);
+    app.go_back(&ctx);
     for width in [360., 1120.] {
         let out = frame(&ctx, width, |ui| app.preview_claude_project(ui));
         ensure!(visible_text(&out, "Main conversation").is_some());

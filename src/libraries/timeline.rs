@@ -4,7 +4,12 @@ use super::Session;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
+mod saved;
+
+// Main message ID -> topic index -> optional originating session.
+type CallSites = BTreeMap<String, BTreeMap<usize, Option<String>>>;
+
+#[derive(Default, Deserialize)]
 pub(crate) struct Project {
     pub key: String,
     pub title: String,
@@ -13,10 +18,12 @@ pub(crate) struct Project {
     pub missing: usize,
     pub repeats: usize,
     pub conflicts: usize,
+    #[serde(skip)]
+    sites: std::sync::OnceLock<CallSites>,
     pub(super) cache: serde_json::Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Topic {
     pub id: String,
     pub title: String,
@@ -25,7 +32,7 @@ pub(crate) struct Topic {
     pub unlinked: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Source {
     pub key: String,
     pub at: i64,
@@ -51,7 +58,7 @@ pub(crate) struct Report {
     pub text: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Post {
     pub id: String,
     pub at: i64,
@@ -60,9 +67,56 @@ pub(crate) struct Post {
     pub source: String,
     pub gap: bool,
     pub coordinator: Option<usize>,
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 impl Project {
+    /// Join within this project only. Several assignments may share a trigger,
+    /// and each one can be observed in several sessions. Never guess by time.
+    pub fn call_sites(&self) -> &CallSites {
+        self.sites.get_or_init(|| self.index_calls())
+    }
+
+    fn index_calls(&self) -> CallSites {
+        let mut sites = CallSites::new();
+        let topics: BTreeMap<_, _> = self
+            .topics
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.as_str(), i))
+            .collect();
+        for post in &self.main {
+            let links = sites.entry(post.id.clone()).or_insert_with(BTreeMap::new);
+            for target in post
+                .calls
+                .iter()
+                .map(String::as_str)
+                .chain([post.id.as_str()])
+            {
+                if let Some(&i) = topics.get(target)
+                    && !self.topics[i].unlinked
+                {
+                    links.insert(i, None);
+                }
+            }
+        }
+        for (i, topic) in self.topics.iter().enumerate() {
+            for source in &topic.sources {
+                for trigger in &source.triggers {
+                    if let Some(links) = sites.get_mut(trigger.as_str()) {
+                        links
+                            .entry(i)
+                            .or_default()
+                            .get_or_insert_with(|| source.key.clone());
+                    }
+                }
+            }
+        }
+        sites.retain(|_, links| !links.is_empty());
+        sites
+    }
+
     pub fn sessions(&self) -> usize {
         self.topics.iter().map(|x| x.sources.len()).sum()
     }

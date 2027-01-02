@@ -95,9 +95,10 @@ def receipt(text):
 
 
 def project_part(path, snapshot, entry):
-    events, calls, titles, roots, triggers, agents, routes = {}, {}, {}, set(), set(), [], {}
+    events, calls, titles, roots, triggers, agents = {}, {}, {}, set(), set(), []
     started, channel, task, rename = 0, "", "", ""
     parents, directory = set(), set()
+    launches, routes = defaultdict(set), defaultdict(set)
     clipped = False
     reports = []
     coordinators, replies = {}, {}
@@ -130,9 +131,17 @@ def project_part(path, snapshot, entry):
                 if kind in ("thread_started", "message_routed"):
                     root = project_id(item.get("thread_root_id"))
                     if root:
-                        for msg in item.get("message_ids", []):
+                        # A project-chat receipt is the actual delegation. Its
+                        # id can differ from both the request and the thread.
+                        # Keep these links separate from assignment matching.
+                        if not topic and project_id(m.get("id")):
+                            launches[m["id"]].add(root)
+                            if kind == "thread_started" and project_id(item.get("ack_message_id")):
+                                launches[item["ack_message_id"]].add(root)
+                        ids = item.get("message_ids")
+                        for msg in ids if isinstance(ids, list) else ():
                             if project_id(msg):
-                                routes[msg] = root
+                                routes[msg].add(root)
                 if kind not in ("message", "text", "onboarding", "thread_started", "message_routed"):
                     continue
                 text = item.get("text")
@@ -240,7 +249,9 @@ def project_part(path, snapshot, entry):
     return dict(stamp=entry["stamp"], started=started, parent=parent, task=task,
                 directory=sorted(directory),
                 roots=sorted(roots), triggers=sorted(triggers), events=events, agents=agents,
-                titles=titles, routes=routes, reports=reports, clipped=clipped,
+                titles=titles, routes={k: sorted(v) for k, v in routes.items()},
+                launches={k: sorted(v) for k, v in launches.items()},
+                reports=reports, clipped=clipped,
                 coordinators=coordinators, replies=replies)
 
 
@@ -250,7 +261,7 @@ def assemble_project(book, paths, key, old):
     if not files:
         return
     cache, titles, groups, routes, events = {}, {}, defaultdict(list), defaultdict(set), {}
-    directory, observed = defaultdict(set), defaultdict(set)
+    directory, observed, launches = defaultdict(set), defaultdict(set), defaultdict(set)
     missing, repeats, conflicts, size = 0, 0, 0, 0
     coordinators, replies = {}, {}
     ordered = sorted(files, key=lambda k: (files[k]["updated"], k))
@@ -285,8 +296,10 @@ def assemble_project(book, paths, key, old):
         for topic, (at, title) in part["titles"].items():
             if title and at >= titles.get(topic, (0, ""))[0]:
                 titles[topic] = (at, title)
-        for mid, topic in part["routes"].items():
-            routes[mid].add(topic)
+        for mid, topics in part["routes"].items():
+            routes[mid].update([topics] if isinstance(topics, str) else topics)
+        for mid, topics in part.get("launches", {}).items():
+            launches[mid].update(topics)
         # Rebuild from this project's current files, including unchanged
         # cached parts. A late listing can resolve a previously unlinked task.
         if part["stamp"] == entry["stamp"]:
@@ -334,6 +347,10 @@ def assemble_project(book, paths, key, old):
     distinct = {}
     for mid, event in sorted(events.items(), key=lambda v: (v[1]["at"], v[0])):
         post = dict(event, id=mid, gap=mid in replies and replies[mid] not in events)
+        if not event["topic"]:
+            targets = launches.get(mid, set()) | routes.get(mid, set())
+            if targets:
+                post["calls"] = sorted(targets)
         if not event["topic"] and mid in coordinators:
             session = coordinators[mid]
             if session != last:

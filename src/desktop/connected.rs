@@ -77,6 +77,9 @@ impl Panel {
         if self.selected.is_empty() {
             return false;
         }
+        if self.navigation.project == self.selected && self.navigation.back_to_main() {
+            return true;
+        }
         if !self.navigation.project.is_empty() && self.navigation.project != self.selected {
             let previous=std::mem::take(&mut self.navigation);
             self.select(previous.project.clone(),tx);
@@ -387,7 +390,9 @@ impl Panel {
             {
                 self.reopen = Some(id);
             }
-            let back = if !self.navigation.project.is_empty() && self.navigation.project != self.selected {
+            let back = if self.navigation.project == self.selected && !self.navigation.topic.is_empty() {
+                "← Main conversation"
+            } else if !self.navigation.project.is_empty() && self.navigation.project != self.selected {
                 "← Project timeline"
             } else { "← Projects" };
             if !self.selected.is_empty() && ui.button(back).clicked() {

@@ -233,7 +233,7 @@ For the original local workflow, expand **Scan this computer for Codex and Claud
 
 ### Group the same project across coding apps
 
-For imported Claude Code dynamic projects, expand the project in **Projects**. Open **Main conversation** on the source computer to see the coordinator's discussion, then expand **Task threads** for delegated work. **Saved sessions** reveals the individual Spindle copies, including on Android. Pinned chats and chats with new Spindle replies stay visible.
+For imported Claude Code dynamic projects, open **Projects** and expand **Main conversation** with the arrow beside its title. Select a sub-thread there, use **Threads** above the conversation, or follow a **↳** link beneath the message that started the work. **← Main** returns to the discussion. Android can reconstruct a partial view from saved copies. **Saved sessions** reveals the individual imports. Pinned chats and chats with new Spindle replies stay visible. [Reading a dynamic project](connected-chats.md#read-a-claude-dynamic-project) explains which messages and links are available.
 
 Connect your local libraries in **Misc → Connected chats**. Open a Spindle project and choose **Link folders…** under **Connected chats**. A single folder link covers every connected app using that directory. You can link multiple checkouts. Select a chat to read it in Connected chats. Links only organize this device. [Linking and branching](connected-chats.md#link-a-project-across-apps) explains what stays separate.
 

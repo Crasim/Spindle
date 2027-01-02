@@ -4,19 +4,24 @@ Open **Misc → Connected chats** in the sidebar. Expand **Local libraries** and
 
 ## Read a Claude dynamic project
 
-If you already imported a dynamic project, open **Projects → your project → Main conversation** on the computer where Claude saved its work. Spindle matches the saved session IDs against local history. With Claude Code disconnected, this opens a read-only preview and leaves your connection settings unchanged. Use **Refresh** to pick up newer sessions and continuations. **Saved sessions** reveals the individual imports even if Claude's files are unavailable.
+Open **Projects → your project → Main conversation**. Tap the arrow beside **Main conversation** to expand its sub-threads without leaving the current chat. Tap a title to read it at full width. On phones, choosing a thread closes the drawer.
+
+On the computer where Claude saved its work, Spindle matches the imported session IDs against local history. With Claude Code disconnected, this opens a read-only preview and leaves your connection settings unchanged. Use **Refresh** to pick up newer sessions and continuations.
+
+On Android or when the original files are unavailable, **Saved history · partial** uses the messages and assignments in your Spindle copies. Some coordinator replies and thread identifiers may be missing. Assignments without a shared thread ID stay separate even if they started from the same prompt. **Open saved chat** opens a task's full saved transcript. **Saved sessions** lists all the individual imports.
 
 For automatic updates, enable **Claude Code** in **Connected chats** and open **Main conversation**. Subsequent checks reuse unchanged sessions. An existing Spindle project with the same working folder also lists the conversation under **Connected chats**. A manual folder link takes priority.
 
 - The main view combines available user and coordinator messages in time order. Spindle recognizes repeated copies by message ID and marks changes of coordinator where Claude recorded them. **Earlier messages** loads more of the timeline.
-- Choose a topic on the left, or **Browse threads** in a narrow window. A count such as **×3** means three original sessions are filed together. Session dividers identify each assignment. Expand **Reports to coordinator** and individual agents for details.
+- Choose **Threads** above the conversation to search and open a topic without opening the sidebar. A count such as **×3** means three original sessions are filed together. Session dividers identify each assignment. Expand **Reports to coordinator** and individual agents for details.
+- Follow a **↳** link below a message to see the work it triggered. Links use Claude's recorded message IDs, thread starts and routing records. More than one thread can start at the same message. **← Main** takes you back to the conversation. Tasks without a matching message remain available in the thread list.
 - Use **Open original** to inspect a session and **← Project timeline** to return to the same topic. **Original sessions** also lists each source individually.
 - **Via parent** means the assignment lacks a direct thread ID and Claude’s saved thread directory lists its parent session under exactly one topic in this project. If that directory arrives later, the open assignment follows its topic.
 - **Unlinked assignments** keeps work without a unique topic separate. Conflicting directory entries or contradictory thread IDs on sibling assignments prevent a parent match. Matching titles or a shared coordinator alone never join sessions.
 
 The timeline is a local, read-only view. It can only show messages, thread listings and reports recorded on this computer. A listed thread may have no local transcript. Selecting the timeline never sends a message, shares the assembled data, or changes a source file. Branching, syncing and experimental connected send still use individual original sessions.
 
-**Incomplete sessions** flags gaps in the local records. If an otherwise readable session contains a complete zero-filled record, you can still read messages on both sides of the gap. Spindle withholds that recovered version from sharing, branching, following and connected send. It checks again when the file changes.
+Open **Details** to check for incomplete sessions or conflicting messages. If an otherwise readable session contains a complete zero-filled record, you can still read messages on both sides of the gap. Spindle withholds that recovered version from sharing, branching, following and connected send. It checks again when the file changes.
 
 For Codex, expand **Sub-threads** under a session to inspect its recorded branches and delegated agents. If a parent is unavailable the child is still listed. Spindle’s own Dynamic Projects keep their interactive main conversation and delegated tasks on the project page.
 

@@ -12,8 +12,8 @@ pub(super) struct ProjectScreen {
     loaded: bool,
     /// The project whose page is open.
     pub(super) home: Option<Project>,
-    #[cfg(not(target_os = "android"))]
     pub(super) claude: Option<super::connected::saved::Preview>,
+    pub(super) outline: Option<super::connected::saved::Preview>,
     pub(super) composers: std::collections::BTreeMap<PathBuf, String>,
     composer_models: std::collections::BTreeMap<PathBuf, String>,
     details: Option<(String, String)>,
@@ -91,6 +91,10 @@ pub(super) fn default_folder(base: &str, name: &str) -> PathBuf {
 }
 
 impl ProjectScreen {
+    pub(super) fn reset_preview_forms(&mut self) {
+        self.details = None;
+        self.instructions = None;
+    }
     pub(super) fn has_dialog(&self) -> bool {
         self.creating.is_some() || self.deleting.is_some() || self.exporting.is_some() || self.importing.is_some()
     }
@@ -489,8 +493,7 @@ impl Desktop {
                     self.projects.composer_models.remove(&p.path);
                 }
                 self.projects.home = Some(p);
-                self.projects.details = None;
-                self.projects.instructions = None;
+                self.projects.reset_preview_forms();
                 self.navigate_to(Page::Project);
             }
             Ok(None) => self.notice = "This folder is no longer a Spindle project".into(),
@@ -513,6 +516,7 @@ impl Desktop {
     }
 
     pub(super) fn project_home(&mut self, ui: &mut egui::Ui) {
+        self.poll_claude_outline(ui.ctx());
         let Some(project) = self.projects.home.clone() else {
             self.page = Page::Projects;
             return;
@@ -536,7 +540,7 @@ impl Desktop {
         let mut bobbin_prompt = None;
         let mut connected_chat = None;
         let mut saved_project = None;
-        let groups = super::connected::saved::collect(ui, &self.view, chats.iter().map(|r| r.0));
+        let groups = super::connected::saved::collect(ui, self, chats.iter().map(|r| r.0));
         let mut folded = std::collections::BTreeSet::new();
         let sending = self.awaiting_submission();
         #[cfg(target_os = "android")]

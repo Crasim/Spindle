@@ -226,9 +226,8 @@ async fn selected_local_project() -> Result<()> {
                         visible(&out, "Main conversation").is_some(),
                         "Missing conversation"
                     );
-                    if width < 600. {
-                        ensure!(visible(&out, "Browse threads").is_some());
-                    }
+                    ensure!(visible(&out, &format!("Threads · {}", p.topics.len())).is_some());
+                    ensure!(visible(&out, "Find a thread").is_none());
                 } else if !opened
                     && width > 600.
                     && let Some(pos) = visible(&out, "Open original")

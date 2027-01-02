@@ -198,6 +198,29 @@ class Connected(unittest.TestCase):
         self.assertIn("1 passed",run.stdout)
         self.assertIn("Automatic scan for 3 sessions",run.stdout)
 
+    def test_project_links_use_the_actual_call_ids_and_routed_messages(self):
+        file=self.worker("one","topic1")
+        def record(kind, **args):
+            return json.dumps(dict(kind=kind,thread_root_id="topic1",text="Assigned",**args))
+        def row(mid,body):
+            return dict(id=mid,body=body,created_at="2026-01-01T00:00:00Z",author="agent")
+        msgs=[row("start",record("thread_started",ack_message_id="ack")),row("ack","Working"),
+              row("forward",record("message_routed",message_ids=["msg","msg"])),
+              row("forward2",record("message_routed",message_ids="bad-id")),
+              row("bad-id","No match"),row("same-text","Assigned")]
+        base=dict(sessionId="one",projectsSession=True,timestamp="2026-01-02T00:00:00Z")
+        append(file,dict(base,type="assistant",message=dict(role="assistant",content=[
+            dict(type="tool_use",id="read-again",name="mcp__hearthbot__read_project_chat",input={})])),
+            dict(base,type="user",message=dict(role="user",content=[
+            dict(type="tool_result",tool_use_id="read-again",content=json.dumps(dict(messages=msgs)))])))
+        index=self.scan(sources=["claude-code"])
+        key=next(s["timeline"] for s in index["entries"].values() if s["sid"]=="one")
+        book=self.scan(index,["claude-code"],wanted=[],selected=key)
+        by_id={m["id"]:m.get("calls",[]) for m in book["timeline"]["main"]}
+        for mid in ("start","ack","msg","forward","forward2"):
+            self.assertEqual(by_id[mid],["topic1"])
+        self.assertFalse(by_id["bad-id"] or by_id["same-text"])
+
     def test_dynamic_project_is_scoped_by_channel_and_topic_not_parent_or_title(self):
         self.worker("second","topic1",3)
         self.worker("first","topic1",2)

@@ -644,6 +644,7 @@ impl Desktop {
     }
 
     pub(super) fn thread_list(&mut self, ui: &mut egui::Ui, projects: bool) {
+        if projects { self.poll_claude_outline(ui.ctx()); }
         let mut open_chat = None;
         let mut branch = None;
         let mut read = None;
@@ -741,7 +742,7 @@ impl Desktop {
             state.project_leads().collect()
         } else { Default::default() };
         let groups = if projects && !archived && !self.threads.projects_hidden {
-            super::connected::saved::collect(ui, &self.view, rows.iter().map(|r| r.0))
+            super::connected::saved::collect(ui, self, rows.iter().map(|r| r.0))
         } else { Default::default() };
         let mut saved_project = None;
         let mut folded = BTreeSet::new();
