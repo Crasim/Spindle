@@ -477,21 +477,18 @@ fn preview(call: &crate::tools::Call) -> Option<String> {
     }
 }
 
-pub(super) fn question_card(ui: &mut egui::Ui, state: &crate::state::State, q: &crate::state::ChatQuestion) -> Option<String> {
+pub(super) fn question_card(ui: &mut egui::Ui, ime: &mut super::android_ime::ComposerIme, state: &crate::state::State, q: &crate::state::ChatQuestion) -> Option<String> {
     if let Some(run)=state.bobbins.runs.get(&state.chat_id).filter(|r|r.interview) {
-        let answer=interview_reply(ui,state,state.chat_id,q,&run.bobbin)?;
+        let answer=interview_reply(ui,ime,state,state.chat_id,q,&run.bobbin)?;
         return Some(format!("/bobbin {answer}"));
     }
     question_reply(ui,state,q).map(|value| format!("/answer-question {} {} {value}",state.chat_id,q.id))
 }
 
-pub(super) fn interview_reply(ui:&mut egui::Ui,state:&crate::state::State,chat:u64,q:&crate::state::ChatQuestion,owner:&str)->Option<serde_json::Value>{
-    let key=egui::Id::new(("finish-interview",chat,q.id));
-    let mut finish=ui.data(|d|d.get_temp::<bool>(key).unwrap_or(false));
-    if ui.checkbox(&mut finish,"Draft the brief after this answer").changed(){
-        ui.data_mut(|d|d.insert_temp(key,finish));
-    }
-    let value=question_reply_in(ui,state,chat,q)?;
+pub(super) fn interview_reply(ui:&mut egui::Ui,ime:&mut super::android_ime::ComposerIme,state:&crate::state::State,chat:u64,q:&crate::state::ChatQuestion,owner:&str)->Option<serde_json::Value>{
+    let run=state.bobbins.runs.get(&chat)?;
+    ui.add(egui::Label::new(&q.prompt).wrap());
+    let (value,finish)=super::bobbins::compose_reply(ui,ime,&run.id,q.id,&q.choices,true)?;
     Some(serde_json::json!({"action":"answer","id":owner,"chat":chat,"question":q.id,"value":value,"finish":finish}))
 }
 

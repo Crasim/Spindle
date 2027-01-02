@@ -97,15 +97,57 @@ pub(super) fn open_run(app: &mut Desktop, chat: u64) {
     app.page = Page::Chat;
 }
 
+pub(super) fn turn(ui: &mut egui::Ui, name: &str, user: bool, text: &str) {
+    crate::desktop::message_row(ui, user, |ui| {
+        if user { ui.weak("You"); } else { ui.colored_label(accent(), name); }
+        ui.add(egui::Label::new(text).wrap());
+    });
+    ui.add_space(7.);
+}
+
+pub(in crate::desktop) fn compose_reply(
+    ui: &mut egui::Ui, ime: &mut android_ime::ComposerIme, run: &str,
+    question: u64, choices: &[String], interview: bool,
+) -> Option<(Value, bool)> {
+    let key = ui.make_persistent_id(("reply", run, question));
+    let mut draft = ui.data(|d| d.get_temp::<String>(key).unwrap_or_default());
+    let mut result = None;
+    ui.horizontal_wrapped(|ui| {
+        for (i, choice) in choices.iter().take(4).enumerate() {
+            if ui.add(egui::Button::new(choice).wrap()).clicked() { result = Some((json!(i), false)); }
+        }
+    });
+    let send = egui::ScrollArea::vertical().id_salt(key).max_height(125.).show(ui, |ui| {
+        let send = !mobile_navigation(ui.ctx()) && ui.memory(|m| m.has_focus(ui.make_persistent_id(key)))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let response = ime.multiline(ui, key, &mut draft, |edit| edit.hint_text("Your reply…")
+            .desired_width(f32::INFINITY).desired_rows(2).char_limit(4000));
+        if response.changed() { ui.data_mut(|d| d.insert_temp(key, draft.clone())); }
+        send
+    }).inner;
+    let ready = !draft.trim().is_empty() && draft.trim().len() <= 4000;
+    if draft.trim().len() > 4000 { ui.weak("Keep your answer under 4,000 bytes."); }
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(ready,egui::Button::new("Send")).clicked() || ready && send { result = Some((json!(draft.trim()), false)); }
+        if interview && ui.button("Draft brief now").on_hover_text("Finish with this reply or skip this question if the box is empty").clicked()
+            && draft.trim().len() <= 4000 {
+            result = Some((if ready { json!(draft.trim()) } else { Value::Null }, true));
+        }
+        if ui.small_button("Skip").clicked() { result = Some((Value::Null, false)); }
+    });
+    result
+}
+
 pub(super) fn quick_reply(
     ui: &mut egui::Ui,
+    ime: &mut android_ime::ComposerIme,
     state: &crate::state::State,
     id: &str,
     chat: u64,
 ) -> Option<Value> {
     let q = state.thread_data(chat)?.0.questions.first()?;
     if state.bobbins.runs.get(&chat)?.interview {
-        return crate::desktop::notes::interview_reply(ui, state, chat, q, id);
+        return crate::desktop::notes::interview_reply(ui, ime, state, chat, q, id);
     }
     let value = crate::desktop::notes::question_reply_in(ui, state, chat, q)?;
     Some(json!({"action":"answer","id":id,"chat":chat,"question":q.id,"value":value}))
@@ -246,7 +288,7 @@ impl Screen {
                 tile(ui, |ui| {
                     if activity == Activity::NeedsAnswer {
                         ui.weak(format!("Run #{chat} · {}", state.bobbins.runs[&chat].title));
-                        if let Some(command) = quick_reply(ui, state, id, chat) {
+                        if let Some(command) = quick_reply(ui, &mut app.android_ime, state, id, chat) {
                             answer = Some(command);
                         }
                     } else {
@@ -269,8 +311,8 @@ impl Screen {
             .runs
             .iter()
             .rev()
-            .filter(|(_, run)| run.bobbin == id && run.assignment.is_none())
-            .take(6)
+            .filter(|(chat, run)| run.bobbin == id && state.thread_data(**chat).is_some_and(|(t,_)|!t.archived))
+            .take(12)
             .collect::<Vec<_>>();
         if recent.is_empty() {
             ui.label(format!("What would you like {} to work on?", p.draft.name));
@@ -282,20 +324,20 @@ impl Screen {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     for (&chat, run) in recent.into_iter().rev() {
+                        if run.assignment.is_some() || run.handed_from.is_some() {
+                            if ui.link(format!("↳ {} · {}",run.title,run.status.label())).clicked() {
+                                open=Some(chat);
+                            }
+                            continue;
+                        }
                         ui.push_id(("direct", chat), |ui| {
                             let activity = run_activity(&app.view, chat, run);
                             let pair = exchange(state, chat);
-                            let question = pair
-                                .map(|(q, _)| q)
-                                .or_else(|| {
-                                    state
-                                        .thread_data(chat)
-                                        .and_then(|(_, h)| h.first())
-                                        .map(|m| m.content.as_str())
-                                })
-                                .unwrap_or(&run.title);
-                            ui.label(Text::new("You").small().color(muted()));
-                            ui.label(excerpt(question, 380));
+                            let dialogue = crate::bobbins::continuity::dialogue(state, chat);
+                            if dialogue.is_empty() {ui.weak(&run.title);}
+                            for (user, text) in dialogue {
+                                turn(ui, &run.configuration.name, user, excerpt(text, 1300));
+                            }
                             ui.add_space(5.);
                             ui.horizontal(|ui| {
                                 picture(
@@ -359,7 +401,7 @@ impl Screen {
     }
 
     pub(super) fn memory(&mut self, app: &mut Desktop, ui: &mut egui::Ui, id: &str, p: &Profile) {
-        ui.heading("Notebook");
+        ui.heading("Memory");
         if !p.draft.continuity {
             ui.weak(
                 "Each run starts fresh. Turn on Remember recent work in Settings to use memory.",
@@ -560,7 +602,7 @@ impl Desktop {
                             if let Some((chat, Activity::NeedsAnswer)) = focus {
                                 ui.set_max_width(310.);
                                 ui.strong(&p.draft.name);
-                                if let Some(command) = quick_reply(ui, &self.view.state, id, *chat)
+                                if let Some(command) = quick_reply(ui, &mut self.android_ime, &self.view.state, id, *chat)
                                 {
                                     answer = Some(command);
                                     ui.close_menu();
@@ -645,6 +687,7 @@ mod tests {
             draw(&mut app, false);
             for tab in [
                 Tab::Overview,
+                Tab::Notebook,
                 Tab::Memory,
                 Tab::Assignments,
                 Tab::Runs,

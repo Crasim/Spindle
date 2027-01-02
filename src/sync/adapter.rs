@@ -196,6 +196,8 @@ impl BranchInfo {
 /// Everything this device keeps about sync (inside Spindle's encrypted state).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SyncState {
+    #[serde(default)]
+    pub(crate) bobbin: super::bobbin::Mailbox,
     #[serde(skip)]
     linear:Option<append::Cursor>,
     /// Local encrypted session data. Never included in shared settings.
@@ -347,6 +349,7 @@ impl DeviceRules {
         let category = match kind {
             Kind::Project => "projects",
             Kind::Chat => "conversations",
+            Kind::Settings if body.id.starts_with("bobbin-v1/") => "conversations",
             Kind::Settings if project.is_some() || body.id.starts_with("project-alias:") => "projects",
             Kind::Settings => "settings",
             Kind::Skill => "skills",
@@ -502,6 +505,7 @@ impl SyncState {
 
     pub fn new(identity: Identity) -> Self {
         SyncState {
+            bobbin: Default::default(),
             linear:None,
             delivery: Default::default(),
             confirmed: None,
@@ -642,6 +646,7 @@ impl SyncState {
                 Kind::Project => Some(body.id.as_str()),
                 Kind::Chat | Kind::Memory if body.deleted => projects.get(&envelope.item).and_then(|(_, p)| *p),
                 Kind::Chat | Kind::Memory => body.value["project"].as_str(),
+                Kind::Settings if body.id.starts_with("bobbin-v1/") => body.value["project"].as_str(),
                 Kind::Settings => ["project-sharing:", "project-deleted:", "project-alias:"]
                     .into_iter().find_map(|prefix| body.id.strip_prefix(prefix)),
                 _ => None,
@@ -1286,6 +1291,11 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         }
         if let Some(origin) = &thread.imported_from {
             value["imported_from"] = json!(origin);
+            if project.is_some() && state.historical_import(id)
+                && let Some(route) = &thread.claude_route
+                && route.valid_for(origin) {
+                value["claude_route"] = json!(route);
+            }
             if let Some(usage) = &thread.imported_usage {
                 value["imported_usage"] = json!(usage);
             }
@@ -1342,7 +1352,10 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         let changed = if resend {
             Vec::new()
         } else {
-            super::core::changed_fields(before.as_ref(), &value)
+            // The multipart header belongs to the transport. Omitting its
+            // loading marker on a normal chat edit is not a field deletion.
+            super::core::changed_fields(before.as_ref(), &value).into_iter()
+                .filter(|key| key != "initial_tip").collect()
         };
         let tip = turns.last().map(|turn| turn.h.clone());
         let mut delta: Vec<_> = turns
@@ -1377,6 +1390,10 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
         let mut helpers = transcript.helper_runs.clone();
         HelperRun::merge(&mut helpers, thread.helper_runs.iter().cloned());
         let known: BTreeMap<_, _> = transcript.helper_runs.iter().map(|run| (&run.id, run)).collect();
+        if changed == ["claude_route"] && delta.is_empty() && pending_merge.is_none()
+            && value.get("claude_route").is_some() {
+            value = json!({"project": project, "claude_route": value["claude_route"]});
+        }
         n += publish_chat_updates(
             space,
             &gid,
@@ -1404,6 +1421,7 @@ fn export_with(state: &State, sync: &mut SyncState, space: &mut Space) -> Result
     for (id, gid, project) in reads {
         n += reading::publish(sync, space, id, &gid, project)?;
     }
+    n += super::bobbin::publish(state, sync, space, &policies)?;
     Ok(n)
 }
 
@@ -1681,6 +1699,7 @@ fn import_with(
         .map(PathBuf::from);
     let policies = Policies::read(space);
     n += project_sync::apply(state, sync, &policies, projects_dir.as_deref());
+    n += super::bobbin::receive(sync, space, &policies);
     let mut project_paths = BTreeMap::new();
     for (path, settings) in &sync.projects {
         let home = project_paths.entry(settings.id.clone()).or_insert_with(|| path.clone());
@@ -2092,6 +2111,7 @@ fn import_with(
         });
         // Preserve existing view fingerprints for Classic projects.
         if v["project_lead"] == true { chat_view["project_lead"] = json!(true); }
+        if let Some(route) = v.get("claude_route") { chat_view["claude_route"] = route.clone(); }
         let fp = fingerprint(&chat_view);
         if sync.seen.get(&format!("chatview:{gid}")) == Some(&fp) {
             if let Some(id) = local {
@@ -2209,6 +2229,10 @@ fn import_with(
         }
         if let Some(origin) = v["imported_from"].as_str().filter(|id| id.len() <= 150) {
             thread.imported_from = Some(origin.to_owned());
+            thread.claude_route = v.get("claude_route")
+                .filter(|r| v["project"].is_string() && r["anchors"].as_array().is_some_and(|a| a.len() <= 256))
+                .and_then(|r| serde_json::from_value::<crate::libraries::timeline::routes::Route>(r.clone()).ok())
+                .filter(|r| r.valid_for(origin)).map(std::sync::Arc::new);
             if let Ok(usage) = serde_json::from_value::<crate::project_usage::Imported>(v["imported_usage"].clone())
                 && usage.model.len() <= 1024 && !usage.model.chars().any(char::is_control) {
                 thread.imported_usage = Some(usage);
@@ -2409,6 +2433,7 @@ pub(crate) fn switch_version(state: &mut State, chat: u64, branch: &str) -> Resu
     thread.forked_from = previous.thread.forked_from;
     HelperRun::merge(&mut thread.helper_runs, previous.thread.helper_runs);
     thread.imported_from = previous.thread.imported_from;
+    thread.claude_route = previous.thread.claude_route;
     thread.imported_messages = previous.thread.imported_messages;
     thread.imported_usage = previous.thread.imported_usage;
     thread.model = previous.thread.model;

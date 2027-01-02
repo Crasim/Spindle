@@ -634,12 +634,15 @@ impl Panel {
                             ui.weak("This branch");
                         }
                     }
-                    if l.role == "user" {
-                        ui.strong("You");
-                    } else {
-                        ui.colored_label(crate::widgets::accent(), label(&row.kind));
-                    }
-                    ui.add(egui::Label::new(&l.content).wrap().selectable(true));
+                    let user = l.role == "user";
+                    super::message_row(ui, user, |ui| {
+                        if user {
+                            ui.strong("You");
+                        } else {
+                            ui.colored_label(crate::widgets::accent(), label(&row.kind));
+                        }
+                        ui.add(egui::Label::new(&l.content).wrap().selectable(true));
+                    });
                     ui.add_space(10.);
                 }
             });

@@ -1161,6 +1161,24 @@ impl super::Desktop {
     }
 
     fn note_editor(&mut self, ui: &mut egui::Ui) {
+        if self.notebook.library == Library::Spindle && !self.view.state.bobbins.profiles.is_empty()
+            && let Some(note) = self.notebook.note.as_ref().filter(|n|n.draft_title.is_none() && !n.modified()) {
+            let mut choice = None;
+            egui::CollapsingHeader::new("Share with a Bobbin…").show(ui, |ui| {
+                ui.weak("Give one Bobbin a snapshot of this saved note for future work. Its model can read the text. You review edits here on this device.");
+                for (id, p) in &self.view.state.bobbins.profiles {
+                    if p.archived { continue; }
+                    let shared = p.desk.book.pages.values().any(|page|page.source.as_ref()==Some(&note.path));
+                    if shared {
+                        ui.weak(format!("Shared with {} · Review in Notebook",p.draft.name));
+                    } else if ui.add_enabled(p.draft.continuity && !p.desk.book.disabled,
+                        egui::Button::new(format!("Share with {}",p.draft.name))).on_disabled_hover_text("Enable memory and notebook access first").clicked() {
+                        choice=Some(serde_json::json!({"action":"journal","id":id,"edit":{"operation":"lend","path":note.path,"hash":crate::tools::hash(note.saved.as_bytes())}}));
+                    }
+                }
+            });
+            if let Some(cmd)=choice { self.send(format!("/bobbin {cmd}")); }
+        }
         let settings = self.speech_settings();
         let moving = self.notebook.bulk.moving();
         if let Some((name, text)) =

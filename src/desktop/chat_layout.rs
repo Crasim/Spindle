@@ -27,6 +27,16 @@ impl Layout {
         let bounds = ctx.available_rect();
         let inset = f32::from(margin(ctx));
         let show_plan = show_plan && Self::room_for_plan(ctx);
+        Self::within(bounds, inset, show_plan)
+    }
+
+    // Project readers already sit inside the central panel's margins.
+    pub fn reader(bounds: Rect, summary: bool) -> Self {
+        let fits = bounds.width() >= CHAT_MIN_WITH_PLAN + PLAN_WIDTH + GAP && bounds.height() >= 350.;
+        Self::within(bounds, 0., summary && fits)
+    }
+
+    fn within(bounds: Rect, inset: f32, show_plan: bool) -> Self {
         let side = if show_plan { PLAN_WIDTH + GAP } else { 0. };
         let width = (bounds.width() - 2. * inset - side).clamp(0., CHAT_MAX);
         let left = bounds.center().x - (width + side) * 0.5;

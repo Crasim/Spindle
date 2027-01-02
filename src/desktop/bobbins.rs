@@ -3,6 +3,9 @@ use crate::bobbins::{AssignmentDraft, Draft, Picture, Profile, home};
 mod sigil;
 mod companion;
 mod desk;
+pub(super) use desk::compose_reply;
+mod workspace;
+mod mirrors;
 mod interview;
 mod sharing;
 #[cfg(test)]
@@ -32,6 +35,7 @@ enum Tab {
     Overview,
     Assignments,
     Runs,
+    Notebook,
     Memory,
     Settings,
     Appearance,
@@ -331,6 +335,7 @@ impl Desktop {
             return;
         }
         let mut open = false;
+        let mut task = None;
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 32. - ui.spacing().item_spacing.x).max(30.);
             if thread_view::thread_button(ui, Text::new("All Bobbins").size(14.).strong(),
@@ -349,7 +354,7 @@ impl Desktop {
         let mut profiles: Vec<_> = self.view.state.bobbins.profiles.iter()
             .filter(|(_, p)| !p.archived).collect();
         profiles.sort_by_cached_key(|(_, p)| (!p.pinned, p.draft.name.to_lowercase()));
-        if profiles.is_empty() {
+        if profiles.is_empty() && self.view.state.space.as_ref().is_none_or(|s|s.bobbin.mirrors.is_empty()) {
             ui.weak("Use + to create a Bobbin.");
         }
         let activities = desk::attention(&self.view);
@@ -367,15 +372,43 @@ impl Desktop {
                     open = true;
                 }
             }));
+            if screen.selected.as_ref() == Some(id) {
+                ui.indent(("work",id), |ui| {
+                    let rows = self.view.state.bobbins.runs.iter().rev().filter(|(chat,r)|r.bobbin==*id &&
+                        self.view.state.thread_data(**chat).is_some_and(|(t,_)|!t.archived));
+                    let tasks=rows.filter(|(_,r)|r.assignment.is_some() || r.handed_from.is_some() || r.interview)
+                        .map(|(&chat,r)|(Some(chat),r.title.as_str(),r.status.active())).collect();
+                    let (show, chat) = screen.tree(ui, id, tasks, self.page, self.view.state.chat_id);
+                    open |= show;
+                    task = chat;
+                });
+            }
         }
-        if open {
+        if let Some(sync)=&self.view.state.space {
+            for (key,m) in &sync.bobbin.mirrors {
+                if screen.remote_row(ui,key,m) { open=true; }
+                if screen.selected.as_ref()==Some(key) {
+                    ui.indent(("remote-work",key),|ui|{
+                        let tasks=m.card.tasks.iter().filter(|t|t.assignment || t.interview)
+                            .map(|t|(crate::sync::thread_live::start_chat(&self.view.state,&t.chat),t.title.as_str(),t.status.active())).collect();
+                        let (show,chat)=screen.tree(ui,key,tasks,self.page,self.view.state.chat_id);
+                        open |= show;
+                        if chat.is_some(){task=chat;}
+                    });
+                }
+            }
+        }
+        if let Some(chat) = task {
+            desk::open_run(self,chat);
+        } else if open {
             self.navigate_to(Page::Bobbins);
         }
     }
 
     pub(super) fn bobbins_page(&mut self, ui: &mut egui::Ui) {
         let mut screen = std::mem::take(&mut self.bobbins);
-        screen.render(self, ui);
+        let lane = super::chat_layout::Layout::reader(ui.available_rect_before_wrap(), false).column;
+        super::chat_layout::column(ui, lane, |ui| screen.render(self, ui));
         self.bobbins = screen;
     }
 
@@ -440,6 +473,8 @@ impl Screen {
             if editor.render(self, app, ui) {
                 self.editor = Some(editor);
             }
+        } else if let Some(key) = self.selected.clone().filter(|key| key.contains('/')) {
+            self.remote(app,ui,&key);
         } else if let Some((id, profile)) = self.selected.clone().and_then(|id| {
             app.view
                 .state
@@ -453,7 +488,7 @@ impl Screen {
         } else {
             self.roster(app, ui);
         }
-        if app.notice.starts_with("Error:") || app.notice.starts_with("Bobbin schedule paused:") {
+        if app.notice.starts_with("Error:") || app.notice.starts_with("Bobbin schedule paused:") || app.notice.starts_with("Copy saved to Spindle Notes") {
             ui.add_space(6.);
             ui.colored_label(accent(), &app.notice);
         }
@@ -608,7 +643,18 @@ impl Screen {
             })
             .collect();
         matches.sort_by_cached_key(|(_, p, _, _)| (!p.pinned, p.draft.name.to_lowercase()));
-        if matches.is_empty() {
+        let mut remote_count=0;
+        if self.project_filter.is_none() && let Some(sync)=&app.view.state.space {
+            for (key,m) in &sync.bobbin.mirrors {
+                if self.filter=="Archived" || self.filter=="Paused" && !m.card.paused
+                    || self.filter=="Inbox" && !m.needs_answer()
+                    || self.filter=="Working" && !m.card.tasks.iter().any(|t|t.status.active())
+                    || !format!("{} {}",m.card.name,m.device).to_lowercase().contains(&query) {continue;}
+                remote_count+=1;
+                self.remote_row(ui,key,m);
+            }
+        }
+        if matches.is_empty() && remote_count==0 {
             tile(ui, |ui| {
                 ui.strong(if registry.profiles.is_empty() {
                     "Your first Bobbin"
@@ -680,12 +726,14 @@ impl Screen {
                 }
             });
         });
-        ui.add_space(10.);
+        self.host_settings(app, ui, id, profile);
+        ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
-                (Tab::Overview, "Messages"),
+                (Tab::Overview, "Main conversation"),
                 (Tab::Assignments, "Assignments"),
                 (Tab::Runs, "Runs"),
+                (Tab::Notebook, "Notebook"),
                 (Tab::Memory, "Memory"),
                 (Tab::Settings, "Settings"),
                 (Tab::Appearance, "Appearance"),
@@ -701,6 +749,7 @@ impl Screen {
             Tab::Overview => self.overview(app, ui, id, profile),
             Tab::Assignments => self.assignments(app, ui, id, profile),
             Tab::Runs => self.runs(app, ui, id),
+            Tab::Notebook => workspace::notebook(app, ui, id, profile),
             Tab::Memory => self.memory(app, ui, id, profile),
             Tab::Settings | Tab::Appearance => {
                 self.editor = Some(Editor::new(
@@ -716,6 +765,10 @@ impl Screen {
     }
 
     fn overview(&mut self, app: &mut Desktop, ui: &mut egui::Ui, id: &str, p: &Profile) {
+        let proposals = p.desk.book.pages.values().filter(|page|page.suggestion.is_some()).count();
+        if proposals != 0 && ui.link(format!("Review notebook suggestions · {proposals}")).clicked() {
+            self.tab = Tab::Notebook;
+        }
         if self.meeting(app,ui,id,p) {return;}
         self.mail(app, ui, id, p);
         egui::CollapsingHeader::new("Model, home and access").show(ui, |ui| {

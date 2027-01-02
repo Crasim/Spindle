@@ -1199,6 +1199,9 @@ pub struct ThreadInfo {
     /// Stable identity of a conversation copied from another local application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Navigation metadata for a saved Claude project session, never model input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_route: Option<std::sync::Arc<crate::libraries::timeline::routes::Route>>,
     /// Length of the original bulk import. Later activity is a normal update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_messages: Option<usize>,

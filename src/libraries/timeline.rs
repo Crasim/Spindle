@@ -4,6 +4,7 @@ use super::Session;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod routes;
 mod saved;
 
 // Main message ID -> topic index -> optional originating session.
@@ -12,6 +13,8 @@ type CallSites = BTreeMap<String, BTreeMap<usize, Option<String>>>;
 #[derive(Default, Deserialize)]
 pub(crate) struct Project {
     pub key: String,
+    #[serde(default)]
+    pub channel: String,
     pub title: String,
     pub main: Vec<Post>,
     pub topics: Vec<Topic>,
@@ -26,6 +29,8 @@ pub(crate) struct Project {
 #[derive(Default, Deserialize)]
 pub(crate) struct Topic {
     pub id: String,
+    #[serde(default)]
+    pub updated: i64,
     pub title: String,
     pub sources: Vec<Source>,
     pub posts: Vec<Post>,
@@ -61,6 +66,8 @@ pub(crate) struct Report {
 #[derive(Default, Deserialize)]
 pub(crate) struct Post {
     pub id: String,
+    #[serde(skip)]
+    pub anchor_only: bool,
     pub at: i64,
     pub role: String,
     pub text: String,

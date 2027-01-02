@@ -3,6 +3,7 @@ use crate::bobbins::{Draft, Picture, Status, continuity};
 use serde_json::{Value, json};
 
 mod lan;
+mod workspace;
 
 #[tokio::test]
 async fn delegated_image_uses_backup_and_returns_one_receipt_to_home() -> Result<()> {
@@ -24,7 +25,9 @@ async fn delegated_image_uses_backup_and_returns_one_receipt_to_home() -> Result
     let hits = Arc::new(AtomicUsize::new(0));
     let seen = hits.clone();
     let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(16, 24).write_to(&mut png, image::ImageFormat::Png)?;
+    // A flat test image is rejected by the same media check as a blank render.
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(16, 24, |x,y| image::Rgb([x as u8, y as u8, 0])))
+        .write_to(&mut png, image::ImageFormat::Png)?;
     let encoded = STANDARD.encode(png.into_inner());
     let router = Router::new().route(
         "/sdapi/v1/txt2img",

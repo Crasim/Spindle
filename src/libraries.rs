@@ -267,6 +267,7 @@ impl Library {
 // Commands carry only an unguessable one-use ticket through the UI channel.
 // Local reads and sharing choices come from the desktop UI.
 pub enum Action {
+    ThreadMap(timeline::routes::Routes),
     Inspect(Option<String>),
     Handoff(handoff::Preview, String),
     LinkProject(String, Option<PathBuf>),
@@ -443,6 +444,11 @@ impl Controller {
         let lib = &mut state.libraries;
         match action {
             Action::Handoff(..) | Action::Follow(..)=>unreachable!(),
+            Action::ThreadMap(routes) => {
+                if timeline::routes::apply(state, &routes) > 0 {
+                    crate::sync::live::want(state, crate::sync::adapter::Want::Activity);
+                }
+            }
             Action::Inspect(key)=>{
                 ensure!(lib.sending.is_none() && !lib.branching,"Another connected action is in progress.");
                 if let Some(k)=&key {
@@ -803,7 +809,11 @@ impl Controller {
                 {
                     state.libraries.error = Some(e.to_string());
                 }
-                if notify {
+                let mapped = self.selected.starts_with("timeline:") && {
+                    let routes = timeline::routes::capture(&state.libraries.index, state);
+                    timeline::routes::apply(state, &routes) > 0
+                };
+                if notify || mapped {
                     crate::sync::live::want(state, crate::sync::adapter::Want::Activity);
                 }
             }

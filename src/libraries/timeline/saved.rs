@@ -9,7 +9,7 @@ fn at(raw: Option<&str>) -> i64 {
         .map_or(0, |d| d.timestamp_millis())
 }
 
-fn identifier(raw: Option<&str>) -> Option<&str> {
+pub(super) fn identifier(raw: Option<&str>) -> Option<&str> {
     raw.filter(|s| {
         !s.is_empty()
             && s.len() <= 180
@@ -21,7 +21,12 @@ impl Project {
     pub(crate) fn from_saved(
         channel: &str,
         title: String,
-        sessions: Vec<(u64, String, History)>,
+        sessions: Vec<(
+            u64,
+            String,
+            History,
+            Option<std::sync::Arc<super::routes::Route>>,
+        )>,
     ) -> Self {
         let mut p = Project {
             key: format!("saved:{channel}"),
@@ -30,8 +35,9 @@ impl Project {
         };
         let mut posts = BTreeMap::<String, Post>::new();
         let mut topics = BTreeMap::<String, Topic>::new();
+        let mut anchors = BTreeMap::<String, Post>::new();
         let mut remaining = 32 * 1024 * 1024usize;
-        for (id, label, history) in sessions {
+        for (id, label, history, route) in sessions {
             let mut source = Source {
                 key: format!("saved/{id}"),
                 ..Default::default()
@@ -156,14 +162,40 @@ impl Project {
             }
             // Trigger IDs identify the message, not a unique thread. Only an
             // explicit thread root permits combining independent saved copies.
-            let key = if roots.len() == 1 {
+            let route = route.filter(|r| {
+                r.channel == channel
+                    && (roots.is_empty() || (roots.len() == 1 && roots.contains(&r.topic)))
+            });
+            let key = if let Some(r) = &route {
+                source.at = r.at;
+                source.via_parent = r.via_parent;
+                source.triggers.clear();
+                for (mid, at, trigger) in r.links() {
+                    let anchor = anchors.entry(mid.to_owned()).or_insert_with(|| Post {
+                        id: mid.into(),
+                        at,
+                        anchor_only: true,
+                        ..Default::default()
+                    });
+                    if trigger {
+                        source.triggers.push(mid.to_owned());
+                    } else if !anchor.calls.contains(&r.topic) {
+                        anchor.calls.push(r.topic.clone());
+                    }
+                }
+                r.topic.clone()
+            } else if roots.len() == 1 {
                 roots.pop_first().unwrap()
             } else {
                 source.key.clone()
             };
             let topic = topics.entry(key.clone()).or_insert_with(|| Topic {
                 id: key,
-                title: if label.is_empty() {
+                title: if !label.is_empty() {
+                    label
+                } else if let Some(r) = route.as_ref().filter(|r| !r.title.is_empty()) {
+                    r.title.clone()
+                } else {
                     prompt_title(&source.task)
                         .or_else(|| {
                             source
@@ -172,12 +204,23 @@ impl Project {
                                 .find_map(|mid| prompt_title(&posts.get(mid)?.text))
                         })
                         .unwrap_or_else(|| format!("Assignment #{id}"))
-                } else {
-                    label
                 },
                 ..Default::default()
             });
+            topic.updated = topic
+                .updated
+                .max(route.as_ref().map_or(source.at, |r| r.updated));
             topic.sources.push(source);
+        }
+        // A receipt can identify a call whose text was not in the imports.
+        // Retain the position without inventing a speaker or a message.
+        for (id, anchor) in anchors {
+            if let Some(m) = posts.get_mut(&id) {
+                m.calls = anchor.calls;
+                m.at = anchor.at;
+            } else {
+                posts.insert(id, anchor);
+            }
         }
         p.main = posts.into_values().collect();
         p.main.sort_by_key(|m| m.at);
@@ -185,8 +228,7 @@ impl Project {
         for topic in &mut p.topics {
             topic.sources.sort_by_key(|s| s.at);
         }
-        p.topics
-            .sort_by_key(|t| std::cmp::Reverse(t.sources.last().map(|s| s.at)));
+        p.topics.sort_by_key(|t| std::cmp::Reverse(t.updated));
         p
     }
 }

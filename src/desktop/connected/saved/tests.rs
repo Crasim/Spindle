@@ -158,7 +158,7 @@ fn saved_phone_sidebar_and_inline_links_use_the_same_threads() -> Result<()> {
         for text in [relay, wake] {
             c.history.push(crate::ollama::Message::new("user", text));
         }
-        rows.push((id, String::new(), c.history.clone()));
+        rows.push((id, String::new(), c.history.clone(), None));
         if channel == "a" {
             app.view.state.insert_import(id, c);
         }
@@ -181,6 +181,7 @@ fn saved_phone_sidebar_and_inline_links_use_the_same_threads() -> Result<()> {
         pending: None,
         book: Some(std::sync::Arc::new(index)),
         copies: (11..=13).map(|id| (format!("saved/{id}"), id)).collect(),
+        mapped: Default::default(),
         error: None,
     });
     app.drawer = true;
@@ -211,6 +212,12 @@ fn saved_phone_sidebar_and_inline_links_use_the_same_threads() -> Result<()> {
     );
     let out = frame(&ctx, 320., |ui| app.preview_claude_project(ui));
     ensure!(visible_text(&out, "↳ Repair the ship").is_some());
+    let user = visible_text(&out, "You").context("Missing user label")?;
+    let model = visible_text(&out, "Claude").context("Missing assistant label")?;
+    ensure!(
+        user.x > model.x + 20. && user.y < model.y,
+        "User and model need separate rows and alignment"
+    );
     let link = visible_text(&out, "↳ Build the bridge").context("missing call link")?;
     click(&ctx, 320., link, |ui| app.preview_claude_project(ui));
     ensure!(app.projects.claude.as_ref().unwrap().navigation.topic == "river");
@@ -243,6 +250,20 @@ fn saved_phone_sidebar_and_inline_links_use_the_same_threads() -> Result<()> {
             assert!(ui.min_rect().width() <= width);
         });
         ensure!(visible_text(&out, "Threads · 2").is_some());
+        // The fixture includes a rejected session from another channel.
+        let summary = visible_text(
+            &out,
+            if width > 1000. {
+                "Summary"
+            } else {
+                "⚠ Summary"
+            },
+        )
+        .with_context(|| format!("Missing project summary at width {width}"))?;
+        if width > 1000. {
+            let main = visible_text(&out, "Main conversation").context("Missing main")?;
+            ensure!(summary.x > main.x + 700. && summary.x < width);
+        }
         ensure!(
             visible_text(&out, "Find a thread").is_none()
                 && visible_text(&out, "Repair the ship").is_none()
@@ -313,7 +334,14 @@ fn saved_project_from_snapshot() -> Result<()> {
         group
             .ids
             .keys()
-            .map(|&id| (id, String::new(), state.thread_data(id).unwrap().1.clone()))
+            .map(|&id| {
+                (
+                    id,
+                    String::new(),
+                    state.thread_data(id).unwrap().1.clone(),
+                    None,
+                )
+            })
             .collect(),
     );
     println!(
@@ -368,6 +396,14 @@ fn saved_project_from_snapshot() -> Result<()> {
         sites.values().map(|s| s.len()).sum::<usize>(),
         p.main.iter().filter(|m| !m.calls.is_empty()).count()
     );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(replay_imports(
+            &app.view.state,
+            group,
+            preview.book.as_ref().unwrap(),
+        ))?;
     let child = p.topics.first().unwrap();
     let child_id = child.id.clone();
     let label = child.title.clone();
@@ -402,5 +438,226 @@ fn saved_project_from_snapshot() -> Result<()> {
         app.page == crate::desktop::Page::Chat,
         "Could not open the saved session"
     );
+    Ok(())
+}
+
+/// Exercise a pre-existing phone replica, never the real device identities,
+/// network, project path or sync state from the snapshot.
+async fn replay_imports(
+    snapshot: &crate::state::State,
+    group: &Group,
+    book: &libraries::Index,
+) -> Result<()> {
+    use crate::libraries::timeline::{Project, routes};
+    use crate::sync::{
+        adapter::{SyncState, round},
+        core::Kind,
+        space::{Space, tests::joined},
+        transport::{Hub, Transport},
+    };
+    let network = [(0, Transport::Memory(Hub::default()))];
+    let local = tempfile::tempdir()?;
+    let downloads = tempfile::tempdir()?;
+    let project = crate::projects::create(local.path(), "Imported fixture")?;
+    let mut desktop = Space::create("Desktop", None)?;
+    let mut phone = joined(&mut desktop, "Phone");
+    let mut a = crate::state::State::default();
+    let mut b = crate::state::State::default();
+    a.space = Some(SyncState::new(desktop.id.clone()));
+    b.space = Some(SyncState::new(phone.id.clone()));
+    b.preferences.projects_dir = downloads.path().display().to_string();
+    for (i, &id) in group.ids.keys().enumerate() {
+        let (t, h) = snapshot.thread_data(id).unwrap();
+        let mut c = Conversation::default();
+        c.thread.project = Some(project.path.clone());
+        c.thread.imported_from = t.imported_from.clone();
+        c.thread.title = format!("Fixture {i}");
+        c.history = h.clone();
+        a.insert_import(i as u64 + 100, c);
+    }
+    round(&mut a, &mut desktop, &network, false).await?;
+    round(&mut b, &mut phone, &network, false).await?;
+    println!(
+        "Baseline phone chats {} of {}",
+        b.chats.len(),
+        a.chats.len()
+    );
+    ensure!(b.chats.len() == a.chats.len());
+    let before = b.unread.clone();
+    let history =
+        |state: &crate::state::State| state.chats.values().map(|c| c.history.len()).sum::<usize>();
+    let n = history(&b);
+    let p = book.timeline.as_deref().unwrap();
+    let map = routes::capture(book, &a);
+    let count = routes::apply(&mut a, &map);
+    println!(
+        "Native {} sessions in {} threads, {} without sources. {} mapped imports.",
+        map.len(),
+        p.topics.len(),
+        p.topics.iter().filter(|t| t.sources.is_empty()).count(),
+        count
+    );
+    ensure!(count > 0 && routes::apply(&mut a, &map) == 0);
+    let (_, sent) = round(&mut a, &mut desktop, &network, false).await?;
+    let mut bytes = 0;
+    let mut updates = 0;
+    for gid in a.space.as_ref().unwrap().chats.values() {
+        for (_, e, body) in desktop.item(Kind::Chat, gid) {
+            if body.value.get("claude_route").is_some() {
+                ensure!(body.value.get("turns").is_none(), "Replayed old messages");
+                bytes += e.body.len();
+                updates += 1;
+            }
+        }
+    }
+    round(&mut b, &mut phone, &network, false).await?;
+    println!(
+        "Metadata updates {updates}, encrypted body bytes {bytes}, sent {sent}, received routes {}",
+        b.chats
+            .values()
+            .filter(|c| c.thread.claude_route.is_some())
+            .count()
+    );
+    ensure!(n == history(&b) && b.unread == before && updates == count);
+    let q = Project::from_saved(
+        &p.channel,
+        "Phone".into(),
+        b.chats
+            .iter()
+            .map(|(&id, c)| {
+                (
+                    id,
+                    String::new(),
+                    c.history.clone(),
+                    c.thread.claude_route.clone(),
+                )
+            })
+            .collect(),
+    );
+    let links = |p: &Project| {
+        p.call_sites()
+            .iter()
+            .flat_map(|(mid, v)| {
+                v.keys()
+                    .map(move |&i| (mid.clone(), p.topics[i].id.clone()))
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let wanted = links(p);
+    let got = links(&q);
+    println!(
+        "Phone {} threads, {} positions, {} links ({} missing, {} extra), {} markers without text. {} stable turns.",
+        q.topics.len(),
+        q.call_sites().len(),
+        got.len(),
+        wanted.difference(&got).count(),
+        got.difference(&wanted).count(),
+        q.main.iter().filter(|m| m.anchor_only).count(),
+        n
+    );
+    ensure!(
+        p.topics
+            .iter()
+            .map(|t| (&t.id, &t.title))
+            .eq(q.topics.iter().map(|t| (&t.id, &t.title))),
+        "Different topic identities, ordering or titles"
+    );
+    ensure!(wanted == got, "Different inline destinations");
+    let baseline = phone.store.records.keys().cloned().collect::<BTreeSet<_>>();
+    let (_, sent) = round(&mut b, &mut phone, &network, false).await?;
+    let extra = phone
+        .store
+        .records
+        .iter()
+        .filter(|(k, _)| !baseline.contains(*k))
+        .map(|(k, e)| (e.kind, &phone.store.bodies[k].changed))
+        .collect::<Vec<_>>();
+    println!("Next phone sync sent {sent} records: {extra:?}");
+    ensure!(sent == 0 && extra.is_empty());
+    let (_, settled) = round(&mut b, &mut phone, &network, false).await?;
+    println!("Settled phone sent {settled} records");
+    ensure!(settled == 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_map_updates_existing_imports_and_preserves_missing_assignment_link() -> Result<()> {
+    use libraries::timeline::{Post, Project, Source, Topic, routes};
+    let mut book = libraries::Index::default();
+    let mut p = Project::default();
+    p.key = "timeline:fixture".into();
+    p.channel = "project-a".into();
+    let mut t = Topic {
+        id: "task".into(),
+        title: "Check the mast".into(),
+        updated: 3,
+        ..Default::default()
+    };
+    let mut state = crate::state::State::default();
+    let mut group = Group::default();
+    for id in 1..=3 {
+        let key = format!("native-{id}");
+        let sid = format!("session-{id}");
+        let mid = format!("m{id}");
+        book.entries.insert(
+            key.clone(),
+            libraries::Session {
+                key: key.clone(),
+                kind: "claude-code".into(),
+                sid: sid.clone(),
+                timeline: p.key.clone(),
+                ..Default::default()
+            },
+        );
+        p.main.push(Post {
+            id: mid.clone(),
+            role: "You".into(),
+            text: "Never export this message body".into(),
+            at: id,
+            source: key.clone(),
+            ..Default::default()
+        });
+        t.sources.push(Source {
+            key,
+            at: id,
+            triggers: vec![mid],
+            ..Default::default()
+        });
+        if id == 3 {
+            continue;
+        }
+        let mut c = Conversation::default();
+        c.thread.imported_from = Some(format!("claude-code:{sid}"));
+        c.thread.project = Some("project".into());
+        c.history.push(crate::ollama::Message::new("user", format!(r#"<wake><project type="project" id="project-a"><message id="m{id}" from="human" trigger="true" sent-at="2026-01-01T00:00:00Z">Hello</message></project></wake>"#)));
+        let local_id = id as u64 + 20;
+        group.ids.insert(local_id, sid);
+        state.insert_import(local_id, c);
+    }
+    p.topics.push(t);
+    book.timeline = Some(std::sync::Arc::new(p));
+    replay_imports(&state, &group, &book).await?;
+    let map = routes::capture(&book, &state);
+    let r = &map["session-1"];
+    ensure!(!r.valid_for("claude-code:session-2") && !r.valid_for("codex:session-1"));
+    ensure!(!serde_json::to_string(r)?.contains("Never export"));
+    let mut other = Conversation::default();
+    other.thread.project = Some("project".into());
+    other.thread.imported_from = Some("claude-code:session-1".into());
+    other.history.push(crate::ollama::Message::new(
+        "user",
+        r#"<wake><project type="project" id="project-b"/></wake>"#,
+    ));
+    state.insert_import(31, other);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    libraries::issue(&tx, libraries::Action::ThreadMap(map));
+    let command = rx.try_recv()?;
+    libraries::Controller::default().command(
+        &mut state,
+        command.strip_prefix("/library ").unwrap(),
+        &[],
+    )?;
+    ensure!(state.chats[&31].thread.claude_route.is_none());
+    ensure!(state.chats[&21].thread.claude_route.is_some());
     Ok(())
 }

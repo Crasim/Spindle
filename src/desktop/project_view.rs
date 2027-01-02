@@ -302,6 +302,8 @@ impl Desktop {
             }
             return;
         }
+        let groups = super::connected::saved::collect(ui, self, self.view.state.chats.keys().copied()
+            .chain(std::iter::once(self.view.state.chat_id)));
         let screen = &mut self.projects;
         #[cfg_attr(target_os = "android", allow(unused_mut))]
         let mut import_pick: Option<PathBuf> = None;
@@ -367,11 +369,20 @@ impl Desktop {
             ui.label(Text::new(&screen.notice).color(accent()));
         }
         ui.add_space(10.);
+        let dynamic: std::collections::HashSet<_> = self.view.state.project_leads().map(|(p, _)| p).collect();
+        let project_icon = |ui: &mut egui::Ui, path: &std::path::Path| {
+            if dynamic.contains(path) || groups.contains_key(path) {
+                symbol(ui, Icon::DynamicProject, accent());
+                ui.weak("Dynamic").on_hover_text("Main conversation with delegated task threads");
+            } else {
+                symbol(ui, Icon::Folder, accent());
+            }
+        };
         ui.heading("Current workspace");
         egui::Frame::new().fill(panel()).inner_margin(16).corner_radius(10).show(ui,|ui|{
             ui.set_width(ui.available_width());
             if let Some(p)=screen.current.clone(){
-                ui.horizontal(|ui|{symbol(ui,Icon::Folder,accent());ui.label(Text::new(&p.name).size(19.).strong());});
+                ui.horizontal_wrapped(|ui|{project_icon(ui, &p.path);ui.label(Text::new(&p.name).size(19.).strong());});
                 ui.label(Text::new(display_path(&p.path)).color(muted()));
                 ui.label("Project files use this folder’s Windows access permissions.");
                 if ui.button("Copy folder path").clicked(){ui.ctx().copy_text(display_path(&p.path));}
@@ -443,14 +454,13 @@ impl Desktop {
         let mut archive = None;
         let manage_archive = ui.link("View archive").clicked();
         let mut shown = 0;
-        let dynamic: std::collections::HashSet<_> = self.view.state.project_leads().map(|(p, _)| p).collect();
         for p in screen.recent.clone() {
             if self.view.state.archived_projects.contains(&p.path) { continue; }
             shown += 1;
             egui::Frame::new().fill(panel()).inner_margin(14).corner_radius(10).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    symbol(ui, Icon::Folder, accent());
+                    project_icon(ui, &p.path);
                     super::remote_work::indicator(ui,&self.view,crate::sync::placement::Scope::Project(p.path.clone()));
                     ui.label(Text::new(&p.name).strong());
                 });
@@ -566,9 +576,12 @@ impl Desktop {
                     ui.label(Text::new(&project.description).color(muted()));
                 }
             }
-            if lead.is_some() {
-                ui.weak("Dynamic · The main thread coordinates work. Open any task to read its conversation.")
-                    .on_hover_text("Archive the main thread to pause coordination. Restore it to resume.");
+            if lead.is_some() || groups.contains_key(&project.path) {
+                ui.horizontal_wrapped(|ui| {
+                    symbol(ui, Icon::DynamicProject, accent());
+                    let hint = ui.weak("Dynamic project · The main conversation coordinates work. Open any task to read its thread.");
+                    if lead.is_some() {hint.on_hover_text("Archive the main thread to pause coordination. Restore it to resume.");}
+                });
             }
             super::connected::saved::controls(ui, &self.view, &project.path, &groups, &mut saved_project, &mut folded);
             destination=super::remote_work::project_picker(ui,&self.view,&project.path,lead);
@@ -1027,7 +1040,9 @@ impl Desktop {
                         ui.add_space(10.);
                         ui.label(Text::new("Project style").strong().size(14.));
                         ui.horizontal_wrapped(|ui| {
+                            symbol(ui, Icon::Folder, muted());
                             ui.selectable_value(&mut new.dynamic, false, "Classic");
+                            symbol(ui, Icon::DynamicProject, accent());
                             ui.selectable_value(&mut new.dynamic, true, "Dynamic");
                         });
                         ui.weak(if new.dynamic {

@@ -67,6 +67,98 @@ pub(crate) fn launch_test_forge(
 }
 
 #[test]
+fn interview_renders_saved_speakers_and_sends_multiline_answers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for width in [360., 1100.] {
+        let (ctx, mut app) = fixture(dir.path(), 0);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.tx = tx;
+        app.bobbins.projects = Some(vec![]);
+        app.bobbins.select("pip", Tab::Overview);
+        let state = &mut app.view.state;
+        state.bobbins.profiles.insert("pip".into(),serde_json::from_value(json!({
+            "revision":1,"draft":{"name":"Pip","purpose":"Collect decisions","model":"one","picture":"Companion","continuity":true},
+            "paused":false,"archived":false,"pinned":false,"nearby":false,"assignments":{}
+        }))?);
+        let chat = crate::bobbins::queue(
+            state,
+            &["one".into()],
+            "pip",
+            None,
+            Some("Collect decisions"),
+            0,
+            0,
+        )?;
+        let run = state.bobbins.runs.get_mut(&chat).unwrap();
+        run.interview = true;
+        run.awaiting_answer = Some(2);
+        let convo = state.chats.get_mut(&chat).unwrap();
+        for text in ["Collect decisions", "Answer to “Which project?”\nWakeward"] {
+            convo
+                .history
+                .push(crate::ollama::Message::new("user", text));
+        }
+        convo.thread.questions.push(crate::state::ChatQuestion {
+            id: 42,
+            row: 1,
+            prompt: "What format?".into(),
+            choices: vec![],
+            model: "one".into(),
+        });
+        let frame = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(width, 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| app.bobbins_page(ui));
+                    });
+                },
+            )
+        };
+        let click = |app: &mut Desktop, pos| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        frame(&mut app, vec![]);
+        let page = frame(&mut app, vec![]);
+        let position =
+            |label| visible_text(&page, label).unwrap_or_else(|| panic!("No {label} at {width}"));
+        assert!(position("Which project?").x < position("Wakeward").x);
+        assert!(position("What format?").y > position("Wakeward").y);
+        click(&mut app, position("Your reply…"));
+        let response = "A checklist\nInclude reasons and follow-up decisions.".to_owned();
+        frame(&mut app, vec![Event::Paste(response.clone())]);
+        let page = frame(&mut app, vec![]);
+        click(&mut app, visible_text(&page, "Send").unwrap());
+        let msg = commands.try_recv()?;
+        let cmd: Value = serde_json::from_str(msg.strip_prefix("/bobbin ").unwrap())?;
+        assert_eq!(cmd["value"], response);
+        assert_eq!(cmd["question"], 42);
+        assert!(commands.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn native_creation_needs_no_import_or_opening_message() {
     let dir = tempfile::tempdir().unwrap();
     for width in [390., 980.] {

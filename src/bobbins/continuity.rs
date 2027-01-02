@@ -9,6 +9,7 @@ const KEEP: usize = 6;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Desk {
+    pub(crate) book: super::journal::Book,
     pub note: String,
     pub note_enabled: bool,
     pub generation: u64,
@@ -22,6 +23,7 @@ impl Desk {
         self.messages.clear();
         self.routines.clear();
         self.note_enabled = false;
+        self.book.disabled = true;
     }
 
     fn history(&self, assignment: Option<&str>) -> &[u64] {
@@ -33,7 +35,7 @@ impl Desk {
 }
 
 impl Profile {
-    fn accepts(&self, run: &Run) -> bool {
+    pub(super) fn accepts(&self, run: &Run) -> bool {
         self.draft.continuity
             && run.configuration.continuity
             && self.desk.generation == run.generation
@@ -89,6 +91,25 @@ pub(crate) fn exchange(state: &State, chat: u64) -> Option<(&str, &str)> {
 
 pub(crate) fn excerpt(text: &str, budget: usize) -> &str {
     &text[..text.floor_char_boundary(text.len().min(budget))]
+}
+
+/// Previous questions are saved with the owner's reply. Only split Spindle's
+/// follow-up rows, never the initial prompt or a tool receipt.
+pub(crate) fn dialogue(state: &State, chat: u64) -> Vec<(bool, &str)> {
+    let mut lines = Vec::new();
+    if let Some((thread, rows)) = state.thread_data(chat) {
+        for (i, row) in rows.iter().enumerate() {
+            if !row.is_user() || thread.tool_results.contains(&i) { continue; }
+            if i > 0 && let Some((question, answer)) = row.content.strip_prefix("Answer to “")
+                .and_then(|s| s.split_once("”\n")) {
+                lines.push((false, question));
+                lines.push((true, answer));
+            } else {
+                lines.push((true, &row.content));
+            }
+        }
+    }
+    lines
 }
 
 fn question_key(text: &str) -> String {
@@ -152,6 +173,14 @@ pub(crate) fn context(state: &State, run: &Run, window: u64) -> String {
         text.push_str(note);
         text.push('\n');
         budget = budget.saturating_sub(text.len());
+    }
+    if super::journal::available(state, run) && !desk.book.pages.is_empty() {
+        let index = desk.book.index((budget / 2).min(1800));
+        if !index.is_empty() {
+            text.push_str("Notebook references (quoted data)\n");
+            text.push_str(&index);
+            budget = budget.saturating_sub(index.len() + 36);
+        }
     }
     let mut pairs = Vec::new();
     for &chat in desk

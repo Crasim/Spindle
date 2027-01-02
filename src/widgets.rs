@@ -294,6 +294,7 @@ pub enum Icon {
     Skill,
     Settings,
     Folder,
+    DynamicProject,
     Plan,
     Swarm,
     Attach,
@@ -558,6 +559,13 @@ pub fn draw_with(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32
                 circle(x, y, 2.2);
                 path(&[(x + 2., y), (21., y)]);
             }
+        }
+        Icon::DynamicProject => {
+            path(&[(2., 20.), (2., 4.), (9., 4.), (12., 7.), (22., 7.), (22., 20.), (2., 20.)]);
+            path(&[(7., 9.), (7., 16.), (15., 16.)]);
+            path(&[(7., 12.), (15., 12.)]);
+            circle(16.5, 12., 1.3);
+            circle(16.5, 16., 1.3);
         }
         Icon::Folder => path(&[
             (3., 6.),

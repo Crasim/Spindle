@@ -347,6 +347,7 @@ pub(in crate::desktop) struct Preview {
     pending: Option<std::sync::mpsc::Receiver<anyhow::Result<libraries::Index>>>,
     book: Option<std::sync::Arc<libraries::Index>>,
     copies: BTreeMap<String, u64>,
+    mapped: BTreeMap<u64, std::sync::Arc<libraries::timeline::routes::Route>>,
     error: Option<String>,
 }
 
@@ -360,6 +361,7 @@ impl Preview {
             pending: None,
             book: None,
             copies: Default::default(),
+            mapped: Default::default(),
             error: None,
         };
         preview.refresh(view);
@@ -383,8 +385,8 @@ impl Preview {
             .to_string_lossy()
             .into_owned();
         let channel = self.channel.clone();
-        // History is copy-on-write. Parse only on explicit open or refresh,
-        // off the UI thread. Nothing from this projection is sent or saved.
+        // History is copy-on-write. Parse only on open, refresh or a new map,
+        // off the UI thread. Only validated navigation metadata is portable.
         let saved = self
             .sessions
             .iter()
@@ -409,9 +411,16 @@ impl Preview {
                         String::new()
                     },
                     history.clone(),
+                    thread.claude_route.clone().filter(|r| {
+                        r.valid_for(thread.imported_from.as_deref().unwrap_or_default())
+                    }),
                 ))
             })
             .collect::<Vec<_>>();
+        self.mapped = saved
+            .iter()
+            .filter_map(|(id, _, _, r)| Some((*id, r.clone()?)))
+            .collect();
         #[cfg(not(target_os = "android"))]
         let ids = self.sessions.values().cloned().collect();
         #[cfg(not(target_os = "android"))]
@@ -439,8 +448,29 @@ impl Preview {
         });
     }
 
-    pub(in crate::desktop) fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self, ctx: &egui::Context, view: &View, tx: &super::Tx) {
         let Some(rx) = &self.pending else {
+            // An open saved-only project should pick up newly arrived links
+            // without requiring the user to close and reopen the drawer.
+            if self.error.is_none()
+                && self.book.as_ref().is_some_and(|b| b.entries.is_empty())
+                && self.sessions.iter().any(|(&id, sid)| {
+                    let Some((t, _)) = view.state.thread_data(id) else {
+                        return false;
+                    };
+                    !t.archived
+                        && t.project.as_ref() == Some(&self.path)
+                        && t.imported_from
+                            .as_deref()
+                            .and_then(|s| s.strip_prefix("claude-code:"))
+                            == Some(sid)
+                        && view.state.historical_import(id)
+                        && t.claude_route.as_ref() != self.mapped.get(&id)
+                })
+            {
+                self.refresh(view);
+                ctx.request_repaint();
+            }
             return;
         };
         let result = match rx.try_recv() {
@@ -454,6 +484,16 @@ impl Preview {
         self.pending = None;
         match result {
             Ok(book) => {
+                if book
+                    .timeline
+                    .as_ref()
+                    .is_some_and(|p| p.channel == self.channel)
+                {
+                    let routes = libraries::timeline::routes::capture(&book, &view.state);
+                    if !routes.is_empty() {
+                        libraries::issue(tx, libraries::Action::ThreadMap(routes));
+                    }
+                }
                 self.copies = if book.entries.is_empty() {
                     self.sessions
                         .keys()
@@ -473,8 +513,14 @@ impl Preview {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, view: &View, back: &mut bool) -> Option<u64> {
-        self.poll(ui.ctx());
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View,
+        tx: &super::Tx,
+        back: &mut bool,
+    ) -> Option<u64> {
+        self.poll(ui.ctx(), view, tx);
         ui.horizontal_wrapped(|ui| {
             *back = ui.button("← Project").clicked();
             if self.pending.is_some() {
@@ -515,7 +561,7 @@ impl crate::desktop::Desktop {
             .into_iter()
             .flatten()
         {
-            p.poll(ctx);
+            p.poll(ctx, &self.view, &self.tx);
         }
     }
 
@@ -586,7 +632,7 @@ impl crate::desktop::Desktop {
     pub(in crate::desktop) fn preview_claude_project(&mut self, ui: &mut egui::Ui) {
         let mut back = false;
         if let Some(preview) = &mut self.projects.claude {
-            if let Some(id) = preview.show(ui, &self.view, &mut back) {
+            if let Some(id) = preview.show(ui, &self.view, &self.tx, &mut back) {
                 self.open_conversation(id);
             } else if back {
                 self.projects.claude = None;

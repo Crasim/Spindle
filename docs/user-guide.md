@@ -120,6 +120,24 @@ Open the worklist status above the chat to inspect a step or jump to its answer.
 
 You can also use `/worklist show`, `/worklist answer <clarification>`, `/worklist start`, `/worklist start review`, `/worklist pause`, `/worklist resume [correction]` and `/worklist clear`. The automatic steps in a run share its call, token and time limits. Explicitly resuming starts a new run budget. Account and household limits still apply.
 
+## Bobbin conversations and notebooks
+
+The branching folder marks a **Dynamic project**. Expand its main conversation to find delegated work. Classic projects use a plain folder.
+
+Select a Bobbin to see **Main conversation**, **Notebook** and its **Task threads** in the sidebar. Choose **Talk it through…** to start an interview. Type a reply over multiple lines with Shift+Enter on desktop, or tap a suggested choice. **Draft brief now** includes your current reply and ends the questions. Review the brief before saving it as an assignment. Scheduling remains a separate choice.
+
+With **Remember recent work** enabled, ask the Bobbin to make a note. It can search and read its own notebook, create pages and propose edits. **Notebook** shows the current and proposed versions. Accept or reject a suggestion on the home device. **Copy to Notes** creates a separate Markdown file. Each notebook holds up to 32 pages of 8,192 bytes each. **Memory** still holds your preferences and recent context. Changing the model or access disables notebook access until you enable it again.
+
+To discuss an existing Spindle note, save it, open **Notes → Share with a Bobbin…** and select the recipient. This gives that model the saved text. Accepting a suggestion updates the original only if its saved contents still match. If you changed it elsewhere, review the new file, remove the old snapshot and share it again. Removing a page leaves the original Markdown file intact.
+
+### Reach a Bobbin from another device
+
+1. Pair your devices in **Settings → Sync** and enable conversation sync. On the home device, open the Bobbin and turn on **Sync this Bobbin**. Existing Bobbins start with this switch off.
+2. To send work or answer questions from a paired device, on the home device open **Settings → Sync → Devices → Manage** for that sender. Enable **Allow this device to run conversations here** only for trusted devices.
+3. Open **Bobbins** on the other device. The home computer appears under **Run on**. Check **Needs attention** for questions. Work and schedules still run at home. One message at a time can wait per host for up to 24 hours. Both devices need a sync pass for delivery and another for the receipt. Use **Sync now** if background sync is off. Bobbin sync uses regular device sync. A relay-only website does not store these records.
+
+Paired devices see recent task links, questions and the Bobbin's own notebook pages. Review suggestions and snapshots of shared notes stay on the home device. Run transcripts can contain quoted material and tool results and follow normal conversation sharing. Turning off Bobbin sync withdraws the listing on the next sync. Previously synced chats remain under their normal policies.
+
 ## Notes
 
 Open **Misc → Notes** in the sidebar and select **New note** to open the editor immediately. Give the note a title before saving it. The toolbar inserts headings, emphasis, lists, links, tables, images, and tags. **Preview** renders Markdown and local PNG or JPEG links. On Windows, **Add image file** copies an image beside the note. External image URLs open when clicked. Use **Save** or Ctrl+S, then **All notes** to see your sticky-note cards.
@@ -233,7 +251,7 @@ For the original local workflow, expand **Scan this computer for Codex and Claud
 
 ### Group the same project across coding apps
 
-For imported Claude Code dynamic projects, open **Projects** and expand **Main conversation** with the arrow beside its title. Select a sub-thread there, use **Threads** above the conversation, or follow a **↳** link beneath the message that started the work. **← Main** returns to the discussion. Android can reconstruct a partial view from saved copies. **Saved sessions** reveals the individual imports. Pinned chats and chats with new Spindle replies stay visible. [Reading a dynamic project](connected-chats.md#read-a-claude-dynamic-project) explains which messages and links are available.
+For imported Claude Code dynamic projects, open **Projects** and expand **Main conversation** with the arrow beside its title. Select a sub-thread there, use **Threads** above the conversation, or follow a **↳** link beneath the message that started the work. **← Main** returns to the discussion. Open the project on the source computer and sync conversations on both devices to bring the thread grouping and links to Android. Use **Summary** to compare counts. Some message text may only be available on the source computer. **Saved sessions** reveals the individual imports. Pinned chats and chats with new Spindle replies stay visible. [Reading a dynamic project](connected-chats.md#read-a-claude-dynamic-project) explains which messages and links are available.
 
 Connect your local libraries in **Misc → Connected chats**. Open a Spindle project and choose **Link folders…** under **Connected chats**. A single folder link covers every connected app using that directory. You can link multiple checkouts. Select a chat to read it in Connected chats. Links only organize this device. [Linking and branching](connected-chats.md#link-a-project-across-apps) explains what stays separate.
 

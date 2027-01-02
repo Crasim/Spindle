@@ -247,6 +247,11 @@ impl Desktop {
         }
         self.sidebar_tabs(ui, false, &tabs);
         self.sidebar_attention(ui, false);
+        // Keep the full hover/drag target outside the rows, even while the
+        // floating thumb is thin. Short lists still get the entire width.
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.floating_allocated_width =
+            scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin;
         if self.sidebar_tab == Tab::Connected
             && self.page == Page::Connected
             && self.connected.has_selection()
@@ -306,7 +311,7 @@ impl Desktop {
         } else {
             34.
         };
-        let waiting = crate::attention::waiting(&self.view).len();
+        let waiting = crate::attention::waiting(&self.view).len() + self.bobbin_alerts().len();
         if waiting != 0 || self.page == Page::Attention {
             let size = egui::vec2(width, height);
             let clicked = if compact || width < 165. {
@@ -657,6 +662,49 @@ mod tests {
     use super::*;
     use crate::desktop::transcript_tests::{fixture, visible_text};
     use egui::{Event, Pos2, Rect, vec2};
+
+    #[test]
+    fn scrolling_sidebar_leaves_room_after_badges_and_the_hover_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        for (tab, width) in [(Tab::Chats, 230.), (Tab::Projects, 320.), (Tab::Projects, 550.)] {
+            let (ctx, mut app) = fixture(dir.path(), 0);
+            app.sidebar_tab = tab;
+            for id in 21..81 {
+                let mut c = crate::state::Conversation::default();
+                c.thread.title = format!("Conversation {id} with a title that runs to the end of the row");
+                c.thread.imported_from = Some(format!("Zsource:{id}"));
+                if tab == Tab::Projects {
+                    c.thread.project = Some(dir.path().join("Example"));
+                }
+                app.view.state.insert_import(id, c);
+            }
+            let mut right = 0.;
+            let mut draw = |time, events| {
+                let out = ctx.run(egui::RawInput {
+                    time: Some(time), events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(width,460.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        right = ui.max_rect().right() - ui.spacing().scroll.bar_width;
+                        app.sidebar_navigation(ui,false);
+                    });
+                });
+                (visible_text(&out, "Z"),right)
+            };
+            draw(0.,vec![]);
+            draw(0.2,vec![]);
+            let (badge, edge) = draw(0.4,vec![]);
+            let badge = badge.expect("A rendered provider badge");
+            assert!(badge.x + 8. < edge, "{width}: {badge:?} vs {edge}");
+            let (hover, _) = draw(0.6,vec![Event::PointerMoved(Pos2::new(70.,badge.y))]);
+            let hover = hover.unwrap();
+            assert!(hover.x + 26. <= badge.x && hover.x + 8. + 26. < edge,
+                "{width}: menu overlaps scroll area {hover:?} vs {badge:?}");
+            let (drag, _) = draw(0.8,vec![Event::PointerMoved(Pos2::new(edge+5.,badge.y))]);
+            assert_eq!(drag.unwrap().x, badge.x);
+        }
+    }
 
     fn pointer(pos: Pos2, pressed: bool) -> Vec<Event> {
         vec![

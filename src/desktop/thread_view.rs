@@ -812,6 +812,7 @@ impl Desktop {
                     Entry::Project(path, name, count, collapsed) => {
                         let count = super::connected::saved::entry_count(&groups, &path, count);
                         let has_lead = dynamic.contains_key(path.as_path());
+                        let branching = has_lead || groups.contains_key(&path);
                         ui.push_id(("project", &path), |ui| {
                             let options = ui
                                 .horizontal(|ui| {
@@ -821,12 +822,14 @@ impl Desktop {
                                     );
                                     draw(
                                         ui,
-                                        Icon::Folder,
+                                        if branching { Icon::DynamicProject } else { Icon::Folder },
                                         rect,
                                         if collapsed { muted() } else { accent() },
                                     );
                                     if icon
-                                        .on_hover_text(if collapsed {
+                                        .on_hover_text(if branching {
+                                            "Dynamic project · Expand the main conversation to see delegated tasks"
+                                        } else if collapsed {
                                             "Show chats"
                                         } else {
                                             "Hide chats"

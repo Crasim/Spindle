@@ -1,7 +1,9 @@
 //! Local project navigation. Project keys only select a read-only view.
 //! Only an original session key can be used to branch, share, or send.
 use super::{Library, Panel, Session, Tx, egui, when};
+use crate::desktop::chat_layout;
 use crate::libraries::timeline::{Post, Project, Source, Topic};
+use crate::widgets;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(all(test, not(target_os = "android")))]
 mod tests;
@@ -209,11 +211,19 @@ impl Navigation {
         }
         // A directory can arrive after its assignment. Keep the reader in
         // the same conversation when the temporary entry gains a topic.
-        let destination = self.topic.strip_prefix("unlinked/").and_then(|key| {
-            p.topics
-                .iter()
-                .find(|t| t.sources.iter().any(|s| s.key == key))
-        });
+        let destination = self
+            .topic
+            .strip_prefix("unlinked/")
+            .or_else(|| {
+                self.topic
+                    .starts_with("saved/")
+                    .then_some(self.topic.as_str())
+            })
+            .and_then(|key| {
+                p.topics
+                    .iter()
+                    .find(|t| t.sources.iter().any(|s| s.key == key))
+            });
         self.choose(destination.map_or("", |t| &t.id));
     }
 
@@ -288,15 +298,36 @@ fn post(ui: &mut egui::Ui, m: &Post) {
     if m.gap {
         ui.weak("The message this replies to is missing from local history.");
     }
-    ui.horizontal_wrapped(|ui| {
-        if m.role == "Claude" {
-            ui.colored_label(crate::widgets::accent(), &m.role);
+    if m.anchor_only {
+        ui.weak(format!(
+            "{} · Original message unavailable on this device",
+            when(m.at / 1000)
+        ));
+        return;
+    }
+    let user = m.role == "You";
+    crate::desktop::message_row(ui, user, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if user {
+                ui.label(
+                    egui::RichText::new(&m.role)
+                        .strong()
+                        .color(widgets::muted()),
+                );
+            } else {
+                ui.colored_label(crate::widgets::accent(), &m.role);
+            }
+            ui.small(when(m.at / 1000));
+            if widgets::small(ui, widgets::Icon::Copy, "Copy message") {
+                ui.ctx().copy_text(m.text.clone());
+            }
+        });
+        if user {
+            ui.add(egui::Label::new(&m.text).wrap().selectable(true));
         } else {
-            ui.strong(&m.role);
+            super::claude::text(ui, &m.text);
         }
-        ui.small(when(m.at / 1000));
     });
-    super::claude::text(ui, &m.text);
     ui.add_space(8.);
 }
 
@@ -495,37 +526,55 @@ fn saved_actions(
     }
 }
 
-fn details(ui: &mut egui::Ui, p: &Project, width: f32) {
-    let label = if p.missing > 0 || p.conflicts > 0 {
-        "⚠ Details"
-    } else {
-        "Details"
-    };
-    ui.menu_button(label, |ui| {
-        ui.set_max_width(width);
+fn summary(ui: &mut egui::Ui, p: &Project, topic: Option<&Topic>) {
+    if let Some(t) = topic {
+        ui.strong(&t.title);
         ui.label(format!(
-            "Read-only · {} sessions · {} main messages",
-            p.sessions(),
-            p.main.len()
+            "{} sessions · {} replies · {} reports",
+            t.sources.len(),
+            t.posts.iter().filter(|m| m.role != "You").count(),
+            t.sources.iter().map(|s| s.reports.len()).sum::<usize>()
         ));
-        if p.missing > 0 {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("Incomplete sessions · {}", p.missing),
-            );
-        }
-        if p.conflicts > 0 {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("Conflicting messages · {}", p.conflicts),
-            );
-        }
+        ui.separator();
+    }
+    ui.strong(&p.title);
+    ui.label(format!("{} sub-threads", p.topics.len()));
+    let missing_text = p.main.iter().filter(|m| m.anchor_only).count();
+    ui.label(format!(
+        "Read-only · {} sessions · {} main messages",
+        p.sessions(),
+        p.main.len() - missing_text
+    ));
+    ui.label(format!(
+        "{} inline links at {} positions",
+        p.call_sites()
+            .values()
+            .map(|links| links.len())
+            .sum::<usize>(),
+        p.call_sites().len()
+    ));
+    if missing_text > 0 {
         ui.weak(format!(
-            "Combined {} repeat sightings by message ID.",
-            p.repeats
+            "{missing_text} linked positions have no saved message text."
         ));
-        ui.weak("Local records may omit cloud activity.");
-    });
+    }
+    if p.missing > 0 {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!("Incomplete sessions · {}", p.missing),
+        );
+    }
+    if p.conflicts > 0 {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!("Conflicting messages · {}", p.conflicts),
+        );
+    }
+    ui.weak(format!(
+        "Combined {} repeat sightings by message ID.",
+        p.repeats
+    ));
+    ui.weak("Local records may omit cloud activity.");
 }
 
 impl Navigation {
@@ -536,6 +585,54 @@ impl Navigation {
         copies: Option<&BTreeMap<String, u64>>,
     ) -> Option<String> {
         self.reconcile(p);
+        let dismissed = ui.make_persistent_id(("hide-project-summary", &p.key));
+        let hidden = ui.data(|d| d.get_temp::<bool>(dismissed)).unwrap_or(false);
+        let bounds = ui.available_rect_before_wrap();
+        let layout = chat_layout::Layout::reader(bounds, !hidden);
+        if let Some(rect) = layout.plan {
+            let mut side = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("project-summary")
+                    .max_rect(rect),
+            );
+            egui::Frame::new()
+                .fill(widgets::panel())
+                .stroke(egui::Stroke::new(1_f32, widgets::line()))
+                .corner_radius(12)
+                .inner_margin(12)
+                .show(&mut side, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        widgets::symbol(ui, widgets::Icon::Plan, widgets::accent());
+                        ui.strong("Summary");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::close_button(ui, "Close summary").clicked() {
+                                ui.data_mut(|d| d.insert_temp(dismissed, true));
+                            }
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("project-summary", &p.key, &self.topic))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            summary(ui, p, p.topics.iter().find(|t| t.id == self.topic))
+                        });
+                });
+        }
+        chat_layout::column(ui, layout.column, |ui| {
+            self.transcript(ui, p, copies, layout.plan.is_none(), dismissed)
+        })
+    }
+
+    fn transcript(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Project,
+        copies: Option<&BTreeMap<String, u64>>,
+        compact: bool,
+        dismissed: egui::Id,
+    ) -> Option<String> {
         let mut open = None;
         let mut jump = None;
         let topic = p.topics.iter().find(|t| t.id == self.topic);
@@ -566,7 +663,23 @@ impl Navigation {
                     }
                 });
             }
-            details(ui, p, width);
+            if compact {
+                let label = if p.missing > 0 || p.conflicts > 0 {
+                    "⚠ Summary"
+                } else {
+                    "Summary"
+                };
+                ui.menu_button(label, |ui| {
+                    ui.set_max_width(width);
+                    if ui.data(|d| d.get_temp::<bool>(dismissed)).unwrap_or(false)
+                        && ui.button("Show beside chat when space permits").clicked()
+                    {
+                        ui.data_mut(|d| d.remove::<bool>(dismissed));
+                        ui.close_menu();
+                    }
+                    summary(ui, p, topic);
+                });
+            }
             if let (Some(t), Some(copies)) = (topic, copies) {
                 saved_actions(ui, t, copies, &mut open, self.assignment.as_deref());
             }

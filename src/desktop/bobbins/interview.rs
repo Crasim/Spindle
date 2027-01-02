@@ -296,20 +296,23 @@ impl Screen {
         self.message.clear();
         let mut command = None;
         let mut open = false;
-        tile(ui, |ui| {
-            ui.strong("Our conversation");
-            if let Some((thread, rows)) = state.thread_data(chat) {
-                for (i, row) in rows.iter().enumerate() {
-                    if row.is_user() && !thread.tool_results.contains(&i) {
-                        ui.weak("You");
-                        ui.label(&row.content);
-                    }
+        ui.push_id(("interview", chat), |ui| {
+            let question = state.thread_data(chat).and_then(|(t, _)| t.questions.first());
+            egui::ScrollArea::vertical().id_salt("turns").stick_to_bottom(true)
+                .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 186.).clamp(110., 620.))
+                .auto_shrink([false, true]).show(ui, |ui| {
+                for (user, text) in crate::bobbins::continuity::dialogue(state, chat) {
+                    desk::turn(ui, &p.draft.name, user, text);
                 }
-            }
+                if let Some(q) = question {
+                    desk::turn(ui, &p.draft.name, false, &q.prompt);
+                }
+            });
             ui.add_space(10.);
-            ui.strong(&run.configuration.name);
-            if run.awaiting_answer.is_some() {
-                command = desk::quick_reply(ui, state, id, chat);
+            if let Some(q) = question.filter(|_| run.awaiting_answer.is_some()) {
+                if let Some((value, finish)) = desk::compose_reply(ui, &mut app.android_ime, &run.id, q.id, &q.choices, true) {
+                    command = Some(json!({"action":"answer","id":id,"chat":chat,"question":q.id,"value":value,"finish":finish}));
+                }
             } else if run.status.active() {
                 ui.label(if run.held_task.is_some() {
                     "Interview paused"

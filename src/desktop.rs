@@ -1938,7 +1938,7 @@ impl Desktop {
                             self.details = true;
                         }
                     if phone {
-                        let waiting = crate::attention::waiting(&self.view).len();
+                        let waiting = crate::attention::waiting(&self.view).len() + self.bobbin_alerts().len();
                         if waiting > 0 && small(ui, Icon::Shield, &format!("Needs attention · {waiting}")) {
                             self.navigate_to(Page::Attention);
                         }
@@ -2943,7 +2943,7 @@ impl Desktop {
                     });
                 }
                 for q in &state.thread.questions {
-                    if let Some(c) = notes::question_card(ui, state, q) { decision = Some(c); }
+                    if let Some(c) = notes::question_card(ui, &mut self.android_ime, state, q) { decision = Some(c); }
                 }
                 for req in state.requests.iter().filter(|r|r.chat==state.chat_id && !r.approved) {
                     ui.push_id(("approval",req.id),|ui| if let Some(c)=notes::approval_card(ui,req,&state.preferences.approvals,&state.preferences.trust_levels) {decision=Some(c);});
@@ -3336,11 +3336,17 @@ impl Desktop {
 
     fn attention_page(&mut self, ui: &mut egui::Ui) {
         let waiting = crate::attention::waiting(&self.view);
-        if waiting.is_empty() {
+        let bobbins = self.bobbin_alerts();
+        if waiting.is_empty() && bobbins.is_empty() {
             ui.label("No conversations are waiting for you.");
             return;
         }
         egui::ScrollArea::vertical().id_salt("approval-inbox").show(ui, |ui| {
+            for (key,label) in bobbins {
+                if ui.add(egui::Button::new(label).wrap()).clicked() {
+                    self.open_bobbin_alert(&key);
+                }
+            }
             for (chat, decisions) in waiting.into_iter().rev() {
                 let Some((thread, history)) = self.view.state.thread_data(chat) else { continue };
                 let title: String = thread.label(history).chars().take(140).collect();
@@ -4319,6 +4325,16 @@ impl eframe::App for Desktop {
         if self.page == Page::Chat && !detail {
             if self.view.state.bobbins.runs.contains_key(&self.view.state.chat_id) {
                 self.bobbin_run_footer(ctx, layout.column);
+            } else if let Some((key,m)) = crate::sync::bobbin::owner(&self.view.state,self.view.state.chat_id) {
+                let back=egui::TopBottomPanel::bottom("remote-bobbin").show(ctx, |ui| {
+                    chat_layout::column(ui,layout.column,|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak(format!("{} · Run on {}",m.card.name,m.device));
+                            ui.button("Return to Bobbin").clicked()
+                        }).inner
+                    })
+                }).inner;
+                if back {self.open_bobbin_alert(&key.to_owned());}
             } else {
                 self.composer(ctx, layout.column);
             }

@@ -1,6 +1,7 @@
 //! Local Bobbin profiles, assignments, and run records in the encrypted workspace store.
 pub mod sigil;
 pub(crate) mod continuity;
+pub(crate) mod journal;
 pub(crate) mod pack;
 use crate::{
     automation,
@@ -258,6 +259,9 @@ impl Run {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Command {
+    Share { id: String, enabled: bool },
+    Remote { key: String, request: crate::sync::bobbin::Action },
+    Journal { id: String, edit: journal::Edit },
     Save {
         id: Option<String>,
         revision: Option<u64>,
@@ -403,7 +407,7 @@ pub fn home() -> &'static str {
     }
 }
 
-fn id() -> Result<String> {
+pub(crate) fn id() -> Result<String> {
     Ok(crate::sync::core::hex(&crate::vault::random::<16>()?))
 }
 
@@ -570,7 +574,7 @@ fn resolve_project(draft: &Draft) -> Result<()> {
     Ok(())
 }
 
-fn queue(
+pub(crate) fn queue(
     state: &mut State,
     models: &[String],
     bobbin: &str,
@@ -1025,6 +1029,8 @@ impl crate::engine::Engine {
         let command: Command = serde_json::from_str(arguments).context("Invalid Bobbin action")?;
         let s = &mut self.state;
         match command {
+            Command::Share { id, enabled } => crate::sync::bobbin::share(s,&id,enabled),
+            Command::Remote { key, request } => crate::sync::bobbin::send(s,&key,request),
             Command::Save {
                 id: key,
                 revision,
@@ -1190,6 +1196,11 @@ impl crate::engine::Engine {
                 ensure!(!show || !p.archived, "Restore this Bobbin first.");
                 p.nearby = show;
                 Ok(if show { "Bobbin will stay nearby in Spindle" } else { "Bobbin tucked away" }.into())
+            }
+            Command::Journal { id, edit } => {
+                let message=profile(s, &id)?.desk.book.edit(edit)?;
+                crate::sync::live::want(s, crate::sync::adapter::Want::Activity);
+                Ok(message)
             }
             Command::Notebook { id, revision, text } => {
                 let p = profile(s, &id)?;

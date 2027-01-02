@@ -255,6 +255,11 @@ impl Feed {
                                     }
                                 }
                             });
+                    } else if row.title == "You" {
+                        crate::desktop::message_row(ui, true, |ui| {
+                            ui.strong(caption);
+                            ui.add(egui::Label::new(&row.text).wrap().selectable(true));
+                        });
                     } else if row.text.is_empty() {
                         ui.small(caption);
                     } else {

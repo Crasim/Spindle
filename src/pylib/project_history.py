@@ -246,7 +246,7 @@ def project_part(path, snapshot, entry):
     if len(roots) == 1 and rename:
         titles[next(iter(roots))] = [at, rename]
     parent = next(iter(parents)) if len(parents) == 1 else ""
-    return dict(stamp=entry["stamp"], started=started, parent=parent, task=task,
+    return dict(stamp=entry["stamp"], channel=channel, started=started, parent=parent, task=task,
                 directory=sorted(directory),
                 roots=sorted(roots), triggers=sorted(triggers), events=events, agents=agents,
                 titles=titles, routes={k: sorted(v) for k, v in routes.items()},
@@ -372,5 +372,6 @@ def assemble_project(book, paths, key, old):
                            updated=max([s["at"] for s in sources]+[m["at"] for m in posts]+[0])))
     topics.sort(key=lambda t: (t["unlinked"], -t["updated"], t["id"]))
     book["timeline"] = dict(key=key, title=files[ordered[0]]["project"], cache=cache,
+                            channel=next((p["channel"] for p in cache.values() if p.get("channel")), ""),
                             topics=topics, main=by_topic[""], missing=missing,
                             repeats=repeats, conflicts=conflicts)

@@ -46,6 +46,7 @@ fn metadata(t: &ThreadInfo) -> String {
         t.title_edited,
         t.project_lead,
         t.imported_usage,
+        t.claude_route,
         t.summary,
         t.helper_runs
     ]))

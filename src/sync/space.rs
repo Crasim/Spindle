@@ -22,6 +22,9 @@ fn merged_item(kind: Kind, records: &[(&String, &Envelope, &Body)]) -> Option<Va
 }
 
 fn allowed_record(kind: Kind, envelope: &Envelope, body: &Body) -> bool {
+    if kind == Kind::Settings && let Some(key) = body.id.strip_prefix("bobbin-v1/") {
+        return key.split_once('/').is_some_and(|(author,_)|author==envelope.device);
+    }
     if kind != Kind::Chat || !body.deleted { return true; }
     // Personal sync uses the original device prefix. Project item shares
     // use the full device ID. Other IDs use the legacy membership rules.
