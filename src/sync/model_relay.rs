@@ -695,6 +695,7 @@ impl Service {
         let host_cap = e.state.tuning.get(&model).and_then(|t| t.context);
         input.tuning.context = crate::generation::effective_window(host_cap, input.tuning.context);
         let obs = Observation {
+            privacy: e.state.preferences.privacy.scoped(None,None,Some(crate::providers::route(&model).0)),
             window: crate::generation::effective_window(input.tuning.context, input.window),
             tuning: input.tuning,
             max_output_tokens: input.max_output_tokens,

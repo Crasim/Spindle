@@ -134,7 +134,8 @@ fn call(root: &PathBuf, name: &str, a: &Value) -> Result<String> {
         "spindle_get_file" => json!({"op": "file", "chat": a["chat"], "name": a["name"]}),
         other => anyhow::bail!("Unknown tool {other}"),
     };
-    let reply = crate::control::request(root, req)?;
+    // A legacy owner must reject this operation rather than ignore a filter flag.
+    let reply = crate::control::request(root, json!({"op":"mcp", "request":req}))?;
     Ok(match name {
         "spindle_ask" | "spindle_send" => describe(&reply),
         "spindle_status" if reply.get("chat").is_some() => describe(&reply),

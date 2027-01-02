@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) mod credential;
+
 /// The most request body Spindle sends.
 pub const MAX_BODY: usize = 1 << 20;
 /// The most response Spindle reads.
@@ -78,6 +80,7 @@ impl Spec {
 
     /// Check everything that can be checked before asking the user.
     pub fn validate(&self) -> Result<()> {
+        credential::validate(self)?;
         self.method()?;
         self.url()?;
         ensure!(self.headers.len() <= 32, "Send at most 32 headers");
@@ -113,6 +116,10 @@ impl Spec {
             url,
             origin(&url)?
         );
+        if credential::validate(self)? {
+            text.push_str("\nUses a one-use credential armed in Model privacy for this exact URL. Only the HTTP status code goes back to the model.");
+            return Ok(text);
+        }
         if !self.headers.is_empty() {
             text.push_str("\nHeaders: ");
             text.push_str(
@@ -170,8 +177,14 @@ pub fn save_path(root: &Path, save: &str) -> Result<PathBuf> {
 }
 
 /// Make the approved request. `root` is the working folder, for `save`.
-pub async fn run(spec: &Spec, root: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<String> {
+#[cfg(test)]
+async fn run(spec: &Spec, root: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<String> {
+    run_for(spec, root, cancel, 0, "").await
+}
+
+pub async fn run_for(spec: &Spec, root: &Path, cancel: &std::sync::atomic::AtomicBool, chat: u64, model: &str) -> Result<String> {
     spec.validate()?;
+    let authenticated = credential::validate(spec)?;
     let url = spec.url()?;
     let method = spec.method()?;
     let host = url.host_str().context("The URL has no host")?.trim_matches(['[', ']']).to_owned();
@@ -194,10 +207,17 @@ pub async fn run(spec: &Spec, root: &Path, cancel: &std::sync::atomic::AtomicBoo
     if host.parse::<std::net::IpAddr>().is_err() {
         client = client.resolve_to_addrs(&host, &addresses);
     }
+    if authenticated { client = client.no_proxy(); }
     let client = client.build()?;
     let mut request = client.request(method.clone(), url.clone());
-    for (name, value) in &spec.headers {
-        request = request.header(name.as_str(), value.as_str());
+    if authenticated {
+        ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Request stopped");
+        let (name, value) = credential::take(spec, chat, model)?;
+        request = request.header(name, value);
+    } else {
+        for (name, value) in &spec.headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
     }
     if let Some((kind, body)) = spec.body_bytes()? {
         if !spec.headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
@@ -209,13 +229,18 @@ pub async fn run(spec: &Spec, root: &Path, cancel: &std::sync::atomic::AtomicBoo
     tokio::pin!(send);
     let mut response = loop {
         tokio::select! {
-            r = &mut send => break r.map_err(|e| anyhow::anyhow!(describe(&e, &host, port)))?,
+            r = &mut send => break r.map_err(|e| if authenticated {
+                anyhow::anyhow!("The authenticated HTTPS check failed. The credential was consumed.")
+            } else { anyhow::anyhow!(describe(&e, &host, port)) })?,
             _ = tokio::time::sleep(Duration::from_millis(200)) => {
                 ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Request stopped");
             }
         }
     };
     let status = response.status();
+    if authenticated {
+        return Ok(format!("Authenticated HTTPS check · HTTP {}", status.as_u16()));
+    }
     let kind = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)

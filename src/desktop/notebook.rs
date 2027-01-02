@@ -34,6 +34,7 @@ pub(super) struct Notebook {
     chat_focus: bool,
     chat_request: Option<Link>,
     history_request: Option<PathBuf>,
+    review_command: Option<String>,
     voice: Voice,
     next_check: Option<Instant>,
     selection: Option<String>,
@@ -265,6 +266,26 @@ impl Note {
 }
 
 impl Notebook {
+    pub(super) fn editing_unsaved(&self, path: &Path) -> bool {
+        self.library == Library::Spindle && self.has_unsaved_work()
+            && self.note.as_ref().is_some_and(|n| n.path == path)
+    }
+
+    pub(super) fn open_shared_note(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let library = Library::Spindle;
+        let Ok(root) = library.root() else {
+            self.status = "Cannot open the notes folder.".into();
+            return;
+        };
+        let Some(stamp) = note_stamp(&root, &path) else {
+            self.status = "The shared note was moved or removed.".into();
+            return;
+        };
+        self.open_item(ctx, &NoteItem {
+            library, root: root.into(), path, stamp, pinned: false, unread: false,
+        });
+    }
+
     pub(super) fn open_item(&mut self, ctx: &egui::Context, item: &NoteItem) {
         if self.bulk.moving() {return;}
         self.chat_focus = false;
@@ -671,6 +692,24 @@ impl Notebook {
                     });
                     if close {
                         return true;
+                    }
+                    if self.library == Library::Spindle && note.draft_title.is_none() {
+                        for (id, profile) in &state.bobbins.profiles {
+                            for (key, page) in &profile.desk.book.pages {
+                                if page.source.as_ref() != Some(&note.path) { continue; }
+                                let Some(change) = &page.suggestion else { continue };
+                                egui::CollapsingHeader::new(format!("Suggested edits · {}", profile.draft.name))
+                                    .id_salt(("note-review", id, key))
+                                    .show(ui, |ui| {
+                                        if let Some(edit) = super::bobbins::review_suggestions(
+                                            ui, key, page, change, Some(&note.saved), dirty,
+                                        ) {
+                                            let cmd = serde_json::json!({"action":"journal","id":id,"edit":edit});
+                                            self.review_command = Some(format!("/bobbin {cmd}"));
+                                        }
+                                    });
+                            }
+                        }
                     }
                     if let Some(title) = &mut note.draft_title {
                         ime.field(ui, "draft-note-title", title, Default::default(), |field| {
@@ -1165,12 +1204,12 @@ impl super::Desktop {
             && let Some(note) = self.notebook.note.as_ref().filter(|n|n.draft_title.is_none() && !n.modified()) {
             let mut choice = None;
             egui::CollapsingHeader::new("Share with a Bobbin…").show(ui, |ui| {
-                ui.weak("Give one Bobbin a snapshot of this saved note for future work. Its model can read the text. You review edits here on this device.");
+                ui.weak("Share a snapshot of this saved note. Its model can read the text. Only changes you merge will update your note.");
                 for (id, p) in &self.view.state.bobbins.profiles {
                     if p.archived { continue; }
                     let shared = p.desk.book.pages.values().any(|page|page.source.as_ref()==Some(&note.path));
                     if shared {
-                        ui.weak(format!("Shared with {} · Review in Notebook",p.draft.name));
+                        ui.weak(format!("Shared with {} · Suggestions only",p.draft.name));
                     } else if ui.add_enabled(p.draft.continuity && !p.desk.book.disabled,
                         egui::Button::new(format!("Share with {}",p.draft.name))).on_disabled_hover_text("Enable memory and notebook access first").clicked() {
                         choice=Some(serde_json::json!({"action":"journal","id":id,"edit":{"operation":"lend","path":note.path,"hash":crate::tools::hash(note.saved.as_bytes())}}));
@@ -1187,6 +1226,9 @@ impl super::Desktop {
         {
             self.attach_text(name, text);
             self.page = Page::Chat;
+        }
+        if let Some(cmd) = self.notebook.review_command.take() {
+            self.send(cmd);
         }
         if moving && !self.notebook.bulk.moving() {
             self.attachment_picker.loaded = None;

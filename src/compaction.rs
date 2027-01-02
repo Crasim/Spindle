@@ -128,8 +128,12 @@ pub(crate) fn release_attachment(thread: &mut ThreadInfo, request: usize, path: 
     true
 }
 
+/// Filled by inference after filtering. The engine never waits on a CPU scan to draw.
+pub(crate) type Inspection = std::sync::Arc<std::sync::OnceLock<(Vec<PromptEntry>, u64)>>;
+
 /// Text handed to the provider adapter. Keep images out of the inspector's memory.
 pub(crate) struct PromptSnapshot {
+    pub scanning: Option<Inspection>,
     pub task: u64,
     pub step: u32,
     pub model: String,
@@ -148,15 +152,20 @@ pub(crate) struct PromptEntry {
 }
 
 impl PromptSnapshot {
+    pub fn inspected(messages: &[Message]) -> (Vec<PromptEntry>, u64) {
+        (messages.iter().map(|m| PromptEntry {
+            role: m.role.clone(), text: m.content.clone(), images: m.images.len(),
+        }).collect(), generation::message_tokens(messages))
+    }
+
     pub fn capture(task: u64, step: u32, model: &str, window: Option<u64>, messages: &[Message]) -> Self {
+        let (entries, tokens) = Self::inspected(messages);
         Self {
-            task, step, model: model.into(), window, tokens: generation::message_tokens(messages),
+            task, step, model: model.into(), window, tokens, scanning: None,
             files: FileContext::default(),
             enhancement: None,
             guidance: None,
-            entries: messages.iter().map(|m| PromptEntry {
-                role: m.role.clone(), text: m.content.clone(), images: m.images.len(),
-            }).collect(),
+            entries,
         }
     }
 }

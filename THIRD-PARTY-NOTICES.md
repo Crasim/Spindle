@@ -2,6 +2,10 @@
 
 See [Credits and licenses](docs/credits.md) for the bundled data, fonts, Android build components, and adapted code.
 
+## Local privacy detection
+
+Powered by [newmean.ai](https://newmean.ai). Spindle bundles Newmean PII Nano v1.1.0 Q4, its tokenizer and a modified copy of newmean-pii 1.7.4. Copyright 2026 newmean.ai. The [Apache License 2.0](assets/privacy/LICENSE), [notice](assets/privacy/NOTICE) and [SDK changes](crates/newmean-pii/SPINDLE.md) accompany the source. The app includes the license and notice in Model privacy settings.
+
 ## Rust dependency licenses
 
 This inventory covers registry packages in the desktop and Android Cargo lockfiles, including build and target-specific dependencies.

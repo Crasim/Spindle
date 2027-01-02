@@ -6,6 +6,7 @@ use crate::tools::Call;
 pub(super) struct Bounds {
     pub no_tools: bool,
     pub files: bool,
+    pub project_chats_off: bool,
     pub browser_off: bool,
     pub execution_off: bool,
 }
@@ -85,6 +86,24 @@ impl Bounds {
         Self {
             no_tools,
             files,
+            project_chats_off: no_tools
+                || files
+                || prohibited(&[
+                    "other chats",
+                    "other conversations",
+                    "other threads",
+                    "project history",
+                ])
+                || [
+                    "use only this chat",
+                    "use only this conversation",
+                    "use only this thread",
+                    "this chat only",
+                    "this conversation only",
+                    "this thread only",
+                ]
+                .iter()
+                .any(|phrase| prompt.contains(phrase)),
             browser_off: no_tools
                 || files
                 || prohibited(&["browser", "web browser", "browsing", "web browsing"]),
@@ -131,6 +150,9 @@ impl Bounds {
     }
 
     pub fn blocks(&self, call: &Call) -> bool {
+        if self.project_chats_off && matches!(call, Call::ProjectChats(_)) {
+            return true;
+        }
         if self.no_tools {
             return true;
         }

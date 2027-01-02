@@ -150,6 +150,9 @@ pub struct Meter {
 }
 #[derive(Default)]
 pub struct Observation {
+    pub(crate) privacy: crate::privacy::Settings,
+    pub(crate) privacy_aliases: Vec<u64>,
+    pub(crate) inspection: Option<crate::compaction::Inspection>,
     /// Resolved for this dispatch, including the actual weights and cache formats.
     pub(crate) quant: crate::generation::quant::Quantization,
     pub(crate) run: Option<crate::engine::run_limits::Charge>,

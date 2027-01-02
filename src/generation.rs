@@ -218,6 +218,9 @@ pub(crate) struct EmptyAttempt {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Continuation {
+    /// Resolve against current permissions at dispatch. No sibling text is stored here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_lookup: Option<crate::project_history::Pending>,
     pub text: String,
     pub segments: u8,
     pub output: u64,

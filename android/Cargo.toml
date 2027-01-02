@@ -2,7 +2,7 @@
 # Android's NativeActivity loads. Build with android/build-apk.sh.
 [package]
 name = "spindle-android"
-version = "0.3.0-beta.183"
+version = "0.3.0-beta.184"
 edition = "2024"
 rust-version = "1.91"
 
@@ -15,6 +15,10 @@ crate-type = ["cdylib"]
 ab_glyph = "0.2"
 anyhow = "1"
 base64 = "0.22"
+regex = "1"
+newmean-pii = { path = "../crates/newmean-pii", version = "=1.7.4" }
+spindle-nano = { path = "../crates/spindle-nano" }
+zeroize = "1"
 ring = "0.17"
 jsonwebtoken = {version="9",default-features=false}
 webbrowser = "1"

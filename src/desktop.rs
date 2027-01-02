@@ -33,6 +33,7 @@ mod story;
 mod message_edit;
 mod notes;
 mod trust_settings;
+mod privacy;
 mod supervision;
 mod notebook;
 mod chat_search;
@@ -312,6 +313,7 @@ pub struct Desktop {
     /// The Ollama address being typed in Settings (None: show the saved one).
     ollama_address: Option<String>,
     ollama_key: String,
+    privacy_form: privacy::Form,
     /// The page and chat when the drawer opened: moving to another closes it.
     drawer_at: Option<(std::mem::Discriminant<Page>, u64)>,
     settings_return: Page,
@@ -1427,6 +1429,7 @@ impl Desktop {
             connected: Default::default(),
             ollama_address: None,
             ollama_key: String::new(),
+            privacy_form: Default::default(),
             tray: None,
             tray_retry: None,
             shutdown: Default::default(),
@@ -2817,6 +2820,12 @@ impl Desktop {
                         } else if !failed && self.transcript.repeated[index] {
                             ui.label(Text::new("Repeated an earlier reply word for word").size(13.).italics().color(muted()));
                             None
+                        } else if !user && let Some(local) = turn.and_then(|t| state.preferences.privacy.local_display(&t.privacy_aliases,&message.content)) {
+                            ui.add(egui::Label::new(local).wrap().selectable(true));
+                            ui.collapsing("Model reply with aliases", |ui| {
+                                ui.add(egui::Label::new(&message.content).wrap().selectable(true));
+                            });
+                            None
                         } else if copy_row {
                             reader::markdown_with_files(ui, &message.content, !user, &names, &mut chat_text, &mut |_, _| {})
                         } else {
@@ -3816,6 +3825,8 @@ impl eframe::App for Desktop {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.privacy_form.tick();
+        crate::privacy::review_ui(ctx);
         #[cfg(not(target_os = "android"))]
         self.connected.companion.poll(ctx);
         let _time = crate::diagnostics::Timing::start("UI frame");

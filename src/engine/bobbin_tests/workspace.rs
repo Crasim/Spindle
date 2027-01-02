@@ -7,7 +7,7 @@ use crate::sync::{
 };
 
 #[test]
-fn notebook_actions_are_scoped_proposals_survive_restart_and_require_review() -> Result<()> {
+fn own_notebook_edits_save_directly_survive_restart_and_stay_scoped() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut e = tests::fixture(tmp.path());
     let id = create(&mut e, "Inky")?;
@@ -28,20 +28,18 @@ fn notebook_actions_are_scoped_proposals_survive_restart_and_require_review() ->
     let hash = pages[&key].hash();
     complete(&mut e,&json!({"name":"patch_note","args":{"path":key,"hash":hash,"find":"blue","replace":"amber"}}).to_string())?;
     assert!(e.state.requests.is_empty());
-    complete(&mut e, "I proposed amber sails.")?;
+    assert!(!e.state.bobbins.runs[&chat].home_only);
+    let stale = crate::tools::Call::PatchNote {
+        library: Default::default(), path: key.clone(), hash,
+        find: "amber".into(), replace: "stale".into(),
+    };
+    assert!(crate::bobbins::journal::tool(&mut e.state, chat, &stale).is_err());
+    complete(&mut e, "I saved amber sails.")?;
     assert_eq!(e.state.bobbins.runs[&chat].status, Status::Done);
     e.state = serde_json::from_slice(&serde_json::to_vec(&e.state)?)?;
     let page = &e.state.bobbins.profiles[&id].desk.book.pages[&key];
-    assert_eq!(page.text, "Use blue sails");
-    let token = page.suggestion.as_ref().unwrap().id.clone();
-    let review = |proposal: &str| json!({"action":"journal","id":id,"edit":{"operation":"decide","page":key,"proposal":proposal,"accept":true}});
-    assert!(action(&mut e, review("outdated")).is_err());
-    action(&mut e, review(&token))?;
-    assert!(action(&mut e, review(&token)).is_err());
-    assert_eq!(
-        e.state.bobbins.profiles[&id].desk.book.pages[&key].text,
-        "Use amber sails"
-    );
+    assert_eq!(page.text, "Use amber sails");
+    assert!(page.suggestion.is_none());
     let chat = send(&mut e, &other, "Which sails?")?;
     assert!(!prompt(&e, 0)?.contains("amber"));
     let read = crate::tools::Call::ReadNote {
@@ -71,7 +69,7 @@ async fn paired_bobbin_owner_keeps_execution_and_answers_exactly_once() -> Resul
     let key = format!("{}/{}", home.id.device.id, id);
     let p = e.state.bobbins.profiles.get_mut(&id).unwrap();
     p.draft.instructions = "do not copy my instructions".into();
-    p.desk.book.insert("Decision", "Own page", None)?;
+    let own = p.desk.book.insert("Decision", "Own page", None)?;
     let lent = p.desk
         .book
         .insert("Private", "Lent text", Some("test.md".into()))?;
@@ -210,8 +208,19 @@ async fn paired_bobbin_owner_keeps_execution_and_answers_exactly_once() -> Resul
     assert!(crate::sync::thread_live::start_chat(&phone.state, &task.chat).is_none());
     let copy = serde_json::to_string(&phone.state)?;
     assert!(!copy.contains("Lent text") && !copy.contains("Revised text"));
-    send(&mut e, &id, "Continue")?;
+    let direct = send(&mut e, &id, "Continue")?;
     assert!(!prompt(&e, 0)?.contains("Revised text"));
+    let hash = e.state.bobbins.profiles[&id].desk.book.pages[&own].hash();
+    complete(&mut e,&json!({"name":"patch_note","args":{"path":own,"hash":hash,"find":"Own","replace":"Updated"}}).to_string())?;
+    assert!(e.state.requests.is_empty());
+    complete(&mut e, "Updated my notebook.")?;
+    host_round(&mut e).await?;
+    phone_round(&mut phone).await?;
+    let mirror = &phone.state.space.as_ref().unwrap().bobbin.mirrors[&key];
+    assert_eq!(mirror.pages, [("Decision".into(), "Updated page".into())]);
+    assert!(!mirror.card.tasks[0].home_only);
+    assert!(!e.state.bobbins.runs[&direct].home_only);
+    assert!(e.state.bobbins.profiles[&id].desk.book.pages[&own].suggestion.is_none());
     phone.state.space.as_mut().unwrap().switches.conversations = false;
     phone_round(&mut phone).await?;
     assert!(
@@ -249,6 +258,101 @@ async fn paired_bobbin_owner_keeps_execution_and_answers_exactly_once() -> Resul
             .mirrors
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn project_chat_lookup_requires_bobbin_opt_in_and_a_trusted_model() -> Result<()> {
+    for (granted,level,allowed) in [(false,"full",false),(true,"medium",false),(true,"high",true)] {
+        let tmp = tempfile::tempdir()?;
+        let mut e = tests::fixture(tmp.path());
+        let root = tmp.path().join("Harbor");
+        std::fs::create_dir(&root)?;
+        let project = crate::projects::create(&root, "Harbor")?;
+        e.state.thread.project = Some(project.path.clone());
+        e.state.thread.title = "Harbor lighting".into();
+        e.state.history.push(Message::new("assistant", "Harbor lantern CYAN"));
+        e.state.tuning.entry("one".into()).or_default().trust_level = Some(level.into());
+        let draft = Draft { name:"Inky".into(), purpose:"Collect decisions".into(),model:"one".into(),
+            project:Some(project.path),read_project:true,read_project_chats:granted,..Default::default() };
+        action(&mut e, json!({"action":"save","draft":draft}))?;
+        let id=e.state.bobbins.profiles.keys().next().unwrap().clone();
+        let chat=send(&mut e,&id,"Look up the harbor lantern")?;
+        assert!(!prompt(&e,0)?.contains("CYAN"));
+        assert_eq!(request(&e.state,&e.state.queue[0])?.1[0].content.contains("\"name\":\"project_chats\""),allowed);
+        complete(&mut e,r#"{"name":"project_chats","args":{"query":"lantern"}}"#)?;
+        assert_eq!(prompt(&e,0)?.contains("CYAN"),allowed);
+        assert_eq!(e.state.bobbins.runs[&chat].home_only,allowed);
+        assert!(e.state.requests.is_empty());
+        e.state.bobbins.profiles.get_mut(&id).unwrap().draft.read_project_chats=false;
+        assert!(!prompt(&e,0)?.contains("CYAN"));
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_legacy_proposal_does_not_block_or_revert_a_new_direct_edit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut e = tests::fixture(tmp.path());
+    let id = create(&mut e, "Inky")?;
+    let book = &mut e.state.bobbins.profiles.get_mut(&id).unwrap().desk.book;
+    let page = book.insert("Harbor", "Blue\nBoat", None)?;
+    book.pages.get_mut(&page).unwrap().suggestion = Some(serde_json::from_value(
+        json!({"id":"legacy","chat":0,"text":"Green\nBoat"}),
+    )?);
+    send(&mut e, &id, "Update the boat type")?;
+    complete(&mut e, &json!({"name":"patch_note","args":{
+        "path":page,"hash":crate::tools::hash(b"Blue\nBoat"),"find":"Boat","replace":"Raft"
+    }}).to_string())?;
+    complete(&mut e, "Updated.")?;
+    assert!(e.state.requests.is_empty());
+    e.state = serde_json::from_slice(&serde_json::to_vec(&e.state)?)?;
+    let current = &e.state.bobbins.profiles[&id].desk.book.pages[&page];
+    assert_eq!(current.text, "Blue\nRaft");
+    assert_eq!(current.suggestion.as_ref().unwrap().id, "legacy");
+    action(&mut e, json!({"action":"journal","id":id,"edit":{
+        "operation":"merge","page":page,"proposal":"legacy","selected":[0],
+        "saved_hash":crate::tools::hash(b"Blue\nRaft")
+    }}))?;
+    let current = &e.state.bobbins.profiles[&id].desk.book.pages[&page];
+    assert_eq!(current.text, "Green\nRaft");
+    assert!(current.suggestion.is_none());
+    Ok(())
+}
+
+#[test]
+fn owner_suggestions_can_be_refined_without_spilling_into_synced_pages() -> Result<()> {
+    use crate::{bobbins::journal::tool, tools::Call};
+    let tmp = tempfile::tempdir()?;
+    let mut e = tests::fixture(tmp.path());
+    let id = create(&mut e, "Inky")?;
+    let book = &mut e.state.bobbins.profiles.get_mut(&id).unwrap().desk.book;
+    let own = book.insert("My page", "Notes", None)?;
+    let lent = book.insert("Owner page", "Blue\nBoat", Some("Owner.md".into()))?;
+    let chat = send(&mut e, &id, "Review both lines")?;
+    let read = |path: &String| Call::ReadNote {
+        path: path.clone(), library: Default::default(), offset: 0,
+    };
+    let patch = |path: &String, before: &str, find: &str, next: &str| Call::PatchNote {
+        library: Default::default(), path: path.clone(), hash: crate::tools::hash(before.as_bytes()),
+        find: find.into(), replace: next.into(),
+    };
+    assert!(tool(&mut e.state, chat, &read(&own))?.contains("direct"));
+    assert!(tool(&mut e.state, chat, &read(&lent))?.contains("suggest"));
+    tool(&mut e.state, chat, &patch(&lent,"Blue\nBoat","Blue","Green"))?;
+    let first = e.state.bobbins.profiles[&id].desk.book.pages[&lent].suggestion.as_ref().unwrap().id.clone();
+    let staged: Value = serde_json::from_str(&tool(&mut e.state, chat, &read(&lent))?)?;
+    assert_eq!(staged["content"], "Green\nBoat");
+    assert!(tool(&mut e.state, chat, &patch(&lent,"Blue\nBoat","Boat","Raft")).is_err());
+    tool(&mut e.state, chat, &patch(&lent,"Green\nBoat","Boat","Raft"))?;
+    assert!(tool(&mut e.state, chat, &patch(&own,"Notes","Notes","Green\nRaft")).is_err());
+    let book = &e.state.bobbins.profiles[&id].desk.book;
+    assert_eq!(book.pages[&own].text, "Notes");
+    assert_eq!(book.pages[&lent].text, "Blue\nBoat");
+    let pending = book.pages[&lent].suggestion.as_ref().unwrap();
+    assert_eq!(pending.text, "Green\nRaft");
+    assert_ne!(pending.id, first);
+    assert!(e.state.requests.is_empty());
     Ok(())
 }
 

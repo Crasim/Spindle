@@ -79,6 +79,7 @@ pub struct Draft {
     pub project: Option<PathBuf>,
     pub project_id: Option<String>,
     pub read_project: bool,
+    pub read_project_chats: bool,
     pub output_files: bool,
     pub web: bool,
     pub color: usize,
@@ -223,16 +224,16 @@ pub struct Run {
     pub finish_interview: bool,
     #[serde(default)]
     pub brief_saved: bool,
-    /// Sticky even after a suggestion is rejected or the borrowed page is removed.
+    /// Sticky after a private note or project chat lookup, even after access changes.
     #[serde(default)]
     pub home_only: bool,
 }
 
-/// Don't stream a tool transcript while a notebook run could still read a
-/// borrowed page or draft an edit. Publish ordinary work once it finishes.
+/// Hold the transcript while the Bobbin could still read a shared note or
+/// project conversation. Publish ordinary work once it finishes.
 pub(crate) fn withhold_chat(state: &State, chat: u64) -> bool {
     state.bobbins.runs.get(&chat).is_some_and(|r| r.home_only
-        || (!r.interview && r.configuration.continuity && r.status.active()))
+        || (!r.interview && (r.configuration.continuity || r.configuration.read_project_chats) && r.status.active()))
 }
 
 #[derive(Deserialize)]
@@ -464,7 +465,7 @@ fn validate_profile(draft: &mut Draft) -> Result<()> {
         .map(|path| crate::projects::ensure_sync_identity(path, None))
         .transpose()?;
     ensure!(
-        !draft.read_project || draft.project.is_some(),
+        !(draft.read_project || draft.read_project_chats) || draft.project.is_some(),
         "Select the project this Bobbin can read."
     );
     if draft.picture == Picture::Sheet {
@@ -756,6 +757,7 @@ fn interview(s:&mut State,models:&[String],key:&str,text:&str)->Result<u64>{
     let run=s.bobbins.runs.get_mut(&chat).unwrap();
     run.interview=true;
     run.configuration.read_project=false;
+    run.configuration.read_project_chats=false;
     run.configuration.output_files=false;
     run.configuration.web=false;
     run.configuration.check_back=false;
@@ -929,6 +931,7 @@ impl Access {
 
 pub(crate) struct RunScope {
     pub read_project: bool,
+    pub read_project_chats: bool,
     pub output_files: bool,
     pub web: bool,
 }
@@ -938,6 +941,11 @@ impl Registry {
         let current = &self.profiles.get(&run.bobbin)?.draft;
         let granted = &run.configuration;
         Some(RunScope {
+            read_project_chats: !run.interview && run.status.active()
+                && granted.read_project_chats && current.read_project_chats
+                && granted.model == current.model
+                && granted.project.is_some() && granted.project == current.project
+                && granted.project_id == current.project_id,
             read_project: granted.read_project
                 && current.read_project
                 && granted.project == current.project,
@@ -1117,6 +1125,7 @@ impl crate::engine::Engine {
                         || old.purpose != draft.purpose
                         || old.project != draft.project
                         || old.read_project != draft.read_project
+                        || old.read_project_chats != draft.read_project_chats
                         || old.output_files != draft.output_files
                         || old.web != draft.web;
                     let revoke_check_back = old.check_back && (!draft.check_back || scope_changed);
@@ -1223,6 +1232,7 @@ impl crate::engine::Engine {
                 duplicate.draft.checklist_id = id()?;
                 duplicate.draft.project_id = None;
                 duplicate.draft.read_project = false;
+                duplicate.draft.read_project_chats = false;
                 duplicate.draft.output_files = false;
                 duplicate.draft.web = false;
                 duplicate.draft.check_back = false;

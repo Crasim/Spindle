@@ -503,6 +503,8 @@ impl Controller {
                         "Connected send is disabled or unavailable for this conversation."
                     );
                     let s = lib.current(&key, &rev)?.clone();
+                    let policy = state.preferences.privacy.scoped(None, (!s.folder.is_empty()).then(||std::path::Path::new(&s.folder)), Some(&s.kind));
+                    let text = if policy.outbound { policy.checked_text(&text)?.into_owned() } else { text };
                     ensure!(
                         s.kind != "codex"
                             || (!state.development_only && state.household_reserve == 0),

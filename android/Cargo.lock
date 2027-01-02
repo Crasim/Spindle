@@ -2054,6 +2054,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "newmean-pii"
+version = "1.7.4"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3303,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "spindle-android"
-version = "0.3.0-beta.183"
+version = "0.3.0-beta.184"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3323,9 +3330,11 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "ndk-sys 0.6.0+11769913",
+ "newmean-pii",
  "oboe",
  "pulldown-cmark",
  "qrcode",
+ "regex",
  "reqwest",
  "ring",
  "rodio",
@@ -3337,6 +3346,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "spake2",
+ "spindle-nano",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -3344,7 +3354,15 @@ dependencies = [
  "webbrowser",
  "winit",
  "x25519-dalek",
+ "zeroize",
  "zip",
+]
+
+[[package]]
+name = "spindle-nano"
+version = "0.1.0"
+dependencies = [
+ "newmean-pii",
 ]
 
 [[package]]

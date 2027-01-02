@@ -77,7 +77,15 @@ pub(super) fn show(ui: &mut egui::Ui, snapshot: Option<&PromptSnapshot>) {
     };
     ui.label(format!("{} · Step {}", request.model, request.step));
     let capacity = request.window.map(|n| format!(" · {n} token window")).unwrap_or_default();
-    ui.weak(format!("{} messages · ≈{} text tokens{capacity}", request.entries.len(), request.tokens));
+    let (entries, tokens) = if let Some(pending) = &request.scanning {
+        let Some((entries, tokens)) = pending.get() else {
+            ui.weak("Checking text on this device…");
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        };
+        (entries, *tokens)
+    } else { (&request.entries, request.tokens) };
+    ui.weak(format!("{} messages · ≈{} text tokens{capacity}", entries.len(), tokens));
     if let Some(outcome) = &request.enhancement {
         ui.label(format!("Enhancements · {outcome}"));
     }
@@ -117,7 +125,7 @@ pub(super) fn show(ui: &mut egui::Ui, snapshot: Option<&PromptSnapshot>) {
     if ui.checkbox(&mut files, "File excerpts only").changed() {
         ui.data_mut(|d| d.insert_temp(filter, files));
     }
-    let entries: Vec<_> = request.entries.iter().enumerate().rev()
+    let entries: Vec<_> = entries.iter().enumerate().rev()
         .filter(|(_, entry)| !files || file_header(entry).is_some()).collect();
     if entries.is_empty() {
         ui.label("No file excerpts in this request.");

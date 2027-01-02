@@ -301,7 +301,7 @@ pub(super) fn publish(
             tasks.push(Task {
                 run: r.id.clone(),
                 chat: super::thread_live::gid(s, chat),
-                title: if r.home_only { format!("Notebook review · #{chat}") }
+                title: if r.home_only { format!("Private task · #{chat}") }
                     else if withheld { format!("Working · #{chat}") } else { r.title.clone() },
                 status: r.status,
                 home_only: r.home_only,

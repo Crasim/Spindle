@@ -5,6 +5,7 @@ mod companion;
 mod desk;
 pub(super) use desk::compose_reply;
 mod workspace;
+pub(super) use workspace::review_suggestions;
 mod mirrors;
 mod interview;
 mod sharing;
@@ -1223,13 +1224,16 @@ fn access(ui: &mut egui::Ui, draft: &Draft) {
             crate::projects::display_path(path)
         ));
     }
+    if draft.read_project_chats {
+        ui.label("Look up conversations in this project with High trust or above");
+    }
     if draft.output_files {
         ui.label("Save files in the run chat");
     }
     if draft.web {
         ui.label("Search and read public pages");
     }
-    if !draft.read_project && !draft.output_files && !draft.web {
+    if !draft.read_project && !draft.read_project_chats && !draft.output_files && !draft.web {
         ui.label("Prompt and reply");
     }
 }
@@ -1391,11 +1395,15 @@ impl Editor {
             }
             if self.draft.project.is_none() {
                 self.draft.read_project = false;
+                self.draft.read_project_chats = false;
             }
             ui.add_enabled(
                 self.draft.project.is_some(),
                 egui::Checkbox::new(&mut self.draft.read_project, "Read files in this project"),
             );
+            ui.add_enabled(self.draft.project.is_some(),
+                egui::Checkbox::new(&mut self.draft.read_project_chats, "Look up chats in this project"))
+                .on_hover_text("Requires High or Full control with project chat access. Excerpts go to the model. Tasks that use them stay on the home device.");
             ui.checkbox(
                 &mut self.draft.output_files,
                 "Create output files in run chats",

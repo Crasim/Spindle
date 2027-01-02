@@ -1,0 +1,4 @@
+Package {
+    name: "scanner"
+    ffi: Ffi { symbols: ["spindle_*"] }
+}

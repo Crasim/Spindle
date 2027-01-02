@@ -1,0 +1,299 @@
+namespace scanner
+
+// Inference for Newmean PII Nano v1.1.0. The host expands frozen weights
+// into [output tile, input, 16] + bias so a whole tile reads linearly.
+priv fn dense(x: [f32], weights: [f32], start: u64, mut y: [f32], rows: u64, inner: u64, cols: u64) {
+    let bias = start + inner * cols
+    for tile in 0..(cols / 16) {
+        let base = start + tile * inner * 16
+        let bias_lo = std.simd.f32x8.load_slice(weights, bias + tile * 16)
+        let bias_hi = std.simd.f32x8.load_slice(weights, bias + tile * 16 + 8)
+        // An 8 x 16 microkernel keeps sixteen SIMD accumulators live.
+        // Eight rows share one load of each pair of weight vectors. Keep
+        // the accumulators explicit to avoid spills from indexed temporaries.
+        for block in 0..(rows / 8) {
+            let row = block * 8
+            let r0 = row
+            let x0 = x[r0 * inner..(r0 + 1) * inner]
+            let a0 = bias_lo
+            let b0 = bias_hi
+            let r1 = row + 1
+            let x1 = x[r1 * inner..(r1 + 1) * inner]
+            let a1 = bias_lo
+            let b1 = bias_hi
+            let r2 = row + 2
+            let x2 = x[r2 * inner..(r2 + 1) * inner]
+            let a2 = bias_lo
+            let b2 = bias_hi
+            let r3 = row + 3
+            let x3 = x[r3 * inner..(r3 + 1) * inner]
+            let a3 = bias_lo
+            let b3 = bias_hi
+            let r4 = row + 4
+            let x4 = x[r4 * inner..(r4 + 1) * inner]
+            let a4 = bias_lo
+            let b4 = bias_hi
+            let r5 = row + 5
+            let x5 = x[r5 * inner..(r5 + 1) * inner]
+            let a5 = bias_lo
+            let b5 = bias_hi
+            let r6 = row + 6
+            let x6 = x[r6 * inner..(r6 + 1) * inner]
+            let a6 = bias_lo
+            let b6 = bias_hi
+            let r7 = row + 7
+            let x7 = x[r7 * inner..(r7 + 1) * inner]
+            let a7 = bias_lo
+            let b7 = bias_hi
+            for j in 0..inner {
+                let lo = std.simd.f32x8.load_slice(weights, base + j * 16)
+                let hi = std.simd.f32x8.load_slice(weights, base + j * 16 + 8)
+                let s0 = std.simd.f32x8.splat(x0[j])
+                a0 = std.simd.f32x8.fma(s0, lo, a0)
+                b0 = std.simd.f32x8.fma(s0, hi, b0)
+                let s1 = std.simd.f32x8.splat(x1[j])
+                a1 = std.simd.f32x8.fma(s1, lo, a1)
+                b1 = std.simd.f32x8.fma(s1, hi, b1)
+                let s2 = std.simd.f32x8.splat(x2[j])
+                a2 = std.simd.f32x8.fma(s2, lo, a2)
+                b2 = std.simd.f32x8.fma(s2, hi, b2)
+                let s3 = std.simd.f32x8.splat(x3[j])
+                a3 = std.simd.f32x8.fma(s3, lo, a3)
+                b3 = std.simd.f32x8.fma(s3, hi, b3)
+                let s4 = std.simd.f32x8.splat(x4[j])
+                a4 = std.simd.f32x8.fma(s4, lo, a4)
+                b4 = std.simd.f32x8.fma(s4, hi, b4)
+                let s5 = std.simd.f32x8.splat(x5[j])
+                a5 = std.simd.f32x8.fma(s5, lo, a5)
+                b5 = std.simd.f32x8.fma(s5, hi, b5)
+                let s6 = std.simd.f32x8.splat(x6[j])
+                a6 = std.simd.f32x8.fma(s6, lo, a6)
+                b6 = std.simd.f32x8.fma(s6, hi, b6)
+                let s7 = std.simd.f32x8.splat(x7[j])
+                a7 = std.simd.f32x8.fma(s7, lo, a7)
+                b7 = std.simd.f32x8.fma(s7, hi, b7)
+            }
+            let dst0 = r0 * cols + tile * 16
+            std.simd.f32x8.store_slice(a0, mut y, dst0)
+            std.simd.f32x8.store_slice(b0, mut y, dst0 + 8)
+            let dst1 = r1 * cols + tile * 16
+            std.simd.f32x8.store_slice(a1, mut y, dst1)
+            std.simd.f32x8.store_slice(b1, mut y, dst1 + 8)
+            let dst2 = r2 * cols + tile * 16
+            std.simd.f32x8.store_slice(a2, mut y, dst2)
+            std.simd.f32x8.store_slice(b2, mut y, dst2 + 8)
+            let dst3 = r3 * cols + tile * 16
+            std.simd.f32x8.store_slice(a3, mut y, dst3)
+            std.simd.f32x8.store_slice(b3, mut y, dst3 + 8)
+            let dst4 = r4 * cols + tile * 16
+            std.simd.f32x8.store_slice(a4, mut y, dst4)
+            std.simd.f32x8.store_slice(b4, mut y, dst4 + 8)
+            let dst5 = r5 * cols + tile * 16
+            std.simd.f32x8.store_slice(a5, mut y, dst5)
+            std.simd.f32x8.store_slice(b5, mut y, dst5 + 8)
+            let dst6 = r6 * cols + tile * 16
+            std.simd.f32x8.store_slice(a6, mut y, dst6)
+            std.simd.f32x8.store_slice(b6, mut y, dst6 + 8)
+            let dst7 = r7 * cols + tile * 16
+            std.simd.f32x8.store_slice(a7, mut y, dst7)
+            std.simd.f32x8.store_slice(b7, mut y, dst7 + 8)
+        }
+
+        // One or two 4-row tiles handle any remainder. For a partial tile,
+        // fill inactive lanes with copies of its first row. Each duplicate
+        // store is an identical result at a valid index, even for n == 1.
+        for block in (rows / 8 * 2)..((rows + 3) / 4) {
+            let row = block * 4
+            let r0 = row
+            let x0 = x[r0 * inner..(r0 + 1) * inner]
+            let a0 = bias_lo
+            let b0 = bias_hi
+            let r1 = if row + 1 < rows { row + 1 } else { row }
+            let x1 = x[r1 * inner..(r1 + 1) * inner]
+            let a1 = bias_lo
+            let b1 = bias_hi
+            let r2 = if row + 2 < rows { row + 2 } else { row }
+            let x2 = x[r2 * inner..(r2 + 1) * inner]
+            let a2 = bias_lo
+            let b2 = bias_hi
+            let r3 = if row + 3 < rows { row + 3 } else { row }
+            let x3 = x[r3 * inner..(r3 + 1) * inner]
+            let a3 = bias_lo
+            let b3 = bias_hi
+            for j in 0..inner {
+                let lo = std.simd.f32x8.load_slice(weights, base + j * 16)
+                let hi = std.simd.f32x8.load_slice(weights, base + j * 16 + 8)
+                let s0 = std.simd.f32x8.splat(x0[j])
+                a0 = std.simd.f32x8.fma(s0, lo, a0)
+                b0 = std.simd.f32x8.fma(s0, hi, b0)
+                let s1 = std.simd.f32x8.splat(x1[j])
+                a1 = std.simd.f32x8.fma(s1, lo, a1)
+                b1 = std.simd.f32x8.fma(s1, hi, b1)
+                let s2 = std.simd.f32x8.splat(x2[j])
+                a2 = std.simd.f32x8.fma(s2, lo, a2)
+                b2 = std.simd.f32x8.fma(s2, hi, b2)
+                let s3 = std.simd.f32x8.splat(x3[j])
+                a3 = std.simd.f32x8.fma(s3, lo, a3)
+                b3 = std.simd.f32x8.fma(s3, hi, b3)
+            }
+            let dst0 = r0 * cols + tile * 16
+            std.simd.f32x8.store_slice(a0, mut y, dst0)
+            std.simd.f32x8.store_slice(b0, mut y, dst0 + 8)
+            let dst1 = r1 * cols + tile * 16
+            std.simd.f32x8.store_slice(a1, mut y, dst1)
+            std.simd.f32x8.store_slice(b1, mut y, dst1 + 8)
+            let dst2 = r2 * cols + tile * 16
+            std.simd.f32x8.store_slice(a2, mut y, dst2)
+            std.simd.f32x8.store_slice(b2, mut y, dst2 + 8)
+            let dst3 = r3 * cols + tile * 16
+            std.simd.f32x8.store_slice(a3, mut y, dst3)
+            std.simd.f32x8.store_slice(b3, mut y, dst3 + 8)
+        }
+    }
+}
+
+priv fn norm(mut x: [f32], weights: [f32], affine: u64, rows: u64) {
+    for row in 0..rows {
+        let start = row * 384
+        let mean: f32 = 0.0
+        for c in 0..384 {
+            mean += x[start + c]
+        }
+        mean = mean / 384.0
+        let variance: f32 = 0.0
+        for c in 0..384 {
+            let delta = x[start + c] - mean
+            variance += delta * delta
+        }
+        let inv: f32 = 1.0 / std.f32.sqrt(variance / 384.0 + 0.00001)
+        for c in 0..384 {
+            x[start + c] = ((x[start + c] - mean) * inv) * weights[affine + c] + weights[affine + 384 + c]
+        }
+    }
+}
+
+// Fully attended, unpadded sequence. Store only one row of attention scores.
+priv fn attend(q: [f32], k: [f32], v: [f32], mut ctx: [f32], mut scores: [f32], rows: u64) {
+    for head in 0..12 {
+        for row in 0..rows {
+            let dst = row * 384 + head * 32
+            let peak: f32 = -1.0e30
+            // A 32-channel head fits in four registers. Form dot products
+            // across all eight lanes before the scalar softmax reduction.
+            let q0 = std.simd.f32x8.load_slice(q, dst)
+            let q1 = std.simd.f32x8.load_slice(q, dst + 8)
+            let q2 = std.simd.f32x8.load_slice(q, dst + 16)
+            let q3 = std.simd.f32x8.load_slice(q, dst + 24)
+            for pos in 0..rows {
+                let src = pos * 384 + head * 32
+                let s = std.simd.f32x8.mul(q0, std.simd.f32x8.load_slice(k, src))
+                s = std.simd.f32x8.fma(q1, std.simd.f32x8.load_slice(k, src + 8), s)
+                s = std.simd.f32x8.fma(q2, std.simd.f32x8.load_slice(k, src + 16), s)
+                s = std.simd.f32x8.fma(q3, std.simd.f32x8.load_slice(k, src + 24), s)
+                let score = std.simd.f32x8.reduce_add(s) * 0.1767766952966369
+                scores[pos] = score
+                if score > peak { peak = score }
+            }
+            let total: f32 = 0.0
+            for pos in 0..rows {
+                let probability = std.f32.exp(scores[pos] - peak)
+                scores[pos] = probability
+                total += probability
+            }
+            // Accumulate the weighted values in registers. Normalization
+            // costs one reciprocal per query, shared by every value row.
+            let inv = 1.0 / total
+            let d0 = std.simd.f32x8.splat(0.0)
+            let d1 = d0
+            let d2 = d0
+            let d3 = d0
+            for pos in 0..rows {
+                let src = pos * 384 + head * 32
+                let p = std.simd.f32x8.splat(scores[pos] * inv)
+                d0 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, src), d0)
+                d1 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, src + 8), d1)
+                d2 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, src + 16), d2)
+                d3 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, src + 24), d3)
+            }
+            std.simd.f32x8.store_slice(d0, mut ctx, dst)
+            std.simd.f32x8.store_slice(d1, mut ctx, dst + 8)
+            std.simd.f32x8.store_slice(d2, mut ctx, dst + 16)
+            std.simd.f32x8.store_slice(d3, mut ctx, dst + 24)
+        }
+    }
+}
+
+// GELU(x) = max(0,x) - |x|/2 * erfc(|x|/sqrt(2)). The positive
+// complement form (Abramowitz & Stegun 7.1.28) avoids subtracting two
+// near-unit values on the negative tail. All layer widths divide by eight.
+priv fn gelu(mut ff: [f32]) {
+    let one = std.simd.f32x8.splat(1.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let half = std.simd.f32x8.splat(0.5)
+    let invsqrt2 = std.simd.f32x8.splat(0.7071067811865476)
+    for i in 0..(ff.len() / 8) {
+        let x = std.simd.f32x8.load_slice(ff, i * 8)
+        let ax = std.simd.f32x8.abs(x)
+        let t = std.simd.f32x8.mul(ax, invsqrt2)
+        let p = std.simd.f32x8.splat(0.0000430638)
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.0002765672))
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.0001520143))
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.0092705272))
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.0422820123))
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.0705230784))
+        p = std.simd.f32x8.fma(p, t, one)
+        p = std.simd.f32x8.mul(p, p)
+        p = std.simd.f32x8.mul(p, p)
+        p = std.simd.f32x8.mul(p, p)
+        p = std.simd.f32x8.mul(p, p)
+        let complement = std.simd.f32x8.div(std.simd.f32x8.mul(half, ax), p)
+        let y = std.simd.f32x8.sub(std.simd.f32x8.max(zero, x), complement)
+        std.simd.f32x8.store_slice(y, mut ff, i * 8)
+    }
+}
+
+// Inputs are host-owned, contiguous and non-overlapping. Only 27 of the
+// classifier's 32 output columns are real. Take argmax over the first 27.
+@export("spindle_nano")
+pub fn nano(ids: [u64], weights: [f32], offsets: [u64], mut x: [f32], mut tmp: [f32],
+            mut q: [f32], mut k: [f32], mut v: [f32], mut ctx: [f32], mut ff: [f32], mut logits: [f32]) -> i32 {
+    let n = ids.len()
+    let width = n * 384
+    if n == 0 || n > 256 || offsets.len() != 13 ||
+       x.len() != width || tmp.len() != width || q.len() != width ||
+       k.len() != width || v.len() != width || ctx.len() != width ||
+       ff.len() != n * 1536 || logits.len() != n * 32 {
+        return 0
+    }
+
+    for r in 0..n {
+        if ids[r] >= 35298 || ids[r] == 1 { return 0 }
+        for c in 0..32 {
+            tmp[r * 32 + c] = weights[offsets[0] + ids[r] * 32 + c]
+        }
+    }
+    dense(tmp, weights, offsets[1], mut x, n, 32, 384)
+    for row in 0..n {
+        for c in 0..384 {
+            x[row * 384 + c] += weights[offsets[2] + (row + 2) * 384 + c]
+        }
+    }
+    norm(mut x, weights, offsets[3], n)
+
+    for _ in 0..4 {
+        dense(x, weights, offsets[4], mut q, n, 384, 384)
+        dense(x, weights, offsets[5], mut k, n, 384, 384)
+        dense(x, weights, offsets[6], mut v, n, 384, 384)
+        attend(q, k, v, mut ctx, mut ff, n)
+        dense(ctx, weights, offsets[7], mut tmp, n, 384, 384)
+        for j in 0..width { x[j] += tmp[j] }
+        norm(mut x, weights, offsets[8], n)
+        dense(x, weights, offsets[9], mut ff, n, 384, 1536)
+        gelu(mut ff)
+        dense(ff, weights, offsets[10], mut tmp, n, 1536, 384)
+        for j in 0..width { x[j] += tmp[j] }
+        norm(mut x, weights, offsets[11], n)
+    }
+    dense(x, weights, offsets[12], mut logits, n, 384, 32)
+    1
+}

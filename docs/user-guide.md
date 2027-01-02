@@ -126,9 +126,11 @@ The branching folder marks a **Dynamic project**. Expand its main conversation t
 
 Select a Bobbin to see **Main conversation**, **Notebook** and its **Task threads** in the sidebar. Choose **Talk it through…** to start an interview. Type a reply over multiple lines with Shift+Enter on desktop, or tap a suggested choice. **Draft brief now** includes your current reply and ends the questions. Review the brief before saving it as an assignment. Scheduling remains a separate choice.
 
-With **Remember recent work** enabled, ask the Bobbin to make a note. It can search and read its own notebook, create pages and propose edits. **Notebook** shows the current and proposed versions. Accept or reject a suggestion on the home device. **Copy to Notes** creates a separate Markdown file. Each notebook holds up to 32 pages of 8,192 bytes each. **Memory** still holds your preferences and recent context. Changing the model or access disables notebook access until you enable it again.
+With **Remember recent work** and notebook access enabled, a Bobbin can create and update its own pages without asking for approval. Suggestions left over from an earlier version remain available for review while the Bobbin keeps working. **Copy to Notes** creates a separate Markdown file that belongs to you. Each notebook holds up to 32 pages of 8,192 bytes each. **Memory** still holds your preferences and recent context. Changing the model or access disables notebook access until you enable it again.
 
-To discuss an existing Spindle note, save it, open **Notes → Share with a Bobbin…** and select the recipient. This gives that model the saved text. Accepting a suggestion updates the original only if its saved contents still match. If you changed it elsewhere, review the new file, remove the old snapshot and share it again. Removing a page leaves the original Markdown file intact.
+To share one of your own notes, save it, open **Notes → Share with a Bobbin…** and select the recipient. The Bobbin receives a snapshot. It can suggest changes, but only you can merge them. On the home device, open **Suggested edits** in the note or review the page in the Bobbin’s **Notebook**. Removed text is struck through and additions are underlined. Select changes to merge. Unchecked changes stay pending, and **Dismiss** keeps your text.
+
+Save any open draft first. Spindle preserves unrelated edits made since sharing. If you changed the same passage, compare it in **Notes**. **Replace my edit** is off by default. For an overlap that cannot be separated safely, edit the note yourself and dismiss the suggestion. Merging does not share your other edits back with the Bobbin. Removing a notebook page leaves the original Markdown file intact.
 
 ### Reach a Bobbin from another device
 
@@ -138,7 +140,7 @@ To discuss an existing Spindle note, save it, open **Notes → Share with a Bobb
 
 Paired devices see recent tasks, questions and the Bobbin's own notebook pages. With background sync enabled, new work, answers and receipts can go directly to an available paired device. Hosted check-ins still use the configured schedule. An offline device will need to reconnect.
 
-Interviews and messages can sync, so leave private text out of your instructions. A notebook task's transcript waits until the task finishes. If the Bobbin reads a note you lent it or proposes an edit, the transcript stays on the home device. Other devices show its status and where to review it. Start a separate task to create more synced pages. Turning off Bobbin sync withdraws the listing on the next sync. Earlier copies of chats are retained.
+Interviews and messages can sync, so leave private text out of your instructions. A notebook task's transcript waits until the task finishes. If the Bobbin reads a note you lent it or proposes an edit, the transcript stays on the home device. Other devices show its status and where to review it. After working with a shared note, start a separate task to create or update the Bobbin’s own pages. Turning off Bobbin sync withdraws the listing on the next sync. Earlier copies of chats are retained.
 
 ## Notes
 
@@ -332,7 +334,17 @@ When a model replaces an existing text file in its working copy, Spindle can gen
 
 Switch between **Chat** and **Cowork** in the sidebar. The sync indicator sits beside Settings. Open **Panel → Plan** to edit the current conversation's checklist. Choose **Revise plan…** to describe a change while the model is working. Check **Replace the current objective** when the deliverable itself has changed. For example, `/goal replace Build and test a Windows Rust executable` replaces an HTML goal. Use `/plan revise Include an empty-input test` to keep the objective and amend the plan. Steering an active plan also carries your correction into subsequent tool turns.
 
-In a project chat, ask about a previous discussion or name a distinctive topic from it. For example, “What build flags did we agree on in the previous thread?” Chat and Cowork can draw on short excerpts from other chats in the same project and cite the source chat. This works with Project Memory off and includes project chats already synced to this device.
+### Find the right project conversation
+
+In Chat or Cowork, try “Which lighting plan did we agree on?” If two threads fit, the model can ask whether you meant this chat, **Harbor lighting** or **Festival lights**. Your answer stays in the current chat. Looking up a conversation never posts to it or moves your work.
+
+**Settings → Models → Trust → Read other chats in this project** controls both automatic excerpts and the model’s lookup tool. High and Full control start with access. Medium and below have no access. Older customized levels keep this off until enabled. A helper needs permission from both its own level and its caller’s. Project trust limits and the model actually answering, including a fallback, apply at lookup time.
+
+For a single request, start with “Use only this chat.” This disables automatic excerpts and lookup for the task while keeping your usual file permissions. The `@files-only` prefix also blocks conversation lookup.
+
+Spindle uses conversations already on this device in the same project, including synced copies. Automatic recall can include up to three matches. A model can search, list recent chats, or inspect up to five messages around a result. Asking about previous work can include archived chats. Bobbin runs, tool calls, tool results and failed replies are excluded. Quoted text goes to the model provider. Project Memory is separate. Turning off lookup leaves existing replies and any context you attach yourself in the current chat.
+
+For a Bobbin, select a project and enable **Look up chats in this project** in its settings. This is off by default and separate from file access. A Bobbin asks for excerpts only when needed. A task that uses lookup stays on its home device and cannot write to the synced notebook. Other devices can still see its status.
 
 ## Providers and settings
 
@@ -566,6 +578,48 @@ Capable models can use your ComfyUI server directly with the `comfyui` tool, for
 - **Waiting:** runs wait up to 20 minutes by default, and up to 3 hours when asked. If ComfyUI stops answering for 2 minutes during a run, Spindle reports that it has probably crashed instead of waiting out the time.
 
 Approving the server for a run also covers `http_request` calls to the same server, and the other way round. From a terminal, `spindle comfyui URL '{"action":"nodes","search":"3d"}'` does the same from the current folder.
+
+## Model privacy
+
+Open **Settings → Trust and approvals → Model privacy** on each device that runs models. These choices apply across trust levels. A permission to search a project does not grant permission to send its chat titles.
+
+- **Default protection.** Before sending model text, Spindle replaces recognized passwords, tokens, private keys and formatted US Social Security numbers. For SSNs, choose **Hide all** to send `<Redacted SSN>`, **Keep last two** to send `###-##-##56` for an example ending in 56, or **Off**. Other categories can still hide an overlapping value.
+- **Optional rules.** Enable contact and card details, labeled health data or device identifiers. For your own forms, add field names such as `Case ID, Customer code` and select **Save field names**. These are literal labels. Enter labels alone, never the values. Use **Preview with sample data** to check the current rules.
+- **On-device detection.** The optional [PII Nano model](https://huggingface.co/newmean-ai/pii-nano) can recognize personal names and street addresses in prose, plus additional contact and secret spans when those categories are on. Its CPU engine, model and tokenizer are bundled. Detection runs in process and needs no network service, API key or model download at runtime. Spindle checks the latest prompt immediately and batches the older messages. Each message keeps its own context for detection. Other live prompts can be checked during a long scan. Sending waits until the entire outgoing request has passed. The first scan of a long conversation may take several seconds. The reusable scan cache holds only digests, offsets and categories in memory. A failed local scan withholds text.
+- **Replies.** Enable **Check replies before displaying or running tools** to filter Spindle model output. **Stream checked lines and longer passages** releases scanned lines and complete sentences in long paragraphs. Incomplete text, fenced code and structured output can wait until the reply ends. Turn streaming off to check the entire reply before displaying it. Spindle stops a recognized sensitive tool call instead of editing its arguments and executing a different command.
+- **Titles and MCP.** By default, project recall cites chat numbers. The MCP bridge omits chat titles and project folders, and blocks project listing until you opt in. You can separately disable MCP history, status, resuming chats and file retrieval. This still allows new requests. Update both the MCP bridge and the running Spindle instance.
+- **Images.** Text scanning does not read pixels or binary attachments. Enable **Block images** to refuse image-bearing prompts and binary MCP downloads.
+
+Spindle filters the model request copy, including assembled history, quoted project chats, tool results, helper prompts and text handed to connected apps. Inspect the latest request in the chat's context view. The originals remain in local history and follow your existing device sync settings. When you use **Run on**, configure the computer executing the chat too. External apps retain their own history and control their own data collection. Titles already quoted in message bodies, paths or files can still appear in that content.
+
+These checks can miss unlabelled passwords, medical explanations, encoded material or fragments separated across messages. They can also hide valid code. They do not establish HIPAA de-identification. Review sensitive work before sending it. Never paste a real secret in the composer.
+
+See [Model privacy performance](model-privacy-benchmarks.md) for Windows CPU measurements and the benchmark commands.
+
+### Custom privacy rules
+
+Open **Settings → Trust and approvals → Model privacy → Custom privacy rules → Add rule**. Select a match, an action and where to apply it. **Preview** runs on this device against sample text. It includes the draft and active text rules, skips the optional name detector and shows automatic redaction for warnings. Choose **Save and enable** to apply the rule. Each device can have up to 64 rules. Rules contain the text you enter and are saved in settings. Keep passwords and other credentials out of this list.
+
+| Goal | Match | Action | Example sent to the model |
+|---|---|---|---|
+| Keep a project recognizable under an alias | Word or phrase · `Night Heron` | Substitute · `Project Alpha` | `Review Project Alpha.` |
+| Obscure ticket IDs | Regular expression · `\bOPS-[0-9]{5}\b` | Mask | `O********` |
+| Hide a disclosure such as “I practice Buddhism.” | Personal beliefs | Redact | `<Redacted religion>.` |
+| Remove terms even from general discussions | Religious terms | Redact | `The old <Redacted religion> has a stained-glass window.` |
+
+- Phrases match anywhere, ignoring case. Patterns use Rust regex syntax with case-insensitive matching by default. A mask preserves the initial of each word with three or more characters and reveals lengths. Overlapping matches can be fully redacted.
+- The English presets recognize common terms and phrases. **Personal beliefs** leaves general references such as “Buddhist architecture” alone. **Religious terms** targets a broader vocabulary. **Personal health** and **Political affiliation** recognize selected disclosures. These are limited text rules. Check your wording and add phrases or patterns as needed.
+- Substitutions use one alias per rule. Choose distinct aliases. For a literal phrase, **Show the original in local replies** displays the configured name in plain text on replies to affected prompts. Expand **Model reply with aliases** to see the saved text. Aliases stay in model history and tool arguments. Changes to a mapping can prevent restoration on earlier replies.
+- **Ask before sending** offers redaction, a one-call exception for warning matches, or cancellation. A warning covers the whole assembled input, including past messages. It can recur when history is sent again. Noninteractive paths and filtered replies redact automatically. **Block** stops the matching request or reply.
+- Rules can apply everywhere, to the selected project folder, to the current chat, or to the current provider. When Spindle lacks scope information, such as on an external MCP request, it applies every potentially relevant rule. The text filter switches above the list control direction. If reply filtering is enabled, patterns, presets, blocking rules and long or multiline phrases hold the full reply for inspection before display.
+
+### Check an authenticated HTTPS endpoint
+
+1. Open the intended conversation and choose the model. In **Model privacy → One-use HTTPS credential**, enter the exact HTTPS URL without query parameters or credentials.
+2. Select **Bearer token**, **Basic auth** or **API key**, enter the credential and select **Arm once**. The credential is available to this chat and model on this device for five minutes. You can revoke it earlier. Arming another replaces it.
+3. Give the model only the URL and ask it to check the HTTP status with the one-use credential. Its `http_request` uses GET with the sole header `X-Spindle-Credential` set to `once`. Spindle checks the destination and network approval, replaces that marker with the authentication header at dispatch and consumes the grant even if the network request subsequently fails.
+
+Only the numeric HTTP status goes back. Bodies, response headers, redirects and file output are excluded from these checks. The credential is never saved with the chat or copied from your model provider's sign-in. Shell commands and browser forms cannot use this mechanism.
 
 ## Model trust
 

@@ -326,8 +326,10 @@ impl Router {
                 .find(|p| p.id == route(&model).0)
                 .cloned();
             let threshold = engine.state.automation.reported_percent;
+            let privacy = crate::privacy::for_chat(&engine.state,e.chat,&model);
             let handle = self.jobs.spawn(async move {
                 let obs = Observation {
+                    privacy,
                     run: Some(charge),
                     routing_follow_up: classify,
                     window,

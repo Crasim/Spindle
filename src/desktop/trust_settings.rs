@@ -83,6 +83,8 @@ impl Desktop {
             });
             ui.label("A trust level decides what a model may do on this device without asking. Click any cell to change it, or click a level's name to edit its shell rules. Choose each model's level in Settings › Models, and limit trust per project on the project's page. New models start Untrusted: they can chat, and anything else they try is blocked and listed below so you can check it.");
             ui.weak("Observer can see project filenames and show files in your viewer. Filenames may reach the model provider. File contents stay local unless you share them. Copy Observer to customize it.");
+            ui.weak("High and Full control can use short excerpts from other chats in the same project. The model provider can see those excerpts. Turn this off below to keep chats separate.");
+            changed |= self.privacy_form.show(ui, &mut prefs.privacy, state.chat_id, &state.model, state.thread.project.as_deref());
             ui.weak("Sending messages or changing accounts always asks. Models can never change trust levels or Spindle's permissions.");
             ui.add_space(10.);
             // The levels side by side; click a cell to change it. An edited built-in level is
@@ -112,14 +114,18 @@ impl Desktop {
                                 Permit::Deny => muted(),
                                 _ => ink(),
                             });
-                            if level.id == crate::trust::OBSERVER || unavailable.is_some() || capability == Capability::CallModel && !level.can_delegate() {
+                            if level.id == crate::trust::OBSERVER || unavailable.is_some() || capability == Capability::CallModel && !level.can_delegate()
+                                || capability == Capability::ProjectChats && !level.can_read_chats() {
                                 ui.add_enabled(false, egui::Label::new(text));
                             } else if ui.add(egui::Button::new(text).small()).on_hover_text(format!("{} · click to change", permit.label())).clicked() {
                                 if !prefs.trust_levels.iter().any(|l| l.id == level.id) {
                                     prefs.trust_levels.push(level.clone());
                                 }
                                 if let Some(stored) = prefs.trust_levels.iter_mut().find(|l| l.id == level.id) {
-                                    stored.permits.insert(capability, next(permit));
+                                    let value = if capability == Capability::ProjectChats {
+                                        if permit == Permit::Allow { Permit::Deny } else { Permit::Allow }
+                                    } else { next(permit) };
+                                    stored.permits.insert(capability, value);
                                     changed = true;
                                 }
                             }

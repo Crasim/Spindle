@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Spindle · Privacy evaluation</title>
+<style>
+:root {color-scheme:dark;--ink:#ecf3f4;--weak:#abb6c1;--accent:#70e4af;--bad:#ffa58f;--edge:#303640;--panel:#191f28}
+*{box-sizing:border-box}body{margin:0;background:#10151d;color:var(--ink);font:15px/1.55 system-ui,sans-serif}
+main{max-width:1150px;margin:auto;padding:36px 4% 60px}section{border-top:1px solid var(--edge);padding:24px 0 30px}header{padding-bottom:24px}
+h1,h2,h3,p{margin:0 0 10px}h1{font-size:clamp(29px,5vw,46px);letter-spacing:-.04em}h2{font-size:22px;letter-spacing:-.02em}h3{font-size:16px}
+p{max-width:86ch;color:var(--weak)}.eyebrow{letter-spacing:.13em;text-transform:uppercase;color:var(--accent);font-size:12px;font-weight:650}
+strong{color:var(--ink)}.scroll{max-width:100%;overflow:auto;margin:16px 0}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:14px}
+th,td{text-align:right;white-space:nowrap;border-bottom:1px solid var(--edge);padding:10px 12px}th:first-child,td:first-child{text-align:left}
+th{font-size:12px;color:var(--weak);font-weight:550;background:var(--panel)}.bar{min-width:148px;background:linear-gradient(90deg,#204238 var(--p),transparent var(--p))}
+.yes{color:var(--accent)}.no{color:var(--bad)}.partial{color:#ffd186}.muted{color:var(--weak)}label{display:grid;gap:5px;color:var(--weak);font-size:12px;font-weight:550}
+.controls{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}select,input{font:14px system-ui;border:1px solid #404c5a;border-radius:7px;background:var(--panel);color:var(--ink);padding:10px}
+#detail td:nth-child(2),#detail th:nth-child(2){text-align:left;min-width:250px;white-space:pre-wrap;overflow-wrap:anywhere}
+#detail{max-height:570px}thead{position:sticky;top:0}mark{color:#e6edff;background:#30405c;border-radius:3px;padding:0 2px}
+.caption{font-size:13px;color:var(--weak)}#count{align-self:end;padding-bottom:7px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:28px}.pair>div{min-width:0}
+@media(max-width:900px){.pair{grid-template-columns:1fr}main{padding:24px 16px}td,th{padding:9px}}
+</style></head>
+<body><main>
+<header>
+<p class="eyebrow">Spindle &nbsp; / &nbsp; Local inference lab</p>
+<h1>What the privacy filters caught</h1>
+<p id="overview"></p>
+<p>Windows x64 · Ryzen 7 8700G · CPU only · Synthetic text</p>
+</header>
+<section id="history" hidden>
+<h2>Long conversations</h2>
+<p>Each row compares the same uncached conversation with the model already loaded. The bars share a scale within each row. Short turns use one example per message. Long turns use 24.</p>
+<div id="historyTimes" class="scroll"></div>
+<h3>What happens on the next turn?</h3>
+<div id="liveTimes" class="scroll"></div>
+<p class="caption">Repeat and append include checking the full outgoing context. Live times measure an independent prompt, including while a different history is being checked. The filter holds the outgoing request until all its messages pass. Nine repeats, nine appends and up to 31 live probes per workload.</p>
+<p class="caption">Isolated Windows release build of the Spindle filter with synthetic message containers. The comparison runs the previous SDK serial path for large histories, parallel Rust with separate calls and parallel Rust with batching. A difference counts any change in the final filtered message.</p>
+</section>
+<section>
+<h2>01 &nbsp; Sensitive text coverage</h2>
+<p>Each sensitive case has one marked span. A partial match counts as a miss. A false alarm means any part of a public example was flagged. The rules include contact and health fields, project aliases, ticket IDs, personal beliefs and health disclosures.</p>
+<div class="scroll" id="models"></div>
+<p class="caption">Timing columns measure the Newmean detector with the same short messages. The batch measures Spindle’s parallel detector and cache on eight messages totaling 22,560 bytes. Memory is the peak working set of each separate test process.</p>
+</section>
+<section>
+<h2>02 &nbsp; Inspect the examples</h2>
+<p>The highlighted words are the expected private span. The model-only view counts all Newmean labels. Spindle applies selected categories and text rules in the combined view.</p>
+<div class="controls">
+<label>Method<select id="mode"><option value="combined">Rules + model</option><option value="native">Model only</option><option value="rules">Rules only</option><option value="triage">Qwen triage</option></select></label>
+<label>Category<select id="group"><option value="">All categories</option></select></label>
+<label>Show<select id="status"><option value="errors">Misses and false alarms</option><option value="all">All results</option><option value="miss">Misses only</option><option value="false">False alarms only</option><option value="diff">Engines disagree</option></select></label>
+<label>Find text<input type="search" id="search" placeholder="e.g. Heron"></label>
+<span id="count" class="caption" aria-live="polite"></span>
+</div>
+<div class="scroll" id="detail"></div>
+<p class="caption">Qwen classifies the entire message. An invalid response is counted as an error. The first decision is shown for each case.</p>
+</section>
+<section id="scans"><h2>03 &nbsp; From raw text to detected spans</h2>
+<p>Both paths use the same Newmean tokenizer, overlapping windows and span decoder. Only the inference step changes. Each call checks the labels and byte ranges against the SDK.</p>
+<div id="scanTimes" class="scroll"></div>
+<p class="caption">These timings include working memory allocation and exclude model loading, application rules and cache lookups. The paragraph joins the 82 inputs with newlines. Context changes which spans the detector finds. The counts reflect agreement between engines, not whether the model caught every disclosure.</p>
+<h3 style="margin-top:22px">Processing a backlog of short messages</h3>
+<p id="batchSummary"></p>
+<div id="batchTimes" class="scroll"></div>
+<p class="caption">Each pass covers all 82 pretokenized messages. They share matrix work. Each keeps its own attention and positions. The 256-token cap includes sentence boundaries. No live prompt waits for a batch. This experiment measures the forward calls only.</p>
+</section>
+<section id="nano"><h2>04 &nbsp; Same Nano weights, different engines</h2>
+<p id="gain" class="yes"></p>
+<div class="controls"><label>Input length<select id="length"><option value="short">82 short messages · 7–26 tokens</option></select></label>
+<label>Benchmark<select id="trial"><option value="first">First run</option></select></label></div>
+<div id="kernels" class="scroll"></div>
+<p id="stress"></p>
+<p class="caption">The bars show median time relative to the slowest run at the selected length. Lower is faster. All engines used one CPU thread with rotating execution order and identical unpadded inputs. Each longer length uses one fixed synthetic sequence. Timing covers the forward pass and host call. Loading, tokenization and policy checks are excluded. Matching predictions can still miss private information.</p>
+<h3 style="margin-top:22px">Rust graph compatibility · tract 0.23.12</h3>
+<p>Separate test using 32 positions per message with padding masked out. Fixed copies change shape metadata only. Matching counts exclude padding.</p>
+<div id="tract" class="scroll"></div>
+</section>
+<section><h2>05 &nbsp; A one-token privacy decision</h2>
+<p>Qwen2.5 0.5B Instruct Q4_K_M · Four CPU threads · Two passes per engine · Identical prompt tokens · No shared prompt cache</p>
+<div class="scroll" id="engines"></div>
+<p>Wall times include local HTTP for the two servers and a local pipe for Candle. An entire-message flag cannot locate text for substitution. Invalid answers are shown separately from positive flags.</p>
+</section>
+<footer class="caption">Single-machine measurements. The examples intentionally stress known failure modes. These counts do not estimate real-world privacy guarantees.</footer>
+</main>
+<script id="records" type="application/json">__RECORDS__</script>
+<script>
+const data=JSON.parse(document.getElementById("records").textContent);
+const el=id=>document.getElementById(id), labels={nano:"Nano",small:"Small",medium:"Medium",large:"Large",fabric:"QVAC Fabric",llama:"llama.cpp",candle:"Candle",rules:"Rules",rust:"Rust",blood:"Blood"};
+const count=(a,v)=>a.filter(x=>x===v).length, n=data.cases.length, pub=data.cases.filter(c=>c[0]==="public").length, pos=n-pub;
+const tag=(name,str,cls)=>{const item=document.createElement(name);item.textContent=str;if(cls)item.className=cls;return item};
+function table(id,columns,rows) {
+ const t=document.createElement("table"), head=t.createTHead().insertRow(),body=t.createTBody();
+ columns.forEach(c=>head.append(tag("th",c)));
+ rows.forEach(cells=>{const r=body.insertRow();cells.forEach(c=>r.append(c instanceof Node?c:tag("td",c)))});
+ el(id).replaceChildren(t);
+}
+function bar(k,total){const node=tag("td",k+" / "+total,"bar"); node.style.setProperty("--p",100*k/total+"%");return node;}
+if (data.history?.length) {
+ el("history").hidden=false;
+ const name=r=>r.messages.toLocaleString("en-US")+(r.lines===1?" short":" long");
+ const seconds=(r,k)=>{
+  const cell=tag("td",(r[k]/1000).toFixed(2)+" s","bar");
+  cell.style.setProperty("--p",100*r[k]/Math.max(r.sdk_serial_ms,r.rust_parallel_singles_ms,r.rust_history_ms)+"%");
+  return cell;
+ };
+ table("historyTimes",["Messages","Input tokens","SDK serial","Rust separate","Rust batched","Speedup vs SDK","Differences"],
+   data.history.map(r=>[name(r),r.tokenizer_tokens.toLocaleString("en-US"),seconds(r,"sdk_serial_ms"),seconds(r,"rust_parallel_singles_ms"),
+     seconds(r,"rust_history_ms"),(r.sdk_serial_ms/r.rust_history_ms).toFixed(2)+"×",tag("td",r.differences,r.differences?"no":"yes")]));
+ table("liveTimes",["Messages","Repeat ms","Append ms","Live idle ms","Live during scan ms","Live during scan p95 ms"],
+   data.history.map(r=>[name(r),...[r.repeat,r.append,r.live_idle,r.live_busy].map(v=>v.median_ms.toFixed(1)),r.live_busy.p95_ms.toFixed(1)]));
+}
+el("overview").textContent=n+" synthetic cases covering "+pos+" disclosures and "+pub+" harmless controls. Compare accuracy, latency and individual misses.";
+const entries=Object.entries(data.models);
+const modelRows=[["Rules only",bar(count(data.rules,"full"),pos),count(data.rules,"false_alarm"),"—","—","—","—","—"]];
+for(const [k,r] of entries) modelRows.push([labels[k]+" + rules",bar(count(r.combined,"full"),pos),count(r.combined,"false_alarm"),r.short.median_ms.toFixed(2),r.short.p95_ms.toFixed(2),Math.round(r.batch_first_ms),r.batch_cached.median_ms.toFixed(2),r.peak_process_mib.toFixed(1)]);
+table("models",["Profile","Fully covered","False alarms","Short ms","p95 ms","New batch ms","Cached ms","Peak MiB"],modelRows);
+const engines=Object.entries(data.engines);
+const tr=(k,i)=>{let answer=data.engines[k].labels[i];return answer==="?"?"invalid":data.cases[i][0]==="public"?(answer==="1"?"false_alarm":"clear"):(answer==="1"?"flag":"miss")};
+const outcomes={partial:["Partial","partial"],full:["Covered","yes"],miss:["Miss","no"],false_alarm:["False alarm","no"],clear:["Clear","yes"],flag:["Flagged","yes"],invalid:["Invalid","partial"]};
+const groups=Array.from(new Set(data.cases.map(c=>c[0]))).sort();
+groups.forEach(g=>el("group").add(new Option(g==="public"?"Public controls":g[0].toUpperCase()+g.slice(1),g)));
+function draw(){
+ const mode=el("mode").value, group=el("group").value, status=el("status").value, search=el("search").value.toLowerCase();
+ const cols=mode==="rules"?["rules"]:(mode==="triage"?engines:entries).map(([k])=>k);
+ const rows=[];
+ data.cases.forEach(([g,marked],i)=>{
+  const plain=marked.replace("[[","").replace("]]","");
+  if((group&&group!==g)||!plain.toLowerCase().includes(search))return;
+  const values=cols.map(k=>mode==="rules"?data.rules[i]:mode==="triage"?tr(k,i):data.models[k][mode][i]);
+  const error=values.some(v=>outcomes[v][1]!=="yes");
+  if(status==="diff"&&new Set(values).size===1)return;
+  if(status==="errors"&&!error)return;
+  if(status==="miss"&&(!error||g==="public"))return;
+  if(status==="false"&&!values.includes("false_alarm"))return;
+  const cell=tag("td",""),parts=marked.split(/\[\[|\]\]/);
+  cell.append(parts[0]); if(parts.length>1)cell.append(tag("mark",parts[1]),parts[2]);
+  rows.push([tag("td",g,"muted"),cell,...values.map(v=>tag("td",...outcomes[v]))]);
+ });
+ el("count").textContent=rows.length+" of "+n+" cases";
+ table("detail",["Category","Synthetic input",...cols.map(k=>labels[k])],rows);
+}
+for(const id of ["mode","group","status","search"])el(id).addEventListener("input",draw);
+draw();
+const ms=t=>t.toFixed(2);
+table("scanTimes",["Input","Run","Matching spans","Windows","SDK median ms","Rust median ms","Rust p95 ms","Speedup"],
+ ["short","paragraph"].flatMap(k=>[data.scans,data.scan_repeat].filter(Boolean).map((trial,i)=>{
+  const s=trial[k],{sdk,rust}=s.timings;
+  return [k==="short"?s.samples+" short messages":s.bytes+"-byte paragraph",i+1,s.spans,s.windows,ms(sdk.median_ms),ms(rust.median_ms),ms(rust.p95_ms),ms(sdk.median_ms/rust.median_ms)+"×"];
+ })));
+const batch=data.batch, single=batch.results[1].median_ms;
+const fastest=Object.values(batch.results).reduce((a,b)=>a.median_ms<=b.median_ms?a:b);
+el("batchSummary").textContent=batch.passes+" passes per setting. Every output score matched the single-message result, including "+batch.neighbor_checks+" checks with different neighbors.";
+const first=data.batch_first;
+table("batchTimes",["Messages per call, max","Calls per pass",...(first?["First median ms"]:[]),"Median ms / pass","p95 ms / pass","Speedup"],
+ Object.entries(batch.results).map(([limit,r])=>[limit==="256"?"Token cap only":limit, r.calls,...(first?[ms(first.results[limit].median_ms)]:[]),
+ tag("td",ms(r.median_ms),r===fastest?"yes":""),ms(r.p95_ms),ms(single/r.median_ms)+"×"]));
+const bench=data.kernels;
+if(data.repeat)el("trial").add(new Option("Second run","second"));
+Object.assign(labels,{rust_before:"Rust · original",rust:"Rust · optimized",before:"Blood · original",blood:"Blood · optimized",numpy:"Python · NumPy / SciPy",ort:"ONNX Runtime"});
+for(const key of Object.keys(bench.lengths))el("length").add(new Option(key+" tokens",key));
+const stress=bench.stress.results.rust.parity;
+el("stress").textContent="Rust matched "+(stress.tokens-stress.argmax_differences)+" of "+stress.tokens+" additional token labels across "+stress.cases+" boundary cases from 1 to 256 tokens.";
+function showLength(){
+ const trial=el("trial").value==="second"?data.repeat:bench;
+ const key=el("length").value, rows=key==="short"?trial.short:trial.lengths[key];
+ const worst=Math.max(...Object.values(rows).map(r=>r.median_ms));
+ const gains=[];
+ if(rows.rust_before)gains.push("Rust "+(rows.rust_before.median_ms/rows.rust.median_ms).toFixed(2)+"×");
+ if(rows.before)gains.push("Blood "+(rows.before.median_ms/rows.blood.median_ms).toFixed(2)+"×");
+ el("gain").textContent=(gains.length?"Median speedup over each original · "+gains.join(" · ")+". ":"")+rows.rust.n+" timed calls per engine.";
+ const values=Object.entries(rows).sort((a,b)=>a[1].median_ms-b[1].median_ms).map(([k,t])=>{
+  const p=t.parity, cell=tag("td",t.median_ms.toFixed(2),"bar");
+  cell.style.setProperty("--p",100*t.median_ms/worst+"%");
+  return [labels[k],cell,t.p95_ms.toFixed(2),p?(p.tokens-p.argmax_differences)+" / "+p.tokens:"Reference",p?p.max_abs_error.toExponential(2):"—"];
+ });
+ table("kernels",["Engine","Median ms","p95 ms","Matching labels","Max logit error"],values);
+}
+el("length").addEventListener("input",showLength);
+el("trial").addEventListener("input",showLength);
+showLength();
+const compat=r=>r.ok?"Loaded":r.error.includes("Int4")?"INT4 unsupported":r.error.includes("Flatten")?"Dynamic shape error":r.error;
+table("tract",["Model","Original","Fixed 1 × 32","Matching labels","tract ms","ORT ms"],Object.entries(data.tract).map(([k,{original,fixed:f}])=>[
+ labels[k],compat(original),compat(f),f.ok?(f.tokens-f.disagreements)+" / "+f.tokens:"—",f.ok?f.tract.median_ms.toFixed(2):"—",f.ok?f.ort.median_ms.toFixed(2):"—"
+]));
+table("engines",["Engine","Flagged","False alarms","Invalid","Median ms","p95 ms","Peak MiB"],engines.map(([k,r])=>{
+ const result=r.labels.map((_,i)=>tr(k,i));
+ return [labels[k],bar(count(result,"flag"),pos),count(result,"false_alarm"),count(result,"invalid"),Math.round(r.wall_ms[0]),Math.round(r.wall_ms[1]),Math.round(r.peak_process_mib)];
+}));
+</script></body></html>

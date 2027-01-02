@@ -67,6 +67,7 @@ mod plan;
 mod policy;
 mod project_bundle;
 mod project_history;
+mod privacy;
 mod recovery;
 mod requirements;
 mod projects;
@@ -925,9 +926,13 @@ fn main() -> Result<()> {
         Some("--ask") if args.len() >= 3 => {
             let prompt = args[2..].join(" ");
             anyhow::ensure!(prompt.len() <= 12000, "Prompt exceeds input capacity");
+            let dir = state::Store::directory(&std::env::current_dir()?.canonicalize()?)?;
+            let privacy = if dir.join("session.json").try_exists()? {
+                state::Store::read_snapshot(&dir)?.preferences.privacy.scoped(None,None,Some(providers::route(&args[1]).0))
+            } else { privacy::Settings::default() };
             println!(
                 "{}",
-                runtime.block_on(api.chat(&args[1], &[Message::new("user", prompt)]))?
+                runtime.block_on(api.chat_filtered(&args[1], &[Message::new("user", prompt)], &privacy))?
             );
             return Ok(());
         }

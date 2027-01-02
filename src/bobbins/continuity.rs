@@ -43,6 +43,7 @@ impl Profile {
             && self.draft.project_id == run.configuration.project_id
             && self.draft.project == run.configuration.project
             && self.draft.read_project == run.configuration.read_project
+            && self.draft.read_project_chats == run.configuration.read_project_chats
             && self.draft.output_files == run.configuration.output_files
             && self.draft.web == run.configuration.web
             && run.assignment.as_ref().is_none_or(|key| {

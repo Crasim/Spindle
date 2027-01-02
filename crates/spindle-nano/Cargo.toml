@@ -1,0 +1,12 @@
+[package]
+name = "spindle-nano"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[dependencies]
+newmean-pii = { path = "../newmean-pii", version = "=1.7.4" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nano_portable)', 'cfg(nano_avx2_only)'] }

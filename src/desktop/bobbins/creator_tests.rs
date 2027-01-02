@@ -190,6 +190,74 @@ fn native_creation_needs_no_import_or_opening_message() {
 }
 
 #[test]
+fn review_in_notes_requires_explicit_selection_for_conflicts() -> anyhow::Result<()> {
+    use crate::bobbins::journal::{Book, Change};
+    let mut book = Book::default();
+    let key = book.insert("User note", "Blue\nBoat", Some("User.md".into()))?;
+    let change: Change = serde_json::from_value(json!({"id":"rev","text":"Green\nRaft","chat":1}))?;
+    for width in [360., 980.] {
+        let ctx = egui::Context::default();
+        let frame = |events, dirty| {
+            let mut command = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(width, 540.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        command = workspace::review_suggestions(
+                            ui,
+                            &key,
+                            &book.pages[&key],
+                            &change,
+                            Some("Amber\nBoat"),
+                            dirty,
+                        );
+                    });
+                },
+            );
+            (output, command)
+        };
+        let click = |pos, dirty| {
+            let events = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(events(true), dirty);
+            frame(events(false), dirty).1
+        };
+        frame(vec![], true);
+        let page = frame(vec![], true).0;
+        assert!(visible_text(&page, "Replace my edit · Line 1").is_some());
+        assert!(click(visible_text(&page, "Merge selected (1)").unwrap(), true).is_none());
+        let page = frame(vec![], false).0;
+        let result = click(visible_text(&page, "Merge selected (1)").unwrap(), false).unwrap();
+        assert_eq!(result["selected"], json!([1]));
+        assert_eq!(result["saved_hash"], crate::tools::hash(b"Amber\nBoat"));
+        let page = frame(vec![], false).0;
+        click(
+            visible_text(&page, "Replace my edit · Line 1").unwrap(),
+            false,
+        );
+        let page = frame(vec![], false).0;
+        assert!(visible_text(&page, "Merge selected (2)").is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn appearance_defaults_respect_a_personal_choice() {
     use crate::bobbins::Form;
     let mut editor = Editor::new(

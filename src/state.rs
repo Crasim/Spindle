@@ -955,6 +955,9 @@ pub struct Preferences {
     /// Block network access for the model browser while allowing local page tests.
     #[serde(default)]
     pub block_web: bool,
+    /// Local disclosure settings. Independent of model trust and device pairing.
+    #[serde(default)]
+    pub(crate) privacy: crate::privacy::Settings,
     /// Local permissions for reads from this device's built-in browser.
     #[serde(default)]
     pub(crate) web_access: crate::public_web::Policy,
@@ -1106,6 +1109,7 @@ impl Default for Preferences {
             project_memory: true,
             auto_apply: true,
             block_web: false,
+            privacy: Default::default(),
             web_access: Default::default(),
             web_country: String::new(),
             use_os_location: None,
@@ -1315,6 +1319,8 @@ pub struct Turn {
     pub coordinating_swarm: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_resources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) privacy_aliases: Vec<u64>,
     /// Verification evidence from the tool dispatched by this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,

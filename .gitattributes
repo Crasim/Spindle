@@ -1,2 +1,4 @@
 *.sh text eol=lf
 *.cmd text eol=crlf
+assets/privacy/model_q4.onnx binary
+assets/privacy/tokenizer.web.json -text

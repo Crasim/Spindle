@@ -992,7 +992,7 @@ impl Engine {
                 Call::HttpRequest(spec) if pending.approved && pending.risk == crate::policy::Risk::Network => {
                     // The server approved is the one requested.
                     match crate::net_request::target(&spec) {
-                        Ok(target) if target == pending.target => crate::net_request::run(&spec, &pending.root, &cancel).await,
+                        Ok(target) if target == pending.target => crate::net_request::run_for(&spec, &pending.root, &cancel, pending.chat, &pending.model).await,
                         _ => Err(anyhow::anyhow!("The server changed after approval. Ask again.")),
                     }
                 }

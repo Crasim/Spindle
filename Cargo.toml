@@ -1,6 +1,6 @@
 [package]
 name = "spindle"
-version = "0.3.0-beta.183"
+version = "0.3.0-beta.184"
 edition = "2024"
 rust-version = "1.91"
 
@@ -12,6 +12,10 @@ path = "src/main.rs"
 ab_glyph = "0.2"
 anyhow = "1"
 base64 = "0.22"
+regex = "1"
+newmean-pii = { path = "crates/newmean-pii", version = "=1.7.4" }
+spindle-nano = { path = "crates/spindle-nano" }
+zeroize = "1"
 ring = "0.17"
 webbrowser = "1"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
@@ -71,6 +75,14 @@ x11rb = { version = "0.13.2", default-features = false, features = ["shape", "xt
 opt-level = "s"
 lto = "thin"
 strip = "symbols"
+
+# Keep the CPU inference kernels vectorized even in the size-optimized app.
+[profile.dev.package.spindle-nano]
+opt-level = 3
+
+[profile.release.package.spindle-nano]
+opt-level = 3
+codegen-units = 1
 
 # Keep the frequently used layout and drawing code fast.
 [profile.release.package.egui]

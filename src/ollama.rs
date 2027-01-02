@@ -965,7 +965,12 @@ impl Ollama {
         limits
     }
 
+    #[cfg(test)]
     pub async fn chat(&self, model: &str, messages: &[Message]) -> Result<String> {
+        self.chat_filtered(model, messages, &Default::default()).await
+    }
+
+    pub(crate) async fn chat_filtered(&self, model: &str, messages: &[Message], privacy: &crate::privacy::Settings) -> Result<String> {
         let catalog = self.models().await?;
         let id = catalog
             .iter()
@@ -977,14 +982,16 @@ impl Ollama {
             request.extend(draft.messages(usize::MAX));
             let mut obs = crate::automation::Observation {
                 retry_output: draft.retry_output,
+                privacy: privacy.clone(),
                 ..Default::default()
             };
-            let answer = self.chat_metered(id, &request, 100, &mut obs).await?;
+            let request = privacy.messages(&request)?;
+            let answer = privacy.reply(self.chat_metered(id, &request, 100, &mut obs).await)?;
             if obs.output_limited {
                 draft.note_limit(obs.output_budget, obs.output);
             }
             if let Some(complete) = draft.accept(answer, obs.output_limited, obs.output)? {
-                return Ok(complete);
+                return privacy.reply(Ok(complete));
             }
         }
     }
@@ -1171,7 +1178,7 @@ impl Ollama {
                             }
                             continue 'attempt;
                         }
-                        trace(&body, &answer, &native_calls, &format!("error: {error}"));
+                        if !obs.privacy.replies { trace(&body, &answer, &native_calls, &format!("error: {error}")); }
                         bail!("Ollama stopped with an error: {error}");
                     }
                     let reply_message = reply
@@ -1193,7 +1200,7 @@ impl Ollama {
                         if reply_message.content.contains('\n')
                             && let Some(line) = crate::generation::looping(&answer)
                         {
-                            trace(&body, &answer, &native_calls, &"stopped: repeating");
+                            if !obs.privacy.replies { trace(&body, &answer, &native_calls, &"stopped: repeating"); }
                             return Ok(format!("{}{line}", crate::generation::LOOPED));
                         }
                         ensure!(answer.len() <= crate::generation::MAX_REPLY_BYTES, "Model answer exceeds capacity");
@@ -1234,7 +1241,7 @@ impl Ollama {
                             return Err(crate::generation::EmptyReply::new(reason, reasoning,
                                 reply.prompt_eval_count, reply.eval_count, obs.output_budget, status.as_u16()).into());
                         }
-                        trace(&body, &answer, &native_calls, &obs.output);
+                        if !obs.privacy.replies { trace(&body, &answer, &native_calls, &obs.output); }
                         return Ok(answer);
                     }
                 }

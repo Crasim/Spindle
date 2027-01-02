@@ -68,10 +68,12 @@ pub enum Capability {
     DiscoverProject,
     /// Ask the local reader to show a file, without sending it to the model.
     PresentProject,
+    /// Read sibling conversations independently of project file access.
+    ProjectChats,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 15] = [
+    pub const ALL: [Capability; 16] = [
         Capability::ReadProject,
         Capability::Sandbox,
         Capability::ChangeProject,
@@ -87,11 +89,13 @@ impl Capability {
         Capability::CallModel,
         Capability::DiscoverProject,
         Capability::PresentProject,
+        Capability::ProjectChats,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Capability::ReadProject => "Read project files",
+            Capability::ProjectChats => "Read other chats in this project",
             Capability::DiscoverProject => "Find project files by name",
             Capability::PresentProject => "Show files in the local viewer",
             Capability::Sandbox => "Work and run code in the sandbox",
@@ -122,6 +126,7 @@ impl Capability {
             Call::List { .. } | Call::Find3d { .. } if risk == Risk::Read => return Capability::DiscoverProject,
             Call::Search { query, .. } if risk == Risk::Read && query.starts_with("filename:") => return Capability::DiscoverProject,
             Call::Present3d { .. } | Call::PresentFile { .. } if risk == Risk::Read => return Capability::PresentProject,
+            Call::ProjectChats(_) => return Capability::ProjectChats,
             Call::HostShell { .. } => return Capability::Shell,
             Call::DesktopControl(_) => return Capability::Desktop,
             Call::CallModel { .. } => return Capability::CallModel,
@@ -176,7 +181,7 @@ fn built(id: &str, name: &str, permits: [Permit; 12]) -> Level {
         permits: Capability::ALL.into_iter().zip(permits.into_iter().chain([match id {
             "medium" | "high" | "full" => Permit::Allow,
             _ => Permit::Deny,
-        }, metadata, metadata])).collect(),
+        }, metadata, metadata, if matches!(id, "high" | "full") { Permit::Allow } else { Permit::Deny }])).collect(),
         shell_allow: vec![],
         shell_deny: vec![],
     }
@@ -210,7 +215,16 @@ const READ_ONLY_COMMANDS: [&str; 14] = [
 impl Level {
     pub fn can_delegate(&self) -> bool { self.rank() >= MEDIUM_RANK }
 
+    pub fn can_read_chats(&self) -> bool { self.rank() >= HIGH_RANK }
+
     pub fn get(&self, capability: Capability) -> Permit {
+        // Retrieval also happens while building the prompt. Require an
+        // enabled High+ level. Older custom levels start with this off.
+        if capability == Capability::ProjectChats {
+            return if self.can_read_chats() && self.permits.get(&capability) == Some(&Permit::Allow) {
+                Permit::Allow
+            } else { Permit::Deny };
+        }
         if self.id == OBSERVER && !matches!(capability, Capability::DiscoverProject | Capability::PresentProject) {
             return Permit::Deny;
         }

@@ -687,6 +687,8 @@ fn fingerprint(v: &Value) -> String {
 
 /// Preference fields that stay with one device.
 const LOCAL_PREFS: &[&str] = &[
+    // Includes the literal terms behind local privacy substitutions.
+    "privacy",
     "browser_path",
     "browser_mode",
     "disabled_browsers",
@@ -3429,6 +3431,10 @@ mod tests {
         a.preferences.sidebar_tabs = Some(vec!["bobbins".into(), "projects".into()]);
         a.preferences.sidebar_misc_order = vec!["recent".into(), "pinned".into()];
         a.preferences.imports_unread = true;
+        a.preferences.privacy.rules.push(crate::privacy::custom::CustomRule {
+            value: "Night Heron".into(), ..Default::default()
+        });
+        b.preferences.privacy.replies = true;
         b.preferences.sidebar_tabs = Some(vec!["notes".into()]);
         b.preferences.sidebar_misc_order = vec!["unread".into()];
         a.preferences.keyboard_shortcuts.insert("Search".into(), "F6".into());
@@ -3462,6 +3468,10 @@ mod tests {
         assert!(!b.preferences.imports_unread);
         assert_eq!(b.preferences.keyboard_shortcuts["Search"], "F8");
         let exported = sa.value(Kind::Settings, "preferences").unwrap();
+        assert!(exported.get("privacy").is_none());
+        assert!(!exported.to_string().contains("Night Heron"));
+        assert!(b.preferences.privacy.rules.is_empty());
+        assert!(b.preferences.privacy.replies);
         assert!(exported.get("keyboard_shortcuts").is_none());
         a.preferences.keyboard_shortcuts.clear();
         assert!(exported.get("sidebar_tabs").is_none());
@@ -3796,7 +3806,9 @@ mod tests {
         );
         assert!(b.space.as_ref().unwrap().remote_projects.is_empty());
         b.thread.project = Some(here.clone());
-        let evidence = crate::project_history::related(&b, b.chat_id, "When does the route 9 pilot start?").unwrap();
+        b.tuning.entry("reader".into()).or_default().trust_level = Some("high".into());
+        let evidence = crate::project_history::access(&b, b.chat_id, "reader", None).unwrap()
+            .related("When does the route 9 pilot start?").unwrap();
         assert!(evidence.contains("April 17"));
         // Renamed on the desktop: the phone's copy follows, and its home stays the desktop.
         crate::projects::update(&proj, "VRT reports 2026", "Ridership", "").unwrap();

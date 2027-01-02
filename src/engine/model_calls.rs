@@ -349,6 +349,7 @@ impl Engine {
             .cloned();
         let threshold = self.state.automation.reported_percent;
         let usage = Observation {
+            privacy: crate::privacy::for_chat(&self.state,p.chat,&model),
             run: charge,
             tuning: self.state.tuning.get(&model).cloned().unwrap_or_default(),
             ..Default::default()
@@ -372,12 +373,28 @@ impl Engine {
                     return (usage, Err(e), shared_input);
                 }
                 let (usage, answer) = if let Some(cli) = cli {
+                    let privacy = usage.privacy.clone();
+                    let input = match privacy.reviewed_input(&messages,&model).await {
+                        Ok(safe) => safe,
+                        Err(e) => return (usage, Err(e), shared_input),
+                    };
+                    let messages = match input.messages(&messages) {
+                        Ok(safe) => safe,
+                        Err(e) => return (usage, Err(e), shared_input),
+                    };
+                    let mut api = api.clone();
+                    let preview = privacy.preview(&mut api);
                     let call = cli_helpers::run(cli, cli_model.as_deref(), &messages, &api, &mut usage, &mut work_log, &mut reported_model);
-                    let answer = run_limits::until_deadline(charge, call).await;
+                    let answer = preview.run(run_limits::until_deadline(charge, call)).await;
                     if let Some(charge) = &mut usage.run && let Ok(text) = &answer {
                         charge.fallback_output = (text.len() as u64).div_ceil(crate::generation::TEXT_BYTES_PER_TOKEN);
                     }
-                    (usage, answer)
+                    if privacy.replies {
+                        for line in &mut work_log {
+                            if let std::borrow::Cow::Owned(safe) = privacy.clean(line) { *line = safe; }
+                        }
+                    }
+                    (usage, privacy.reply(answer))
                 } else {
                     model_reply(&api, &model, provider.as_ref(), &messages, threshold, usage).await
                 };

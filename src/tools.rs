@@ -35,6 +35,8 @@ pub enum Call {
     Finance(crate::finance::Request),
     #[serde(rename = "device_status")]
     DeviceStatus {},
+    #[serde(rename = "project_chats")]
+    ProjectChats(crate::project_history::Lookup),
     List {
         #[serde(default)]
         path: Option<String>,
@@ -279,6 +281,7 @@ impl Call {
         match self {
             Call::Finance(_) => "finance",
             Call::DeviceStatus {} => "device_status",
+            Call::ProjectChats(_) => "project_chats",
             Call::List { .. } => "list",
             Call::Read { .. } => "read",
             Call::FileHistory { .. } => "file_history",
@@ -332,7 +335,7 @@ impl Call {
             Call::SaveHelperFile { path, destination, .. } => destination.as_deref().unwrap_or(path),
             Call::Python { file, .. } => file,
             Call::RemoteJob{path,..} | Call::BuildBinary { path, .. } => path,
-            Call::DeviceStatus {} | Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
+            Call::ProjectChats(_) | Call::DeviceStatus {} | Call::TestBinary { .. } | Call::BuildApk { .. } | Call::ReadSkill { .. } | Call::SaveBuild { .. } => ".",
             Call::HostShell { .. } | Call::DesktopControl(_) | Call::CallModel { .. }
             | Call::AskUser { .. } | Call::RequestPermission { .. } => ".",
             Call::Browser { path, .. } | Call::PreviewHtml { path } | Call::Present3d { path }
@@ -384,6 +387,7 @@ impl Call {
             Call::GitHubProject(action) => action.summary(),
             Call::AccountAction(action) => action.summary(),
             Call::DeviceStatus {} => "Check disk space, CPU, GPU, RAM and power".into(),
+            Call::ProjectChats(lookup) => lookup.summary(),
             Call::List { .. } => format!("List {p}"),
             Call::Read { context: Some(PageContext::Release), .. } => format!("Release excerpts from {p}"),
             Call::Read { .. } => format!("Read {p}"),
@@ -672,6 +676,11 @@ pub fn definitions() -> serde_json::Value {
     let mut definitions = serde_json::json!([
         f("finance", "Local decimal arithmetic or table checks. For sum, subtract, multiply, divide, percent use values as signed decimal strings. For validate or total use one relative file path. total can group, filter by exact field values, deduplicate by a unique ID, or reconcile a grand total against expected. Never accesses accounts.", crate::finance::schema(), &["operation"]),
         f("device_status", "One read-only snapshot of the Spindle host. Working volume available and total bytes, CPU and GPU utilization, RAM, external power and battery. Null means unavailable.", serde_json::json!({}), &[]),
+        f("project_chats", "Search other chats in this project. Omit query for recent conversations, or pass a returned chat and optional message number to inspect a short passage.", serde_json::json!({
+            "query": s("A few distinctive words, up to 200 characters"),
+            "chat": {"type":"integer","minimum":1,"description":"Chat number returned by search"},
+            "message": {"type":"integer","minimum":1,"description":"Message number in that chat"}
+        }), &[]),
         f(
             "list",
             "List a folder in the working folder.",
@@ -913,7 +922,7 @@ pub fn definitions() -> serde_json::Value {
         "Ask Spindle to make an HTTP request for you to a server outside the sandbox, such as an API on the local network (ComfyUI, a home server) or a web API. The sandbox itself has no network. The user approves each server first. Redirects are reported, not followed. Use save to keep a binary reply (an image) as a file.",
         serde_json::json!({"method": {"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"]},
             "url": s("Complete http:// or https:// URL"),
-            "headers": {"type":"object","additionalProperties":{"type":"string"},"description":"Optional request headers"},
+            "headers": {"type":"object","additionalProperties":{"type":"string"},"description":"Optional headers. Only when the user has armed a one-use credential, send X-Spindle-Credential set to once as the only header on their exact HTTPS GET. Returns status only. Never request secrets in chat."},
             "body": {"description":"Optional body: a JSON object or array is sent as JSON, a string as text"},
             "save": s("Optional file in the working folder for the reply body, such as images/result.png")}),
         &["url"],
@@ -2379,7 +2388,7 @@ pub(crate) fn run_scoped(
         | Call::Install { .. }
         | Call::Browser { .. }
         | Call::PreviewHtml { .. } | Call::Present3d { .. } | Call::PresentFile { .. }
-        | Call::DeviceStatus {} | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_)
+        | Call::ProjectChats(_) | Call::DeviceStatus {} | Call::Image { .. } | Call::ImageModels {} | Call::ImportConversations { .. } | Call::HttpRequest(_) | Call::ComfyUi(_)
         | Call::Speak { .. }
         | Call::Transcribe { .. } => {
             bail!("{} isn't a file tool", call.name())

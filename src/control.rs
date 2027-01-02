@@ -212,6 +212,23 @@ fn handle(s: &Shared, stream: TcpStream) -> Result<()> {
 }
 
 fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
+    if req["op"] != "mcp" { return dispatch_local(s, req); }
+    let privacy = s.latest()?.state.preferences.privacy.clone();
+    let mut request = req["request"].clone();
+    let op = req["request"]["op"].as_str().unwrap_or_default();
+    ensure!(matches!(op, "ask" | "send" | "status" | "show" | "chats" | "projects" | "models" | "file"), "Unknown MCP operation");
+    request["via_mcp"] = Value::Bool(true);
+    privacy.mcp_request(op, &mut request)?;
+    let response = dispatch_local(s, &request);
+    // A client may have been waiting on a long run. Re-read disclosure settings.
+    let privacy = s.latest()?.state.preferences.privacy.clone();
+    privacy.mcp_request(op, &mut request)?;
+    let mut result = response.map_err(|e| anyhow::anyhow!("{}", privacy.send_text(format!("{e:#}"))))?;
+    privacy.mcp_response(op, &mut result)?;
+    Ok(result)
+}
+
+fn dispatch_local(s: &Shared, req: &Value) -> Result<Value> {
     let op = req["op"].as_str().unwrap_or_default();
     let chat_arg = || req["chat"].as_u64().context("Which chat? (chat id)");
     let wait = req["wait"].as_u64().unwrap_or(0);
@@ -318,7 +335,7 @@ fn dispatch(s: &Shared, req: &Value) -> Result<Value> {
         "show" => {
             let v = s.latest()?;
             Ok(
-                json!({"text": transcript(&v, chat_arg()?, req["full"].as_bool().unwrap_or(false))?}),
+                json!({"text": transcript(&v, chat_arg()?, req["full"].as_bool().unwrap_or(false), req["via_mcp"] != true || v.state.preferences.privacy.titles)?}),
             )
         }
         "file" => {
@@ -541,9 +558,9 @@ pub fn status(v: &View, root: &Path, chat: u64) -> Result<Value> {
 }
 
 /// A chat as text, with tool steps folded to one line each unless `full`.
-pub fn transcript(v: &View, chat: u64, full: bool) -> Result<String> {
+fn transcript(v: &View, chat: u64, full: bool, title: bool) -> Result<String> {
     let (t, h) = v.state.thread_data(chat).context("No such chat")?;
-    let mut out = format!("# {}\n", t.label(h));
+    let mut out = if title { format!("# {}\n", t.label(h)) } else { format!("# Chat {chat}\n") };
     for (i, m) in h.iter().enumerate() {
         if m.role == "user" && t.tool_results.contains(&i) {
             if full {
